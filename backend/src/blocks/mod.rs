@@ -9,8 +9,8 @@ pub mod transforms;
 
 pub use builder::{
     set_ice_transport_policy, BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder,
-    BusMessageConnectFn, DynamicWebrtcbinStore, ElementSetupFn, FlowLinkTargets, StopDrainFn,
-    WhepEndpointInfo, WhipEndpointInfo,
+    BlockLiveness, BusMessageConnectFn, DynamicWebrtcbinStore, ElementSetupFn, FlowLinkTargets,
+    LivenessFailure, StopDrainFn, WhepEndpointInfo, WhipEndpointInfo,
 };
 pub use registry::BlockRegistry;
 
