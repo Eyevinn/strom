@@ -16,7 +16,9 @@ use strom_types::stinger::{
 use strom_types::{FlowId, PropertyValue, StromEvent};
 use tracing::{debug, warn};
 
-use super::{err, take_on_grid, AppState, PageContext, Started};
+use super::{
+    err, still_ours, take_on_grid, wait_while_held, AppState, PageContext, Started, RESTARTED,
+};
 use crate::blocks::builtin::html_input;
 use crate::gst::pipeline::PipelineError;
 use crate::stinger::web::{
@@ -262,6 +264,12 @@ impl AppState {
         );
         let ftb_cancelled = {
             let pipelines = self.inner.pipelines.read().await;
+            // A stop clears this take's claim before it takes the pipeline
+            // away, so a claim held under this lock means the run the take
+            // started on. A take that lost its claim leaves the next run alone.
+            if !still_ours(*flow_id, block, token) {
+                return Err((RESTARTED.to_string(), false));
+            }
             let manager = pipelines
                 .get(flow_id)
                 .ok_or_else(|| ("the flow is not running".to_string(), false))?;
@@ -366,8 +374,14 @@ impl AppState {
         let counted_from = cefsrc
             .current_running_time()
             .map_or(take.start, |t| t.nseconds().max(take.start));
+        wait_while_held(*flow_id).await;
         let programmed = {
             let pipelines = self.inner.pipelines.read().await;
+            // As before raising the graphic: a restart while the take waited
+            // for the page leaves the new run alone.
+            if !still_ours(*flow_id, block, token) {
+                return Err((RESTARTED.to_string(), false));
+            }
             match pipelines.get(flow_id) {
                 Some(manager) => manager
                     .program_stinger(block, &take)

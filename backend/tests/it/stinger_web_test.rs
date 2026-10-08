@@ -510,6 +510,92 @@ async fn a_dropped_take_request_still_frees_the_mixer() {
     r.state.stop_flow(&r.flow_id).await.expect("stop_flow");
 }
 
+/// A take that waits for the page while its flow restarts leaves the new run
+/// alone: it fails, the new run's program stays on input 0, and the next
+/// take on the new run plays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_take_outlived_by_a_restart_leaves_the_new_run_alone() {
+    if !cefsrc_available() {
+        return;
+    }
+    let mut r = start("web_stinger_restart", "cpu", &covering_page(), 1000, 30).await;
+    let mut events = r.state.events().subscribe();
+
+    // Take A stops once it has found the page's start, just before it
+    // programs the mixer; the flow restarts under it there.
+    strom::state::hold_takes_for_tests(r.flow_id, true);
+    let take_a = {
+        let (state, flow) = (r.state.clone(), r.flow_id);
+        tokio::spawn(async move { state.stinger_take(&flow, VM, None, None).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while strom::state::takes_held_for_tests(r.flow_id) == 0 {
+        assert!(Instant::now() < deadline, "take A never got there");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    r.state.stop_flow(&r.flow_id).await.unwrap();
+    r.state.start_flow(&r.flow_id).await.unwrap();
+    strom::state::hold_takes_for_tests(r.flow_id, false);
+
+    let err = take_a.await.unwrap().expect_err("take A lost its flow");
+    assert!(err.to_string().contains("restarted"), "{err}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let program_changed = loop {
+        match tokio::time::timeout_at(deadline.into(), events.recv()).await {
+            Ok(Ok(StromEvent::StingerFailed {
+                program_changed, ..
+            })) => break program_changed,
+            Ok(_) => continue,
+            Err(_) => panic!("no StingerFailed for take A"),
+        }
+    };
+    assert!(!program_changed, "take A changed the new run's program");
+
+    // Take A would have cut at about 1.6 s into the new run: watch past that.
+    r.tap = {
+        let pipelines = r.state.pipelines_read().await;
+        pipelines
+            .get(&r.flow_id)
+            .and_then(|m| m.pipeline().by_name("pgm_tap"))
+            .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+            .expect("pgm_tap")
+    };
+    let tap = r.tap.clone();
+    let programs = tokio::task::spawn_blocking(move || {
+        let mut programs = Vec::new();
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            if let Some(sample) = tap.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
+                programs.push(program(rgba(&sample, 630, 350)));
+            }
+        }
+        programs
+    })
+    .await
+    .unwrap();
+    assert!(!programs.is_empty(), "the new run sent no program frames");
+    assert!(
+        programs.iter().all(|p| *p == Some(0)),
+        "the new run's program changed with no take: {:?}",
+        histogram(&programs)
+    );
+
+    // Take B on the new run plays.
+    let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+    while !r.state.stinger_state(&r.flow_id, VM).await.unwrap().ready {
+        assert!(Instant::now() < deadline, "the page never came back");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (frames, _) = take(&r).await;
+    assert_eq!(
+        frames.last().and_then(|f| program(f.hole)),
+        Some(1),
+        "take B must cut to input 1"
+    );
+    r.state.stop_flow(&r.flow_id).await.expect("stop_flow");
+}
+
 /// A page whose animation opens without changing a pixel paints its first
 /// frame 300 ms in. Anchored on that frame the cut would land 300 ms late,
 /// so the take is timed from the trigger instead. The page stamps its own
