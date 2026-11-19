@@ -634,6 +634,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
@@ -680,6 +681,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
@@ -746,6 +748,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
@@ -810,6 +813,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
@@ -865,6 +869,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
@@ -946,6 +951,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
@@ -1000,6 +1006,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .expect("pipeline should build");
 
