@@ -1707,7 +1707,7 @@ mod event_accessor_tests {
     fn every_variant_event_type_matches_its_serde_wire_tag() {
         let events = one_of_each_variant();
 
-        let variant_count = 49;
+        let variant_count = 50;
         assert_eq!(
             events.len(),
             variant_count,
