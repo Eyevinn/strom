@@ -341,16 +341,19 @@ mod tests {
 
     #[test]
     fn a_failed_block_is_announced_again_when_its_causes_change() {
-        // Only `Unknown` exists until a producer defines a kind; the scan
-        // compares causes, not what they say.
-        let cause = || BlockHealthCause::Unknown;
+        use strom_types::flow::{HealthMedium, MediumFault};
+        let cause = |slot| BlockHealthCause::WhipMedium {
+            slot,
+            medium: HealthMedium::Audio,
+            fault: MediumFault::PublisherStopped,
+        };
         let health = |status, detail: &str, causes| BlockHealth {
             block_id: "whip".to_string(),
             status,
             detail: Some(detail.to_string()),
             causes,
         };
-        let one_seat = vec![cause()];
+        let one_seat = vec![cause(0)];
         let failed_one = health(
             BlockHealthStatus::Failed,
             "slot 0 for 2.0 s",
@@ -375,7 +378,7 @@ mod tests {
                 &health(
                     BlockHealthStatus::Failed,
                     "slots 0 and 1",
-                    vec![cause(), cause()]
+                    vec![cause(0), cause(1)]
                 ),
                 Some(&one_seat)
             ),

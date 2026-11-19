@@ -598,20 +598,67 @@ pub struct BlockHealth {
 
 /// One structured reason a block reported failed.
 ///
-/// A block can carry several at once. No kind is defined yet: the first one
-/// arrives with the producer that reports it. Clients should ignore a `kind`
-/// they do not know; this type reads one as [`BlockHealthCause::Unknown`].
+/// A block can carry several at once: a WHIP Input block has one seat per
+/// slot, and each can lose a medium on its own. Clients should ignore a
+/// `kind` they do not know; this type reads one as [`BlockHealthCause::Unknown`].
 /// An older client cannot read a known `kind` that lacks a field or carries a
-/// value it does not know, so those changes ship as a new `kind` instead.
+/// medium or fault value it does not know, so those changes ship as a new
+/// `kind` instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BlockHealthCause {
+    /// One medium of an occupied WHIP Input seat is not reaching the flow.
+    WhipMedium {
+        /// The seat's slot index within the block.
+        slot: u32,
+        /// The medium that is missing.
+        medium: HealthMedium,
+        /// Where the medium stops.
+        fault: MediumFault,
+    },
     /// A `kind` this build does not know, from a newer server. Never sent.
     // Without it, a client built from these types could not read any flow or
     // event that carries a newer cause.
     #[serde(other)]
     Unknown,
+}
+
+/// A medium named in a [`BlockHealthCause`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum HealthMedium {
+    Audio,
+    Video,
+}
+
+impl HealthMedium {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HealthMedium::Audio => "audio",
+            HealthMedium::Video => "video",
+        }
+    }
+}
+
+/// Where a missing medium stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MediumFault {
+    /// The publisher sent this medium and then stopped while still sending the
+    /// other one: a microphone unplugged, a browser track that ended. Nothing in
+    /// the flow is at fault, the session is not reaped for it, and reconnecting
+    /// with the same track does not help.
+    PublisherStopped,
+    /// The publisher has sent none of this medium although the endpoint takes
+    /// it, while sending the other one.
+    NeverSent,
+    /// The medium still arrives from the publisher, but none of it comes out of
+    /// the slot's decode chain. The fault is inside the flow; the session is
+    /// reaped if it lasts.
+    NotProduced,
 }
 
 #[cfg(test)]
@@ -628,13 +675,20 @@ mod tests {
             "status": "failed",
             "causes": [
                 {"kind": "a_later_kind", "slot": 0},
-                {"kind": "another_later_kind", "detail": {"nested": true}}
+                {"kind": "whip_medium", "slot": 1, "medium": "audio", "fault": "never_sent"}
             ]
         }]);
         let flow: Flow = serde_json::from_value(flow).expect("flow should read");
         assert_eq!(
             flow.block_health[0].causes,
-            vec![BlockHealthCause::Unknown, BlockHealthCause::Unknown]
+            vec![
+                BlockHealthCause::Unknown,
+                BlockHealthCause::WhipMedium {
+                    slot: 1,
+                    medium: HealthMedium::Audio,
+                    fault: MediumFault::NeverSent,
+                },
+            ]
         );
     }
 
