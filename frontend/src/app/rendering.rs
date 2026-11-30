@@ -1591,6 +1591,16 @@ impl StromApp {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
                         }
 
+                        // Handle replay operator page request (timeline Media Player)
+                        if let Some((flow_id, group)) = result.replay_page_url {
+                            let url = self.api.get_replay_page_url(&flow_id, &group);
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
+                        }
+                        if let Some((flow_id, group)) = result.replay_diagnostics_url {
+                            let url = self.api.get_replay_diagnostics_url(&flow_id, &group);
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
+                        }
+
                         // Handle WHIP ingest request (for WHIP Input)
                         if let Some(endpoint_id) = result.whip_ingest_url {
                             let ingest_url = self.api.get_whip_ingest_url(&endpoint_id);
@@ -2079,7 +2089,10 @@ impl StromApp {
                         .graph
                         .blocks
                         .iter()
-                        .filter(|b| b.block_definition_id == "builtin.media_player")
+                        .filter(|b| {
+                            b.block_definition_id == "builtin.media_player"
+                                && !crate::properties::is_timeline_player(b)
+                        })
                         .map(|b| b.id.clone())
                         .collect();
 

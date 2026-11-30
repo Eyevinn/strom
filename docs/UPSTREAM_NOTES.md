@@ -143,6 +143,25 @@ workaround can go once we move past that version.
   accepting caps, so autoplugging moves on to the next decoder.
 - **Upstream:** not searched.
 
+### `vtdec_hw`: sometimes drops the last frame of a short stream at EOS
+- **Seen on:** GStreamer 1.28.6, macOS 27.2 (Apple silicon). Other versions not checked.
+- **Symptom:** the replay mode of the media player decodes 1 s MPEG-TS segments (50 frames,
+  1080p50 H.264, closed GOP, no B-frames) in one short pipeline each, up to 8 at a time in
+  one process. About 2 % of segment decodes with `vtdec_hw` gave 49 frames; the missing
+  frame was always the last one (15 of 15 logged cases). The same segment decodes to 50
+  frames on other runs. With `avdec_h264` in the same setup: 0 of about 740 decodes short.
+- **Repro:** not reproduced outside Strom: `filesrc ! tsdemux ! h264parse ! vtdec_hw !
+  videoconvert ! fakesink` gave 50 frames in 16 of 16 runs, and in 32 of 32 with 8
+  `gst-launch-1.0` processes in parallel. So it may need several VideoToolbox sessions in
+  one process.
+- **Hint:** a guess: the frame still in flight in VideoToolbox when EOS arrives is not
+  always output by the drain in `finish`/`drain` (`gst_vtdec_drain` /
+  `VTDecompressionSessionWaitForAsynchronousFrames`).
+- **Tests:** none; seen in the replay engine's warning "segment ... gave 49 frames".
+- **Upstream:** not searched.
+- **Found in:** [#1292](https://github.com/Eyevinn/strom/pull/1292), the replay engine (media
+  player timeline mode).
+
 ### `vtenc`: ABR rate control ignores the bitrate target
 - **Seen on:** GStreamer 1.28 on Apple Silicon (720p30, 5 Mbit/s target).
 - **Symptom:** in ABR mode the encoder ran at about 95 Mbit/s against a 5 Mbit/s target.
@@ -539,3 +558,47 @@ workaround can go once we move past that version.
   towards the hard limit at startup.
 - **Upstream:** not searched.
 - **Found in:** [#1290](https://github.com/Eyevinn/strom/pull/1290)
+
+## Muxing
+
+### `splitmuxsink`: a fragment is closed one GOP after its last frame
+- **Seen on:** GStreamer 1.28.2 (Linux, Docker) and 1.28.6 (Homebrew, macOS); the code is
+  the same in both.
+- **Symptom:** with `split-at-running-time` scheduled and a keyframe forced at the split, the
+  file that ends at the split is finalized only when the keyframe *after* the next GOP has
+  arrived. With 500 ms segments and a 0.5 s GOP, `format-location-full` for the next fragment
+  (emitted after the previous file is finalized) came p50 510 ms after the end of the segment
+  (n = 564, four angles, macOS). Registration in TAMS followed at p50 541 ms. The data is
+  complete at the split; nothing more is written to the file in that GOP.
+- **Repro:** untested as `gst-launch`. A live H.264 source with `key-int-max=25` at 50 fps into
+  `splitmuxsink` with `split-at-running-time` on each 500 ms; log the wall time of
+  `format-location-full` against the running time of the first buffer.
+- **Hint:** read in `gst/multifile/gstsplitmuxsink.c` (1.28.2). The reference pad collects a
+  GOP until the next keyframe (`handle_mq_input`, `SPLITMUX_INPUT_STATE_COLLECTING_GOP_START`,
+  around line 3310). `check_completed_gop` (around line 2788) needs both the GOP and the start
+  of the one after it (`gop && next_gop`) before it calls `handle_gathered_gop` (line 2668).
+  Only there `need_new_fragment` (line 2521) compares `gop->start_time` with the requested
+  split time. So the GOP that *starts* at the split is judged when it is complete, one GOP
+  after the split, and only then `SPLITMUX_OUTPUT_COMMAND_FINISH_FRAGMENT` is queued and the
+  output side (`SPLITMUX_OUTPUT_STATE_ENDING_FILE`, around line 1363) sends EOS to the muxer.
+  `split-now` and `split-after` set flags that are also read only in `need_new_fragment`, so
+  they do not help. `max-size-time` is judged in the same place. `mpegtsmux` is not the cause:
+  `gst_base_ts_mux_aggregate_buffer` writes each buffer's packets at once and holds back at
+  most `alignment` packets (`gst_base_ts_mux_push_packets`, `gstbasetsmux.c`); `filesink` has
+  `sync=false`.
+- **Tests:** `tams_output_test::close_at_boundary::a_segment_is_registered_as_soon_as_it_ends`
+  (fails with `splitmuxsink`: median 510 ms).
+- **Upstream:** not searched.
+- **Found in:** TAMS Output now cuts segments itself (`backend/src/tams/segmenter.rs`).
+
+### `gst_element_link`: `appsrc` with H.264 caps links to `mp4mux`'s `audio_%u` pad
+- **Seen on:** GStreamer 1.28.6 (Homebrew, macOS).
+- **Symptom:** `appsrc` (caps `video/x-h264, stream-format=avc`) linked to `mp4mux` with
+  `gst_element_link` gets an `audio_0` pad. The caps event is then refused and the source
+  stops with `not-negotiated`.
+- **Repro:** untested as `gst-launch`; in Rust, `appsrc.link(&mp4mux)` with H.264 caps set on
+  the `appsrc`.
+- **Hint:** not read. Requesting the pad from the template whose caps intersect works.
+- **Tests:** `tams_output_test::close_at_boundary::mp4_segments_are_complete_files`.
+- **Upstream:** not searched.
+- **Found in:** TAMS Output segmenter.
