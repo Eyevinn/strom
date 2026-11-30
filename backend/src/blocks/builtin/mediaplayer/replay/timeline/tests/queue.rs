@@ -328,6 +328,40 @@ fn the_queue_is_cleared_and_replaced() {
     assert_eq!(tl.tai_at(S + 100 * MS), Some(BASE + 30 * S));
 }
 
+/// A seek or jog out of the cue drops it, and with it the queue: a clip
+/// queued behind a cue the operator left does not start at the out of a
+/// later cue. A seek inside the cue keeps both.
+#[test]
+fn leaving_the_cue_empties_the_queue() {
+    // Seek out of a, cue c and play it: c freezes at its out, b never starts.
+    let (tl, _p) = playing_a();
+    tl.apply_at(cue_next(BASE + 30 * S, BASE + 31 * S, None, None), 0)
+        .unwrap();
+    tl.apply_at(seek_tai(BASE + 20 * S), 50 * MS).unwrap();
+    assert!(tl.cue().is_none());
+    assert_eq!(tl.queued(), 0, "seek out of the cue");
+    tl.apply_at(cue(BASE + 40 * S, BASE + 40_200 * MS, None), 100 * MS)
+        .unwrap();
+    tl.apply_at(play(None, None, None), 100 * MS).unwrap();
+    assert_eq!(tl.tai_at(500 * MS), Some(BASE + 40_200 * MS - 1));
+
+    // A jog out of the cue empties it too.
+    let (tl, _p) = playing_a();
+    tl.apply_at(cue_next(BASE + 30 * S, BASE + 31 * S, None, None), 0)
+        .unwrap();
+    tl.apply_at(Command::Jog { frames: 20 }, 50 * MS).unwrap();
+    assert!(tl.cue().is_none());
+    assert_eq!(tl.queued(), 0, "jog out of the cue");
+
+    // A seek inside the cue keeps the cue and the queue.
+    let (tl, _p) = playing_a();
+    tl.apply_at(cue_next(BASE + 30 * S, BASE + 31 * S, None, None), 0)
+        .unwrap();
+    tl.apply_at(seek_tai(BASE + 10_100 * MS), 50 * MS).unwrap();
+    assert!(tl.cue().is_some());
+    assert_eq!(tl.queued(), 1, "seek inside the cue");
+}
+
 /// The clip that plays from the queue stays the group's clip while its cue
 /// is held: a pause keeps it, a new cue ends it.
 #[test]

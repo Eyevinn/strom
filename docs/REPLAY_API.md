@@ -135,8 +135,8 @@ Every command may carry `client_ref` (a string of at most 64 characters). It is 
 
 | `cmd` | cursor | speed | cue | live | ramp |
 |---|---|---|---|---|---|
-| `seek` | → `to` (clamped) | `=` (the ramp's now), or `speed` | kept if it holds `to` | Live\* | ends |
-| `jog` | ± frames on `jog_grid` | 0 | kept if it holds the target | off | ends |
+| `seek` | → `to` (clamped) | `=` (the ramp's now), or `speed` | kept if it holds `to`; else dropped (the queue is emptied) | Live\* | ends |
+| `jog` | ± frames on `jog_grid` | 0 | kept if it holds the target; else dropped (the queue is emptied) | off | ends |
 | `speed` | `=` | `speed` | kept | Live\* | ends |
 | `play` | `=`, at the cue's end → the other end | `speed` (1) | kept; `until` sets a new one | Live\* | ends |
 | `pause` | `=` | 0 | kept | off | ends |
@@ -180,7 +180,7 @@ Every command may carry `client_ref` (a string of at most 64 characters). It is 
 - Each player prepares the next clip while the current one plays: a second lane, fetched and decoded at the clip's `in` with the clip's `source` for angle `block`, else with the source the angle shows. It is shown from the tick the clip starts on, with what is decoded by then (the last picture holds until the rest is). One clip ahead is prepared at a time; while it is, each lane gets half the decoded budget.
 - `source` and `block` are checked as for `source` (409 without a common time, 400 for an unknown angle or a source that does not open); `source_changed` (or `source_failed`) comes with the clip's `client_ref` when the angle shows it. A clip on the source the angle shows sends no source event.
 - `rel_ms` targets count from the cursor when `cue_next` arrives. `out` not after `in`, or a speed that is not forward, is 400; a range outside the media is 409 `out_of_range`; a full queue (64 clips) is 409 `conflict`.
-- `replace: true` empties the queue before the clip is added. `clear_queue` empties it. `live` and `end` leave clip play and empty it too, and so does `uncue` (a queue without a clip to follow means nothing); other commands keep it (pause a clip, play on, and the queue goes on at its out).
+- `replace: true` empties the queue before the clip is added. `clear_queue` empties it. `live` and `end` leave clip play and empty it too, and so does any command that drops the cue: `uncue`, or a `seek` or `jog` out of the cue (a queue without a clip to follow means nothing); other commands keep it (pause a clip, play on, and the queue goes on at its out).
 - Events: `ended` with the ref of the clip that ended, then `item_started` with the ref of the clip that started, both with cause `cue_end`. The state's `queue` has the clip's ref (`clip_ref`) and how many clips wait (`waiting`).
 - `play {speed}` changes the clip playing only; the next clip plays at its own `speed`. Transitions other than a cut (a mix, a wipe) take two clip groups, A/B, through the mixer.
 
