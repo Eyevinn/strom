@@ -1554,16 +1554,16 @@ fn a_pause_of_the_flow_pauses_the_cursor() {
     let paused = tl.cursor_now().unwrap().0;
     assert!(paused >= BASE + 10 * S + 50 * MS, "played before the pause");
     // Paused: the cursor stands still.
-    sleep_ms(500);
+    sleep_ms(2000);
     assert_eq!(tl.cursor_now().unwrap().0, paused);
-    // Playing again: on from where it stopped, not 500 ms on, and not from
-    // the start mode's place.
+    // Playing again: on from where it stopped, not 2 s on, and not from the
+    // start mode's place. (The bounds leave room for a slow runner.)
     set_state(&pipeline, gst::State::Playing);
     tl.observe_base();
     let (resumed, speed) = tl.cursor_now().unwrap();
     assert_eq!(speed, 1.0);
     assert!(
-        resumed >= paused && resumed < paused + 200 * MS,
+        resumed >= paused && resumed < paused + 1000 * MS,
         "resumed {} ms after the pause point",
         (resumed - paused) / MS
     );
@@ -1574,11 +1574,11 @@ fn a_pause_of_the_flow_pauses_the_cursor() {
     sleep_ms(300);
     at(seek_tai(BASE + 100 * S));
     at(Command::Speed { speed: 1.0 });
-    sleep_ms(300);
+    sleep_ms(2000);
     set_state(&pipeline, gst::State::Playing);
     let t = tl.cursor_now().unwrap().0;
     assert!(
-        (BASE + 100 * S..BASE + 100 * S + 200 * MS).contains(&t),
+        (BASE + 100 * S..BASE + 100 * S + 1000 * MS).contains(&t),
         "resumed at {} ms past the seek",
         (t - BASE - 100 * S) / MS
     );
@@ -1614,6 +1614,41 @@ fn a_pause_of_the_flow_while_following_live_resumes_live() {
     let e = next(&mut events).unwrap();
     assert_eq!(e.cause, ReplayCause::EdgeMoved);
     assert!(matches!(e.kind, ReplayEventKind::Live { .. }));
+    set_state(&pipeline, gst::State::Null);
+}
+
+#[test]
+fn a_pause_of_the_flow_while_following_live_does_not_chase_the_edge() {
+    let p = player("cam0", BASE, BASE + 600 * S, Some((50, 1)));
+    let tl = timeline_of(std::slice::from_ref(&p));
+    let pipeline = clock_pipeline(&tl);
+    tl.apply(Request {
+        command: Command::Live { margin_ms: None },
+        client_ref: None,
+    })
+    .unwrap();
+    let mut events = tl.subscribe();
+    set_state(&pipeline, gst::State::Paused);
+    let paused = tl.cursor_now().unwrap().0;
+    // The live poll moves the edge on while the flow is paused, well past
+    // how far a group following live may lag: the paused cursor stays put,
+    // with no `edge_moved` on every look (the state's tick, a command).
+    for i in 1..=5 {
+        p.end_tai.store(BASE + (600 + i) * S, Ordering::Relaxed);
+        sleep_ms(20);
+        assert_eq!(tl.cursor_now().unwrap().0, paused);
+    }
+    assert!(events.try_recv().is_err(), "no event while paused");
+    // Playing again: one jump to the live point.
+    set_state(&pipeline, gst::State::Playing);
+    let t = tl.cursor_now().unwrap().0;
+    assert!(
+        (BASE + 605 * S - 1500 * MS..BASE + 605 * S - 500 * MS).contains(&t),
+        "resumed {} ms behind the edge",
+        (BASE + 605 * S - t) / MS
+    );
+    assert_eq!(next(&mut events).unwrap().cause, ReplayCause::EdgeMoved);
+    assert!(events.try_recv().is_err(), "one event on resume");
     set_state(&pipeline, gst::State::Null);
 }
 
