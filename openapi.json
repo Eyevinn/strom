@@ -6155,6 +6155,26 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "diagnostics",
+            "in": "query",
+            "description": "`1` or `true`: send diagnostics with each state",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state_ms",
+            "in": "query",
+            "description": "State every this many ms, 50 .. 1000 (clamped)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
           }
         ],
         "responses": {

@@ -106,7 +106,7 @@ impl BlockBuilder for MediaPlayerBuilder {
         let mode = PlayerMode::from_properties(properties)
             .map_err(|e| BlockBuildError::InvalidProperty(format!("Media Player: {}", e)))?;
         if mode == PlayerMode::Timeline {
-            return super::replay::build(instance_id, properties);
+            return super::replay::build(instance_id, properties, ctx.session_thread_config());
         }
 
         let loop_playlist = properties

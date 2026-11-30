@@ -11,10 +11,6 @@ use strom_types::mediaplayer::{
     FOLLOW_LIVE_PROPERTY, JOG_GRID_PROPERTY, LIVE_MARGIN_PROPERTY, OFFSET_MS_PROPERTY,
     START_MODE_PROPERTY,
 };
-use strom_types::mediaplayer::{
-    FOLLOW_LIVE_PROPERTY, JOG_GRID_PROPERTY, LIVE_MARGIN_PROPERTY, OFFSET_MS_PROPERTY,
-    START_MODE_PROPERTY,
-};
 use strom_types::{MediaType, PropertyValue};
 
 /// Show and apply a property only in these modes.

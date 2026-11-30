@@ -1,5 +1,6 @@
 //! Authentication to a TAMS gateway as block properties, shared by every block
-//! that talks to one, so they have the same properties, values and meaning.
+//! that talks to one (TAMS Output, the Media Player's timeline mode), so they
+//! have the same properties, values and meaning.
 //!
 //! - `auth_mode`: `static` (default) or `osc`;
 //! - `api_token`: the static bearer token; empty = `STROM_TAMS_API_TOKEN` when
