@@ -425,23 +425,42 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
         assert!(!task.is_finished());
         down.store(false, Ordering::Relaxed);
-        let got = wait_for(&seen, 4).await;
+        // The store can come back in the middle of a round: then that round
+        // deletes only the later flows, and the next one deletes them all
+        // again. So wait for every deletion, in any order.
+        let expected = [
+            ("video".to_string(), "_900:0)".to_string()),
+            ("video".to_string(), "[910:0_940:0)".to_string()),
+            ("audio-0".to_string(), "_900:0)".to_string()),
+            ("audio-0".to_string(), "[910:0_940:0)".to_string()),
+        ];
+        for _ in 0..200 {
+            let got = seen.lock().unwrap().clone();
+            if expected.iter().all(|e| got.contains(e)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let got = seen.lock().unwrap().clone();
+        for e in &expected {
+            assert!(got.contains(e), "{:?} not deleted: {:?}", e, got);
+        }
+        // Once a round has deleted everything, the same cutoff is not asked
+        // for again.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let settled = seen.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(seen.lock().unwrap().len(), settled);
+        // Time goes on: the next cutoff, with the store up all round.
+        now.store(1010 * S + S / 3, Ordering::Relaxed);
+        let got = wait_for(&seen, settled + 4).await;
         assert_eq!(
-            got[..4],
+            got[settled..settled + 2],
             [
                 ("video".to_string(), "_900:0)".to_string()),
-                ("video".to_string(), "[910:0_940:0)".to_string()),
-                ("audio-0".to_string(), "_900:0)".to_string()),
-                ("audio-0".to_string(), "[910:0_940:0)".to_string()),
+                ("video".to_string(), "[910:0_950:0)".to_string()),
             ]
         );
-        // The same cutoff is not asked for again.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(seen.lock().unwrap().len(), 4);
-        // Time goes on: the next cutoff.
-        now.store(1010 * S + S / 3, Ordering::Relaxed);
-        let got = wait_for(&seen, 8).await;
-        assert_eq!(got[5], ("video".to_string(), "[910:0_950:0)".to_string()));
         // The writer stops: so does retention.
         alive.store(false, Ordering::Relaxed);
         tokio::time::timeout(Duration::from_secs(2), task)
