@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- Strom replay page, version 7 -->
+<!-- Strom replay page, version 9 (replay API v2) -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -15,7 +15,7 @@
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; }
-  body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-variant-numeric: tabular-nums;
          display: flex; flex-direction: column; overflow: hidden; color-scheme: dark; }
   button { font: inherit; color: inherit; }
   kbd { font: 600 10px var(--mono); color: var(--mut); background: #0008; border: 1px solid var(--line2); border-radius: 3px; padding: 0 4px; margin-left: 6px; }
@@ -28,7 +28,9 @@
   .tcs { flex: 1; display: flex; justify-content: center; align-items: flex-end; gap: 26px; }
   .tcbox { display: flex; flex-direction: column; align-items: center; }
   .tcbox label { font: 600 10px var(--mono); letter-spacing: 1px; color: var(--mut); }
-  .tcbox .v { font: 500 17px var(--mono); color: var(--dim); }
+  .tcbox .v { font: 500 17px var(--mono); color: var(--dim); text-align: center; }
+  /* Fixed widths so the centred header row does not shift when a value changes. */
+  .tcbox.dur .v { min-width: 10ch; } .tcbox.delta .v { min-width: 8ch; }
   .tcbox.in .v.set { color: var(--blue); } .tcbox.out .v.set { color: var(--purple); } .tcbox.dur .v.set { color: var(--fg); }
   .tcmain label { font-size: 11px; }
   .tcmain .v { font: 600 36px/1 var(--mono); color: var(--fg); letter-spacing: 1px; }
@@ -50,7 +52,11 @@
 
   /* ---- main */
   main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 330px; }
-  .stage { min-height: 0; display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 10px; padding: 10px; align-content: start; align-items: start; overflow: auto; }
+  .stage { min-height: 0; display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); grid-auto-rows: max-content; gap: 10px; padding: 10px; align-content: start; align-items: start; overflow: auto; }
+  /* Rows take their content's full height (grid-auto-rows above). With plain
+     auto rows, a stage shorter than its content shrank the rows to the
+     monitors' automatic minimum, which is 0 for an overflow-hidden box, and
+     the monitors spilled over the angle buttons below them. */
   .mon { background: #000; border: 2px solid var(--line); border-radius: 4px; position: relative; aspect-ratio: 16/9; overflow: hidden; }
   .mon.pgm { border-color: var(--red); }
   .mon video { width: 100%; height: 100%; object-fit: contain; display: block; }
@@ -115,11 +121,19 @@
   #tl { display: block; width: 100%; height: 58px; border-radius: 4px; cursor: crosshair; touch-action: none; }
   #tlTip { position: absolute; top: -26px; transform: translateX(-50%); pointer-events: none; font: 600 11px var(--mono); background: #000d; border: 1px solid var(--line2);
            padding: 2px 6px; border-radius: 3px; white-space: nowrap; display: none; }
-  .tlrow { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; font: 11px var(--mono); color: var(--mut); }
+  /* Grid, not space-between: the zoom buttons stay centred when the end label
+     switches between LIVE and a time. */
+  .tlrow { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; margin-top: 4px; font: 11px var(--mono); color: var(--mut); font-variant-numeric: tabular-nums; }
+  #tlStart { justify-self: start; min-width: 12ch; }
+  #tlEnd { justify-self: end; min-width: 12ch; text-align: right; }
   .zoom { display: flex; gap: 4px; }
   .zoom button { background: var(--panel2); border: 1px solid var(--line2); border-radius: 3px; padding: 1px 8px; cursor: pointer; font: 11px var(--mono); color: var(--mut); }
   .zoom button.on { color: var(--fg); border-color: var(--blue); background: #12273d; }
   #tlEnd.live { color: var(--red); font-weight: 700; }
+  .margin { display: inline-flex; flex-direction: column; gap: 1px; font: 10px var(--mono); color: var(--mut); width: 21ch; }
+  .margin #marginInfo { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 1.2em; }
+  .margin select { background: var(--panel2); border: 1px solid var(--line2); border-radius: 3px; color: var(--fg); font: 11px var(--mono); padding: 1px 2px; }
+  .margin .warn { color: var(--amber); }
   .controls { display: flex; gap: 18px; margin-top: 8px; align-items: flex-start; flex-wrap: wrap; }
   .tr { display: flex; flex-direction: column; gap: 6px; }
   .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
@@ -129,6 +143,7 @@
   .b.live { color: var(--red); border-color: #6b2326; }
   .b.live.on { color: #fff; background: var(--red); border-color: var(--red); }
   .b.mark { color: var(--amber); border-color: #5c4313; }
+  #playBtn { min-width: 9.5em; justify-content: center; }   /* Play/Pause: same width */
   .b.in { color: var(--blue); } .b.out { color: var(--purple); }
   .b.save { color: #fff; border-color: var(--blue); background: #12273d; }
   .b.on { border-color: var(--blue); background: #12273d; }
@@ -180,6 +195,7 @@
     <span class="pill" id="connPill" title="WebSocket to the replay group"><span class="dot"></span><span id="connText">Connecting</span></span>
     <span class="pill tally" id="tallyPill" title="Tally in from the live system is not wired yet"><span class="dot"></span>Tally n/a</span>
     <button class="pill" id="helpBtn" title="Keyboard shortcuts">? Keys</button>
+    <a class="pill" id="diagLink" title="Diagnostics: latency, live edge, gaps, decoding, per-angle telemetry">Diagnostics</a>
   </div>
 </header>
 
@@ -249,6 +265,10 @@
     <div class="tr">
       <div class="row">
         <button class="b live" id="liveBtn" title="Back to live (IN and OUT are kept)">LIVE<kbd>N</kbd></button>
+        <label class="margin" title="How far behind the live edge LIVE plays">
+          <span>margin <select id="marginSel"></select></span>
+          <span id="marginInfo"></span>
+        </label>
         <button class="b" data-rel="-20000">−20 s<kbd>E</kbd></button>
         <button class="b" data-rel="-10000">−10 s<kbd>W</kbd></button>
         <button class="b" data-rel="-5000">−5 s<kbd>Q</kbd></button>
@@ -303,6 +323,7 @@ const parts = location.pathname.split('/').filter(Boolean);
 const FLOW = parts[2], GROUP = decodeURIComponent(parts[3] || '');
 const $ = id => document.getElementById(id);
 $('grpName').textContent = `${GROUP} · ${FLOW ? FLOW.slice(0, 8) : '-'}`;
+$('diagLink').href = `/player/replay-diagnostics/${FLOW}/${encodeURIComponent(GROUP)}`;
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (_) { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) {} },
@@ -315,21 +336,22 @@ function toast(msg) {
 }
 
 // ---------------------------------------------------------------------------
-// Time. The server sends TAI as a nanosecond string (too big for a double),
-// UTC as RFC 3339 and the frame within the second. The page keeps times as
+// Time. The server sends the group time `t` as a nanosecond string (too big
+// for a double), UTC as RFC 3339 (only when the time is real TAI) and the
+// frame within the second (on the output grid). The page keeps times as
 // nanoseconds relative to a base (BigInt) so they fit a double exactly.
 let BASE = null;                       // BigInt TAI ns
 const rel = s => { const b = BigInt(s); if (BASE == null) BASE = b; return Number(b - BASE); };
 const absStr = n => (BASE + BigInt(Math.round(n))).toString();
-const taiOfNs = ns => { const a = BigInt(ns); return `${a / 1000000000n}:${a % 1000000000n}`; };
-const taiArg = n => { const a = BASE + BigInt(Math.round(n)); return `${a / 1000000000n}:${a % 1000000000n}`; };
-let utcMinusTaiMs = null;              // from the server's own (UTC, TAI) pairs
+let utcMinusTaiMs = null;              // from the server's own (UTC, t) pairs; 0 when unanchored
+let utcDomain = null;                  // the time domain utcMinusTaiMs was taken in
 let fps = 50, frameNs = 20e6, fpsKnown = false;
 const pad = (n, w = 2) => String(n).padStart(w, '0');
 // Local time of day with frames, from a server FrameTime ({utc, frame_in_second}).
 function tcOf(ft) {
   if (!ft) return '--:--:--:--';
-  const d = new Date(ft.utc);
+  // Without real TAI there is no UTC: show the clock of the time axis.
+  const d = ft.utc ? new Date(ft.utc) : new Date(Number(BigInt(ft.tai_ns) / 1000000n));
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}:${pad(ft.frame_in_second)}`;
 }
 // Local time of day for an arbitrary relative TAI time (labels, hover).
@@ -355,7 +377,8 @@ function deltaOf(ms) {
   return s >= 60 ? `${sign}${Math.floor(s / 60)}:${pad(Math.floor(s % 60))}.${Math.floor(s * 10) % 10}` : `${sign}${pad(Math.floor(s))}.${Math.floor(s * 10) % 10}`;
 }
 // A server FrameTime made relative, keeping what the page shows from it.
-const ftRel = ft => ft && ft.tai_ns ? { t: rel(ft.tai_ns), utc: ft.utc, frame_in_second: ft.frame_in_second } : null;
+// A server Frame ({t, utc, frame_in_second}) at the exact instant `at`.
+const ftRel = (at, ft) => at ? { t: rel(at.t), tai_ns: at.t, utc: ft ? ft.utc : at.utc, frame_in_second: ft ? ft.frame_in_second : 0 } : null;
 
 // ---------------------------------------------------------------------------
 // WebSocket: commands and 20 Hz state.
@@ -379,6 +402,8 @@ function connectWs() {
     const m = JSON.parse(ev.data);
     if (m.type === 'state') onState(m);
     else if (m.type === 'event') onEvent(m);
+    // Events were dropped: the next state has what matters.
+    else if (m.type === 'lagged') toast(`Missed ${m.missed} event(s)`);
     else if (m.type === 'ack' || m.type === 'error') {
       const cb = acks.get(m.seq); acks.delete(m.seq);
       if (m.type === 'error') toast('Server: ' + m.error);
@@ -424,28 +449,44 @@ const liveShown = now => live.v == null ? null : live.v + (live.grow ? (now - li
 
 function onState(m) {
   const now = performance.now();
-  // frame_ns is null until a frame rate is known; 20 ms only keeps the
-  // arithmetic going, and the header says the rate is missing.
-  frameNs = m.frame_ns || 20e6; fps = Math.round(1e9 / frameNs); fpsKnown = !!m.frame_ns;
-  const pushed = m.pushed || m.cursor;
-  if (pushed && utcMinusTaiMs == null) {
-    const taiMs = Number(BigInt(pushed.tai_ns) / 1000000n);
-    utcMinusTaiMs = Math.round((Date.parse(pushed.utc) - taiMs) / 1000) * 1000;
+  // The output grid is null until a frame rate is known; 20 ms only keeps
+  // the arithmetic going, and the header says the rate is missing.
+  const out = m.grid && m.grid.output;
+  frameNs = out ? out.frame_ns : 20e6; fps = Math.round(1e9 / frameNs); fpsKnown = !!out;
+  const motion = m.motion, range = m.range;
+  const onAir = m.on_air || (motion && { at: motion.cursor.at, frame: motion.cursor.frame });
+  // Taken again when the domain changes; never while it is unknown (no UTC
+  // yet, which would freeze the clock on TAI, 37 s off).
+  if (onAir && m.time_domain !== 'unknown' && m.time_domain !== utcDomain) {
+    if (onAir.at.utc) {
+      const tMs = Number(BigInt(onAir.at.t) / 1000000n);
+      utcMinusTaiMs = Math.round((Date.parse(onAir.at.utc) - tMs) / 1000) * 1000;
+      utcDomain = m.time_domain;
+    } else if (m.time_domain === 'unanchored') {
+      utcMinusTaiMs = 0;               // no wall clock: the clock of the time axis
+      utcDomain = m.time_domain;
+    }
   }
   const s = {
-    speed: +m.speed || 0,
+    speed: motion ? +motion.speed || 0 : 0,
     domain: m.time_domain,
-    pushed: ftRel(pushed),
+    ready: m.ready,
+    pushed: onAir ? ftRel(onAir.at, onAir.frame) : null,
     // Behind the server's smooth live-edge estimate (it does not jump per segment).
-    behindMs: pushed ? (pushed.behind_live_estimate_ms ?? pushed.behind_live_ms ?? m.behind_live_ms) : null,
-    start: m.start ? rel(m.start.tai_ns) : null,
-    end: m.end ? rel(m.end.tai_ns) : null,
-    live: m.live_edge ? rel(m.live_edge.tai_ns) : null,
-    players: (m.players || []).length,
-    noFrameRate: m.no_frame_rate || [],
+    behindMs: m.on_air ? m.on_air.behind_live_estimate_ms : null,
+    start: range ? rel(range.start.t) : null,
+    end: range ? rel(range.end.t) : null,
+    live: range ? rel(range.live_edge.t) : null,
+    marginMs: m.live_margin ? m.live_margin.ms : null,
+    marginSource: m.live_margin ? m.live_margin.source : null,
+    stepMs: diag.stepMs,
+    growing: !!(range && range.growing),
+    players: (m.angles || []).length,
+    noFrameRate: (m.angles || []).filter(a => a.frame_rate_missing).map(a => a.block),
+    followLive: !!m.follow_live,
   };
-  s.cue = m.cue || null;
-  s.following = !!m.live;
+  s.cue = motion ? motion.cue : null;
+  s.following = !!(motion && motion.live);
   S = s; recvAt = now;
   if (s.live != null) trackLive(s.live, now);
   // The server holds the clip's bounds; when it drops the cue (a seek out of
@@ -454,11 +495,23 @@ function onState(m) {
   renderHeader();
 }
 
-// What the server did by itself.
+// What the server did (by itself, or later because of a command).
 function onEvent(m) {
-  if (m.event === 'ended') toast(activeClip ? `${activeClip.clip.name}: end` : 'End of cue');
-  else if (m.event === 'live') toast(m.reason === 'caught_up' ? 'Caught up: live' : m.reason === 'edge_moved' ? 'Live edge moved: jumped to live' : 'Live');
+  if (m.event === 'ended') toast(activeClip ? `${activeClip.clip.name}: end` : m.cause === 'media_end' ? 'End of media' : 'End of cue');
+  else if (m.event === 'live' && m.cause !== 'live') toast(m.cause === 'caught_up' ? 'Caught up: live' : m.cause === 'edge_moved' ? 'Live edge moved: jumped to live' : 'Live');
+  else if (m.event === 'ready' && m.ready === 'ready') toast('Ready');
+  else if (m.event === 'range_changed' && m.cause === 'retention') toast('Start of media removed (retention)');
 }
+// The live edge's step, for the margin warning: from the diagnostics, now
+// and then (the state no longer carries engine figures).
+const diag = { stepMs: null };
+async function pollDiagnostics() {
+  try {
+    const r = await fetch(`/api/replay/${FLOW}/${encodeURIComponent(GROUP)}/diagnostics`);
+    if (r.ok) diag.stepMs = (await r.json()).live_edge_step_ms ?? null;
+  } catch (_) {}
+}
+pollDiagnostics(); setInterval(pollDiagnostics, 3000);
 
 // Playhead between state messages: the server's pushed time advanced at the
 // server's speed, kept inside the media. Only for drawing.
@@ -499,10 +552,11 @@ function renderHeader() {
   if (!sliderDragging && s) $('speedSlider').value = Math.max(0, Math.min(100, Math.round(Math.abs(s.speed) * 100)));
   document.querySelectorAll('[data-speed]').forEach(b => b.classList.toggle('on', !!s && Math.abs(s.speed - +b.dataset.speed) < 1e-3));
   renderInOut();
+  renderMargin();
   if (s) {
     $('infBuf').textContent = s.start != null && s.live != null ? `${clockOf(s.start)} → ${clockOf(s.live)} (${durOf(s.live - s.start).slice(0, -3)})` : 'no media yet';
     $('infLive').textContent = live.grow ? 'growing (live ingest)' : s.live != null ? 'not growing (recording)' : '-';
-    $('infAngles').textContent = `${s.players} player(s) · ${fpsKnown ? fps : 'unknown'} fps · time ${s.domain || '?'}`;
+    $('infAngles').textContent = `${s.players} player(s) · ${fpsKnown ? fps : 'unknown'} fps · time ${s.domain || '?'} · ${s.ready || '?'}${s.followLive ? '' : ' · review (no follow live)'}`;
     $('infClip').textContent = activeClip ? `${activeClip.clip.name} (${s.cue ? s.cue.end_action : 'cueing'})` : s.cue ? `cue (${s.cue.end_action})` : '-';
   }
 }
@@ -515,13 +569,47 @@ const setSpeed = v => send({ cmd: 'speed', speed: v });
 function togglePlay() {
   if (S && S.speed !== 0) pause(); else setSpeed(playSpeed || 1);
 }
-const goLive = () => { activeClip = null; renderClips(); send({ cmd: 'live' }); };
+// LIVE sends a margin only when the operator picked one: `live {margin_ms}`
+// sets it for the whole group for the rest of the run, over the flow's
+// `live_margin_ms` and the computed margin. "auto" (the default) leaves the
+// server's margin alone.
+const goLive = () => {
+  activeClip = null; renderClips();
+  send(liveMargin == null ? { cmd: 'live' } : { cmd: 'live', margin_ms: liveMargin });
+};
+// Margin behind the live edge for LIVE. Below one edge step (plus some slack)
+// the cursor catches the edge between steps and the picture freezes.
+const MARGINS = [500, 800, 1000, 1500, 2000];
+// A new key: the old one held the old default (1500), not a choice.
+let liveMargin = store.get('strom-replay-live-margin-choice', null);
+if (!(liveMargin >= 0)) liveMargin = null;
+{
+  const opts = liveMargin == null || MARGINS.includes(liveMargin) ? MARGINS : [...MARGINS, liveMargin].sort((x, y) => x - y);
+  $('marginSel').innerHTML = '<option value="auto">auto (server)</option>' +
+    opts.map(ms => `<option value="${ms}">${(ms / 1000).toFixed(1)} s</option>`).join('');
+  $('marginSel').value = liveMargin == null ? 'auto' : String(liveMargin);
+}
+$('marginSel').onchange = e => {
+  liveMargin = e.target.value === 'auto' ? null : +e.target.value;
+  store.set('strom-replay-live-margin-choice', liveMargin);
+  e.target.blur();
+  if (isLive() && liveMargin != null) send({ cmd: 'live', margin_ms: liveMargin });
+  renderMargin();
+};
+function renderMargin() {
+  const s = S, info = $('marginInfo');
+  const parts = [];
+  if (s && s.marginMs != null && s.marginMs !== liveMargin) parts.push(`in use ${(s.marginMs / 1000).toFixed(1)} s${s.marginSource === 'computed' ? ' (computed)' : ' (set)'}`);
+  const want = liveMargin != null ? liveMargin : s && s.marginMs;
+  const risky = s && s.stepMs != null && want != null && want < s.stepMs + 300;
+  if (risky) parts.push('⚠ may freeze');
+  info.textContent = parts.join(' · ');
+  info.classList.toggle('warn', !!risky);
+  info.title = risky ? `The live edge moves in steps of ${s.stepMs} ms. A margin under about ${s.stepMs + 300} ms lets the cursor reach the edge between steps, and the picture freezes.` : '';
+}
 const jog = n => send({ cmd: 'jog', frames: n });
-const seekRel = ms => send({ cmd: 'seek_rel', ms });
-const seekTo = (t, cb) => BASE != null && send({ cmd: 'seek', tai: taiArg(t) }, cb);
-// A stored point is a frame's start time: seek to the middle of that frame so
-// the server's floor to the frame grid lands on it, whatever the rounding.
-const seekFrame = (t, cb) => seekTo(t + frameNs / 2, cb);
+const seekRel = ms => send({ cmd: 'seek', to: { rel_ms: ms } });
+const seekTo = (t, cb) => BASE != null && send({ cmd: 'seek', to: { t: absStr(t) } }, cb);
 // J/L: shuttle 1x, 2x, 4x in each direction; the other key first stops.
 function shuttle(dir) {
   const v = S ? S.speed : 0;
@@ -533,7 +621,7 @@ function shuttle(dir) {
 // Replay the last 8 s at 50 %: one seek relative to the live edge, with speed.
 function replayLast(sec = 8, speed = 0.5) {
   activeClip = null; renderClips();
-  send({ cmd: 'seek', from_live_ms: sec * 1000, speed });
+  send({ cmd: 'seek', to: { from_live_ms: sec * 1000 }, speed });
 }
 
 $('liveBtn').onclick = goLive;
@@ -577,8 +665,10 @@ function pointNow() {
   return new Promise(res => {
     const ok = send({ cmd: 'mark' }, m => {
       if (m.type !== 'ack' || !m.mark) { res(null); return; }
-      const t = m.mark.time;
-      res({ tai_ns: t.tai_ns, utc: t.utc, frame_in_second: t.frame_in_second });
+      // The exact time of the picture (a cue or seek to it shows the same
+      // frames), with its output-grid frame for the timecode.
+      const at = m.mark.at, f = m.mark.frame;
+      res({ tai_ns: at.t, utc: f ? f.utc : at.utc, frame_in_second: f ? f.frame_in_second : 0 });
     });
     if (!ok) res(null);
   });
@@ -595,7 +685,7 @@ function renameLastMark() {
   const v = prompt('Mark name', m.name); if (v == null) return;
   m.name = v.trim() || m.name; persist(); renderMarks();
 }
-function gotoMark(m, preroll = 0) { activeClip = null; renderClips(); pause(); seekFrame(tOf(m) - preroll * 1e9); }
+function gotoMark(m, preroll = 0) { activeClip = null; renderClips(); pause(); seekTo(tOf(m) - preroll * 1e9); }
 let lastMarkIdx = null;
 function lastMark() {
   if (!marks.length) return;
@@ -613,8 +703,8 @@ function stepMark(dir) {
 async function setIn() { const p = await pointNow(); if (!p) return; inPt = p; if (outPt && tOf(outPt) <= tOf(inPt)) outPt = null; persist(); renderInOut(); }
 async function setOut() { const p = await pointNow(); if (!p) return; outPt = p; if (inPt && tOf(inPt) >= tOf(outPt)) inPt = null; persist(); renderInOut(); }
 function clearInOut() { inPt = outPt = null; persist(); renderInOut(); }
-function goIn() { if (inPt) { pause(); seekFrame(tOf(inPt)); } }
-function goOut() { if (outPt) { pause(); seekFrame(tOf(outPt)); } }
+function goIn() { if (inPt) { pause(); seekTo(tOf(inPt)); } }
+function goOut() { if (outPt) { pause(); seekTo(tOf(outPt)); } }
 function renderInOut() {
   $('tcIn').textContent = inPt ? tcOf(inPt) : '--:--:--:--';
   $('tcOut').textContent = outPt ? tcOf(outPt) : '--:--:--:--';
@@ -673,7 +763,7 @@ function cueClip(c, play) {
   const drop = () => { if (activeClip === cue) { activeClip = null; renderClips(); } };
   activeClip = cue;
   renderClips();
-  const sent = send({ cmd: 'cue', in: { tai: taiOfNs(c.in_tai) }, out: { tai: taiOfNs(c.out_tai) }, end_action: 'freeze' }, async m => {
+  const sent = send({ cmd: 'cue', in: { t: String(c.in_tai) }, out: { t: String(c.out_tai) }, end_action: 'freeze', client_ref: String(c.id).slice(0, 64) }, async m => {
     if (activeClip !== cue) return;
     if (m.type !== 'ack') { drop(); return; }
     if (c.angle != null && !(await cutTo({ input: c.angle }))) { drop(); return; }
@@ -770,11 +860,10 @@ $('importFile').onchange = async e => {
   try {
     const d = JSON.parse(await f.text());
     const ids = new Set(clips.map(c => c.id));
-    const add = (Array.isArray(d.clips) ? d.clips : []).filter(c => validClip(c) && !ids.has(c.id))
-      .map(c => ({ ...c, name: c.name ?? 'Clip' }));
+    const add = (Array.isArray(d.clips) ? d.clips : []).filter(c => validClip(c) && !ids.has(c.id));
     clips = [...add, ...clips];
     const mn = marks.reduce((a, m) => Math.max(a, m.n), 0);
-    const addM = (Array.isArray(d.marks) ? d.marks : []).filter(m => validMark(m) && !marks.some(x => x.tai_ns === m.tai_ns)).map((m, i) => ({ ...m, n: mn + i + 1, name: m.name ?? `Mark ${mn + i + 1}` }));
+    const addM = (Array.isArray(d.marks) ? d.marks : []).filter(m => validMark(m) && !marks.some(x => x.tai_ns === m.tai_ns)).map((m, i) => ({ ...m, n: mn + i + 1 }));
     marks = [...marks, ...addM];
     persist(); renderClips(); renderMarks();
     toast(`Imported ${add.length} clips, ${addM.length} marks`);
@@ -808,13 +897,23 @@ function computeWindow(now) {
     const a = S.start != null ? S.start : lv - 30e9;
     return [a, Math.max(lv + (live.grow ? LIVE_HEADROOM : 0), a + 5e9)];
   }
+  // The right edge is the live edge (plus headroom while it grows; a finished
+  // recording ends at its last frame). Near live the playhead sits in the
+  // right half; further behind it stays in the middle and the window follows
+  // it, with live drawn as a marker beyond the scale. Both cases meet where
+  // the playhead is half a window from the edge, so the window never jumps.
   const z = zoom * 1e9;
-  let b = lv + (live.grow ? LIVE_HEADROOM : 0), a = b - z;
-  // Follow the playhead when it is behind the window.
   const p = playheadNow();
-  if (p != null && p < a + 0.03 * z) { a = p - 0.15 * z; b = a + z; }
-  return [a, b];
+  // Following a growing live edge: the playhead stands the margin in from
+  // the right edge. A finished recording ends the window at its last frame.
+  if (p != null && isLive() && (live.grow || S.growing) && S.marginMs != null) return [p + S.marginMs * 1e6 - z, p + S.marginMs * 1e6];
+  const edge = lv + (live.grow ? LIVE_HEADROOM : 0);
+  if (p != null && edge - p > z / 2) return [p - z / 2, p + z / 2];
+  return [edge - z, edge];
 }
+// Live beyond the window's right edge: a tab at the edge, click to go live.
+let liveTab = null;                     // x where the tab starts, css px
+const farOf = ns => { const s = Math.round(ns / 1e9); return s >= 60 ? `${Math.floor(s / 60)}:${pad(s % 60)}` : `${s} s`; };
 const STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
 function drawTimeline() {
   const now = performance.now();
@@ -882,10 +981,16 @@ function drawTimeline() {
     g.fillText(String(m.n), xx + 3, 26);
   }
   // Live edge.
-  if (S.live != null && S.live <= b) { g.fillStyle = '#e5484d'; g.fillRect(Math.min(W - 3, x(S.live) - 1), 0, 3, H); }
+  liveTab = null;
+  if (S.live != null && S.live <= b + 1e9) { g.fillStyle = '#e5484d'; g.fillRect(Math.min(W - 3, x(S.live) - 1), 0, 3, H); }
   else if (S.live != null) {
-    g.fillStyle = '#e5484d'; g.font = 'bold 11px ui-monospace, monospace';
-    g.fillText(`LIVE ${deltaOf((S.live - b) / 1e6)} ▶`, W - 120, H - 18);
+    const label = `LIVE +${farOf(S.live - b)} →`;
+    g.font = 'bold 11px ui-monospace, monospace';
+    const tw = Math.ceil(g.measureText(label).width) + 14, x0 = W - tw;
+    g.fillStyle = '#0f1216'; g.fillRect(x0, 0, tw, H); g.fillStyle = 'rgba(229,72,77,0.18)'; g.fillRect(x0, 0, tw, H);
+    g.fillStyle = '#e5484d'; g.fillRect(W - 3, 0, 3, H); g.fillRect(x0, 0, 1, H);
+    g.fillText(label, x0 + 6, H / 2 + 4);
+    liveTab = x0;
   }
   // Playhead.
   if (ph != null && ph >= a && ph <= b) {
@@ -936,6 +1041,7 @@ function clipAt(ev) {
 }
 cv.addEventListener('pointerdown', ev => {
   if (!win || !S) return;
+  if (liveTab != null && ev.clientX - cv.getBoundingClientRect().left >= liveTab) { goLive(); return; }
   const c = clipAt(ev);
   if (c) { cueClip(c, false); return; }
   cv.setPointerCapture(ev.pointerId);
@@ -952,7 +1058,9 @@ cv.addEventListener('pointermove', ev => {
   if (t != null && S) {
     const c = clipAt(ev);
     const m = marks.find(m => Math.abs(x2(tOf(m)) - hoverX) < 4);
-    tip.textContent = c ? `${c.name} · click to cue` : m ? `${m.name} · ${tcOf(m)}` : `${clockOf(t, true)}  ${S.live != null ? deltaOf((S.live - t) / 1e6) : ''}`;
+    const onTab = liveTab != null && hoverX >= liveTab;
+    cv.style.cursor = onTab ? 'pointer' : '';
+    tip.textContent = onTab ? `Live is ${farOf(S.live - win[1])} past the scale · click to go live` : c ? `${c.name} · click to cue` : m ? `${m.name} · ${tcOf(m)}` : `${clockOf(t, true)}  ${S.live != null ? deltaOf((S.live - t) / 1e6) : ''}`;
     tip.style.left = Math.max(60, Math.min(r.width - 60, hoverX)) + 'px'; tip.style.display = 'block';
   }
   if (dragging) { scrubWant = clampMedia(t); pumpScrub(); }
@@ -1027,9 +1135,10 @@ async function playerEndpointOf(id) {
 }
 
 // ---------------------------------------------------------------------------
-// WHEP playback through the shared client (static/whep.js), which ends the
-// server session (DELETE) and closes the peer connection on error and on
-// close. Jitter buffer target 0: as low latency as the browser allows.
+// WHEP playback through the shared client (static/whep.js), which takes the
+// ICE and TURN servers from /api/ice-servers, ends the server session
+// (DELETE) and closes the peer connection on error and on close. Jitter
+// buffer target 0: as low latency as the browser allows.
 const conns = {};
 function stopVideo(slot) {
   const c = conns[slot];

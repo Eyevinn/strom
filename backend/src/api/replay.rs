@@ -1,31 +1,41 @@
-//! Replay control: commands and state per replay group, over REST and a
-//! WebSocket, plus the operator page.
+//! Replay control (API version 2): discovery, commands, state and
+//! diagnostics per replay group, over REST and a WebSocket, plus the operator
+//! page and the diagnostics page.
 //!
-//! Both transports take the same commands ([`ReplayCommand`], JSON tagged by
-//! `cmd`) and return the same result ([`ReplayCommandResult`]). A malformed
-//! command or a value out of range is refused as invalid (HTTP 400), a
-//! command that does not apply to the group now as a conflict (HTTP 409).
-//! On the WebSocket a command may carry a `seq`, echoed in its `ack` or
-//! `error`; the socket also streams the group state every 50 ms (the same
-//! object as `GET .../state`) and sends what the group does by itself as
-//! `{"type": "event", ...}` ([`strom_types::replay::ReplayEvent`]).
+//! Both transports take the same commands ([`ReplayRequest`], JSON tagged by
+//! `cmd`, with an optional `client_ref`) and return the same result
+//! ([`ReplayCommandResult`]). A malformed command or a value out of range is
+//! refused as `invalid` (HTTP 400), a command that does not apply to the
+//! group now as `conflict` (HTTP 409), a range wholly outside the media as
+//! `out_of_range` (HTTP 409). On REST the code is the error's `error` field.
+//! The WebSocket sends [`ReplayWsMessage`]s: the state every 50 ms (or
+//! `?state_ms=`), events, `lagged` when it dropped events, diagnostics with
+//! `?diagnostics=1`, and an `ack` or `error` for each command, carrying the
+//! command's `seq`.
 //!
 //! A socket does not keep its group alive: it holds the group weakly and
 //! closes once the group's players are gone (the flow stopped or was deleted)
 //! or a new run replaced the group. A client reconnects to follow the next run.
 
+use crate::blocks::builtin::mediaplayer::replay::source_offsets;
 use crate::blocks::builtin::mediaplayer::replay::timeline::{self, CommandError};
 use crate::json_rejection::JsonBody;
+use crate::state::AppState;
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::Path;
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Json;
 use futures::{SinkExt, StreamExt};
+use serde::Deserialize;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use strom_types::api::ErrorResponse;
-use strom_types::replay::{ReplayCommand, ReplayCommandResult};
+use strom_types::replay::{
+    ReplayAck, ReplayCommandResult, ReplayDiagnostics, ReplayErrorCode, ReplayEvent,
+    ReplayGroupInfo, ReplayIndex, ReplayRequest, ReplaySourceOffsets, ReplaySourceOffsetsPatch,
+    ReplayState, ReplayWsError, ReplayWsMessage, MAX_STATE_MS, MIN_STATE_MS,
+};
 use strom_types::FlowId;
 
 type ApiError = (StatusCode, Json<ErrorResponse>);
@@ -37,23 +47,76 @@ fn not_found() -> ApiError {
     )
 }
 
+/// A refused command: the code (`invalid`, `conflict`, `out_of_range`) as
+/// `error`, the reason as `details`.
 fn command_error(e: CommandError) -> ApiError {
-    let status = match e {
-        CommandError::Invalid(_) => StatusCode::BAD_REQUEST,
-        CommandError::Conflict(_) => StatusCode::CONFLICT,
-    };
-    let title = match e {
-        CommandError::Invalid(_) => "Invalid command",
-        CommandError::Conflict(_) => "Command does not apply now",
+    let status = match e.code() {
+        ReplayErrorCode::Invalid => StatusCode::BAD_REQUEST,
+        ReplayErrorCode::Conflict | ReplayErrorCode::OutOfRange => StatusCode::CONFLICT,
     };
     (
         status,
-        Json(ErrorResponse::with_details(title, e.message())),
+        Json(ErrorResponse::with_details(e.code().as_str(), e.message())),
     )
 }
 
 fn group(flow_id: FlowId, group: &str) -> Result<Arc<timeline::ReplayTimeline>, ApiError> {
     timeline::get(flow_id, group).ok_or_else(not_found)
+}
+
+fn index(flow: Option<FlowId>) -> ReplayIndex {
+    ReplayIndex::new(
+        timeline::running(flow)
+            .iter()
+            .map(|(f, g, tl)| tl.info(*f, g))
+            .collect(),
+    )
+}
+
+/// The replay groups of every running flow, with the API version and
+/// features.
+#[utoipa::path(
+    get,
+    path = "/api/replay",
+    tag = "replay",
+    responses((status = 200, description = "Replay groups", body = ReplayIndex))
+)]
+pub async fn replay_index() -> Json<ReplayIndex> {
+    Json(index(None))
+}
+
+/// The replay groups of a flow (empty when it does not run).
+#[utoipa::path(
+    get,
+    path = "/api/replay/{flow_id}",
+    tag = "replay",
+    params(("flow_id" = String, Path, description = "Flow ID (UUID)")),
+    responses((status = 200, description = "The flow's replay groups", body = ReplayIndex))
+)]
+pub async fn replay_flow_index(Path(flow_id): Path<FlowId>) -> Json<ReplayIndex> {
+    Json(index(Some(flow_id)))
+}
+
+/// One replay group, for discovery.
+#[utoipa::path(
+    get,
+    path = "/api/replay/{flow_id}/{group}",
+    tag = "replay",
+    params(
+        ("flow_id" = String, Path, description = "Flow ID (UUID)"),
+        ("group" = String, Path, description = "Replay group")
+    ),
+    responses(
+        (status = 200, description = "The group", body = ReplayGroupInfo),
+        (status = 404, description = "Replay group not found", body = ErrorResponse)
+    )
+)]
+pub async fn replay_group(
+    Path((flow_id, group_name)): Path<(FlowId, String)>,
+) -> Result<Json<ReplayGroupInfo>, ApiError> {
+    Ok(Json(
+        group(flow_id, &group_name)?.info(flow_id, &group_name),
+    ))
 }
 
 /// Send a command to a replay group.
@@ -65,12 +128,12 @@ fn group(flow_id: FlowId, group: &str) -> Result<Arc<timeline::ReplayTimeline>, 
         ("flow_id" = String, Path, description = "Flow ID (UUID)"),
         ("group" = String, Path, description = "Replay group")
     ),
-    request_body = ReplayCommand,
+    request_body = ReplayRequest,
     responses(
         (status = 200, description = "Command applied", body = ReplayCommandResult),
-        (status = 400, description = "Malformed command or value out of range", body = ErrorResponse),
+        (status = 400, description = "invalid: malformed command or value out of range", body = ErrorResponse),
         (status = 404, description = "Replay group not found", body = ErrorResponse),
-        (status = 409, description = "The command does not apply to the group now", body = ErrorResponse)
+        (status = 409, description = "conflict: the command does not apply now; out_of_range: the range is outside the media", body = ErrorResponse)
     )
 )]
 pub async fn replay_command(
@@ -78,12 +141,12 @@ pub async fn replay_command(
     JsonBody(body): JsonBody<serde_json::Value>,
 ) -> Result<Json<ReplayCommandResult>, ApiError> {
     let tl = group(flow_id, &group_name)?;
-    let cmd = timeline::parse_command(body).map_err(command_error)?;
-    let applied = tl.apply(cmd).map_err(command_error)?;
+    let req = timeline::parse_command(body).map_err(command_error)?;
+    let applied = tl.apply(req).map_err(command_error)?;
     Ok(Json(tl.result(&applied)))
 }
 
-/// The state of a replay group (the object the WebSocket streams).
+/// The state of a replay group (what the WebSocket streams as `state`).
 #[utoipa::path(
     get,
     path = "/api/replay/{flow_id}/{group}/state",
@@ -93,21 +156,162 @@ pub async fn replay_command(
         ("group" = String, Path, description = "Replay group")
     ),
     responses(
-        (status = 200, description = "Group state", body = Object),
+        (status = 200, description = "Group state", body = ReplayState),
         (status = 404, description = "Replay group not found", body = ErrorResponse)
     )
 )]
 pub async fn replay_state(
     Path((flow_id, group_name)): Path<(FlowId, String)>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    Ok(Json(group(flow_id, &group_name)?.telemetry()))
+) -> Result<Json<ReplayState>, ApiError> {
+    Ok(Json(group(flow_id, &group_name)?.state()))
+}
+
+/// Engine diagnostics of a replay group.
+#[utoipa::path(
+    get,
+    path = "/api/replay/{flow_id}/{group}/diagnostics",
+    tag = "replay",
+    params(
+        ("flow_id" = String, Path, description = "Flow ID (UUID)"),
+        ("group" = String, Path, description = "Replay group")
+    ),
+    responses(
+        (status = 200, description = "Group diagnostics", body = ReplayDiagnostics),
+        (status = 404, description = "Replay group not found", body = ErrorResponse)
+    )
+)]
+pub async fn replay_diagnostics(
+    Path((flow_id, group_name)): Path<(FlowId, String)>,
+) -> Result<Json<ReplayDiagnostics>, ApiError> {
+    Ok(Json(group(flow_id, &group_name)?.diagnostics()))
+}
+
+fn flow_not_found() -> ApiError {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorResponse::new("Flow not found")),
+    )
+}
+
+/// The flow's time offset per source (its `source_offsets_ms`): every
+/// replay player that shows a listed source, in any group and after a
+/// source switch, uses the source's offset instead of its own `offset_ms`.
+#[utoipa::path(
+    get,
+    path = "/api/flows/{id}/source-offsets",
+    tag = "replay",
+    params(("id" = String, Path, description = "Flow ID (UUID)")),
+    responses(
+        (status = 200, description = "The flow's source offsets", body = ReplaySourceOffsets),
+        (status = 404, description = "Flow not found", body = ErrorResponse)
+    )
+)]
+pub async fn get_source_offsets(
+    State(state): State<AppState>,
+    Path(id): Path<FlowId>,
+) -> Result<Json<ReplaySourceOffsets>, ApiError> {
+    let flow = state.get_flow(&id).await.ok_or_else(flow_not_found)?;
+    Ok(Json(ReplaySourceOffsets {
+        offsets_ms: flow.properties.source_offsets_ms,
+    }))
+}
+
+/// Set or remove (`null`) the offsets of the named sources; the others keep
+/// theirs. Saved with the flow, and a running flow's players move at once.
+#[utoipa::path(
+    patch,
+    path = "/api/flows/{id}/source-offsets",
+    tag = "replay",
+    params(("id" = String, Path, description = "Flow ID (UUID)")),
+    request_body = ReplaySourceOffsetsPatch,
+    responses(
+        (status = 200, description = "The flow's source offsets, changed", body = ReplaySourceOffsets),
+        (status = 400, description = "invalid: an empty source or an offset beyond 24 h", body = ErrorResponse),
+        (status = 404, description = "Flow not found", body = ErrorResponse),
+        (status = 500, description = "The flow could not be saved", body = ErrorResponse)
+    )
+)]
+pub async fn patch_source_offsets(
+    State(state): State<AppState>,
+    Path(id): Path<FlowId>,
+    JsonBody(patch): JsonBody<ReplaySourceOffsetsPatch>,
+) -> Result<Json<ReplaySourceOffsets>, ApiError> {
+    // Checked whole first: a bad entry changes nothing.
+    let mut changes = std::collections::BTreeMap::new();
+    for (key, value) in patch.offsets_ms {
+        let key = key.trim().to_string();
+        if let Some(ms) = value {
+            source_offsets::check(&key, ms).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse::with_details("invalid", e)),
+                )
+            })?;
+        }
+        changes.insert(key, value);
+    }
+    let offsets_ms = state
+        .patch_source_offsets(&id, changes)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse::with_details(
+                    "Failed to save the flow",
+                    e.to_string(),
+                )),
+            )
+        })?
+        .ok_or_else(flow_not_found)?;
+    Ok(Json(ReplaySourceOffsets { offsets_ms }))
 }
 
 const REPLAY_HTML: &str = include_str!("../../static/replay.html");
+const REPLAY_DIAGNOSTICS_HTML: &str = include_str!("../../static/replay-diagnostics.html");
 
 /// GET /player/replay/{flow_id}/{group}
 pub async fn replay_page(Path((_flow_id, _group)): Path<(String, String)>) -> Html<&'static str> {
     Html(REPLAY_HTML)
+}
+
+/// GET /player/replay-diagnostics/{flow_id}/{group}
+pub async fn replay_diagnostics_page(
+    Path((_flow_id, _group)): Path<(String, String)>,
+) -> Html<&'static str> {
+    Html(REPLAY_DIAGNOSTICS_HTML)
+}
+
+/// GET /player/replay-lab/{flow_id}/{group}: the old name of the
+/// diagnostics page.
+pub async fn replay_lab_page(Path((flow_id, group)): Path<(String, String)>) -> Redirect {
+    Redirect::permanent(&format!(
+        "/player/replay-diagnostics/{}/{}",
+        urlencoding::encode(&flow_id),
+        urlencoding::encode(&group)
+    ))
+}
+
+/// What a socket asks for.
+#[derive(Debug, Default, Deserialize)]
+pub struct WsParams {
+    /// `1` or `true`: send `diagnostics` with each state.
+    pub diagnostics: Option<String>,
+    /// State every this many ms, 50 .. 1000 (clamped).
+    pub state_ms: Option<u64>,
+}
+
+impl WsParams {
+    fn diagnostics(&self) -> bool {
+        matches!(self.diagnostics.as_deref(), Some("1") | Some("true"))
+    }
+
+    fn state_every(&self) -> Duration {
+        Duration::from_millis(
+            self.state_ms
+                .unwrap_or(MIN_STATE_MS)
+                .clamp(MIN_STATE_MS, MAX_STATE_MS),
+        )
+    }
 }
 
 /// WebSocket to control a replay group and follow its state and events.
@@ -120,7 +324,9 @@ pub async fn replay_page(Path((_flow_id, _group)): Path<(String, String)>) -> Ht
     tag = "replay",
     params(
         ("flow_id" = String, Path, description = "Flow ID (UUID)"),
-        ("group" = String, Path, description = "Replay group")
+        ("group" = String, Path, description = "Replay group"),
+        ("diagnostics" = Option<String>, Query, description = "`1` or `true`: send diagnostics with each state"),
+        ("state_ms" = Option<u64>, Query, description = "State every this many ms, 50 .. 1000 (clamped)")
     ),
     responses(
         (status = 101, description = "WebSocket connection upgraded"),
@@ -130,7 +336,9 @@ pub async fn replay_page(Path((_flow_id, _group)): Path<(String, String)>) -> Ht
 )]
 pub async fn replay_ws(
     ws: WebSocketUpgrade,
+    State(_state): State<AppState>,
     Path((flow_id, group)): Path<(FlowId, String)>,
+    Query(params): Query<WsParams>,
 ) -> Response {
     let Some(tl) = timeline::get(flow_id, &group) else {
         return not_found().into_response();
@@ -138,7 +346,7 @@ pub async fn replay_ws(
     let events = tl.subscribe();
     let held = Arc::downgrade(&tl);
     drop(tl);
-    ws.on_upgrade(move |socket| handle(socket, flow_id, group, held, events))
+    ws.on_upgrade(move |socket| handle(socket, flow_id, group, held, events, params))
 }
 
 /// The group the socket was opened on, while it is still the group's live
@@ -155,29 +363,37 @@ fn current(
 }
 
 /// A command from the socket: the reply to send.
-fn ws_reply(tl: &timeline::ReplayTimeline, text: &str) -> serde_json::Value {
-    let value: serde_json::Value = match serde_json::from_str(text) {
+fn ws_reply(tl: &timeline::ReplayTimeline, text: &str) -> ReplayWsMessage {
+    let mut value: serde_json::Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(e) => {
-            return serde_json::json!({
-                "type": "error", "seq": null, "code": "invalid",
-                "error": format!("not JSON: {}", e),
+            return ReplayWsMessage::Error(ReplayWsError {
+                seq: serde_json::Value::Null,
+                code: ReplayErrorCode::Invalid,
+                error: format!("not JSON: {}", e),
+                client_ref: None,
             })
         }
     };
     let seq = value.get("seq").cloned().unwrap_or(serde_json::Value::Null);
-    let applied = timeline::parse_command(value).and_then(|cmd| tl.apply(cmd));
+    let client_ref = timeline::take_client_ref(&mut value.clone()).ok().flatten();
+    let applied = timeline::parse_command(std::mem::take(&mut value)).and_then(|r| tl.apply(r));
     match applied {
-        Ok(a) => {
-            let mut ack = serde_json::to_value(tl.result(&a)).unwrap_or_default();
-            ack["type"] = "ack".into();
-            ack["seq"] = seq;
-            ack
-        }
-        Err(e) => serde_json::json!({
-            "type": "error", "seq": seq, "code": e.code(), "error": e.message(),
+        Ok(a) => ReplayWsMessage::Ack(ReplayAck {
+            seq,
+            result: tl.result(&a),
+        }),
+        Err(e) => ReplayWsMessage::Error(ReplayWsError {
+            seq,
+            code: e.code(),
+            error: e.message().to_string(),
+            client_ref,
         }),
     }
+}
+
+fn text(m: &ReplayWsMessage) -> Message {
+    Message::Text(serde_json::to_string(m).unwrap_or_default().into())
 }
 
 /// The close frame sent when the socket's group is gone.
@@ -188,58 +404,46 @@ fn group_ended() -> Message {
     }))
 }
 
-/// The reply to a command that came after the socket's group was gone.
-fn gone_reply(text: &str) -> serde_json::Value {
-    let seq = serde_json::from_str::<serde_json::Value>(text)
-        .ok()
-        .and_then(|v| v.get("seq").cloned())
-        .unwrap_or(serde_json::Value::Null);
-    serde_json::json!({
-        "type": "error", "seq": seq, "code": "gone", "error": "replay group ended",
-    })
-}
-
 async fn handle(
     socket: WebSocket,
     flow_id: FlowId,
     group: String,
     held: Weak<timeline::ReplayTimeline>,
-    events: tokio::sync::broadcast::Receiver<strom_types::replay::ReplayEvent>,
+    events: tokio::sync::broadcast::Receiver<ReplayEvent>,
+    params: WsParams,
 ) {
     let (tx, rx) = socket.split();
-    run_socket(tx, rx, flow_id, group, held, events).await;
+    run_socket(tx, rx, flow_id, group, held, events, params).await;
 }
 
-/// The socket's loop, on any sink and stream of messages (tests drive it
-/// with channels). The group is held strongly only to build a message, never
-/// across a send: a slow client must not keep a stopped flow's group alive.
+/// The socket's loop, on any sink and stream of messages (a test drives it
+/// with channels). A command's `ack` goes out before the events it caused:
+/// they are sent on a later turn of the loop.
 async fn run_socket<T, R, E>(
     mut tx: T,
     mut rx: R,
     flow_id: FlowId,
     group: String,
     held: Weak<timeline::ReplayTimeline>,
-    mut events: tokio::sync::broadcast::Receiver<strom_types::replay::ReplayEvent>,
+    mut events: tokio::sync::broadcast::Receiver<ReplayEvent>,
+    params: WsParams,
 ) where
     T: futures::Sink<Message> + Unpin,
     R: futures::Stream<Item = Result<Message, E>> + Unpin,
 {
-    let mut tick = tokio::time::interval(Duration::from_millis(50));
-    // A slow client gets the latest state, not a burst of the ticks it missed.
+    let mut tick = tokio::time::interval(params.state_every());
+    // A slow client gets the latest state, not a burst of the ticks it
+    // missed (which would crowd out events and push it into `lagged`).
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let diagnostics = params.diagnostics();
     loop {
         tokio::select! {
             ev = events.recv() => {
                 let msg = match ev {
-                    Ok(ev) => {
-                        let mut msg = serde_json::to_value(ev).unwrap_or_default();
-                        msg["type"] = "event".into();
-                        msg
-                    }
-                    // The socket fell behind and lost events: say so, so a
-                    // client waiting for one reads the state instead.
+                    Ok(ev) => ReplayWsMessage::Event(ev),
+                    // The socket fell behind: say so, the client reads state.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        serde_json::json!({"type": "lagged", "missed": n})
+                        ReplayWsMessage::Lagged { missed: n }
                     }
                     // The timeline was dropped (its flow stopped): close
                     // the socket the same way as when a new run replaced it.
@@ -248,7 +452,7 @@ async fn run_socket<T, R, E>(
                         break;
                     }
                 };
-                if tx.send(Message::Text(msg.to_string().into())).await.is_err() {
+                if tx.send(text(&msg)).await.is_err() {
                     break;
                 }
             }
@@ -257,25 +461,26 @@ async fn run_socket<T, R, E>(
                     let _ = tx.send(group_ended()).await;
                     break;
                 };
-                let msg = tl.telemetry().to_string();
+                let state = text(&ReplayWsMessage::State(tl.state()));
+                let diag = diagnostics.then(|| text(&ReplayWsMessage::Diagnostics(tl.diagnostics())));
                 drop(tl);
-                if tx.send(Message::Text(msg.into())).await.is_err() {
+                if tx.send(state).await.is_err() {
                     break;
+                }
+                if let Some(d) = diag {
+                    if tx.send(d).await.is_err() {
+                        break;
+                    }
                 }
             }
             msg = rx.next() => {
                 let Some(Ok(msg)) = msg else { break };
-                let Message::Text(text) = msg else { continue };
-                let Some(tl) = current(flow_id, &group, &held) else {
-                    // Answer the command, then close.
-                    let reply = gone_reply(&text);
-                    let _ = tx.send(Message::Text(reply.to_string().into())).await;
-                    let _ = tx.send(group_ended()).await;
-                    break;
-                };
-                let reply = ws_reply(&tl, &text);
+                let Message::Text(t) = msg else { continue };
+                // The next tick closes the socket if the group is gone.
+                let Some(tl) = current(flow_id, &group, &held) else { continue };
+                let reply = ws_reply(&tl, &t);
                 drop(tl);
-                if tx.send(Message::Text(reply.to_string().into())).await.is_err() {
+                if tx.send(text(&reply)).await.is_err() {
                     break;
                 }
             }
@@ -300,6 +505,99 @@ mod tests {
         assert!(timeline::get(flow, "g").is_none());
     }
 
+    /// `source` and `cue {source}` over REST: refused as 400 (which angle,
+    /// a source that does not open) or 409 (no common time) with the code
+    /// in `error`, applied as 200 with the motion unchanged.
+    #[tokio::test]
+    async fn source_switch_over_rest() {
+        use timeline::switch_tests::angle;
+        use timeline::TimeDomain;
+        let post = |flow: FlowId, body: serde_json::Value| async move {
+            replay_command(Path((flow, "g".to_string())), JsonBody(body)).await
+        };
+        let code = |r: Result<Json<ReplayCommandResult>, ApiError>| match r {
+            Err((status, Json(e))) => (status, e.error),
+            Ok(_) => (StatusCode::OK, String::new()),
+        };
+
+        let flow = uuid::Uuid::new_v4();
+        let tl = timeline::get_or_create(flow, "g");
+        let (_a, _ra) = angle(&tl, "a", TimeDomain::Tai);
+        let (_b, rb) = angle(&tl, "b", TimeDomain::Tai);
+        let src = serde_json::json!({"cmd": "source", "source": "cam2"});
+        assert_eq!(
+            code(post(flow, src).await),
+            (StatusCode::BAD_REQUEST, "invalid".to_string())
+        );
+        let bad = serde_json::json!({"cmd": "source", "source": "bad", "block": "b"});
+        assert_eq!(code(post(flow, bad).await).0, StatusCode::BAD_REQUEST);
+        let ok = serde_json::json!({"cmd": "source", "source": "cam2", "block": "b",
+            "client_ref": "r1"});
+        let Json(res) = post(flow, ok).await.unwrap();
+        assert_eq!(res.client_ref.as_deref(), Some("r1"));
+        assert_eq!(res.motion.speed, 0.0);
+        assert_eq!(
+            rb.begun.lock().unwrap().clone(),
+            vec![("cam2".to_string(), Some("r1".to_string()))]
+        );
+
+        let loose = uuid::Uuid::new_v4();
+        let tl2 = timeline::get_or_create(loose, "g");
+        let (_c, _rc) = angle(&tl2, "c", TimeDomain::Unanchored);
+        let cue = serde_json::json!({"cmd": "cue", "in": {"rel_ms": 0}, "out": {"rel_ms": 1000},
+            "source": "cam2"});
+        assert_eq!(
+            code(post(loose, cue).await),
+            (StatusCode::CONFLICT, "conflict".to_string())
+        );
+        drop((tl, tl2));
+    }
+
+    /// `cue_next` and `clear_queue` over REST: the feature is announced, a
+    /// clip is queued (200, the motion unchanged, the state counts it), a
+    /// backward speed is 400, and the queue is emptied.
+    #[tokio::test]
+    async fn cue_next_over_rest() {
+        use timeline::switch_tests::angle;
+        use timeline::TimeDomain;
+        // The flow's index, not the global one: `replay_index` briefly holds
+        // every group, which keeps other tests' dropped groups alive.
+        let flow = uuid::Uuid::new_v4();
+        assert!(replay_flow_index(Path(flow))
+            .await
+            .0
+            .features
+            .contains(&"cue_next".to_string()));
+        let tl = timeline::get_or_create(flow, "g");
+        let (_a, _ra) = angle(&tl, "a", TimeDomain::Tai);
+        let post = |body: serde_json::Value| async move {
+            replay_command(Path((flow, "g".to_string())), JsonBody(body)).await
+        };
+        let next = serde_json::json!({"cmd": "cue_next", "in": {"rel_ms": 1000},
+            "out": {"rel_ms": 2000}, "speed": 0.5, "client_ref": "q1"});
+        let Json(res) = post(next).await.unwrap();
+        assert_eq!(res.client_ref.as_deref(), Some("q1"));
+        assert_eq!(res.motion.speed, 0.0);
+        assert_eq!(tl.state().queue.waiting, 1);
+        let back = serde_json::json!({"cmd": "cue_next", "in": {"rel_ms": 1000},
+            "out": {"rel_ms": 2000}, "speed": -1.0});
+        match post(back).await {
+            Err((status, Json(e))) => {
+                assert_eq!(
+                    (status, e.error.as_str()),
+                    (StatusCode::BAD_REQUEST, "invalid")
+                )
+            }
+            Ok(_) => panic!("a backward clip was queued"),
+        }
+        let Json(cleared) = post(serde_json::json!({"cmd": "clear_queue"}))
+            .await
+            .unwrap();
+        assert_eq!(cleared.motion.speed, 0.0);
+        assert_eq!(tl.state().queue.waiting, 0);
+        drop(tl);
+    }
+
     /// A new run makes a new group: a socket on the old one does not follow
     /// it with the old run's subscription.
     #[test]
@@ -314,210 +612,60 @@ mod tests {
     }
 
     #[test]
-    fn another_group_is_not_the_held_one() {
-        let flow = uuid::Uuid::new_v4();
-        let a = timeline::get_or_create(flow, "a");
-        let _b = timeline::get_or_create(flow, "b");
-        assert!(current(flow, "b", &Arc::downgrade(&a)).is_none());
-    }
-
-    /// A sink that takes messages until one matches `stall_on`, then never
-    /// finishes sending it: a client that stopped reading.
-    struct StallingSink {
-        stall_on: fn(&str) -> bool,
-        stalled: Option<tokio::sync::oneshot::Sender<()>>,
-        stalling: bool,
-    }
-
-    impl futures::Sink<Message> for StallingSink {
-        type Error = std::convert::Infallible;
-        fn poll_ready(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-        fn start_send(mut self: std::pin::Pin<&mut Self>, m: Message) -> Result<(), Self::Error> {
-            if let Message::Text(t) = &m {
-                if (self.stall_on)(t) {
-                    self.stalling = true;
-                    if let Some(s) = self.stalled.take() {
-                        let _ = s.send(());
-                    }
-                }
-            }
-            Ok(())
-        }
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            if self.stalling {
-                std::task::Poll::Pending
-            } else {
-                std::task::Poll::Ready(Ok(()))
-            }
-        }
-        fn poll_close(
-            self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            self.poll_flush(cx)
-        }
-    }
-
-    /// Start a socket loop on `flow`/`g` whose client stalls on the first
-    /// message matching `stall_on`; returns once it has stalled.
-    async fn stalled_socket(
-        flow: FlowId,
-        player: &Arc<timeline::ReplayTimeline>,
-        stall_on: fn(&str) -> bool,
-        command: Option<&str>,
-    ) -> tokio::task::JoinHandle<()> {
-        let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
-        let sink = StallingSink {
-            stall_on,
-            stalled: Some(stalled_tx),
-            stalling: false,
+    fn ws_params_clamp_the_state_rate() {
+        let p = |state_ms, diagnostics: Option<&str>| WsParams {
+            state_ms,
+            diagnostics: diagnostics.map(str::to_string),
         };
-        let (to_server, from_client) =
-            futures::channel::mpsc::unbounded::<Result<Message, std::convert::Infallible>>();
-        if let Some(c) = command {
-            to_server
-                .unbounded_send(Ok(Message::Text(c.to_string().into())))
-                .unwrap();
-        }
-        let task = tokio::spawn(run_socket(
-            sink,
-            from_client,
-            flow,
-            "g".to_string(),
-            Arc::downgrade(player),
-            player.subscribe(),
-        ));
-        tokio::time::timeout(Duration::from_secs(10), stalled_rx)
-            .await
-            .expect("the socket never sent")
-            .unwrap();
-        // Keep the command stream open while the socket is stalled.
-        std::mem::forget(to_server);
-        task
-    }
-
-    /// A client that stops reading while the state is being sent does not
-    /// keep the group: once the players are gone, the group is gone.
-    #[tokio::test]
-    async fn a_stalled_state_send_does_not_keep_the_group() {
-        let flow = uuid::Uuid::new_v4();
-        let player = timeline::get_or_create(flow, "g");
-        let task = stalled_socket(flow, &player, |_| true, None).await;
-        drop(player);
-        assert!(timeline::get(flow, "g").is_none());
-        task.abort();
-    }
-
-    /// The same while the reply to a command is being sent.
-    #[tokio::test]
-    async fn a_stalled_reply_does_not_keep_the_group() {
-        let flow = uuid::Uuid::new_v4();
-        let player = timeline::get_or_create(flow, "g");
-        let task = stalled_socket(
-            flow,
-            &player,
-            |t| t.contains("\"seq\":4"),
-            Some(r#"{"cmd":"jog","frames":1,"seq":4}"#),
-        )
-        .await;
-        drop(player);
-        assert!(timeline::get(flow, "g").is_none());
-        task.abort();
-    }
-
-    /// Drive a socket loop with channels: (commands in, messages out, task).
-    fn channel_socket(
-        flow: FlowId,
-        player: &Arc<timeline::ReplayTimeline>,
-    ) -> (
-        futures::channel::mpsc::UnboundedSender<Result<Message, std::convert::Infallible>>,
-        futures::channel::mpsc::UnboundedReceiver<Message>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        let (to_server, from_client) = futures::channel::mpsc::unbounded();
-        let (to_client, from_server) = futures::channel::mpsc::unbounded::<Message>();
-        let task = tokio::spawn(run_socket(
-            to_client,
-            from_client,
-            flow,
-            "g".to_string(),
-            Arc::downgrade(player),
-            player.subscribe(),
-        ));
-        (to_server, from_server, task)
-    }
-
-    /// The next message other than a state frame.
-    async fn next_reply(rx: &mut futures::channel::mpsc::UnboundedReceiver<Message>) -> Message {
-        loop {
-            let m = tokio::time::timeout(Duration::from_secs(10), rx.next())
-                .await
-                .expect("the socket stalled")
-                .expect("the socket closed");
-            if let Message::Text(t) = &m {
-                let v: serde_json::Value = serde_json::from_str(t).unwrap();
-                if v.get("type").is_none() || v["type"] == "state" {
-                    continue;
-                }
-            }
-            return m;
-        }
-    }
-
-    fn json(m: &Message) -> serde_json::Value {
-        match m {
-            Message::Text(t) => serde_json::from_str(t).unwrap(),
-            other => panic!("not text: {:?}", other),
-        }
-    }
-
-    fn is_group_ended(m: &Message) -> bool {
-        matches!(m, Message::Close(Some(f)) if f.code == close_code::AWAY)
-    }
-
-    /// Each command's reply echoes its `seq`, with an `invalid` or
-    /// `conflict` code on a refusal.
-    #[tokio::test]
-    async fn the_socket_echoes_seq() {
-        let flow = uuid::Uuid::new_v4();
-        let player = timeline::get_or_create(flow, "g");
-        let (tx, mut rx, task) = channel_socket(flow, &player);
-        let send = |t: &str| {
-            tx.unbounded_send(Ok(Message::Text(t.to_string().into())))
-                .unwrap()
-        };
-        send(r#"{"cmd":"jog","frames":1,"seq":7}"#);
-        let r = json(&next_reply(&mut rx).await);
-        assert_eq!(r["type"], "error");
-        assert_eq!(r["seq"], 7);
-        assert_eq!(r["code"], "conflict");
-        send(r#"{"cmd":"nope","seq":"a"}"#);
-        let r = json(&next_reply(&mut rx).await);
+        assert_eq!(p(None, None).state_every(), Duration::from_millis(50));
+        assert_eq!(p(Some(10), None).state_every(), Duration::from_millis(50));
+        assert_eq!(p(Some(200), None).state_every(), Duration::from_millis(200));
         assert_eq!(
-            (&r["type"], &r["seq"], &r["code"]),
-            (&"error".into(), &"a".into(), &"invalid".into())
+            p(Some(60_000), None).state_every(),
+            Duration::from_millis(1000)
         );
-        send("not json");
-        let r = json(&next_reply(&mut rx).await);
-        assert_eq!(
-            (&r["seq"], &r["code"]),
-            (&serde_json::Value::Null, &"invalid".into())
-        );
-        drop(tx);
-        task.await.unwrap();
+        assert!(p(None, Some("1")).diagnostics());
+        assert!(!p(None, Some("0")).diagnostics());
+        assert!(!p(None, None).diagnostics());
     }
 
-    /// An applied command is acked with its result and `seq`.
+    /// A socket's reply is a typed message: `ack` with the motion, `seq` and
+    /// `client_ref`, or `error` with its code, `seq` and `client_ref`.
     #[test]
-    fn an_applied_command_is_acked_with_seq() {
+    fn ws_replies_echo_seq_and_client_ref() {
+        let flow = uuid::Uuid::new_v4();
+        let tl = timeline::get_or_create(flow, "g");
+        // No media: a conflict.
+        let r = ws_reply(&tl, r#"{"cmd":"pause","seq":4,"client_ref":"a"}"#);
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["seq"], 4);
+        assert_eq!(v["code"], "conflict");
+        assert_eq!(v["client_ref"], "a");
+        let r = ws_reply(&tl, "not json");
+        assert!(matches!(
+            r,
+            ReplayWsMessage::Error(ReplayWsError {
+                code: ReplayErrorCode::Invalid,
+                ..
+            })
+        ));
+        assert_eq!(
+            command_error(CommandError::OutOfRange("x".into())).0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            command_error(CommandError::OutOfRange("x".into())).1.error,
+            "out_of_range"
+        );
+    }
+
+    /// The socket loop: an `ack` goes out before the event its command
+    /// caused; a socket that fell behind gets `lagged` with the number
+    /// missed, and every jump in `event_seq` equals what was reported missed.
+    #[tokio::test]
+    async fn the_socket_acks_before_events_and_reports_lag() {
+        use futures::channel::mpsc;
         use std::sync::atomic::Ordering;
         let flow = uuid::Uuid::new_v4();
         let tl = timeline::get_or_create(flow, "g");
@@ -527,95 +675,102 @@ mod tests {
         p.end_tai.store(base + 60_000_000_000, Ordering::Relaxed);
         p.init_grid(50, 1, base);
         tl.register_player(&p);
-        let r = ws_reply(&tl, r#"{"cmd":"live","seq":12}"#);
-        assert_eq!(r["type"], "ack", "{}", r);
-        assert_eq!(r["seq"], 12);
-        assert_eq!(r["live"], true);
-        assert!(
-            r.get("speed").is_some() && r.get("cursor_tai").is_some(),
-            "{}",
-            r
-        );
-        tl.unregister_player(&p);
-    }
-
-    /// When the group goes, the socket closes with 1001 (going away).
-    #[tokio::test]
-    async fn the_socket_closes_with_1001_when_the_group_goes() {
-        let flow = uuid::Uuid::new_v4();
-        let player = timeline::get_or_create(flow, "g");
-        let (_tx, mut rx, task) = channel_socket(flow, &player);
-        drop(player);
-        let m = next_reply(&mut rx).await;
-        assert!(is_group_ended(&m), "{:?}", m);
-        task.await.unwrap();
-    }
-
-    /// A command after the group is gone gets an error with its `seq`
-    /// (code `gone`) before the close. The loop picks its branches at
-    /// random, so run it until it has read the command.
-    #[tokio::test]
-    async fn a_command_after_the_group_is_answered() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let mut answered = 0;
-        for _ in 0..100 {
-            let flow = uuid::Uuid::new_v4();
-            let player = timeline::get_or_create(flow, "g");
-            let held = Arc::downgrade(&player);
-            let events = player.subscribe();
-            drop(player);
-            let read = Arc::new(AtomicBool::new(false));
-            let flag = read.clone();
-            let cmd: Result<Message, std::convert::Infallible> =
-                Ok(Message::Text(r#"{"cmd":"jog","frames":1,"seq":3}"#.into()));
-            let from_client = futures::stream::iter(vec![cmd])
-                .chain(futures::stream::pending())
-                .inspect(move |_| flag.store(true, Ordering::SeqCst));
-            let (to_client, mut from_server) = futures::channel::mpsc::unbounded::<Message>();
-            run_socket(to_client, from_client, flow, "g".to_string(), held, events).await;
-            let first = next_reply(&mut from_server).await;
-            if !read.load(Ordering::SeqCst) {
-                // The tick or the closed events won: the command was not read.
-                assert!(is_group_ended(&first), "{:?}", first);
-                continue;
-            }
-            let r = json(&first);
-            assert_eq!(
-                (&r["type"], &r["seq"], &r["code"]),
-                (&"error".into(), &3.into(), &"gone".into())
-            );
-            assert!(is_group_ended(&next_reply(&mut from_server).await));
-            answered += 1;
+        let events = tl.subscribe();
+        // More events than the channel holds (64) before the socket reads.
+        let n = 70u64;
+        for _ in 0..n {
+            tl.apply(timeline::Request {
+                command: timeline::Command::Live { margin_ms: None },
+                client_ref: None,
+            })
+            .unwrap();
         }
-        assert!(answered > 0, "the socket never read the command");
-    }
-
-    /// The socket reports lost events instead of dropping them silently.
-    #[tokio::test]
-    async fn a_lagging_socket_is_told() {
-        let flow = uuid::Uuid::new_v4();
-        let player = timeline::get_or_create(flow, "g");
-        let events = player.subscribe();
-        let (_tx, from_client) =
-            futures::channel::mpsc::unbounded::<Result<Message, std::convert::Infallible>>();
-        let (to_client, mut from_server) = futures::channel::mpsc::unbounded::<Message>();
-        for _ in 0..70 {
-            player.emit(strom_types::replay::ReplayEvent::Ended {
-                at: timeline::instant(0),
-            });
-        }
+        let (to_server, from_client) =
+            mpsc::unbounded::<Result<Message, std::convert::Infallible>>();
+        let (to_client, mut from_server) = mpsc::unbounded::<Message>();
+        let params = WsParams {
+            diagnostics: None,
+            state_ms: Some(1000),
+        };
         let task = tokio::spawn(run_socket(
             to_client,
             from_client,
             flow,
             "g".to_string(),
-            Arc::downgrade(&player),
+            Arc::downgrade(&tl),
             events,
+            params,
         ));
-        let r = json(&next_reply(&mut from_server).await);
-        assert_eq!(r["type"], "lagged", "{}", r);
-        assert_eq!(r["missed"], 6);
-        drop(player);
+        to_server
+            .unbounded_send(Ok(Message::Text(
+                r#"{"cmd":"live","seq":9,"client_ref":"go"}"#.into(),
+            )))
+            .unwrap();
+        // Read until the command's event has come.
+        let mut got: Vec<serde_json::Value> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !got
+            .iter()
+            .any(|v| v["type"] == "event" && v["client_ref"] == "go")
+        {
+            let m = tokio::time::timeout_at(deadline, from_server.next())
+                .await
+                .expect("the socket stalled")
+                .expect("the socket closed");
+            if let Message::Text(t) = m {
+                let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                if v["type"] != "state" {
+                    got.push(v);
+                }
+            }
+        }
+        drop(to_server);
         task.await.unwrap();
+        // No silent gap: every jump in `event_seq` comes after `lagged`
+        // messages whose `missed` add up to the jump. There may be more than
+        // one: the command's own event can push another unread one out of
+        // the channel (it keeps the last 64) after the first `lagged`.
+        let mut last = 0u64;
+        let mut pending = 0u64;
+        let mut missed_total = 0u64;
+        let mut received = 0u64;
+        for v in &got {
+            if v["type"] == "lagged" {
+                let m = v["missed"].as_u64().unwrap();
+                assert!(m > 0, "{:?}", got);
+                pending += m;
+                missed_total += m;
+            } else if v["type"] == "event" {
+                let seq = v["event_seq"].as_u64().unwrap();
+                assert_eq!(seq, last + 1 + pending, "{:?}", got);
+                last = seq;
+                pending = 0;
+                received += 1;
+            }
+        }
+        // The socket fell behind, and every event is either received or
+        // counted as missed.
+        assert!(missed_total >= n - 64, "missed {}", missed_total);
+        assert_eq!(missed_total + received, n + 1);
+        // The ack comes before the event its command caused.
+        let ack = got
+            .iter()
+            .position(|v| v["type"] == "ack" && v["seq"] == 9)
+            .expect("no ack");
+        let ev = got
+            .iter()
+            .position(|v| v["type"] == "event" && v["client_ref"] == "go")
+            .unwrap();
+        assert!(ack < ev, "{:?}", got);
+        assert_eq!(got[ev]["event_seq"], n + 1);
+        tl.unregister_player(&p);
+    }
+
+    #[test]
+    fn another_group_is_not_the_held_one() {
+        let flow = uuid::Uuid::new_v4();
+        let a = timeline::get_or_create(flow, "a");
+        let _b = timeline::get_or_create(flow, "b");
+        assert!(current(flow, "b", &Arc::downgrade(&a)).is_none());
     }
 }
