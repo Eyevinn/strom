@@ -1441,6 +1441,99 @@ mod tests {
         assert!(held_in(&store, &h.seg).is_none());
     }
 
+    /// An index that is never read.
+    struct NoIndex;
+
+    #[async_trait::async_trait]
+    impl SourceIndex for NoIndex {
+        fn describe(&self) -> String {
+            "none".into()
+        }
+        fn may_grow(&self) -> bool {
+            false
+        }
+        async fn info(&self) -> anyhow::Result<super::super::source::SourceInfo> {
+            anyhow::bail!("not read")
+        }
+        async fn list(&self, _: i64, _: i64) -> anyhow::Result<Vec<Segment>> {
+            anyhow::bail!("not read")
+        }
+        async fn first(&self) -> anyhow::Result<Option<Segment>> {
+            anyhow::bail!("not read")
+        }
+        async fn last(&self) -> anyhow::Result<Option<Segment>> {
+            anyhow::bail!("not read")
+        }
+        async fn fetch(&self, _: &Segment) -> anyhow::Result<Vec<u8>> {
+            anyhow::bail!("not read")
+        }
+    }
+
+    fn opened(uri: &str) -> Result<OpenedSource, String> {
+        Ok(OpenedSource {
+            index: Arc::new(NoIndex),
+            uri: uri.to_string(),
+            ident: SourceIdent {
+                source: Some(uri.to_string()),
+                ..Default::default()
+            },
+        })
+    }
+
+    /// A switch that replaces the lane prepared for a queued clip: once the
+    /// switch is over, the clip is prepared again (on the source the angle
+    /// shows then), so it has a lane when the queue starts it.
+    #[test]
+    fn a_switch_over_a_prepared_clip_prepares_it_again() {
+        use super::super::timeline::{get_or_create, parse_command, TimeDomain};
+        const BASE: i64 = 1_800_000_000_000_000_000;
+        gst::init().unwrap();
+        let appsrc = gst::ElementFactory::make("appsrc")
+            .build()
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let tl = get_or_create(uuid::Uuid::new_v4(), "g");
+        let open: Arc<OpenSource> = Arc::new(opened);
+        let player = ReplayPlayer::new(
+            "a",
+            Arc::new(NoIndex),
+            Arc::clone(&tl),
+            &appsrc,
+            2,
+            4,
+            Output {
+                switching: Some(("cam1".into(), open)),
+                ..Default::default()
+            },
+        );
+        player.stats.start_tai.store(BASE, Ordering::Relaxed);
+        player.stats.end_tai.store(BASE + 60 * S, Ordering::Relaxed);
+        player.stats.init_grid(50, 1, BASE);
+        player.stats.set_time_domain(TimeDomain::Tai);
+        // Running, without its threads: the test drives it.
+        player.started.store(true, Ordering::SeqCst);
+        tl.apply(
+            parse_command(serde_json::json!({"cmd": "cue_next",
+                "in": {"t": (BASE + 10 * S).to_string()},
+                "out": {"t": (BASE + 11 * S).to_string()},
+                "source": "cam2", "block": "a"}))
+            .unwrap(),
+        )
+        .unwrap();
+        let pending_item = || player.lanes().1.map(|p| (p.item, p.uri.clone()));
+        player.prepare_queued();
+        assert_eq!(pending_item(), Some((1, Some("cam2".into()))));
+        // A switch of the angle meanwhile replaces the clip's lane.
+        player.begin_switch(opened("cam3").unwrap(), None);
+        assert_eq!(pending_item(), Some((0, Some("cam3".into()))));
+        // The switch is over (as if shown): the clip is prepared again.
+        lock(&player.lanes).pending.take().unwrap().halt();
+        player.prepare_queued();
+        assert_eq!(pending_item(), Some((1, Some("cam2".into()))));
+        player.shutdown();
+    }
+
     #[test]
     fn a_frame_holds_the_instants_of_its_period() {
         let p = 20_000_000;

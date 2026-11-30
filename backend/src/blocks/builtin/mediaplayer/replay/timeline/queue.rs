@@ -225,6 +225,15 @@ impl ReplayTimeline {
         (q.current_seq(), q.items.front().cloned())
     }
 
+    /// Take the next clip from the queue as the clip playing, and how many
+    /// wait after it: `play` on a clip frozen at its out starts it by hand.
+    pub(super) fn take_next(&self) -> Option<(Arc<QueueItem>, usize)> {
+        let mut q = lock(&self.queue);
+        let next = q.items.pop_front()?;
+        q.current = Some(Arc::clone(&next));
+        Some((next, q.items.len()))
+    }
+
     /// Clips waiting in the queue.
     pub fn queued(&self) -> usize {
         lock(&self.queue).items.len()

@@ -420,3 +420,48 @@ fn a_queued_clip_with_a_source_names_its_angle() {
         .unwrap();
     assert_eq!(loose.queued(), 1);
 }
+
+/// A clip queued after the clip playing froze at its out waits; `play`
+/// starts it (at its own speed, as the clip playing, with its ref) and it
+/// plays once: its out does not start it again. Without a clip queued,
+/// `play` on the frozen clip plays that clip again.
+#[test]
+fn play_on_a_frozen_clip_starts_the_clip_queued_after_it() {
+    let (tl, _p) = playing_a();
+    // a froze at 200 ms.
+    assert_eq!(tl.tai_at(300 * MS), Some(BASE + 10_200 * MS - 1));
+    tl.apply_req_at(
+        req(
+            cue_next(BASE + 30 * S, BASE + 30_100 * MS, Some(0.5), None),
+            "b",
+        ),
+        400 * MS,
+    )
+    .unwrap();
+    // It waits.
+    assert_eq!(tl.tai_at(S), Some(BASE + 10_200 * MS - 1));
+    assert_eq!(tl.queued(), 1);
+    let mut events = tl.subscribe();
+    let a = tl
+        .apply_req_at(req(play(None, None, None), "p"), S)
+        .unwrap();
+    assert_eq!((a.tai, a.speed), (BASE + 30 * S, 0.5));
+    assert_eq!(tl.queued(), 0);
+    assert_eq!(tl.queue_view().0, 1, "the clip from the queue plays");
+    assert_eq!(tl.state().queue.clip_ref.as_deref(), Some("b"));
+    let started: Vec<_> = drain(&mut events)
+        .into_iter()
+        .filter(|(_, _, k)| matches!(k, ReplayEventKind::ItemStarted { .. }))
+        .map(|(c, r, _)| (c, r))
+        .collect();
+    assert_eq!(started, vec![(ReplayCause::Play, Some("b".into()))]);
+    // 100 ms at 0.5x: b reaches its out at 1.2 s and freezes there, once.
+    assert_eq!(tl.tai_at(S + 100 * MS), Some(BASE + 30_050 * MS));
+    assert_eq!(tl.tai_at(2 * S), Some(BASE + 30_100 * MS - 1));
+    assert_eq!(tl.tai_at(3 * S), Some(BASE + 30_100 * MS - 1));
+
+    // Nothing queued: play replays the frozen clip from its in.
+    let (tl, _p) = playing_a();
+    let a = tl.apply_at(play(None, None, None), S).unwrap();
+    assert_eq!((a.tai, a.speed), (BASE + 10 * S, 1.0));
+}
