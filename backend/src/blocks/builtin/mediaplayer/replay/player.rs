@@ -12,6 +12,17 @@
 //!   carrying its TAI as a reference timestamp. Pause repeats a frame, slow
 //!   motion repeats frames, reverse walks backwards: the output never stops,
 //!   flushes or seeks, and never waits on the network.
+//! - Offline (a [`Clip`] to export), the player's own group (never shared)
+//!   runs on a frame counter instead
+//!   ([`super::timeline::TimeSource::Counter`]): the tick is output
+//!   frame `k`, running time `k * period`. It waits for the frame to be
+//!   decoded instead of repeating the last one, pushes with backpressure
+//!   (a blocking, non-live appsrc), and ends the stream at the clip's out
+//!   point. Same timeline, same frames, as fast as downstream goes.
+//! - A source switch (`lane`) puts a second index, fetcher and frame store
+//!   beside the first, behind the same decoders and output: no rebuild. The
+//!   tick holds the last picture until the new source has the one for the
+//!   cursor, then shows the new source.
 
 use super::super::bridge::NetworkBuffer;
 use super::backoff::{worth_warning, Backoff};
@@ -19,22 +30,30 @@ use super::backoff::{worth_warning, Backoff};
 use super::cache::Hold;
 use super::cache::{by_urgency, within_budget, Fetcher, SegmentStore};
 use super::decode::{
-    caps_frame_rate, decode_timeout, map_to_grid, pick_decoder, DecodeError, PipelineThreads,
-    SegmentDecoder,
+    caps_frame_rate, choose_memory, decode_timeout, map_to_grid, pick_decoder, DecodeError,
+    FrameMemory, PipelineThreads, SegmentDecoder,
 };
 use super::source::{Segment, SourceIndex};
-use super::timeline::{PlayerStats, ReplayTimeline};
+use super::timeline::{
+    tick_rt, Clip, DecodeRecord, OpenedSource, PlayerConfig, PlayerStats, ReplayTimeline,
+    SourceControl, SourceIdent,
+};
 use crate::gst::frame_rate::estimate_frame_rate;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
+
+mod lane;
+
+pub use lane::SWITCH_TIMEOUT;
+use lane::{Lane, Lanes, Settle};
 
 const S: i64 = 1_000_000_000;
 
@@ -43,14 +62,20 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Default budget for one player's decoded frames (1080p NV12 is about
-/// 3 MB a frame). `STROM_REPLAY_DECODED_MB` overrides it. Per player, on
-/// top of the coded budget (see `cache.rs`).
+/// 3 MB a frame), in the memory they are decoded into: GPU memory when the
+/// frames are in CUDA or GL memory. `STROM_REPLAY_DECODED_MB` overrides it.
+/// Per player, on top of the coded budget (see `cache.rs`).
 const DEFAULT_DECODED_BUDGET_MB: u64 = 768;
+/// Decode workers per player, each with its own long-lived decoder.
+const DECODE_WORKERS: usize = 2;
 /// Segments kept decoded whatever the budget: the one under the cursor and
 /// the next.
 const MIN_DECODED_SEGMENTS: usize = 2;
 /// Upper bound of the decoded window ahead of the cursor, seconds.
 pub const MAX_DECODE_AHEAD_S: u64 = 30;
+/// Offline: longest wait for the media, and then for one frame, before the
+/// export fails (a fetch or decode that never succeeds).
+const OFFLINE_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One decoded segment: the TAI of its first and last frame, and the bytes
 /// they hold.
@@ -126,19 +151,39 @@ fn held_in(store: &FrameStore, seg: &Segment) -> Option<TaiFrame> {
     store.frames.get(&last).map(|b| (last, b.clone()))
 }
 
+/// How a player opens another source for a switch: from a URI as the
+/// `source` property takes it, with the block's auth and media path.
+pub type OpenSource = dyn Fn(&str) -> Result<OpenedSource, String> + Send + Sync;
+
+/// What a player outputs: at which rate, and paced how.
+#[derive(Clone, Default)]
+pub struct Output {
+    /// Output frame rate; `None` = the source's own rate.
+    pub rate: Option<(u32, u32)>,
+    /// Offline: the clip to play once, on the frame counter. `None` = live,
+    /// on the flow clock.
+    pub clip: Option<Clip>,
+    /// The player's replay properties and identity.
+    pub config: PlayerConfig,
+    /// The `source` property as given, and how to open another source; a
+    /// player without it cannot switch source.
+    pub switching: Option<(String, Arc<OpenSource>)>,
+}
+
 pub struct ReplayPlayer {
     pub block_id: String,
     timeline: Arc<ReplayTimeline>,
     pub stats: Arc<PlayerStats>,
-    fetcher: Arc<Fetcher>,
-    store: Arc<SegmentStore>,
+    /// Lock order: `lanes` before any lock of a lane.
+    lanes: Mutex<Lanes>,
+    switching: Option<Arc<OpenSource>>,
+    /// Seconds of coded bytes a fetcher reads ahead.
+    prefetch_s: u64,
     appsrc: gst::glib::WeakRef<gst_app::AppSrc>,
-    decoded: Mutex<FrameStore>,
-    inflight: Mutex<HashSet<i64>>,
-    /// Segments whose decode failed (or gave no frames), retried with backoff.
-    failed: Mutex<Backoff<i64>>,
     caps: Mutex<Option<gst::Caps>>,
     decoder: &'static str,
+    /// The memory frames are decoded into, chosen once for all workers.
+    memory: OnceLock<FrameMemory>,
     /// Whose threads the decode pipelines' are: the block's, in its flow.
     threads: PipelineThreads,
     workers: usize,
@@ -149,12 +194,18 @@ pub struct ReplayPlayer {
     decoded_budget: u64,
     /// Output frame rate; `None` = the source's own rate.
     output_rate: Option<(u32, u32)>,
+    /// Offline: the clip to play once, on the frame counter. `None` = live,
+    /// on the flow clock.
+    clip: Option<Clip>,
     /// Diagnostics only (STROM_REPLAY_BITSTRIP=1): read the spike test
     /// material's bitstrip and the burned-in time of pushed frames, see
     /// [`ReplayPlayer::check_picture`].
     read_strip: bool,
     started: AtomicBool,
     stop: Arc<AtomicBool>,
+    /// The last queued clip a lane was prepared for (see
+    /// `prepare_queued`): each clip is prepared once.
+    prepared: AtomicU64,
 }
 
 impl ReplayPlayer {
@@ -166,39 +217,62 @@ impl ReplayPlayer {
         appsrc: &gst_app::AppSrc,
         cache_ahead_s: u64,
         prefetch_s: u64,
-        output_rate: Option<(u32, u32)>,
+        output: Output,
         threads: PipelineThreads,
     ) -> Arc<Self> {
-        let stats = Arc::new(PlayerStats::new(block_id));
+        let Output {
+            rate: output_rate,
+            clip,
+            config,
+            switching,
+        } = output;
+        let ident = SourceIdent {
+            source: config.source.clone(),
+            source_id: config.source_id.clone(),
+            store: config.store.clone(),
+        };
+        let stats = Arc::new(PlayerStats::with_config(block_id, config));
+        if let Some((n, d)) = output_rate {
+            stats.set_output_rate(n, d);
+        }
         timeline.register_player(&stats);
+        if clip.is_some() {
+            timeline.use_counter();
+        }
         let decoder = pick_decoder();
+        stats.set_decoder(decoder, DECODE_WORKERS);
         info!("Replay player {}: decoder {}", block_id, decoder);
-        let fetcher = Arc::new(Fetcher::new(
+        let prefetch_s = prefetch_s
+            .max(cache_ahead_s.min(MAX_DECODE_AHEAD_S) + 2)
+            .min(NetworkBuffer::MAX_READ_AHEAD_S);
+        let fetcher = Fetcher::new(
             block_id,
             source,
             Arc::clone(&timeline),
             Arc::clone(&stats),
-            prefetch_s
-                .max(cache_ahead_s.min(MAX_DECODE_AHEAD_S) + 2)
-                .min(NetworkBuffer::MAX_READ_AHEAD_S),
-        ));
-        Arc::new(Self {
+            prefetch_s,
+        );
+        let (uri, switching) = match switching {
+            // An export plays one clip from one source.
+            Some((uri, open)) if clip.is_none() => (Some(uri), Some(open)),
+            _ => (None, None),
+        };
+        let player = Arc::new(Self {
             block_id: block_id.to_string(),
-            store: Arc::clone(&fetcher.store),
-            fetcher,
+            lanes: Mutex::new(Lanes {
+                current: Lane::new(fetcher, uri, ident, None, 0, false),
+                pending: None,
+            }),
+            switching,
+            prefetch_s,
             timeline,
             stats,
             appsrc: appsrc.downgrade(),
-            decoded: Mutex::new(FrameStore::default()),
-            inflight: Mutex::new(HashSet::new()),
-            failed: Mutex::new(Backoff::new(
-                Duration::from_millis(250),
-                Duration::from_secs(10),
-            )),
             caps: Mutex::new(None),
             decoder,
+            memory: OnceLock::new(),
             threads,
-            workers: 2,
+            workers: DECODE_WORKERS,
             decode_behind_ns: 2 * S,
             decode_ahead_ns: cache_ahead_s.clamp(1, MAX_DECODE_AHEAD_S) as i64 * S,
             decoded_budget: strom_types::env::var_opt("STROM_REPLAY_DECODED_MB")
@@ -207,11 +281,18 @@ impl ReplayPlayer {
                 .unwrap_or(DEFAULT_DECODED_BUDGET_MB)
                 .saturating_mul(1 << 20),
             output_rate,
+            clip,
             read_strip: strom_types::env::var_opt("STROM_REPLAY_BITSTRIP")
                 .is_some_and(|v| v == "1" || v == "true"),
             started: AtomicBool::new(false),
             stop: Arc::new(AtomicBool::new(false)),
-        })
+            prepared: AtomicU64::new(0),
+        });
+        if player.switching.is_some() {
+            let control: Weak<dyn SourceControl> = Arc::downgrade(&player) as Weak<ReplayPlayer>;
+            player.stats.set_control(control);
+        }
+        player
     }
 
     /// Start the threads, once, when the flow starts.
@@ -219,8 +300,8 @@ impl ReplayPlayer {
         if self.started.swap(true, Ordering::SeqCst) {
             return;
         }
-        Arc::clone(&self.fetcher).spawn(Arc::clone(&self.stop));
-        let (tx, rx) = mpsc::channel::<Arc<Segment>>();
+        self.current().spawn();
+        let (tx, rx) = mpsc::channel::<DecodeJob>();
         let rx = Arc::new(Mutex::new(rx));
         for w in 0..self.workers {
             let me = Arc::clone(self);
@@ -238,7 +319,10 @@ impl ReplayPlayer {
         let me = Arc::clone(self);
         std::thread::Builder::new()
             .name(format!("replay-tick-{}", self.block_id))
-            .spawn(move || me.tick_loop())
+            .spawn(move || match me.clip.clone() {
+                Some(clip) => me.offline_loop(clip),
+                None => me.tick_loop(),
+            })
             .ok();
     }
 
@@ -246,8 +330,29 @@ impl ReplayPlayer {
         !self.stop.load(Ordering::Relaxed)
     }
 
+    /// Stop the player's threads and every lane's fetcher.
     fn halt(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        let lanes = lock(&self.lanes);
+        lanes.current.halt();
+        if let Some(p) = &lanes.pending {
+            p.halt();
+        }
+    }
+
+    /// The lane shown.
+    fn current(&self) -> Arc<Lane> {
+        Arc::clone(&lock(&self.lanes).current)
+    }
+
+    /// The lane shown, and the one being switched to.
+    fn lanes(&self) -> (Arc<Lane>, Option<Arc<Lane>>) {
+        let l = lock(&self.lanes);
+        (Arc::clone(&l.current), l.pending.clone())
+    }
+
+    fn is_current(&self, lane: &Arc<Lane>) -> bool {
+        Arc::ptr_eq(&lock(&self.lanes).current, lane)
     }
 
     /// Stop the player for good (its flow stopped or was torn down): every
@@ -255,28 +360,41 @@ impl ReplayPlayer {
     /// at once, the others within one loop), and the player leaves its
     /// group, so the group's next run starts from a clean state.
     pub fn shutdown(&self) {
-        if !self.stop.swap(true, Ordering::SeqCst) {
+        if !self.stop.load(Ordering::SeqCst) {
             debug!("Replay {}: shutting down", self.block_id);
         }
+        self.halt();
         self.timeline.unregister_player(&self.stats);
     }
 
     // --- decoding -----------------------------------------------------------
 
-    fn decode_worker(self: Arc<Self>, rx: Arc<Mutex<mpsc::Receiver<Arc<Segment>>>>) {
+    fn decode_worker(self: Arc<Self>, rx: Arc<Mutex<mpsc::Receiver<DecodeJob>>>) {
         // One long-lived decoder per worker, kept across segments.
-        let mut decoder = SegmentDecoder::new(self.decoder).with_threads(self.threads.clone());
+        let anchor = self.appsrc.upgrade().map(|a| a.upcast::<gst::Element>());
+        let mut decoder =
+            SegmentDecoder::with_memory(self.decoder, self.frame_memory(), anchor.as_ref())
+                .with_threads(self.threads.clone());
+        drop(anchor);
         while self.alive() {
             let job = lock(&rx).recv_timeout(Duration::from_millis(100));
-            let seg = match job {
-                Ok(s) => s,
+            let (lane, seg) = match job {
+                Ok(j) => j,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            match self.decode_one(&seg, &mut decoder) {
-                Ok(()) => lock(&self.failed).succeed(&seg.start_ns),
+            let started = Instant::now();
+            match self.decode_one(&lane, &seg, &mut decoder) {
+                Ok(()) => lock(&lane.failed).succeed(&seg.start_ns),
                 Err(e) => {
-                    let attempts = lock(&self.failed).fail(seg.start_ns, Instant::now());
+                    lane.stats().note_decode(DecodeRecord {
+                        start_ns: seg.start_ns,
+                        end_ns: seg.end_ns,
+                        ms: started.elapsed().as_millis() as u64,
+                        frames: 0,
+                        error: Some(e.clone()),
+                    });
+                    let attempts = lock(&lane.failed).fail(seg.start_ns, Instant::now());
                     if worth_warning(attempts) {
                         warn!(
                             "Replay {}: segment {} not decoded (attempt {}): {}",
@@ -290,18 +408,45 @@ impl ReplayPlayer {
                     }
                 }
             }
-            lock(&self.inflight).remove(&seg.start_ns);
+            lock(&lane.inflight).remove(&seg.start_ns);
         }
+    }
+
+    /// The memory to decode into: chosen the first time from the decoder and
+    /// what the flow takes from the output (see `choose_memory`).
+    fn frame_memory(&self) -> FrameMemory {
+        *self.memory.get_or_init(|| {
+            let pad = self.appsrc.upgrade().and_then(|a| a.static_pad("src"));
+            let memory = choose_memory(self.decoder, pad.as_ref());
+            info!(
+                "Replay {}: frames in {} memory ({})",
+                self.block_id,
+                memory.name(),
+                self.decoder
+            );
+            // The diagnostics show where the frames are kept.
+            self.stats.set_decoder(
+                &format!("{} ({})", self.decoder, memory.name()),
+                self.workers,
+            );
+            memory
+        })
     }
 
     /// Decode one segment into the frame store. An error means the segment
     /// gave no usable frames; it is retried later with backoff.
-    fn decode_one(&self, seg: &Segment, decoder: &mut SegmentDecoder) -> Result<(), String> {
+    fn decode_one(
+        &self,
+        lane: &Arc<Lane>,
+        seg: &Segment,
+        decoder: &mut SegmentDecoder,
+    ) -> Result<(), String> {
         // Evicted meanwhile: nothing to do, it is sent again when refetched.
-        let Some(bytes) = self.store.bytes(seg.start_ns) else {
+        let Some(bytes) = lane.store().bytes(seg.start_ns) else {
             return Ok(());
         };
-        let container = self.store.info().and_then(|i| i.container);
+        let stats = lane.stats();
+        let container = lane.store().info().and_then(|i| i.container);
         let started = Instant::now();
         let result = decoder.decode(
             bytes,
@@ -311,17 +456,21 @@ impl ReplayPlayer {
         let ms = started.elapsed().as_millis() as u64;
         let decoded = match result {
             Ok(d) => d,
-            // Every segment would fail the same way: the output fails the
-            // flow with it.
+            // Every segment would fail the same way: the lane cannot be
+            // played (the output fails the flow with it; a switch to it gives
+            // up).
             Err(DecodeError::Unsupported(e)) => {
-                self.fetcher.mark_unplayable(&e);
+                lock(&lane.error).get_or_insert_with(|| {
+                    warn!("Replay {}: source cannot be played: {}", self.block_id, e);
+                    e.clone()
+                });
                 return Err(e);
             }
             Err(DecodeError::Failed(e)) => return Err(e),
         };
         // No frame rate from the index: take it from the stream, its caps or
         // else its timestamps (an SPS without timing, e.g. VideoToolbox).
-        let grid = self.stats.grid().or_else(|| {
+        let grid = stats.grid().or_else(|| {
             let (n, d) = caps_frame_rate(&decoded.caps).or_else(|| {
                 let est = estimate_frame_rate(decoded.frames.iter().map(|(pts, _)| *pts));
                 if let Some((n, d)) = est {
@@ -333,10 +482,10 @@ impl ReplayPlayer {
                 }
                 est
             })?;
-            self.stats.init_grid(n, d, seg.first_sample_tai())
+            stats.init_grid(n, d, seg.first_sample_tai())
         });
         let Some(grid) = grid else {
-            if !self.stats.frame_rate_missing.swap(true, Ordering::Relaxed) {
+            if !stats.frame_rate_missing.swap(true, Ordering::Relaxed) {
                 warn!(
                     "Replay {}: the source has no frame rate: none in the index, the \
                      stream's caps or the timestamps of segment {} ({} frames); nothing \
@@ -348,9 +497,7 @@ impl ReplayPlayer {
             }
             return Err("no frame rate: none in the index or the stream".into());
         };
-        self.stats
-            .frame_rate_missing
-            .store(false, Ordering::Relaxed);
+        stats.frame_rate_missing.store(false, Ordering::Relaxed);
         let n_decoded = decoded.frames.len();
         let frames = map_to_grid(seg, &grid, decoded.frames, decoded.first_pts);
         if frames.is_empty() {
@@ -359,6 +506,7 @@ impl ReplayPlayer {
                 n_decoded
             ));
         }
+        let n_frames = frames.len();
         let expected = ((seg.end_ns - seg.start_ns) as f64 / grid.frame_ns()).round() as usize;
         if frames.len() != expected {
             let first = frames[0].0;
@@ -386,10 +534,18 @@ impl ReplayPlayer {
             let mut caps = lock(&self.caps);
             match caps.as_ref() {
                 Some(out) if !same_layout(out, &decoded.caps) => {
-                    return Err(format!(
+                    let e = format!(
                         "decoded as {}, the output is {}; not shown",
                         decoded.caps, out
-                    ));
+                    );
+                    // A source switched to that cannot go out: the switch
+                    // gives up, instead of holding the last picture until
+                    // it times out.
+                    drop(caps);
+                    if !self.is_current(lane) {
+                        *lock(&lane.error) = Some(e.clone());
+                    }
+                    return Err(e);
                 }
                 Some(_) => {}
                 None => *caps = Some(decoded.caps),
@@ -397,7 +553,7 @@ impl ReplayPlayer {
         }
         if let (Some(lo), Some(hi)) = (frames.first().map(|f| f.0), frames.last().map(|f| f.0)) {
             let bytes: u64 = frames.iter().map(|(_, b)| b.size() as u64).sum();
-            let mut store = lock(&self.decoded);
+            let mut store = lock(&lane.decoded);
             if seg.duration_ns() > 0 {
                 store.bytes_per_s = bytes as f64 * 1e9 / seg.duration_ns() as f64;
             }
@@ -410,90 +566,127 @@ impl ReplayPlayer {
                 },
             );
             store.frames.extend(frames);
+            lane.frame_ready.notify_all();
         }
-        self.stats.decodes.fetch_add(1, Ordering::Relaxed);
-        self.stats.last_decode_ms.store(ms, Ordering::Relaxed);
+        stats.note_decode(DecodeRecord {
+            start_ns: seg.start_ns,
+            end_ns: seg.end_ns,
+            ms,
+            frames: n_frames,
+            error: None,
+        });
         Ok(())
     }
 
-    fn scheduler(self: Arc<Self>, tx: mpsc::Sender<Arc<Segment>>) {
+    fn scheduler(self: Arc<Self>, tx: mpsc::Sender<DecodeJob>) {
         while self.alive() {
+            self.prepare_queued();
+            let (current, pending) = self.lanes();
+            // The source switched to first: it is what the picture waits
+            // for. Two sources share the budget.
+            let lanes: Vec<Arc<Lane>> = pending.into_iter().chain([current]).collect();
+            let budget = self.decoded_budget / lanes.len() as u64;
             if let Some((cursor, speed)) = self.timeline.cursor_now() {
-                let forward = speed >= 0.0;
-                let (lo, hi) = if forward {
-                    (
-                        cursor - self.decode_behind_ns,
-                        cursor + self.decode_ahead_ns,
-                    )
-                } else {
-                    (
-                        cursor - self.decode_ahead_ns,
-                        cursor + self.decode_behind_ns,
-                    )
-                };
-                let mut near = by_urgency(&self.store.segments_in(lo, hi), cursor, forward);
-                // In a hole, the segment before it holds the picture: most
-                // urgent, however far behind it ends.
-                if let Some(h) = self.store.hold().filter(|h| h.holds(cursor)) {
-                    near.retain(|s| s.start_ns != h.seg.start_ns);
-                    near.insert(0, h.seg);
-                }
-                // The most urgent segments whose frames fit the memory budget.
-                let wanted = {
-                    let decoded = lock(&self.decoded);
-                    within_budget(
-                        &near,
-                        |s| decoded.size_of(s),
-                        self.decoded_budget,
-                        MIN_DECODED_SEGMENTS,
-                    )
-                };
-                {
-                    let decoded = lock(&self.decoded);
-                    let mut inflight = lock(&self.inflight);
-                    let mut failed = lock(&self.failed);
-                    let keys: HashSet<i64> = near.iter().map(|s| s.start_ns).collect();
-                    failed.retain(|k| keys.contains(k));
-                    let jobs = pick_decodes(
-                        &wanted,
-                        |k| decoded.segments.contains_key(&k) || self.store.bytes(k).is_none(),
-                        &mut inflight,
-                        &failed,
-                        self.workers,
-                        Instant::now(),
-                    );
-                    for s in jobs {
-                        if tx.send(s).is_err() {
-                            return;
-                        }
+                for lane in &lanes {
+                    let busy: usize = lanes.iter().map(|l| lock(&l.inflight).len()).sum();
+                    // A queued clip's lane: at its in point, forward.
+                    let (at, v) = lane.fetcher.aim().map_or((cursor, speed), |t| (t, 1.0));
+                    if !self.schedule(lane, &tx, at, v, budget, busy) {
+                        return;
                     }
                 }
-                let keep: HashSet<i64> = wanted.iter().map(|s| s.start_ns).collect();
-                // Frees the evicted frames after the lock is released, so a
-                // large eviction does not hold up the output tick.
-                let doomed = {
-                    let mut store = lock(&self.decoded);
-                    let doomed = store.evict_except(&keep);
-                    self.stats
-                        .cached_segments
-                        .store(store.segments.len() as u64, Ordering::Relaxed);
-                    doomed
-                };
-                drop(doomed);
             }
             std::thread::sleep(Duration::from_millis(5));
         }
     }
 
+    /// Keep `lane`'s segments around the group cursor `group_cursor`
+    /// decoded, within `budget` bytes, and evict the rest. `busy` decodes
+    /// are in flight over all lanes. `false` when the workers are gone.
+    fn schedule(
+        &self,
+        lane: &Arc<Lane>,
+        tx: &mpsc::Sender<DecodeJob>,
+        group_cursor: i64,
+        speed: f64,
+        budget: u64,
+        busy: usize,
+    ) -> bool {
+        let stats = lane.stats();
+        // The group's cursor, in this source's own time.
+        let cursor = group_cursor.saturating_sub(stats.offset_ns());
+        let forward = speed >= 0.0;
+        let (lo, hi) = if forward {
+            (
+                cursor - self.decode_behind_ns,
+                cursor + self.decode_ahead_ns,
+            )
+        } else {
+            (
+                cursor - self.decode_ahead_ns,
+                cursor + self.decode_behind_ns,
+            )
+        };
+        let store = lane.store();
+        let mut near = by_urgency(&store.segments_in(lo, hi), cursor, forward);
+        // In a hole, the segment before it holds the picture: most
+        // urgent, however far behind it ends.
+        if let Some(h) = store.hold().filter(|h| h.holds(cursor)) {
+            near.retain(|s| s.start_ns != h.seg.start_ns);
+            near.insert(0, h.seg);
+        }
+        // The most urgent segments whose frames fit the memory budget.
+        let wanted = {
+            let decoded = lock(&lane.decoded);
+            within_budget(&near, |s| decoded.size_of(s), budget, MIN_DECODED_SEGMENTS)
+        };
+        {
+            let decoded = lock(&lane.decoded);
+            let mut inflight = lock(&lane.inflight);
+            let mut failed = lock(&lane.failed);
+            let keys: HashSet<i64> = near.iter().map(|s| s.start_ns).collect();
+            failed.retain(|k| keys.contains(k));
+            // The workers are shared: the other lanes' decodes count.
+            let others = busy.saturating_sub(inflight.len());
+            let jobs = pick_decodes(
+                &wanted,
+                |k| decoded.segments.contains_key(&k) || store.bytes(k).is_none(),
+                &mut inflight,
+                &failed,
+                self.workers.saturating_sub(others),
+                Instant::now(),
+            );
+            for s in jobs {
+                if tx.send((Arc::clone(lane), s)).is_err() {
+                    return false;
+                }
+            }
+        }
+        let keep: HashSet<i64> = wanted.iter().map(|s| s.start_ns).collect();
+        // Frees the evicted frames after the lock is released, so a
+        // large eviction does not hold up the output tick.
+        let doomed = {
+            let mut decoded = lock(&lane.decoded);
+            let doomed = decoded.evict_except(&keep);
+            stats
+                .cached_segments
+                .store(decoded.segments.len() as u64, Ordering::Relaxed);
+            doomed
+        };
+        drop(doomed);
+        true
+    }
+
     fn frame_holding(&self, t: i64, period_ns: i64) -> Option<(i64, gst::Buffer)> {
-        frame_holding(&lock(&self.decoded).frames, t, period_ns)
+        frame_holding(&lock(&self.current().decoded).frames, t, period_ns)
     }
 
     /// In a hole of the recording at `t`: the hole and the last frame before
     /// it (once its segment is decoded), as when play runs into the hole.
     fn held_frame(&self, t: i64) -> Option<((i64, i64), Option<TaiFrame>)> {
-        let h = self.store.hold().filter(|h| h.holds(t))?;
-        let decoded = lock(&self.decoded);
+        let lane = self.current();
+        let h = lane.store().hold().filter(|h| h.holds(t))?;
+        let decoded = lock(&lane.decoded);
         let frame = held_in(&decoded, &h.seg);
         Some((h.hole, frame))
     }
@@ -502,7 +695,7 @@ impl ReplayPlayer {
 
     fn tick_loop(self: Arc<Self>) {
         // Wait for the flow to play and for the first frames to exist.
-        let (appsrc, clock, mut base, grid) = loop {
+        let (appsrc, clock, mut base, mut grid) = loop {
             if !self.alive() {
                 return;
             }
@@ -514,9 +707,17 @@ impl ReplayPlayer {
             // naming the codec or container, rather than a flow that runs
             // and never shows a picture. Posted once the block is in its
             // flow's pipeline, so the error reaches the flow's bus.
-            if let Some(why) = self.fetcher.unplayable() {
+            if let Some(why) = self.current().error() {
                 if appsrc.parent().is_some() {
-                    gst::element_error!(appsrc, gst::StreamError::CodecNotFound, ("{}", why));
+                    gst::element_error!(
+                        appsrc,
+                        gst::StreamError::CodecNotFound,
+                        (
+                            "Replay {}: the source cannot be played: {}",
+                            self.block_id,
+                            why
+                        )
+                    );
                     self.halt();
                     return;
                 }
@@ -527,6 +728,9 @@ impl ReplayPlayer {
                     // The group's "now" exists as soon as the flow plays, so
                     // the cursor (and prefetch) can start before any decode.
                     self.timeline.set_clock_source(appsrc.upcast_ref());
+                    // A source switched to before the first picture.
+                    let c = self.timeline.cursor_item_now();
+                    self.settle_switch(c.map(|c| c.0), c.map_or(0, |c| c.1));
                     if let (true, Some(grid)) = (has_caps, self.stats.grid()) {
                         break (appsrc, clock, base, grid);
                     }
@@ -560,7 +764,7 @@ impl ReplayPlayer {
         // Shown TAI and buffer of the last picture.
         let mut last: Option<(i64, gst::Buffer)> = None;
         let mut last_hit: Option<i64> = None;
-        let period_ns = grid.frame_ns().ceil() as i64;
+        let mut period_ns = grid.frame_ns().ceil() as i64;
 
         while self.alive() {
             let Some(appsrc) = weak.upgrade() else {
@@ -582,17 +786,16 @@ impl ReplayPlayer {
             // read it each tick, as the timeline's "now" does.
             if let Some(b) = appsrc.base_time() {
                 if b != base {
-                    // Running time went back by the time spent paused: so do
-                    // the ticks, or the next one would wait that long. The
-                    // group moves onto the new base before this player asks
-                    // it for a time on it.
+                    // Running time resumes where the flow paused: the ticks
+                    // go on from there. The group moves onto the new base
+                    // before this player asks it for a time on it.
                     base = b;
-                    self.timeline.observe_base(b.nseconds() as i64);
+                    self.timeline.observe_base();
                     k = ((now_rt(base) as f64 / fd).ceil() as i64).max(0);
                 }
             }
             drop(appsrc);
-            let rt = (k as f64 * fd) as i64;
+            let rt = tick_rt(k, on, od_);
             let id =
                 clock.new_single_shot_id(base + gst::ClockTime::from_nseconds(rt.max(0) as u64));
             let _ = id.wait();
@@ -615,25 +818,46 @@ impl ReplayPlayer {
             }
 
             // The group's time at this tick, and this angle's frame for it.
-            let want = self.timeline.tai_at(rt);
-            if let Some(t) = want {
-                self.stats
-                    .wanted_frame
-                    .store(grid.floor_frame(t), Ordering::Relaxed);
+            // And the queued clip that plays then (0: none).
+            let (want_group, item) = self
+                .timeline
+                .cursor_item(rt)
+                .map_or((None, 0), |(t, i)| (Some(t), i));
+            if let Some(t) = want_group {
+                self.stats.wanted_tai.store(t, Ordering::Relaxed);
             }
-            let mut hit =
-                want.and_then(|t| self.frame_holding(t, period_ns).map(|(ft, b)| (ft, t, b)));
+            // Switching source: the last picture holds until the new source
+            // has the one for this time; from then on it is the source shown,
+            // with its own grid and trim.
+            let switching = match self.settle_switch(want_group, item) {
+                Settle::Waiting => true,
+                Settle::Committed => {
+                    if let Some(g) = self.stats.grid() {
+                        grid = g;
+                        period_ns = grid.frame_ns().ceil() as i64;
+                    }
+                    last_hit = None;
+                    false
+                }
+                Settle::None => false,
+            };
+            // The group's time at this tick, in this source's own time.
+            let offset = self.stats.offset_ns();
+            let want = want_group.map(|t| t.saturating_sub(offset));
+            let mut hit = want
+                .filter(|_| !switching)
+                .and_then(|t| self.frame_holding(t, period_ns).map(|(ft, b)| (ft, t, b)));
             // No frame holds the time: in a hole of the recording, the last
             // frame before it (also right after a seek into the hole).
             let mut gap = None;
-            if let (None, Some(t)) = (&hit, want) {
+            if let (None, Some(t), false) = (&hit, want, switching) {
                 if let Some((hole, frame)) = self.held_frame(t) {
                     gap = Some(hole);
                     hit = frame.map(|(ft, b)| (ft, t, b));
                 }
             }
             self.stats.set_gap(gap);
-            self.stats.in_sync.store(hit.is_some(), Ordering::Relaxed);
+            self.stats.note_tick(hit.is_some(), want);
             let hit = match hit {
                 Some((ft, t, b)) => {
                     let new_picture = last.as_ref().is_none_or(|(lt, _)| *lt != ft);
@@ -661,30 +885,17 @@ impl ReplayPlayer {
                     Some(t)
                 }
                 None => {
-                    self.stats.misses.fetch_add(1, Ordering::Relaxed);
+                    if !switching {
+                        self.stats.misses.fetch_add(1, Ordering::Relaxed);
+                    }
                     None
                 }
             };
             if let Some((shown_tai, b)) = &last {
-                let mut out = b.copy();
-                if let Some(o) = out.get_mut() {
-                    o.set_pts(gst::ClockTime::from_nseconds(rt as u64));
-                    o.set_dts(gst::ClockTime::NONE);
-                    o.set_duration(gst::ClockTime::from_nseconds(fd as u64));
-                    // The capture time of the source frame shown.
-                    let tai = *shown_tai;
-                    if tai >= 0 {
-                        gst::ReferenceTimestampMeta::add(
-                            o,
-                            &tai_caps,
-                            gst::ClockTime::from_nseconds(tai as u64),
-                            gst::ClockTime::from_nseconds(grid.frame_ns() as u64),
-                        );
-                    }
-                }
+                let out = out_buffer(b, rt, fd as i64, *shown_tai, &grid, &tai_caps);
                 let pushed = appsrc.push_buffer(out);
                 if let Some(t) = hit {
-                    self.timeline.note_pushed(rt, t);
+                    self.timeline.note_pushed(rt, t.saturating_add(offset));
                 }
                 if let Err(e) = pushed {
                     debug!("Replay {}: push stopped: {:?}", self.block_id, e);
@@ -695,6 +906,179 @@ impl ReplayPlayer {
         }
         info!("Replay {}: output stopped", self.block_id);
         self.halt();
+    }
+
+    /// The offline output: the clip on the frame counter. Tick `k` is the
+    /// output frame at running time `k * period`; it waits for its frame to
+    /// be decoded (no repeat on a miss), pushes it with backpressure, and
+    /// ends the stream when play reaches the out point. Nothing waits on the
+    /// clock, so it runs as fast as fetching, decoding and downstream allow.
+    fn offline_loop(self: Arc<Self>, clip: Clip) {
+        let started = Instant::now();
+        let result = self.run_offline(&clip);
+        // Held only for the end: a strong ref across the run would keep the
+        // element alive after its flow is torn down.
+        let Some(appsrc) = self.appsrc.upgrade() else {
+            self.halt();
+            return;
+        };
+        match result {
+            Ok(frames) => {
+                let wall = started.elapsed().as_secs_f64();
+                let media = self
+                    .stats
+                    .output_rate()
+                    .map_or(0.0, |(n, d)| frames as f64 * d as f64 / n as f64);
+                info!(
+                    "Replay {}: clip done, {} frames ({:.2} s) in {:.2} s, {:.1}x real time",
+                    self.block_id,
+                    frames,
+                    media,
+                    wall,
+                    if wall > 0.0 { media / wall } else { 0.0 }
+                );
+                let _ = appsrc.end_of_stream();
+            }
+            Err(None) => debug!("Replay {}: offline output stopped", self.block_id),
+            Err(Some(e)) => {
+                warn!("Replay {}: export failed: {}", self.block_id, e);
+                appsrc.post_error_message(gst::error_msg!(
+                    gst::StreamError::Failed,
+                    ["Replay {}: {}", self.block_id, e]
+                ));
+            }
+        }
+        self.halt();
+    }
+
+    /// The body of [`Self::offline_loop`]: the number of frames pushed, or
+    /// why it stopped (`None`: the flow stopped).
+    fn run_offline(&self, clip: &Clip) -> Result<u64, Option<String>> {
+        // Media, frame rate and caps: the first decode.
+        let deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
+        let appsrc = || self.appsrc.upgrade().ok_or(None);
+        let grid = loop {
+            if !self.alive() {
+                return Err(None);
+            }
+            let appsrc = appsrc()?;
+            // A source replay cannot decode: fail now, naming why.
+            if let Some(e) = self.current().error() {
+                return Err(Some(e));
+            }
+            // Pushed before the flow is on its way to play, a buffer would
+            // be refused (flushing).
+            if let (true, true, Some(grid), Some(_)) = (
+                appsrc.current_state() >= gst::State::Paused,
+                lock(&self.caps).is_some(),
+                self.stats.grid(),
+                self.timeline.bounds(),
+            ) {
+                break grid;
+            }
+            if Instant::now() > deadline {
+                return Err(Some(format!(
+                    "no media from the source after {:?}",
+                    OFFLINE_FRAME_TIMEOUT
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let (on, od) = self.output_rate.unwrap_or((grid.fps_n, grid.fps_d));
+        self.stats.set_output_rate(on, od);
+        let mut caps = lock(&self.caps).clone().ok_or(None)?;
+        caps.make_mut()
+            .set("framerate", gst::Fraction::new(on as i32, od as i32));
+        let video_info = gst_video::VideoInfo::from_caps(&caps).ok();
+        appsrc()?.set_caps(Some(&caps));
+        self.timeline.set_counter(0);
+        let applied = self
+            .timeline
+            .start_clip(clip, 0)
+            .map_err(|e| Some(format!("clip: {}", e)))?;
+        info!(
+            "Replay {}: offline clip from {} at {}x, output {}/{} fps, caps {}",
+            self.block_id, applied.tai, applied.speed, on, od, caps
+        );
+        let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
+        let period_ns = grid.frame_ns().ceil() as i64;
+        let mut last_frame: Option<i64> = None;
+        let mut k: i64 = 0;
+        loop {
+            let rt = tick_rt(k, on, od);
+            self.timeline.set_counter(rt);
+            let Some(t_group) = self.timeline.playing_at(rt) else {
+                return Ok(k as u64);
+            };
+            self.stats.wanted_tai.store(t_group, Ordering::Relaxed);
+            let t = t_group.saturating_sub(self.stats.offset_ns());
+            let (ft, b, gap) = self.wait_frame(t, period_ns)?;
+            self.stats.set_gap(gap);
+            if self.read_strip && gap.is_none() && last_frame != Some(ft) {
+                if let Some(info) = &video_info {
+                    self.check_picture(&b, info, &grid, ft, t);
+                }
+            }
+            last_frame = Some(ft);
+            self.stats
+                .shown_frame
+                .store(grid.nearest_frame(ft), Ordering::Relaxed);
+            self.stats.shown_tai.store(ft, Ordering::Relaxed);
+            let duration = tick_rt(k + 1, on, od) - rt;
+            // Blocks while downstream is full: the backpressure that paces
+            // the export.
+            appsrc()?
+                .push_buffer(out_buffer(&b, rt, duration, ft, &grid, &tai_caps))
+                .map_err(|e| {
+                    debug!("Replay {}: push stopped: {:?}", self.block_id, e);
+                    None
+                })?;
+            self.stats.note_tick(true, Some(t));
+            self.timeline.note_pushed(rt, t_group);
+            k += 1;
+        }
+    }
+
+    /// The frame that holds `t`, waiting until it is decoded: the latest
+    /// frame at or before `t`, or in a hole of the recording the last frame
+    /// before the hole (and the hole). An error after
+    /// [`OFFLINE_FRAME_TIMEOUT`]; `None` when the player stops.
+    #[allow(clippy::type_complexity)]
+    fn wait_frame(
+        &self,
+        t: i64,
+        period_ns: i64,
+    ) -> Result<(i64, gst::Buffer, Option<(i64, i64)>), Option<String>> {
+        let deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
+        // An export does not switch source: one lane.
+        let lane = self.current();
+        let mut store = lock(&lane.decoded);
+        loop {
+            if let Some((ft, b)) = frame_holding(&store.frames, t, period_ns) {
+                return Ok((ft, b, None));
+            }
+            if let Some(h) = lane.store().hold().filter(|h| h.holds(t)) {
+                if let Some((ft, b)) = held_in(&store, &h.seg) {
+                    return Ok((ft, b, Some(h.hole)));
+                }
+            }
+            if !self.alive() {
+                return Err(None);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Some(format!(
+                    "the frame at TAI {} was not decoded within {:?}",
+                    super::timeline::tai_string(t),
+                    OFFLINE_FRAME_TIMEOUT
+                )));
+            }
+            store = lane
+                .frame_ready
+                .wait_timeout(store, (deadline - now).min(Duration::from_millis(50)))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
     }
 
     /// Diagnostics on a new pushed picture of the test material: the bitstrip
@@ -734,6 +1118,33 @@ impl ReplayPlayer {
     }
 }
 
+/// The output buffer for a tick at running time `rt`: the decoded frame,
+/// restamped, carrying the capture time (TAI) of the source frame shown.
+fn out_buffer(
+    b: &gst::Buffer,
+    rt: i64,
+    duration: i64,
+    shown_tai: i64,
+    grid: &super::grid::FrameGrid,
+    tai_caps: &gst::Caps,
+) -> gst::Buffer {
+    let mut out = b.copy();
+    if let Some(o) = out.get_mut() {
+        o.set_pts(gst::ClockTime::from_nseconds(rt as u64));
+        o.set_dts(gst::ClockTime::NONE);
+        o.set_duration(gst::ClockTime::from_nseconds(duration as u64));
+        if shown_tai >= 0 {
+            gst::ReferenceTimestampMeta::add(
+                o,
+                tai_caps,
+                gst::ClockTime::from_nseconds(shown_tai as u64),
+                gst::ClockTime::from_nseconds(grid.frame_ns() as u64),
+            );
+        }
+    }
+    out
+}
+
 /// The segments to send to the decode workers, most urgent first: not done
 /// (decoded, or no bytes yet), not in flight, and not waiting out a failure.
 /// Marks them in flight; at most `workers` are in flight at once.
@@ -760,9 +1171,19 @@ fn pick_decodes(
     out
 }
 
-/// Whether frames in caps `b` can go out under caps `a`: same format, size
-/// and interlacing (frame rate and colorimetry aside).
+/// A segment for a decode worker, and the lane it is from.
+type DecodeJob = (Arc<Lane>, Arc<Segment>);
+
+/// Whether frames in caps `b` can go out under caps `a`: same memory,
+/// format, size and interlacing (frame rate and colorimetry aside).
 fn same_layout(a: &gst::Caps, b: &gst::Caps) -> bool {
+    let memory = |c: &gst::Caps| {
+        c.features(0)
+            .map_or_else(|| "memory:SystemMemory".to_string(), |f| f.to_string())
+    };
+    if memory(a) != memory(b) {
+        return false;
+    }
     match (
         gst_video::VideoInfo::from_caps(a),
         gst_video::VideoInfo::from_caps(b),
@@ -895,6 +1316,12 @@ mod tests {
         };
         assert!(same_layout(&caps(1280, 50), &caps(1280, 25)));
         assert!(!same_layout(&caps(1280, 50), &caps(1920, 50)));
+        // Frames in CUDA memory cannot go out under system-memory caps.
+        let mut cuda = caps(1280, 50);
+        cuda.make_mut()
+            .set_features(0, Some(gst::CapsFeatures::new(["memory:CUDAMemory"])));
+        assert!(!same_layout(&caps(1280, 50), &cuda));
+        assert!(same_layout(&cuda, &cuda.clone()));
     }
 
     #[test]
@@ -1038,6 +1465,100 @@ mod tests {
         assert!(held_in(&store, &h.seg).is_none());
     }
 
+    /// An index that is never read.
+    struct NoIndex;
+
+    #[async_trait::async_trait]
+    impl SourceIndex for NoIndex {
+        fn describe(&self) -> String {
+            "none".into()
+        }
+        fn may_grow(&self) -> bool {
+            false
+        }
+        async fn info(&self) -> anyhow::Result<super::super::source::SourceInfo> {
+            anyhow::bail!("not read")
+        }
+        async fn list(&self, _: i64, _: i64) -> anyhow::Result<Vec<Segment>> {
+            anyhow::bail!("not read")
+        }
+        async fn first(&self) -> anyhow::Result<Option<Segment>> {
+            anyhow::bail!("not read")
+        }
+        async fn last(&self) -> anyhow::Result<Option<Segment>> {
+            anyhow::bail!("not read")
+        }
+        async fn fetch(&self, _: &Segment) -> anyhow::Result<Vec<u8>> {
+            anyhow::bail!("not read")
+        }
+    }
+
+    fn opened(uri: &str) -> Result<OpenedSource, String> {
+        Ok(OpenedSource {
+            index: Arc::new(NoIndex),
+            uri: uri.to_string(),
+            ident: SourceIdent {
+                source: Some(uri.to_string()),
+                ..Default::default()
+            },
+        })
+    }
+
+    /// A switch that replaces the lane prepared for a queued clip: once the
+    /// switch is over, the clip is prepared again (on the source the angle
+    /// shows then), so it has a lane when the queue starts it.
+    #[test]
+    fn a_switch_over_a_prepared_clip_prepares_it_again() {
+        use super::super::timeline::{get_or_create, parse_command, TimeDomain};
+        const BASE: i64 = 1_800_000_000_000_000_000;
+        gst::init().unwrap();
+        let appsrc = gst::ElementFactory::make("appsrc")
+            .build()
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let tl = get_or_create(uuid::Uuid::new_v4(), "g");
+        let open: Arc<OpenSource> = Arc::new(opened);
+        let player = ReplayPlayer::new(
+            "a",
+            Arc::new(NoIndex),
+            Arc::clone(&tl),
+            &appsrc,
+            2,
+            4,
+            Output {
+                switching: Some(("cam1".into(), open)),
+                ..Default::default()
+            },
+            super::super::decode::PipelineThreads::Outside,
+        );
+        player.stats.start_tai.store(BASE, Ordering::Relaxed);
+        player.stats.end_tai.store(BASE + 60 * S, Ordering::Relaxed);
+        player.stats.init_grid(50, 1, BASE);
+        player.stats.set_time_domain(TimeDomain::Tai);
+        // Running, without its threads: the test drives it.
+        player.started.store(true, Ordering::SeqCst);
+        tl.apply(
+            parse_command(serde_json::json!({"cmd": "cue_next",
+                "in": {"t": (BASE + 10 * S).to_string()},
+                "out": {"t": (BASE + 11 * S).to_string()},
+                "source": "cam2", "block": "a"}))
+            .unwrap(),
+        )
+        .unwrap();
+        let pending_item = || player.lanes().1.map(|p| (p.item, p.uri.clone()));
+        player.prepare_queued();
+        assert_eq!(pending_item(), Some((1, Some("cam2".into()))));
+        // A switch of the angle meanwhile replaces the clip's lane.
+        player.begin_switch(opened("cam3").unwrap(), None);
+        assert_eq!(pending_item(), Some((0, Some("cam3".into()))));
+        // The switch is over (as if shown): the clip is prepared again.
+        lock(&player.lanes).pending.take().unwrap().halt();
+        player.prepare_queued();
+        assert_eq!(pending_item(), Some((1, Some("cam2".into()))));
+        player.shutdown();
+    }
+
     #[test]
     fn a_frame_holds_the_instants_of_its_period() {
         let p = 20_000_000;
@@ -1142,7 +1663,7 @@ mod tests {
             &appsrc,
             2,
             4,
-            None,
+            Output::default(),
             PipelineThreads::Outside,
         );
         pipeline.set_state(gst::State::Playing).unwrap();

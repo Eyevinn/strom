@@ -3,8 +3,13 @@
 use super::bridge::Decoder;
 use strom_types::block::*;
 use strom_types::mediaplayer::{
-    PlayerMode, DECODED_AHEAD_PROPERTY, DEFAULT_DECODED_AHEAD_S, GROUP_PROPERTY, MODE_PROPERTY,
-    OUTPUT_FRAMERATE_PROPERTY, READ_AHEAD_PROPERTY, SOURCE_PROPERTY,
+    PlayerMode, CLIP_IN_PROPERTY, CLIP_OUT_PROPERTY, CLIP_SPEED_PROPERTY, DECODED_AHEAD_PROPERTY,
+    DEFAULT_DECODED_AHEAD_S, GROUP_PROPERTY, MODE_PROPERTY, OUTPUT_FRAMERATE_PROPERTY,
+    PACING_OFFLINE, PACING_PROPERTY, PACING_REALTIME, READ_AHEAD_PROPERTY, SOURCE_PROPERTY,
+};
+use strom_types::mediaplayer::{
+    FOLLOW_LIVE_PROPERTY, JOG_GRID_PROPERTY, LIVE_MARGIN_PROPERTY, OFFSET_MS_PROPERTY,
+    START_MODE_PROPERTY,
 };
 use strom_types::{MediaType, PropertyValue};
 
@@ -83,13 +88,76 @@ pub fn media_player_definition() -> BlockDefinition {
             ExposedProperty {
                 name: GROUP_PROPERTY.to_string(),
                 label: "Group".to_string(),
-                description: "Players with the same group share one timeline: one playhead, speed and range. Empty = a group of its own."
+                description: "Players with the same group share one timeline: one playhead, speed and range. Empty = a group of its own (required for offline pacing)."
                     .to_string(),
                 property_type: PropertyType::String,
                 default_value: Some(PropertyValue::String(String::new())),
                 mapping: block_mapping(GROUP_PROPERTY),
                 live: false,
                 persist: None,
+                visible_when: in_modes(&[PlayerMode::Timeline]),
+            },
+            ExposedProperty {
+                name: PACING_PROPERTY.to_string(),
+                label: "Pacing".to_string(),
+                description: "Realtime = on the flow clock, driven by the replay API. Offline = play Clip In to Clip Out once, as fast as downstream takes it, then end of stream (export)."
+                    .to_string(),
+                property_type: PropertyType::Enum {
+                    values: vec![
+                        EnumValue {
+                            value: PACING_REALTIME.to_string(),
+                            label: Some("Realtime".to_string()),
+                            visible_when: None,
+                        },
+                        EnumValue {
+                            value: PACING_OFFLINE.to_string(),
+                            label: Some("Offline (export a clip)".to_string()),
+                            visible_when: None,
+                        },
+                    ],
+                },
+                default_value: Some(PropertyValue::String(PACING_REALTIME.to_string())),
+                mapping: block_mapping(PACING_PROPERTY),
+                live: false,
+                persist: None,
+                visible_when: in_modes(&[PlayerMode::Timeline]),
+            },
+            ExposedProperty {
+                name: CLIP_IN_PROPERTY.to_string(),
+                label: "Clip In".to_string(),
+                description: "Offline: the clip starts with the frame that covers this instant, UTC (2026-11-24T13:21:56.080Z) or TAI (<seconds>:<nanoseconds>)."
+                    .to_string(),
+                property_type: PropertyType::String,
+                default_value: Some(PropertyValue::String(String::new())),
+                mapping: block_mapping(CLIP_IN_PROPERTY),
+                live: false,
+                persist: None,
+                // Conditions are flat: shown in timeline mode, used offline.
+                visible_when: in_modes(&[PlayerMode::Timeline]),
+            },
+            ExposedProperty {
+                name: CLIP_OUT_PROPERTY.to_string(),
+                label: "Clip Out".to_string(),
+                description: "Offline: end of the clip (exclusive), UTC or TAI.".to_string(),
+                property_type: PropertyType::String,
+                default_value: Some(PropertyValue::String(String::new())),
+                mapping: block_mapping(CLIP_OUT_PROPERTY),
+                live: false,
+                persist: None,
+                // Conditions are flat: shown in timeline mode, used offline.
+                visible_when: in_modes(&[PlayerMode::Timeline]),
+            },
+            ExposedProperty {
+                name: CLIP_SPEED_PROPERTY.to_string(),
+                label: "Clip Speed".to_string(),
+                description: "Offline: constant forward speed of the clip, e.g. 0.5 for slow motion (each 50p source frame twice on a 50p output). Max 8."
+                    .to_string(),
+                property_type: PropertyType::Float,
+                default_value: Some(PropertyValue::Float(1.0)),
+                mapping: block_mapping(CLIP_SPEED_PROPERTY),
+                live: false,
+                persist: None,
+                // Conditions are flat: shown in timeline mode, used offline.
                 visible_when: in_modes(&[PlayerMode::Timeline]),
             },
             ExposedProperty {
@@ -131,6 +199,84 @@ pub fn media_player_definition() -> BlockDefinition {
                 property_type: PropertyType::UInt,
                 default_value: Some(PropertyValue::UInt(DEFAULT_DECODED_AHEAD_S)),
                 mapping: block_mapping(DECODED_AHEAD_PROPERTY),
+                live: false,
+                persist: None,
+                visible_when: in_modes(&[PlayerMode::Timeline]),
+            },
+            ExposedProperty {
+                name: LIVE_MARGIN_PROPERTY.to_string(),
+                label: "Live Margin (ms)".to_string(),
+                description: "Replay group: how far behind the live edge the group plays when live. Empty = the live edge's measured step + 400 ms, at least 800 and at most 3000. The group takes the largest value of its players."
+                    .to_string(),
+                property_type: PropertyType::String,
+                default_value: Some(PropertyValue::String(String::new())),
+                mapping: block_mapping(LIVE_MARGIN_PROPERTY),
+                live: false,
+                persist: None,
+                visible_when: in_modes(&[PlayerMode::Timeline]),
+            },
+            ExposedProperty {
+                name: FOLLOW_LIVE_PROPERTY.to_string(),
+                label: "Follow Live".to_string(),
+                description: "Replay group: forward play without a cue that reaches the live point goes live by itself. Off = review mode: play stops on the last frame every angle has. Off on any player turns it off for the group."
+                    .to_string(),
+                property_type: PropertyType::Bool,
+                default_value: Some(PropertyValue::Bool(true)),
+                mapping: block_mapping(FOLLOW_LIVE_PROPERTY),
+                live: false,
+                persist: None,
+                visible_when: in_modes(&[PlayerMode::Timeline]),
+            },
+            ExposedProperty {
+                name: JOG_GRID_PROPERTY.to_string(),
+                label: "Jog Grid".to_string(),
+                description: "Replay group: the frames jog steps. Source = the finest source rate (every source frame in slow motion), Output = the output rate. Source on any player wins."
+                    .to_string(),
+                property_type: PropertyType::Enum {
+                    values: ["source", "output"]
+                        .iter()
+                        .map(|v| EnumValue {
+                            value: v.to_string(),
+                            label: None,
+                            visible_when: None,
+                        })
+                        .collect(),
+                },
+                default_value: Some(PropertyValue::String("source".to_string())),
+                mapping: block_mapping(JOG_GRID_PROPERTY),
+                live: false,
+                persist: None,
+                visible_when: in_modes(&[PlayerMode::Timeline]),
+            },
+            ExposedProperty {
+                name: START_MODE_PROPERTY.to_string(),
+                label: "Start Mode".to_string(),
+                description: "Replay group: how the group starts. Paused (or First) = paused at the start of the media; Live = live as soon as every angle is ready. The group's first player decides."
+                    .to_string(),
+                property_type: PropertyType::Enum {
+                    values: ["paused", "first", "live"]
+                        .iter()
+                        .map(|v| EnumValue {
+                            value: v.to_string(),
+                            label: None,
+                            visible_when: None,
+                        })
+                        .collect(),
+                },
+                default_value: Some(PropertyValue::String("paused".to_string())),
+                mapping: block_mapping(START_MODE_PROPERTY),
+                live: false,
+                persist: None,
+                visible_when: in_modes(&[PlayerMode::Timeline]),
+            },
+            ExposedProperty {
+                name: OFFSET_MS_PROPERTY.to_string(),
+                label: "Offset (ms)".to_string(),
+                description: "Trim: moves this angle's media on the group's time axis, positive later. For cameras without a common time, or to adjust one. The times in the store do not change."
+                    .to_string(),
+                property_type: PropertyType::Int,
+                default_value: Some(PropertyValue::Int(0)),
+                mapping: block_mapping(OFFSET_MS_PROPERTY),
                 live: false,
                 persist: None,
                 visible_when: in_modes(&[PlayerMode::Timeline]),
@@ -395,9 +541,18 @@ mod tests {
                 "mode",
                 "source",
                 "group",
+                "pacing",
+                "clip_in",
+                "clip_out",
+                "clip_speed",
                 "output_framerate",
                 "read_ahead_s",
                 "decoded_ahead_s",
+                "live_margin_ms",
+                "follow_live",
+                "jog_grid",
+                "start_mode",
+                "offset_ms",
                 "auth_mode",
                 "api_token",
                 "osc_service_id",
