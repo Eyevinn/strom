@@ -80,12 +80,7 @@ impl TamsOutput {
 
     /// The directory the block writes its MPEG-TS segments to.
     fn segment_dir(&self) -> PathBuf {
-        let safe_id: String = self
-            .instance_id
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '_' })
-            .collect();
-        std::env::temp_dir().join(format!("strom-tams-{}-mux", safe_id))
+        strom::blocks::builtin::tams_output::segment_dir(&self.instance_id, "mux")
     }
 
     /// Drop the block's elements but keep its segment directory, so the
@@ -1758,6 +1753,252 @@ mod audio_pairs {
         languages.sort();
         assert_eq!(languages, ["deu", "eng"]);
     }
+}
+
+/// TAMS flow ids derive from the block id, and block ids are only unique
+/// within a Strom flow: two running flows with a TAMS Output of the same id on
+/// one gateway would write into the same TAMS flows. The second flow must fail
+/// to start, and must start once the first one has stopped. With a `tams_key`
+/// the ids derive from the key instead, so the same holds for blocks of any id.
+mod flow_claims {
+    use super::*;
+    use strom_types::Flow;
+
+    const BLOCK_ID: &str = "tams_claim_cam";
+
+    /// Two flows collide on their TAMS flows only through a shared
+    /// `tams_key`: without one the ids derive from the flow id too.
+    const SHARED_KEY: &str = "tams-claim-shared";
+
+    fn flow_with_tams_output(name: &str, gateway_url: &str) -> Flow {
+        flow_with_keyed_tams_output(name, gateway_url, BLOCK_ID, Some(SHARED_KEY))
+    }
+
+    fn flow_with_keyed_tams_output(
+        name: &str,
+        gateway_url: &str,
+        block_id: &str,
+        tams_key: Option<&str>,
+    ) -> Flow {
+        let mut flow = Flow::new(name);
+        let mut props: HashMap<String, PropertyValue> = [
+            ("gateway_url", PropertyValue::String(gateway_url.into())),
+            ("container", PropertyValue::String("mpegts".into())),
+            ("num_video_tracks", PropertyValue::UInt(0)),
+            ("num_audio_tracks", PropertyValue::UInt(1)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        if let Some(key) = tams_key {
+            props.insert("tams_key".to_string(), PropertyValue::String(key.into()));
+        }
+        flow.blocks.push(strom_types::BlockInstance {
+            id: block_id.to_string(),
+            block_definition_id: "builtin.tams_output".to_string(),
+            name: None,
+            properties: props,
+            position: strom_types::block::Position { x: 0.0, y: 0.0 },
+            runtime_data: None,
+            computed_external_pads: None,
+        });
+        flow
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tams_second_flow_with_same_tams_key_fails_until_first_stops() {
+        gst::init().unwrap();
+        common::init_static_plugins();
+        if !plugins_available() {
+            return;
+        }
+        let state = common::state::new();
+        // A gateway of its own, so no other test's flows hold a claim on it.
+        let gateway = format!(
+            "http://127.0.0.1:9/claims-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+
+        let first = flow_with_tams_output("tams_claim_first", &gateway);
+        let second = flow_with_tams_output("tams_claim_second", &gateway);
+        let (first_id, second_id) = (first.id, second.id);
+        state.upsert_flow(first).await.expect("upsert first");
+        state.upsert_flow(second).await.expect("upsert second");
+
+        state
+            .start_flow(&first_id)
+            .await
+            .expect("first flow starts");
+
+        let err = state
+            .start_flow(&second_id)
+            .await
+            .expect_err("a second flow writing the same TAMS flows must not start");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&first_id.to_string()) && msg.contains(BLOCK_ID),
+            "the error names the flow and block that hold the TAMS flow: {msg}"
+        );
+
+        state.stop_flow(&first_id).await.expect("stop first");
+        state
+            .start_flow(&second_id)
+            .await
+            .expect("second flow starts once the first has stopped");
+        state.stop_flow(&second_id).await.expect("stop second");
+    }
+
+    /// Two TAMS Outputs in one Strom flow with the same `tams_key` (a copied
+    /// block keeps its properties) would write the same TAMS flows: the flow
+    /// must not start, with an error that names the other block. A restart of
+    /// the flow with one of them is fine.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tams_two_blocks_with_the_same_key_in_one_flow_fail() {
+        gst::init().unwrap();
+        common::init_static_plugins();
+        if !plugins_available() {
+            return;
+        }
+        let state = common::state::new();
+        let gateway = format!(
+            "http://127.0.0.1:9/claims-same-flow-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let key = format!("prod-{}/cam1", uuid::Uuid::new_v4().simple());
+        let mut flow = flow_with_keyed_tams_output("tams_key_copied", &gateway, "cam1", Some(&key));
+        let mut copy = flow.blocks[0].clone();
+        copy.id = "cam1_copy".to_string();
+        flow.blocks.push(copy);
+        let flow_id = flow.id;
+        state.upsert_flow(flow.clone()).await.expect("upsert");
+
+        let err = state
+            .start_flow(&flow_id)
+            .await
+            .expect_err("two blocks with the same key must not both write the TAMS flows");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("cam1") && msg.contains("cam1_copy"),
+            "the error names both blocks: {msg}"
+        );
+
+        // Without the copy, the flow starts (its failed start released the
+        // claims), and again after a stop.
+        flow.blocks.truncate(1);
+        state
+            .upsert_flow(flow)
+            .await
+            .expect("upsert without the copy");
+        for _ in 0..2 {
+            state.start_flow(&flow_id).await.expect("flow starts");
+            state.stop_flow(&flow_id).await.expect("stop");
+        }
+        let _ = std::fs::remove_dir_all(strom::blocks::builtin::tams_output::segment_dir(
+            &key, "mux",
+        ));
+    }
+
+    /// A product that creates a new Strom flow, with new random block ids, for
+    /// each run (Open Live on every activation) keeps writing to the same TAMS
+    /// flows by setting the same `tams_key`: while the old run is up, the new
+    /// one is refused because it would write the same TAMS flows; once the old
+    /// run has stopped, the new one starts and writes them. A block with the
+    /// same id but another key writes other flows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tams_key_keeps_tams_flows_across_new_block_ids() {
+        use strom::blocks::builtin::tams_output::tams_id_key;
+
+        gst::init().unwrap();
+        common::init_static_plugins();
+        if !plugins_available() {
+            return;
+        }
+        let state = common::state::new();
+        let gateway = format!(
+            "http://127.0.0.1:9/claims-key-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let key = format!("prod-{}/cam1", uuid::Uuid::new_v4().simple());
+        let (old_block, new_block) = ("cam_run1_7f3a", "cam_run2_c91e");
+
+        let old_run = flow_with_keyed_tams_output("tams_key_run1", &gateway, old_block, Some(&key));
+        let new_run = flow_with_keyed_tams_output("tams_key_run2", &gateway, new_block, Some(&key));
+        // Same block id as the old run, another key: other TAMS flows.
+        let other_key = flow_with_keyed_tams_output(
+            "tams_key_other",
+            &gateway,
+            old_block,
+            Some(&format!("{key}-other")),
+        );
+        // Both runs derive their TAMS ids from the key, not their block ids.
+        let block_props = |f: &Flow| f.blocks[0].properties.clone();
+        assert_eq!(
+            tams_id_key(old_block, &block_props(&old_run)),
+            tams_id_key(new_block, &block_props(&new_run))
+        );
+        let (old_id, new_id, other_id) = (old_run.id, new_run.id, other_key.id);
+        state.upsert_flow(old_run).await.expect("upsert old run");
+        state.upsert_flow(new_run).await.expect("upsert new run");
+        state
+            .upsert_flow(other_key)
+            .await
+            .expect("upsert other key");
+
+        state.start_flow(&old_id).await.expect("old run starts");
+        state
+            .start_flow(&other_id)
+            .await
+            .expect("same block id, other key: other TAMS flows");
+
+        let err = state
+            .start_flow(&new_id)
+            .await
+            .expect_err("a new run with the same key writes the same TAMS flows");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&old_id.to_string()) && msg.contains(old_block),
+            "the error names the old run and its block: {msg}"
+        );
+
+        // Restart: the old run stops, the new run takes its TAMS flows over.
+        state.stop_flow(&old_id).await.expect("stop old run");
+        state
+            .start_flow(&new_id)
+            .await
+            .expect("new run starts once the old run has stopped");
+        state.stop_flow(&new_id).await.expect("stop new run");
+        state.stop_flow(&other_id).await.expect("stop other key");
+        for k in [key.clone(), format!("{key}-other")] {
+            let _ = std::fs::remove_dir_all(strom::blocks::builtin::tams_output::segment_dir(
+                &k, "mux",
+            ));
+        }
+    }
+}
+
+/// The harness turns the parking limits off, so a park in these tests never
+/// depends on the host disk's free space (a CI runner after a full build is
+/// often below the default floor). Parks through the streaming side's path,
+/// which goes through the limits like every park.
+#[test]
+fn tams_parking_in_tests_does_not_depend_on_the_host_disk() {
+    use strom::tams::uploader::{park_on_disk, FragmentReady, ParkTarget};
+    common::init_static_plugins();
+    let flow = format!("harness-{}", uuid::Uuid::new_v4().simple());
+    let dir = strom::tams::park::flow_dir(&flow);
+    std::fs::create_dir_all(&dir).unwrap();
+    let segment = dir.join("seg_r1_00001.ts");
+    std::fs::write(&segment, [0u8; 188]).unwrap();
+    let frag = FragmentReady {
+        path: segment.clone(),
+        start_ns: 1_000_000_000,
+        end_ns: 2_000_000_000,
+    };
+    let parked = park_on_disk(&frag, &ParkTarget::new(UNREACHABLE_GATEWAY, &flow));
+    let sidecar_exists = dir.join("seg_r1_00001.ts.meta").exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(parked.is_ok(), "{}", parked.unwrap_err());
+    assert!(sidecar_exists);
 }
 
 /// OSC PAT/SAT mode mints a SAT and sends it to `gateway_url`. An explicit

@@ -24,6 +24,7 @@ use super::refusal::{accept_input, audio_refusal, refuse_input, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use crate::tams::auth::TamsAuth;
 use crate::tams::client::{CollectedFlow, CollectionItem, FlowSpec, TamsClient};
+use crate::tams::retention::Retention;
 use crate::tams::segmenter::{MuxStream, OpenDecision, OpenRequest, Segmenter};
 use crate::tams::tai_mapping::{
     first_on_grid_fragment, grid_miss_ns, reference_tai_ns, shared_pipeline_mapping, AnchorKind,
@@ -72,6 +73,12 @@ const DEFAULT_CONTAINER: &str = "mpegts";
 const AUDIO_LABELS: &str = "audio_labels";
 /// ISO 639 languages of the audio tracks in track order, e.g. `swe,eng`.
 const AUDIO_LANGUAGES: &str = "audio_languages";
+/// Rolling-buffer window in seconds (0 = keep everything; at least 30).
+/// Deletes through the TAMS index (`crate::tams::retention`), so a clip
+/// copied into a flow of its own survives. Runs every tenth of the window
+/// (5 to 60 s) and only while the flow runs. With a TAMS Key the flows outlive
+/// a run, and media of earlier runs older than the window is deleted too.
+const RETENTION_S: &str = "retention_s";
 /// MPEG-TS PID of the video track. Audio track `k` gets `PID_AUDIO_0 + k`.
 /// These are what `mpegtsmux` picks itself when every track is present
 /// (from 0x41 in pad order), now fixed so that a fragment that lacks a track
@@ -109,9 +116,8 @@ impl Container {
     }
 }
 
-/// Fixed namespace for deriving deterministic TAMS source/flow UUIDs from a
-/// block's [`tams_id_key`], so restarting a flow appends to the same TAMS
-/// timeline.
+/// Fixed namespace for deriving deterministic TAMS source/flow UUIDs from a block
+/// instance id, so restarting a flow appends to the same TAMS timeline.
 const TAMS_NAMESPACE: Uuid = Uuid::from_u128(0x7a3f_2b10_5c84_4e6d_9f12_a8b7_c6d5_e4f3);
 
 fn prop_str(props: &HashMap<String, PropertyValue>, key: &str) -> Option<String> {
@@ -341,23 +347,109 @@ fn mapping(value: serde_json::Value) -> serde_json::Map<String, serde_json::Valu
     }
 }
 
+/// The property that sets what a block's TAMS ids derive from.
+const TAMS_KEY: &str = "tams_key";
+
 /// Derive a deterministic UUID (string) for a TAMS entity: UUID v5 of
 /// `"<key>:<suffix>"`, where `key` is the block's [`tams_id_key`].
 fn derive_id(key: &str, suffix: &str) -> String {
     Uuid::new_v5(&TAMS_NAMESPACE, format!("{}:{}", key, suffix).as_bytes()).to_string()
 }
 
-/// What every TAMS id of block `instance_id`, and its segment directory,
-/// derive from: `"<flow id>/<block id>"`. A block id is only unique within a
-/// Strom flow, so two flows with a TAMS Output of the same id would otherwise
-/// write to the same TAMS flows and share one directory of parked segments.
-/// Without a flow id (`_flow_id`, injected by block expansion; a bare builder
-/// in a test) it is the block id alone.
+/// What every TAMS id of block `instance_id` derives from: its `tams_key`
+/// when set, else `"<flow id>/<block id>"`. A block id is only unique within
+/// a Strom flow, so the flow id keeps two flows with a TAMS Output of the same
+/// id apart; without a flow id (`_flow_id`, injected by block expansion; a
+/// bare builder in a test) it is the block id alone. A block id is random per
+/// Strom flow when a product creates a new flow for each run (Open Live does,
+/// on every activation of a production); a `tams_key` that is stable for the
+/// product (e.g. `"<production id>/<source>"`) keeps a new run writing to the
+/// same TAMS source and flows, and gives the same ids as before.
 pub fn tams_id_key(instance_id: &str, properties: &HashMap<String, PropertyValue>) -> String {
-    match prop_str(properties, "_flow_id") {
-        Some(flow_id) => format!("{}/{}", flow_id, instance_id),
-        None => instance_id.to_string(),
+    prop_str(properties, TAMS_KEY)
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| match prop_str(properties, "_flow_id") {
+            Some(flow_id) => format!("{}/{}", flow_id, instance_id),
+            None => instance_id.to_string(),
+        })
+}
+
+/// The segment directory of the TAMS flow chain `suffix` (`video`, `audio-0`,
+/// `mux`) of the block whose TAMS ids derive from `key` (see [`tams_id_key`]),
+/// writing to `gateway_url`: [`crate::tams::park::flow_dir`] of the TAMS flow
+/// that chain writes.
+pub fn segment_dir(gateway_url: &str, key: &str, suffix: &str) -> std::path::PathBuf {
+    crate::tams::park::flow_dir(gateway_url, &derive_id(key, suffix))
+}
+
+/// The TAMS flow ids a block writes to (registers, or uploads segments to),
+/// as `build` derives them below: per essence in MP4 plus the Multi-Flow when
+/// there are two or more; in MPEG-TS the muxed flow and one member per track.
+fn written_flow_ids(
+    key: &str,
+    container: Container,
+    num_video: usize,
+    num_audio: usize,
+) -> Vec<String> {
+    let audio = (0..num_audio).map(|i| Essence::Audio(i).tag());
+    let video = (num_video >= 1).then(|| Essence::Video.tag());
+    let tracks: Vec<String> = video.into_iter().chain(audio).collect();
+    match container {
+        Container::Mp4 => {
+            let mut ids: Vec<String> = tracks.iter().map(|t| derive_id(key, t)).collect();
+            if tracks.len() >= 2 {
+                ids.push(derive_id(key, "mux"));
+            }
+            ids
+        }
+        Container::MpegTs => std::iter::once(derive_id(key, "mux"))
+            .chain(tracks.iter().map(|t| derive_id(key, &format!("mux-{}", t))))
+            .collect(),
     }
+}
+
+/// Claim the block's TAMS flows for its Strom flow (`_flow_id`, injected by
+/// block expansion), or fail the build when another running Strom flow, or
+/// another block of this one with the same `tams_key`, already writes to them:
+/// the TAMS flow ids derive from the block id (or the `tams_key`), and block
+/// ids are only unique within a Strom flow. See
+/// `crate::tams::flow_claims`. A build without `_flow_id` (a bare builder in a
+/// test) claims nothing.
+fn claim_tams_flows(
+    instance_id: &str,
+    properties: &HashMap<String, PropertyValue>,
+    gateway_url: &str,
+    tams_flow_ids: &[String],
+) -> Result<(), BlockBuildError> {
+    let Some(flow_id) = prop_str(properties, "_flow_id").and_then(|f| f.parse::<FlowId>().ok())
+    else {
+        return Ok(());
+    };
+    crate::tams::flow_claims::claim(gateway_url, tams_flow_ids, flow_id, instance_id).map_err(|c| {
+        if c.owner.flow_id == flow_id {
+            return BlockBuildError::InvalidConfiguration(format!(
+                "TAMS Output '{}': TAMS flow {} is already written by block '{}' of this \
+                 Strom flow: both blocks have the same TAMS key. Give each TAMS Output its \
+                 own TAMS key",
+                instance_id, c.tams_flow_id, c.owner.block_id
+            ));
+        }
+        BlockBuildError::InvalidConfiguration(format!(
+            "TAMS Output '{}': TAMS flow {} is already written by block '{}' of running \
+                 Strom flow {} to {} (this is Strom flow {}). TAMS flow ids derive from the \
+                 TAMS key, or the block id when no key is set, which is only unique within a \
+                 Strom flow, and segments are parked per TAMS flow id whatever the gateway: \
+                 give this block a TAMS key (or an id) that no other running flow uses for a \
+                 TAMS Output, or stop the other flow",
+            instance_id,
+            c.tams_flow_id,
+            c.owner.block_id,
+            c.owner.flow_id,
+            c.owner.gateway,
+            flow_id
+        ))
+    })
 }
 
 impl BlockBuilder for TamsOutputBuilder {
@@ -439,6 +531,16 @@ impl BlockBuilder for TamsOutputBuilder {
         let auth_plan = auth;
 
         let segment_ns = segment_duration_ns(properties);
+        let retention_s = prop_u64(properties, RETENTION_S, 0);
+        let retention = crate::tams::retention::window_from_secs(retention_s);
+        if let Some(window) = retention.filter(|w| w.as_secs() != retention_s) {
+            warn!(
+                "TAMS Output {}: retention_s {} is under the minimum, keeping {} s",
+                instance_id,
+                retention_s,
+                window.as_secs()
+            );
+        }
         let num_video = prop_usize(properties, "num_video_tracks", DEFAULT_NUM_VIDEO_TRACKS).min(1);
         let num_audio = prop_usize(properties, "num_audio_tracks", DEFAULT_NUM_AUDIO_TRACKS)
             .min(MAX_AUDIO_TRACKS);
@@ -448,9 +550,10 @@ impl BlockBuilder for TamsOutputBuilder {
             ));
         }
 
-        let id_key = tams_id_key(instance_id, properties);
+        // Every TAMS id below derives from this key (fixed at build time).
+        let key = tams_id_key(instance_id, properties);
         let source_id =
-            prop_str(properties, "tams_source_id").unwrap_or_else(|| derive_id(&id_key, "source"));
+            prop_str(properties, "tams_source_id").unwrap_or_else(|| derive_id(&key, "source"));
         let label = prop_str(properties, "label");
         let description = prop_str(properties, "description");
         let tags = parse_tags(&prop_str(properties, "tags"));
@@ -465,6 +568,13 @@ impl BlockBuilder for TamsOutputBuilder {
         // media language); the muxer pads are fixed per container below.
         let audio_meta = audio_track_meta(properties, num_audio, container)
             .map_err(|e| BlockBuildError::InvalidProperty(format!("TAMS Output: {}", e)))?;
+
+        claim_tams_flows(
+            instance_id,
+            properties,
+            &gateway_url,
+            &written_flow_ids(&key, container, num_video, num_audio),
+        )?;
 
         let mut elements: Vec<(String, gst::Element)> = Vec::new();
 
@@ -486,14 +596,14 @@ impl BlockBuilder for TamsOutputBuilder {
                     })
                 };
                 if num_video >= 1 {
-                    let flow_id = derive_id(&id_key, "video");
+                    let flow_id = derive_id(&key, "video");
                     add_member(&flow_id, "video");
                     let spec = FlowSpec {
                         flow_id,
                         // Own mono-essence Source. The gateway derives the Multi-Flow's
                         // source_collection by resolving each member flow to its
                         // source_id, so members must NOT share the program source.
-                        source_id: derive_id(&id_key, "video-source"),
+                        source_id: derive_id(&key, "video-source"),
                         format: FORMAT_VIDEO.to_string(),
                         codec: Some("video/h264".to_string()), // fallback; real codec from caps
                         container: Some(CONTENT_TYPE_MP4.to_string()),
@@ -507,7 +617,6 @@ impl BlockBuilder for TamsOutputBuilder {
                     };
                     build_flow_chain(
                         instance_id,
-                        &id_key,
                         "video",
                         Container::Mp4,
                         segment_ns,
@@ -518,18 +627,19 @@ impl BlockBuilder for TamsOutputBuilder {
                         spec,
                         ctx,
                         vec![MuxStream::default()],
+                        retention,
                         &mut elements,
                     )?;
                 }
                 for (i, meta) in audio_meta.iter().enumerate() {
                     let essence = Essence::Audio(i);
                     let tag = essence.tag(); // "audio-0", "audio-1", ...
-                    let flow_id = derive_id(&id_key, &tag);
+                    let flow_id = derive_id(&key, &tag);
                     add_member(&flow_id, &meta.role);
                     let spec = FlowSpec {
                         flow_id,
                         // Own mono-essence Source (see video above).
-                        source_id: derive_id(&id_key, &format!("{}-source", tag)),
+                        source_id: derive_id(&key, &format!("{}-source", tag)),
                         format: FORMAT_AUDIO.to_string(),
                         codec: Some("audio/aac".to_string()), // fallback; real codec from caps
                         container: Some(CONTENT_TYPE_MP4.to_string()),
@@ -542,7 +652,6 @@ impl BlockBuilder for TamsOutputBuilder {
                     };
                     build_flow_chain(
                         instance_id,
-                        &id_key,
                         &tag,
                         Container::Mp4,
                         segment_ns,
@@ -556,6 +665,7 @@ impl BlockBuilder for TamsOutputBuilder {
                             pad_name: None,
                             language: meta.language.clone(),
                         }],
+                        retention,
                         &mut elements,
                     )?;
                 }
@@ -564,7 +674,7 @@ impl BlockBuilder for TamsOutputBuilder {
                 // flows — so it is registered once at startup, not via an uploader.
                 if members.len() >= 2 {
                     let multi = FlowSpec {
-                        flow_id: derive_id(&id_key, "mux"),
+                        flow_id: derive_id(&key, "mux"),
                         source_id: source_id.clone(),
                         format: FORMAT_MULTI.to_string(),
                         // The Multi-Flow carries no segments of its own — its members
@@ -592,8 +702,8 @@ impl BlockBuilder for TamsOutputBuilder {
                 let mut streams = Vec::new();
                 let mut collected = Vec::new();
                 let member_spec = |tag: &str, format: &str, role: &str, extra_tags| FlowSpec {
-                    flow_id: derive_id(&id_key, &format!("mux-{}", tag)),
-                    source_id: derive_id(&id_key, &format!("mux-{}-source", tag)),
+                    flow_id: derive_id(&key, &format!("mux-{}", tag)),
+                    source_id: derive_id(&key, &format!("mux-{}-source", tag)),
                     format: format.to_string(),
                     codec: None, // from caps
                     // No segments of its own (see `CollectedFlow`).
@@ -655,7 +765,7 @@ impl BlockBuilder for TamsOutputBuilder {
                     });
                 }
                 let spec = FlowSpec {
-                    flow_id: derive_id(&id_key, "mux"),
+                    flow_id: derive_id(&key, "mux"),
                     source_id: source_id.clone(),
                     format: FORMAT_MULTI.to_string(),
                     codec: Some(CONTENT_TYPE_MPEGTS.to_string()),
@@ -672,7 +782,6 @@ impl BlockBuilder for TamsOutputBuilder {
                 };
                 build_flow_chain(
                     instance_id,
-                    &id_key,
                     "mux",
                     Container::MpegTs,
                     segment_ns,
@@ -683,6 +792,7 @@ impl BlockBuilder for TamsOutputBuilder {
                     spec,
                     ctx,
                     streams,
+                    retention,
                     &mut elements,
                 )?;
             }
@@ -749,7 +859,6 @@ const APPSINK_MAX_BUFFERS: u32 = 64;
 #[allow(clippy::too_many_arguments)]
 fn build_flow_chain(
     instance_id: &str,
-    id_key: &str,
     suffix: &str,
     container: Container,
     segment_ns: u64,
@@ -760,6 +869,7 @@ fn build_flow_chain(
     spec: FlowSpec,
     ctx: &BlockBuildContext,
     mux_streams: Vec<MuxStream>,
+    retention: Option<std::time::Duration>,
     elements: &mut Vec<(String, gst::Element)>,
 ) -> Result<(), BlockBuildError> {
     if inputs.is_empty() {
@@ -774,15 +884,14 @@ fn build_flow_chain(
         )));
     }
 
-    // Temp directory for this flow's segment files, one per TAMS flow.
-    let safe_id: String = id_key
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '_' })
-        .collect();
-    let temp_dir = std::env::temp_dir().join(format!("strom-tams-{}-{}", safe_id, suffix));
+    // Directory for this TAMS flow's segment files, parked ones included. Keyed
+    // by the TAMS flow id and the gateway, so a backlog survives a restart of
+    // Strom and a recreated Strom flow, and is never pointed at another
+    // gateway (see `crate::tams::park`).
+    let temp_dir = crate::tams::park::flow_dir(&gateway_url, &spec.flow_id);
     if let Err(e) = std::fs::create_dir_all(&temp_dir) {
         return Err(BlockBuildError::InvalidConfiguration(format!(
-            "TAMS Output: cannot create temp dir {}: {}",
+            "TAMS Output: cannot create segment dir {} (STROM_TAMS_PARK_DIR): {}",
             temp_dir.display(),
             e
         )));
@@ -1046,7 +1155,7 @@ fn build_flow_chain(
     ctx.register_element_setup(Box::new(move |flow_id, events| {
         // Remove orphan segment files left by a previous run (no `.meta`
         // sidecar, so their timerange is lost). Parked segments are kept for the
-        // uploader's recovery sweep, even across a full restart, and so are the
+        // server-wide drainer, even across a full restart, and so are the
         // files of a previous run whose uploader still runs.
         let removed = clear_orphans(&temp_dir_for_setup);
         if removed > 0 {
@@ -1086,6 +1195,24 @@ fn build_flow_chain(
         let run_id = run.id().to_string();
         // What a segment parked from the streaming side is meant for.
         let park_target = ParkTarget::new(client.base_url(), &spec.flow_id);
+        // Rolling buffer: delete this flow's segments older than the window,
+        // for as long as the chain runs (its sender lives with the segmenter).
+        if let Some(window) = retention {
+            let alive = tx.downgrade();
+            let tai = HostTai::new();
+            crate::tams::retention::spawn(
+                client.clone(),
+                Retention {
+                    flow_ids: vec![spec.flow_id.clone()],
+                    window,
+                    grid_ns: segment_ns,
+                    protected: None,
+                },
+                format!("{} ({})", block_id, suffix_owned),
+                move || alive.upgrade().is_some(),
+                move || tai.now_ns(),
+            );
+        }
         spawn_uploader(
             client,
             spec,
@@ -1100,6 +1227,7 @@ fn build_flow_chain(
             media_end,
             segment_ns,
             run,
+            retention.map_or(0, |w| w.as_secs()),
         );
 
         // Per-block timeline: TAI = running time + offset. A fragment whose first
@@ -1301,25 +1429,32 @@ fn build_flow_chain(
         };
 
         // Hands a finished fragment to the uploader. When its channel is full
-        // (or closed), the fragment is parked on disk instead, for the recovery
-        // sweep of this run or the next; only when that fails too (the disk is
-        // full) is it dropped.
-        let deliver_label = format!("{} ({})", block_id, suffix_owned);
-        let overflowed = AtomicU64::new(0);
+        // (or closed), the fragment is parked on disk instead, for the
+        // server-wide drainer; only when that fails too (over the parking
+        // limits, or the disk is full) is it dropped. This runs on the
+        // streaming thread, so the park runs on the parking thread: it can
+        // delete older segments for space and syncs to disk.
+        let deliver_label = Arc::new(format!("{} ({})", block_id, suffix_owned));
+        let overflowed = Arc::new(AtomicU64::new(0));
         let deliver = move |ready: FragmentReady| {
             let Err(e) = tx.try_send(ready) else {
                 return;
             };
             let full = matches!(e, tokio::sync::mpsc::error::TrySendError::Full(_));
             let ready = e.into_inner();
-            match park_on_disk(&ready, &park_target) {
+            let (label, overflowed, target) = (
+                deliver_label.clone(),
+                overflowed.clone(),
+                park_target.clone(),
+            );
+            crate::tams::park::park_off_thread(move || match park_on_disk(&ready, &target) {
                 Ok(()) => {
                     let n = overflowed.fetch_add(1, Ordering::Relaxed);
                     if n.is_multiple_of(100) {
                         warn!(
                             "TAMS {}: uploader {}, parked segment {} on disk for the \
-                             recovery sweep ({} so far)",
-                            deliver_label,
+                             drainer ({} so far)",
+                            label,
                             if full { "queue full" } else { "stopped" },
                             ready.path.display(),
                             n + 1
@@ -1330,14 +1465,14 @@ fn build_flow_chain(
                     error!(
                         "TAMS {}: uploader {} and segment {} could not be parked ({}); \
                          dropping it",
-                        deliver_label,
+                        label,
                         if full { "queue full" } else { "stopped" },
                         ready.path.display(),
                         err
                     );
                     let _ = std::fs::remove_file(&ready.path);
                 }
-            }
+            });
         };
 
         let segmenter = Segmenter::new(
@@ -1838,9 +1973,23 @@ fn tams_output_definition() -> BlockDefinition {
                 PropertyValue::Int(DEFAULT_SEGMENT_MS as i64),
             ),
             simple_prop(
+                RETENTION_S,
+                "Retention (s)",
+                "Rolling buffer in seconds: delete this block's TAMS segments older than this (min 30; 0 = keep all). Runs while the flow runs.",
+                PropertyType::Int,
+                PropertyValue::Int(0),
+            ),
+            simple_prop(
+                TAMS_KEY,
+                "TAMS Key",
+                "Optional key that every TAMS id (source and flows) derives from, instead of this block's id. Set it when the Strom flow is created anew for each run with new block ids (a product that creates a flow per activation): a key that is stable for the product, e.g. \"<production id>/<source>\", makes a new run write to the same TAMS source and flows. Two running TAMS Outputs with the same key on one gateway are refused. Leave empty to derive the ids from the block id. TAMS Source ID, when set, still sets the source id.",
+                PropertyType::String,
+                PropertyValue::String(String::new()),
+            ),
+            simple_prop(
                 "tams_source_id",
                 "TAMS Source ID",
-                "Optional source UUID. Leave empty to derive a stable one from this block.",
+                "Optional source UUID. Leave empty to derive a stable one from the TAMS key, or from this block's id when no key is set.",
                 PropertyType::String,
                 PropertyValue::String(String::new()),
             ),
@@ -1908,6 +2057,78 @@ fn simple_prop(
 mod tests {
     use super::*;
 
+    fn key_props(key: Option<&str>) -> HashMap<String, PropertyValue> {
+        key.map(|k| (TAMS_KEY.to_string(), PropertyValue::String(k.into())))
+            .into_iter()
+            .collect()
+    }
+
+    /// Without a `tams_key` or a flow id (a bare builder) the ids derive from
+    /// the block id. Pinned, so a change that would orphan existing
+    /// recordings fails here.
+    #[test]
+    fn tams_ids_without_key_derive_from_block_id() {
+        assert_eq!(tams_id_key("cam1", &key_props(None)), "cam1");
+        assert_eq!(tams_id_key("cam1", &key_props(Some(""))), "cam1");
+        assert_eq!(tams_id_key("cam1", &key_props(Some("  "))), "cam1");
+        assert_eq!(
+            derive_id("cam1", "mux"),
+            Uuid::new_v5(&TAMS_NAMESPACE, b"cam1:mux").to_string()
+        );
+        assert_eq!(
+            derive_id("cam1", "mux"),
+            "0b2fb420-2f9c-5cff-9b6c-6cdd1a876b15"
+        );
+    }
+
+    /// Two Strom flows with a TAMS Output of the same block id get their own
+    /// TAMS ids (block ids are only unique within a flow). A `tams_key`
+    /// overrides that: its ids are exactly those it gave before.
+    #[test]
+    fn tams_ids_without_key_are_per_strom_flow() {
+        let with = |flow: &str, key: Option<&str>| {
+            let mut p = key_props(key);
+            p.insert("_flow_id".to_string(), PropertyValue::String(flow.into()));
+            tams_id_key("cam1", &p)
+        };
+        assert_eq!(with("f1", None), "f1/cam1");
+        assert_ne!(
+            derive_id(&with("f1", None), "mux"),
+            derive_id(&with("f2", None), "mux")
+        );
+        assert_eq!(with("f1", Some("prod-42/cam1")), "prod-42/cam1");
+        assert_eq!(with("f2", Some("prod-42/cam1")), "prod-42/cam1");
+        assert_eq!(with("f1", Some("  ")), "f1/cam1");
+    }
+
+    /// With a `tams_key` every TAMS id is the same whatever the block id, so
+    /// a production recreated with new block ids writes to the same flows.
+    #[test]
+    fn tams_ids_with_key_ignore_block_id() {
+        let props = key_props(Some("prod-42/cam1"));
+        let a = tams_id_key("b7c1e0f2-random-1", &props);
+        let b = tams_id_key("0d9a33aa-random-2", &props);
+        assert_eq!(a, "prod-42/cam1");
+        assert_eq!(a, b);
+        for container in [Container::Mp4, Container::MpegTs] {
+            assert_eq!(
+                written_flow_ids(&a, container, 1, 2),
+                written_flow_ids(&b, container, 1, 2)
+            );
+            // Not the ids the block id alone would give.
+            assert_ne!(
+                written_flow_ids(&a, container, 1, 2),
+                written_flow_ids("b7c1e0f2-random-1", container, 1, 2)
+            );
+        }
+        let gw = "https://gw.example";
+        assert_eq!(segment_dir(gw, &a, "mux"), segment_dir(gw, &b, "mux"));
+        assert_eq!(
+            derive_id(&a, "source"),
+            Uuid::new_v5(&TAMS_NAMESPACE, b"prod-42/cam1:source").to_string()
+        );
+    }
+
     fn build_with(gateway: &str) -> Result<BlockBuildResult, BlockBuildError> {
         gst::init().unwrap();
         let properties: HashMap<String, PropertyValue> = [(
@@ -1935,49 +2156,6 @@ mod tests {
             }
         }
         assert!(build_with("http://gw.example.com/").is_ok());
-    }
-
-    /// Two Strom flows with a TAMS Output of the same block id write to their
-    /// own TAMS flows and segment directories; block ids are only unique
-    /// within a flow. Without a flow id the ids are those of the block id.
-    #[test]
-    fn tams_ids_and_segment_dir_are_per_strom_flow() {
-        gst::init().unwrap();
-        let build = |flow: &str| {
-            let properties: HashMap<String, PropertyValue> = [
-                ("gateway_url", "http://gw.example.com"),
-                ("container", "mpegts"),
-                ("_flow_id", flow),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), PropertyValue::String(v.into())))
-            .collect();
-            let ctx = BlockBuildContext::new(vec![], "all".to_string());
-            TamsOutputBuilder
-                .build("tams", &properties, &ctx)
-                .map(|_| ())
-                .unwrap();
-            std::env::temp_dir().join(format!("strom-tams-{}_tams-mux", flow.replace('-', "_")))
-        };
-        let (a, b) = (
-            uuid::Uuid::new_v4().to_string(),
-            uuid::Uuid::new_v4().to_string(),
-        );
-        let (dir_a, dir_b) = (build(&a), build(&b));
-        assert!(dir_a.is_dir(), "{}", dir_a.display());
-        assert!(dir_b.is_dir(), "{}", dir_b.display());
-        let _ = std::fs::remove_dir_all(&dir_a);
-        let _ = std::fs::remove_dir_all(&dir_b);
-        let with_flow = |f: &str| {
-            let p = HashMap::from([("_flow_id".to_string(), PropertyValue::String(f.into()))]);
-            derive_id(&tams_id_key("tams", &p), "mux")
-        };
-        assert_ne!(with_flow(&a), with_flow(&b));
-        // No flow id: the block id alone, as before.
-        assert_eq!(
-            derive_id(&tams_id_key("tams", &HashMap::new()), "mux"),
-            Uuid::new_v5(&TAMS_NAMESPACE, b"tams:mux").to_string()
-        );
     }
 
     /// The appsinks are bounded and leaky, so nothing piles up in memory
