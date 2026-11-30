@@ -460,12 +460,14 @@ mod tests {
     async fn cue_next_over_rest() {
         use timeline::switch_tests::angle;
         use timeline::TimeDomain;
-        assert!(replay_index()
+        // The flow's index, not the global one: `replay_index` briefly holds
+        // every group, which keeps other tests' dropped groups alive.
+        let flow = uuid::Uuid::new_v4();
+        assert!(replay_flow_index(Path(flow))
             .await
             .0
             .features
             .contains(&"cue_next".to_string()));
-        let flow = uuid::Uuid::new_v4();
         let tl = timeline::get_or_create(flow, "g");
         let (_a, _ra) = angle(&tl, "a", TimeDomain::Tai);
         let post = |body: serde_json::Value| async move {
