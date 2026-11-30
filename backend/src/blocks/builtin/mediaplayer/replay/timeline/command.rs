@@ -120,7 +120,7 @@ impl ReplayTimeline {
     /// The instant a command names. Exactly one field; `rel_ms` counts from
     /// `cursor`; `utc` names the start of the frame of `output` (the grid
     /// the API's timecodes are on) nearest it. Not clamped to the media.
-    fn resolve(
+    pub(super) fn resolve(
         &self,
         at: &ReplayTarget,
         b: &Bounds,
@@ -252,6 +252,9 @@ impl ReplayTimeline {
                 client_ref,
             });
         }
+        if let Command::CueNext { .. } | Command::ClearQueue {} = cmd {
+            return self.apply_queue(cmd, client_ref, now, &b, self.output_grid());
+        }
         if let Command::Source { .. } = cmd {
             // The switch is the player's (see `apply`): the motion stays.
             let mut a = lock(&self.anchor);
@@ -289,6 +292,8 @@ impl ReplayTimeline {
         let output = self.output_grid();
         let resolve =
             |at: &ReplayTarget, what: &str| self.resolve(at, &b, cur, domain, output, what);
+        // A queued clip that `play` started by hand, and how many wait after it.
+        let mut started = None;
         let (tai, speed, cue) = match &cmd {
             Command::Jog { frames } => {
                 let g = self
@@ -332,6 +337,7 @@ impl ReplayTimeline {
                 until,
                 end_action,
             } => {
+                let speed_given = speed.is_some();
                 let speed = check_speed(speed.unwrap_or(1.0))?;
                 if speed == 0.0 {
                     return Err(invalid("play: speed 0 is a pause"));
@@ -390,14 +396,32 @@ impl ReplayTimeline {
                             let half = reference.map_or(1, |g| (g.frame_ns() / 2.0) as i64).max(1);
                             let growing = r.end > b.end && self.growing(&b);
                             let r_end = if growing { r.end } else { r.end.min(b.end) };
-                            let from = if forward && cur >= r_end - half {
-                                r.start
-                            } else if !forward && cur < r.start + half {
-                                r.end.min(b.end) - 1
+                            let at_end = forward && cur >= r_end - half;
+                            // At the out with a clip queued (it came after the
+                            // clip froze): play starts that clip, as reaching
+                            // the out would have, not this one again.
+                            if let Some((next, waiting)) =
+                                at_end.then(|| self.take_next()).flatten()
+                            {
+                                let speed = if speed_given { speed } else { next.speed };
+                                let region = Region {
+                                    start: next.start.max(b.start),
+                                    end: next.end,
+                                    end_action: end_action.unwrap_or(next.end_action),
+                                };
+                                let from = next.start.clamp(b.start, b.end - 1);
+                                started = Some((next, waiting));
+                                (from, speed, Cue::Set(region))
                             } else {
-                                cur
-                            };
-                            (from, speed, Cue::Set(r))
+                                let from = if at_end {
+                                    r.start
+                                } else if !forward && cur < r.start + half {
+                                    r.end.min(b.end) - 1
+                                } else {
+                                    cur
+                                };
+                                (from, speed, Cue::Set(r))
+                            }
                         }
                         None if end_action.is_some() => {
                             return Err(invalid("play: end_action needs until or a cue"))
@@ -451,7 +475,10 @@ impl ReplayTimeline {
                 ramp = a.ramp_left(now);
                 (cur, cur_speed, Cue::Keep)
             }
-            Command::Mark { .. } | Command::Source { .. } => unreachable!("handled above"),
+            Command::Mark { .. }
+            | Command::Source { .. }
+            | Command::CueNext { .. }
+            | Command::ClearQueue {} => unreachable!("handled above"),
         };
         // Clamp to the media, so later moves start from what is shown, then
         // keep the cue only if it holds the cursor.
@@ -473,8 +500,10 @@ impl ReplayTimeline {
             catch_up: tai < self.live_target(&b),
         };
         // The cue's ref: a new cue takes the command's; a play of the held
-        // cue with a ref takes that; any other command leaves it.
+        // cue with a ref takes that; a queued clip a play starts, the clip's;
+        // any other command leaves it.
         let cue_ref = match &cmd {
+            _ if started.is_some() => started.as_ref().map(|(n, _)| n.client_ref.clone()),
             Command::Cue { .. } | Command::Play { until: Some(_), .. } => Some(client_ref.clone()),
             Command::Play { .. } if sets_cue && client_ref.is_some() => Some(client_ref.clone()),
             _ => None,
@@ -487,12 +516,32 @@ impl ReplayTimeline {
                 *r = new;
             }
         }
+        {
+            // `live` and `end` leave clip play: the queue goes. Otherwise the
+            // clip the queue started stays while its cue is held.
+            let mut q = lock(&self.queue);
+            match &cmd {
+                Command::Live { .. } | Command::End {} => q.clear(),
+                Command::Cue { .. } | Command::Play { until: Some(_), .. } => q.commanded(false),
+                _ => q.commanded(region.is_some()),
+            }
+        }
         // `follow_live` does not change the motion: the line's ref stays.
         if !matches!(cmd, Command::FollowLive { .. }) {
             *lock(&self.anchor_ref) = client_ref.clone();
         }
         self.commanded.store(true, Ordering::Relaxed);
         *lock(&self.last_cmd) = (speed == 0.0 && ramp.is_none()).then(|| (Instant::now(), tai));
+        if let Some((next, waiting)) = &started {
+            self.emit(
+                ReplayCause::Play,
+                next.client_ref.clone(),
+                ReplayEventKind::ItemStarted {
+                    at: self.view().instant(tai),
+                    waiting: *waiting,
+                },
+            );
+        }
         if matches!(cmd, Command::Live { .. }) {
             self.emit(
                 ReplayCause::Live,
