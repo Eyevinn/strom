@@ -31,6 +31,11 @@ use tracing_subscriber::EnvFilter;
 /// Handle for reloading the log filter at runtime.
 pub type LogReloadHandle = reload::Handle<EnvFilter, tracing_subscriber::Registry>;
 
+/// How long a teardown waits for a stopped flow's TAMS uploaders (their queue
+/// and final segment) before it frees the flow's TAMS flow ids anyway. A final
+/// segment takes about a second against a gateway that answers.
+const TAMS_WRITERS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The endpoint registrations a teardown is allowed to remove.
 ///
 /// Only ever narrower than "everything the flow declares", and only for a
@@ -526,6 +531,11 @@ impl AppState {
                     }
                 }
 
+                // Media Players saved before `mode`: stinger_mode and replay_*.
+                for flow in flows.values_mut() {
+                    crate::blocks::builtin::mediaplayer::migrate_flow(flow);
+                }
+
                 // TAMS Outputs saved with segment_duration_secs. Written back
                 // below, so the migration (and its log line) runs once.
                 let mut migrated = Vec::new();
@@ -771,7 +781,9 @@ impl AppState {
         // this, an explicit save from the frontend would re-engage transient
         // state (e.g. PFL/AFL solo) on the next restart.
         self.strip_transient_properties(&mut flow).await;
-        // A client may still send legacy TAMS Output properties.
+        // A client may still send legacy Media Player or TAMS Output
+        // properties.
+        crate::blocks::builtin::mediaplayer::migrate_flow(&mut flow);
         crate::blocks::builtin::tams_output::migrate_flow(&mut flow);
 
         // Update in-memory state. `insert` reports whether the id was already
@@ -780,8 +792,52 @@ impl AppState {
             let mut flows = self.inner.flows.write().await;
             flows.insert(flow.id, flow.clone()).is_none()
         };
+        // Running replay players follow the flow's source offsets at once.
+        crate::blocks::builtin::mediaplayer::replay::source_offsets::set_flow(
+            flow.id,
+            &flow.properties.source_offsets_ms,
+        );
 
         self.persist_flow(&flow, is_new).await
+    }
+
+    /// Change the flow's source offsets (`source_offsets_ms`): set each
+    /// `Some`, remove each `None`, keep the others. The read, the change and
+    /// the save happen under one `flows` write lock, so two concurrent
+    /// changes (or a change racing a flow save) cannot lose one another.
+    /// Entries must be checked by the caller. `Ok(None)`: no such flow.
+    pub async fn patch_source_offsets(
+        &self,
+        id: &FlowId,
+        changes: std::collections::BTreeMap<String, Option<i64>>,
+    ) -> anyhow::Result<Option<std::collections::BTreeMap<String, i64>>> {
+        let mut flows = self.inner.flows.write().await;
+        let Some(flow) = flows.get_mut(id) else {
+            return Ok(None);
+        };
+        let offsets = &mut flow.properties.source_offsets_ms;
+        for (key, value) in changes {
+            match value {
+                Some(ms) => {
+                    offsets.insert(key, ms);
+                }
+                None => {
+                    offsets.remove(&key);
+                }
+            }
+        }
+        let offsets_ms = offsets.clone();
+        flow.properties.last_modified = Some(Local::now().to_rfc3339());
+        let flow = flow.clone();
+        crate::blocks::builtin::mediaplayer::replay::source_offsets::set_flow(
+            flow.id,
+            &flow.properties.source_offsets_ms,
+        );
+        // Saved while the lock is held, so saves land in the order of the
+        // changes.
+        self.persist_flow(&flow, false).await?;
+        drop(flows);
+        Ok(Some(offsets_ms))
     }
 
     /// Insert a flow only if its id is not already taken.
@@ -792,6 +848,7 @@ impl AppState {
     /// cannot both succeed and overwrite one another.
     pub async fn insert_flow_if_absent(&self, mut flow: Flow) -> anyhow::Result<bool> {
         self.strip_transient_properties(&mut flow).await;
+        crate::blocks::builtin::mediaplayer::migrate_flow(&mut flow);
         crate::blocks::builtin::tams_output::migrate_flow(&mut flow);
 
         {
@@ -893,6 +950,7 @@ impl AppState {
 
         // Unregister from PTP monitor
         self.inner.ptp_monitor.unregister_flow(*id);
+        crate::blocks::builtin::mediaplayer::replay::source_offsets::remove_flow(*id);
 
         // The flow is stopped, so its pages are closed. Their profiles hold
         // whatever they were logged in to; nothing would use them again. A
@@ -1004,6 +1062,11 @@ impl AppState {
             error!("Flow not found: {}", id);
             return Err(PipelineError::FlowNotFound(id.to_string()));
         };
+        // The players built below take their sources' offsets from here.
+        crate::blocks::builtin::mediaplayer::replay::source_offsets::set_flow(
+            *id,
+            &flow.properties.source_offsets_ms,
+        );
 
         // Check if pipeline is already running
         info!("Checking if pipeline is already running...");
@@ -1015,6 +1078,11 @@ impl AppState {
             }
         }
         info!("Pipeline not running, proceeding with start");
+
+        // TAMS claims and uploaders taken from here on belong to this run, so
+        // the teardown of a previous run still waiting for its uploaders
+        // leaves them alone.
+        let tams_run = crate::tams::flow_claims::begin_run(*id);
 
         info!("Starting flow: {} ({})", flow.name, id);
 
@@ -1070,7 +1138,7 @@ impl AppState {
                 // There is no pipeline to stop, but blocks built before the
                 // failing one may already have registered themselves.
                 error!("Failed to build pipeline for flow {}: {}", id, e);
-                let _ = self.teardown_flow(id, None, None).await;
+                let _ = self.teardown_flow(id, tams_run, None, None).await;
                 return Err(e);
             }
         };
@@ -1096,7 +1164,12 @@ impl AppState {
                 error!("Failed to start flow {}: {}", id, e);
                 // No endpoints are registered yet, so the flow owns none.
                 if let Err(teardown_err) = self
-                    .teardown_flow(id, Some(manager), Some(RegisteredEndpoints::default()))
+                    .teardown_flow(
+                        id,
+                        tams_run,
+                        Some(manager),
+                        Some(RegisteredEndpoints::default()),
+                    )
                     .await
                 {
                     warn!(
@@ -1129,7 +1202,12 @@ impl AppState {
             );
             // No endpoints are registered yet, so the flow owns none.
             if let Err(e) = self
-                .teardown_flow(id, Some(manager), Some(RegisteredEndpoints::default()))
+                .teardown_flow(
+                    id,
+                    tams_run,
+                    Some(manager),
+                    Some(RegisteredEndpoints::default()),
+                )
                 .await
             {
                 warn!(
@@ -1181,7 +1259,9 @@ impl AppState {
                     };
                     drop(pipelines_guard);
                     let manager = self.inner.pipelines.write().await.remove(id);
-                    if let Err(teardown_err) = self.teardown_flow(id, manager, Some(owned)).await {
+                    if let Err(teardown_err) =
+                        self.teardown_flow(id, tams_run, manager, Some(owned)).await
+                    {
                         warn!(
                             "Cleanup after WHEP endpoint conflict on flow {} could not stop the pipeline: {}",
                             id, teardown_err
@@ -1222,7 +1302,9 @@ impl AppState {
                     };
                     drop(pipelines_guard);
                     let manager = self.inner.pipelines.write().await.remove(id);
-                    if let Err(teardown_err) = self.teardown_flow(id, manager, Some(owned)).await {
+                    if let Err(teardown_err) =
+                        self.teardown_flow(id, tams_run, manager, Some(owned)).await
+                    {
                         warn!(
                             "Cleanup after WHIP endpoint conflict on flow {} could not stop the pipeline: {}",
                             id, teardown_err
@@ -1579,19 +1661,23 @@ impl AppState {
     async fn teardown_flow(
         &self,
         id: &FlowId,
+        tams_run: crate::tams::flow_claims::Run,
         manager: Option<PipelineManager>,
         endpoints: Option<RegisteredEndpoints>,
     ) -> Result<PipelineState, PipelineError> {
         let this = self.clone();
         let id = *id;
-        tokio::spawn(async move { this.teardown_flow_now(&id, manager, endpoints).await })
-            .await
-            .unwrap_or_else(|e| {
-                Err(PipelineError::StateChange(format!(
-                    "Teardown task failed: {}",
-                    e
-                )))
-            })
+        tokio::spawn(async move {
+            this.teardown_flow_now(&id, tams_run, manager, endpoints)
+                .await
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(PipelineError::StateChange(format!(
+                "Teardown task failed: {}",
+                e
+            )))
+        })
     }
 
     /// The body of [`Self::teardown_flow`]. Call that instead, unless already
@@ -1599,6 +1685,7 @@ impl AppState {
     async fn teardown_flow_now(
         &self,
         id: &FlowId,
+        tams_run: crate::tams::flow_claims::Run,
         mut manager: Option<PipelineManager>,
         endpoints: Option<RegisteredEndpoints>,
     ) -> Result<PipelineState, PipelineError> {
@@ -1637,6 +1724,7 @@ impl AppState {
             // may already be held; deallocate() ignores an id it does not know.
             Self::unregister_media_players(*id).await;
             self.inner.affinity_manager.deallocate(id);
+            Self::release_tams_claims(tams_run).await;
             return Ok(PipelineState::Null);
         };
 
@@ -1723,6 +1811,8 @@ impl AppState {
         // Release the cores before returning, whatever stop() said. A flow that
         // fails to stop would otherwise hold them until the process restarts.
         self.inner.affinity_manager.deallocate(id);
+        // Only now: the pipeline has stopped writing segments.
+        Self::release_tams_claims(tams_run).await;
 
         match stopped {
             Ok((result, flow_name, pipeline_survived, leaked_elements)) => {
@@ -1742,6 +1832,27 @@ impl AppState {
                 join_err
             ))),
         }
+    }
+
+    /// Release the TAMS Output claims run `run` of a flow holds on TAMS flow
+    /// ids (see `crate::tams::flow_claims`), on every teardown path, so a failed start
+    /// never blocks another flow. Called once the pipeline has stopped, and
+    /// after its uploaders have sent their queue and final segment: a flow
+    /// that claimed the ids before then would write next to them. An
+    /// uploader that takes longer than [`TAMS_WRITERS_WAIT`] (a gateway that
+    /// does not answer) does not keep the ids from other flows any longer.
+    /// Only this run's uploaders and claims: a new run of the same flow,
+    /// started while this one waits, keeps its own.
+    async fn release_tams_claims(run: crate::tams::flow_claims::Run) {
+        if !crate::tams::flow_claims::writers_done(run, TAMS_WRITERS_WAIT).await {
+            warn!(
+                "Flow {}: TAMS uploads still running {} s after stop; releasing its TAMS \
+                 flow ids anyway",
+                run.flow_id,
+                TAMS_WRITERS_WAIT.as_secs()
+            );
+        }
+        crate::tams::flow_claims::release_run(run);
     }
 
     /// Run the stop drains of every running flow, for a graceful shutdown of
@@ -1858,10 +1969,12 @@ impl AppState {
         // alone.
         stinger::forget_flow(id);
 
-        // Get and remove the pipeline
-        let manager = {
+        // Get and remove the pipeline, with the run it belongs to. Read under
+        // the lock: a new start begins its run only once it finds no pipeline.
+        let (manager, tams_run) = {
             let mut pipelines = self.inner.pipelines.write().await;
-            pipelines.remove(id)
+            let manager = pipelines.remove(id);
+            (manager, crate::tams::flow_claims::current_run(*id))
         };
 
         let Some(manager) = manager else {
@@ -1889,7 +2002,9 @@ impl AppState {
 
         // Endpoints, Media Player registry, pipeline, leak check, CPU cores.
         // Already on stop_flow's own task, which no request can cancel.
-        let state = self.teardown_flow_now(id, Some(manager), None).await?;
+        let state = self
+            .teardown_flow_now(id, tams_run, Some(manager), None)
+            .await?;
         crate::cef_pages::report_leftover_pages(id).await;
         crate::cef_pages::forget_flow(id);
 
@@ -3597,6 +3712,73 @@ mod ramp_ms_resolution_tests {
             resolve_ramp_ms("ch1_fader_db", Some(&overrides), None),
             Some(500)
         );
+    }
+}
+
+/// Every way a flow enters the state migrates its Media Players' legacy
+/// properties (`stinger_mode`, `replay_*`) to `mode` and the current names.
+#[cfg(test)]
+mod mediaplayer_migration_tests {
+    use super::*;
+    use crate::blocks::builtin::mediaplayer::{assert_legacy_test_flow_migrated, legacy_test_flow};
+    use crate::storage::JsonFileStorage;
+
+    fn state_with_storage(storage_file: &std::path::Path) -> AppState {
+        let _ = gstreamer::init();
+        let blocks_file = tempfile::NamedTempFile::new().unwrap();
+        AppState::new(
+            JsonFileStorage::new(storage_file),
+            blocks_file.path(),
+            std::env::temp_dir(),
+            vec![],
+            "all".to_string(),
+            vec![],
+            false,
+            false,
+        )
+    }
+
+    #[tokio::test]
+    async fn load_from_storage_migrates_media_players() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flows.json");
+        let flow = legacy_test_flow();
+        let id = flow.id;
+        std::fs::write(
+            &path,
+            serde_json::json!({ "version": 1, "flows": [flow] }).to_string(),
+        )
+        .unwrap();
+        let state = state_with_storage(&path);
+        state.load_from_storage().await.unwrap();
+        assert_legacy_test_flow_migrated(&state.get_flow(&id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn upsert_flow_migrates_media_players() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flows.json");
+        let state = state_with_storage(&path);
+        let flow = legacy_test_flow();
+        let id = flow.id;
+        state.upsert_flow(flow).await.unwrap();
+        assert_legacy_test_flow_migrated(&state.get_flow(&id).await.unwrap());
+
+        // What was written to storage is migrated too.
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let saved: Flow = serde_json::from_value(saved["flows"][0].clone()).unwrap();
+        assert_legacy_test_flow_migrated(&saved);
+    }
+
+    #[tokio::test]
+    async fn insert_flow_if_absent_migrates_media_players() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_storage(&dir.path().join("flows.json"));
+        let flow = legacy_test_flow();
+        let id = flow.id;
+        assert!(state.insert_flow_if_absent(flow).await.unwrap());
+        assert_legacy_test_flow_migrated(&state.get_flow(&id).await.unwrap());
     }
 }
 
