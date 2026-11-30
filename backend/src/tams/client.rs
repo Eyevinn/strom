@@ -7,10 +7,12 @@
 //!
 //! Contract (verified against the tams-gateway source):
 //! - `PUT  /flows/{id}`           create/replace a flow (auto-creates its source)
-//! - `POST /flows/{id}/storage`   allocate media objects, returns presigned PUT URLs
+//! - `POST /flows/{id}/storage`   allocate media objects (`limit` per request),
+//!   returns presigned PUT URLs
 //! - `PUT  <presigned url>`       upload the segment bytes to S3
 //! - `POST /flows/{id}/segments`  register a segment on the flow timeline, with
-//!   an `X-Idempotency-Key` derived from the segment (required by some stores)
+//!   an `X-Idempotency-Key` derived from the segment (required by some stores);
+//!   the body may be an array of segments (the drainer registers in batches)
 //! - `GET  /flows/{id}/segments?timerange=[..)`  list segments (presigned GET URLs)
 //! - `GET  /flows/{id}`           read a flow (frame rate, container)
 //!
@@ -29,7 +31,7 @@
 use crate::client_auth::{redact_url, same_origin, same_origin_redirects, AuthMethod};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tracing::warn;
 
@@ -185,8 +187,10 @@ impl HttpStatusError {
     }
 }
 
-/// Metadata describing a flow to create on the gateway.
-#[derive(Debug, Clone)]
+/// Metadata describing a flow to create on the gateway. Serializable so a
+/// park manifest can register the flow when its block is not running (see
+/// `crate::tams::drain`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowSpec {
     pub flow_id: String,
     pub source_id: String,
@@ -222,7 +226,7 @@ pub struct FlowSpec {
 /// (free text, e.g. `video`, `PGM`, `IS`) and its `container_mapping` (where
 /// its essence is in the collecting flow's container; an empty map is left
 /// out).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CollectionItem {
     pub id: String,
     pub role: String,
@@ -237,7 +241,7 @@ pub struct CollectionItem {
 /// both describe a flow's own segments (`container` MUST NOT be set on a flow
 /// that references no media objects), and the mapping into the collecting
 /// flow's container belongs on the collection item.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectedFlow {
     /// Key into `DetectedEssence::tracks` (`video`, `audio-0`, ...).
     pub track: String,
@@ -467,8 +471,23 @@ impl TamsClient {
         flow_id: &str,
         content_type: &str,
     ) -> Result<AllocatedObject> {
+        self.allocate_objects(flow_id, content_type, 1)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("gateway returned no media objects"))
+    }
+
+    /// Allocate up to `limit` media objects in one request (TAMS `limit`).
+    /// The store may return fewer; never more than `limit` are returned.
+    pub async fn allocate_objects(
+        &self,
+        flow_id: &str,
+        content_type: &str,
+        limit: usize,
+    ) -> Result<Vec<AllocatedObject>> {
         let url = self.url(&format!("/flows/{}/storage", flow_id))?;
-        let body = serde_json::json!({ "limit": 1, "content_type": content_type });
+        let body = serde_json::json!({ "limit": limit, "content_type": content_type });
         let context = format!("POST {}", redact_url(url.as_str()));
         let resp = self
             .send_authed(reqwest::Method::POST, url, Some(&body), &[])
@@ -477,16 +496,16 @@ impl TamsClient {
             return Err(status_error(resp, context).await);
         }
         let parsed: StorageResponse = resp.json().await.context("parsing storage response")?;
-        let obj = parsed
+        Ok(parsed
             .media_objects
             .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("gateway returned no media objects"))?;
-        Ok(AllocatedObject {
-            object_id: obj.object_id,
-            put_url: obj.put_url.url,
-            content_type: obj.put_url.content_type,
-        })
+            .take(limit)
+            .map(|obj| AllocatedObject {
+                object_id: obj.object_id,
+                put_url: obj.put_url.url,
+                content_type: obj.put_url.content_type,
+            })
+            .collect())
     }
 
     /// Upload segment bytes to a presigned S3 PUT URL.
@@ -555,6 +574,76 @@ impl TamsClient {
             return Err(status_error(resp, context).await);
         }
         Ok(())
+    }
+
+    /// Register several segments in one request (a JSON array, as the TAMS
+    /// spec allows). Returns the `(object_id, timerange)` of each segment the
+    /// store reports as failed (a 200 with `failed_segments`); empty when all
+    /// are registered (201). Each segment is `(object_id, timerange, round)`,
+    /// its idempotency round (see [`segment_idempotency_key`]).
+    pub async fn register_segments(
+        &self,
+        flow_id: &str,
+        segments: &[(String, String, u32)],
+    ) -> Result<Vec<(String, Option<String>)>> {
+        #[derive(Deserialize)]
+        struct Failed {
+            object_id: String,
+            #[serde(default)]
+            timerange: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct FailedBody {
+            #[serde(default)]
+            failed_segments: Vec<Failed>,
+        }
+        let url = self.url(&format!("/flows/{}/segments", flow_id))?;
+        let body = serde_json::Value::Array(
+            segments
+                .iter()
+                .map(|(o, t, _)| serde_json::json!({ "object_id": o, "timerange": t }))
+                .collect(),
+        );
+        let context = format!("POST {}", redact_url(url.as_str()));
+        // One key for the whole batch, derived from what it registers, so a
+        // retry of the same batch sends the same key; a segment in a later
+        // round changes it.
+        let key = segment_idempotency_key(
+            flow_id,
+            &segments
+                .iter()
+                .map(|(o, t, round)| match round {
+                    0 => format!("{}@{}", o, t),
+                    r => format!("{}@{}#{}", o, t, r),
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+            "batch",
+            0,
+        );
+        let resp = self
+            .send_authed(
+                reqwest::Method::POST,
+                url,
+                Some(&body),
+                &[(IDEMPOTENCY_KEY_HEADER, key)],
+            )
+            .await?;
+        let status = resp.status();
+        if status.as_u16() == 200 {
+            let text = resp.text().await.unwrap_or_default();
+            let failed: FailedBody = serde_json::from_str(&text)
+                .with_context(|| format!("parsing failed_segments of {}", context))?;
+            return Ok(failed
+                .failed_segments
+                .into_iter()
+                .map(|f| (f.object_id, f.timerange))
+                .collect());
+        }
+        if !status.is_success() {
+            return Err(status_error(resp, context).await);
+        }
+        Ok(Vec::new())
     }
 }
 
@@ -681,6 +770,15 @@ impl SegmentQuery {
     }
 }
 
+/// The answer to [`TamsClient::delete_segments`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// The store took the request (it may delete later).
+    Accepted,
+    /// The store has no such flow (nothing registered yet, or deleted).
+    NoFlow,
+}
+
 /// Where the next page of a paged listing is, from the response headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NextPage {
@@ -722,6 +820,11 @@ impl TamsClient {
     /// Base URL without trailing slash.
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// How the client authenticates.
+    pub fn auth(&self) -> &AuthMethod {
+        &self.auth
     }
 
     /// `GET /flows/{id}` as JSON.
@@ -799,6 +902,28 @@ impl TamsClient {
         );
         let page: Vec<ListedSegment> = resp.json().await.context("parsing segments")?;
         Ok((page, next))
+    }
+
+    /// Ask the store to delete the segments of `flow_id` that lie wholly
+    /// within `timerange` (TAMS `DELETE /flows/{id}/segments?timerange=`).
+    /// The store removes the media objects no other segment references. A
+    /// store may do the work later (202 with a Flow Delete Request) or at
+    /// once (200/204); both are [`DeleteOutcome::Accepted`]. A flow the
+    /// store does not have (404) is [`DeleteOutcome::NoFlow`].
+    pub async fn delete_segments(&self, flow_id: &str, timerange: &str) -> Result<DeleteOutcome> {
+        let path = format!("{}/flows/{}/segments", self.base_url, flow_id);
+        let url = with_query(&path, &[("timerange", timerange.to_string())])?;
+        let resp = self
+            .send_authed(reqwest::Method::DELETE, url, None, &[])
+            .await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(DeleteOutcome::NoFlow);
+        }
+        if !status.is_success() {
+            return Err(status_error(resp, format!("DELETE {}", redact_url(&path))).await);
+        }
+        Ok(DeleteOutcome::Accepted)
     }
 
     /// Resolve a `Link` target against the gateway base URL. A target outside
@@ -1617,6 +1742,46 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(!format!("{:#}", err).contains("topsecret"), "{:#}", err);
+        }
+
+        #[tokio::test]
+        async fn delete_segments_sends_the_timerange_with_auth() {
+            let seen: Seen = Arc::default();
+            let app = Router::new()
+                .route(
+                    "/flows/f/segments",
+                    axum::routing::delete(
+                        |State(seen): State<Seen>,
+                         Query(q): Query<HashMap<String, String>>,
+                         h: HeaderMap| async move {
+                            record(&seen, q.get("timerange").cloned().unwrap_or_default(), &h);
+                            StatusCode::ACCEPTED
+                        },
+                    ),
+                )
+                .route(
+                    "/flows/bad/segments",
+                    axum::routing::delete(|| async { (StatusCode::BAD_GATEWAY, "down") }),
+                )
+                .with_state(seen.clone());
+            let base = serve(app).await;
+            let c = client(&base);
+            assert_eq!(
+                c.delete_segments("f", "_100:0)").await.unwrap(),
+                DeleteOutcome::Accepted
+            );
+            assert_eq!(
+                seen.lock().unwrap()[0],
+                ("_100:0)".to_string(), Some("Bearer secret".to_string()))
+            );
+            // No such flow (nothing registered yet): not an error.
+            assert_eq!(
+                c.delete_segments("missing", "_1:0)").await.unwrap(),
+                DeleteOutcome::NoFlow
+            );
+            let err = c.delete_segments("bad", "_1:0)").await.unwrap_err();
+            let status = err.downcast_ref::<HttpStatusError>().map(|e| e.status);
+            assert_eq!(status, Some(StatusCode::BAD_GATEWAY));
         }
     }
 }

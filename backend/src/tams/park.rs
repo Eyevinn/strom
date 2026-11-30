@@ -4,22 +4,28 @@
 //! Strom, and of the machine, to be uploaded later, so the files live under
 //! Strom's data directory rather than the system temp directory:
 //!
-//! `<root>/<tams flow id>`
+//! `<root>/<tams flow id>_<gateway hash>`
 //!
 //! - `<root>` is `STROM_TAMS_PARK_DIR` when set, else `<data_dir>/tams-park`,
 //!   else (no data directory known, e.g. a bare builder in a test)
 //!   `<temp_dir>/strom-tams-park`.
-//! - One directory per TAMS flow the block writes to, named by its id. The
-//!   TAMS flow id is the recording's identity: it derives from the block's
-//!   `tams_key` when set, else from the Strom flow id and the block id (see
-//!   `crate::blocks::builtin::tams_output::tams_id_key`). Without a
-//!   `tams_key` the backlog is found again only by the same Strom flow (a
-//!   restart of the flow or of Strom); a production that recreates its Strom
-//!   flow (new flow id, new random block ids) finds its backlog again only
-//!   when it sets the same `tams_key`. Otherwise no flow uploads the old
-//!   directory's segments; they count against the limits below until they
-//!   are the oldest and deleted. Two running blocks never write one TAMS
-//!   flow (see `crate::tams::flow_claims`).
+//! - One directory per TAMS flow the block writes to and gateway it writes
+//!   it on, named by the flow id and a hash of the gateway URL (without
+//!   credentials). The TAMS flow id is the recording's identity: it derives
+//!   from the block's `tams_key` when set, else from the Strom flow id and the
+//!   block id (see `crate::blocks::builtin::tams_output::tams_id_key`).
+//!   Without a `tams_key` only the same Strom flow (a restart of the flow or
+//!   of Strom) writes to that directory again; a production that recreates
+//!   its Strom flow (new flow id, new random block ids) continues next to its
+//!   backlog only when it sets the same `tams_key`. Otherwise it writes new
+//!   TAMS flows, and the drainer uploads the old backlog to the old ones. The
+//!   gateway is in it because the directory's `park.json` names
+//!   one gateway: a run that writes the same TAMS flow on another gateway
+//!   would otherwise point a backlog parked for the first one at the second,
+//!   and the drainer would keep it for ever. Two running blocks never write
+//!   one TAMS flow (see `crate::tams::flow_claims`).
+//! - Directories named by the flow id alone (before the gateway was in the
+//!   name) are drained as before, by their own `park.json`.
 //!
 //! Directories of the old layout (`<temp_dir>/strom-tams-<block>-<suffix>`) are
 //! not migrated; [`init`] warns once at startup when they still hold parked
@@ -45,7 +51,7 @@
 //! every older one would not be enough (the volume is filled by something
 //! else, or the segment is larger than the cap), nothing is deleted and the
 //! new segment is not parked; the caller drops it. A segment that is parked
-//! already (a retry that failed again) takes no new space: neither limit is
+//! already (a drain retry that failed) takes no new space: neither limit is
 //! checked for it. Parking never stops a live flow.
 //!
 //! The segment, its sidecar and their directory are synced to disk before a
@@ -54,12 +60,18 @@
 //! from a GStreamer streaming thread runs on a worker thread of its own
 //! ([`park_off_thread`]).
 //!
+//! A segment being uploaded is claimed (`crate::tams::uploader::Claim`), and
+//! never deleted for space while the claim is held.
+//!
+//! The server-wide drainer (`crate::tams::drain`) uploads what the index holds.
+//!
 //! Deleting the oldest of the whole server gives every flow the same window
 //! back in time. A per-flow cap (`STROM_TAMS_PARKED_MAX_MB`,
-//! `STROM_TAMS_PARKED_MAX_SEGMENTS`) is off unless set; each uploader's sweep
+//! `STROM_TAMS_PARKED_MAX_SEGMENTS`) is off unless set; the drainer's rescan
 //! enforces it, see `crate::tams::uploader`.
 
-use std::collections::{HashMap, HashSet};
+use crate::tams::uploader::ParkTarget;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
@@ -124,9 +136,31 @@ pub fn root() -> PathBuf {
     }
 }
 
-/// The segment directory of the TAMS flow `tams_flow_id`.
-pub fn flow_dir(tams_flow_id: &str) -> PathBuf {
-    root().join(sanitize(tams_flow_id))
+/// The segment directory of the TAMS flow `tams_flow_id` on the gateway
+/// `gateway_url`.
+pub fn flow_dir(gateway_url: &str, tams_flow_id: &str) -> PathBuf {
+    flow_dir_in(&root(), gateway_url, tams_flow_id)
+}
+
+/// [`flow_dir`] under `root`: `<tams flow id>_<gateway>`, the gateway as a
+/// hash of its URL without credentials. One directory has one target, so the
+/// manifest a run writes there never points a backlog parked for another
+/// gateway elsewhere.
+pub fn flow_dir_in(root: &Path, gateway_url: &str, tams_flow_id: &str) -> PathBuf {
+    let target = ParkTarget::new(gateway_url, tams_flow_id);
+    root.join(format!(
+        "{}_{:016x}",
+        sanitize(tams_flow_id),
+        fnv1a64(target.gateway.as_bytes())
+    ))
+}
+
+/// FNV-1a, 64 bits: stable across builds and platforms, unlike the std
+/// hasher, so a directory name stays the same across upgrades.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// A path component from an id: letters, digits, `-` and `_` are kept, all
@@ -374,26 +408,61 @@ impl std::fmt::Display for ParkError {
 
 impl std::error::Error for ParkError {}
 
-/// One parked segment the index knows.
-#[derive(Debug, Clone, Copy)]
+/// One parked segment the index knows, with what its sidecar says, so the
+/// drainer need not read the sidecar again.
+#[derive(Debug, Clone)]
 struct Entry {
     start_ns: u64,
+    end_ns: u64,
+    /// Where it is meant to go; `None` for a sidecar written before sidecars
+    /// carried it.
+    target: Option<ParkTarget>,
     bytes: u64,
     /// When the index learnt of it, so a directory snapshot taken before
     /// does not forget it (see [`Parking::sync_dir`]).
     seen: Instant,
 }
 
+impl Entry {
+    /// From a sidecar's contents; `None` when they do not parse.
+    fn from_sidecar(contents: &str, bytes: u64, seen: Instant) -> Option<Self> {
+        let (start_ns, end_ns, target) = crate::tams::uploader::parse_sidecar(contents)?;
+        Some(Self {
+            start_ns,
+            end_ns,
+            target,
+            bytes,
+            seen,
+        })
+    }
+}
+
+/// A parked segment, as [`Parking::page`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParkedSegment {
+    pub path: PathBuf,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub target: Option<ParkTarget>,
+}
+
 #[derive(Default)]
 struct State {
     entries: HashMap<PathBuf, Entry>,
     /// Segments being parked: counted in `entries` (so a concurrent park
-    /// sees their bytes) but not parked yet, so never deleted for space.
+    /// sees their bytes) but not parked yet, so never deleted for space nor
+    /// listed for the drainer.
     reserved: HashSet<PathBuf>,
+    /// The entries per flow directory, oldest first.
+    by_dir: BTreeMap<PathBuf, BTreeSet<(u64, PathBuf)>>,
     /// The startup scan runs (without this lock); what is removed meanwhile
     /// is recorded, so the scan's merge does not bring it back.
     scanning: bool,
     removed_while_scanning: HashSet<PathBuf>,
+    /// When each segment was forgotten (uploaded or given up), so a rescan
+    /// that listed it before it went does not bring it back (see
+    /// [`Parking::sync_dir`]). Pruned by each rescan.
+    forgotten: HashMap<PathBuf, Instant>,
     total: u64,
     space: Option<(Instant, Option<Space>)>,
     /// Last usage warning: its level and when.
@@ -411,13 +480,24 @@ impl State {
         self.reserved.remove(path);
         if let Some(e) = self.entries.remove(path) {
             self.total = self.total.saturating_sub(e.bytes);
+            self.unlist(path, e.start_ns);
         }
     }
 
     fn insert(&mut self, path: PathBuf, entry: Entry) {
         self.total = self.total.saturating_add(entry.bytes);
-        if let Some(old) = self.entries.insert(path, entry) {
+        if let Some(dir) = path.parent() {
+            self.by_dir
+                .entry(dir.to_path_buf())
+                .or_default()
+                .insert((entry.start_ns, path.clone()));
+        }
+        let start_ns = entry.start_ns;
+        if let Some(old) = self.entries.insert(path.clone(), entry) {
             self.total = self.total.saturating_sub(old.bytes);
+            if old.start_ns != start_ns {
+                self.unlist(&path, old.start_ns);
+            }
         }
     }
 
@@ -428,10 +508,22 @@ impl State {
             s.free = s.free.saturating_add(freed).saturating_sub(unfreed);
         }
     }
+
+    fn unlist(&mut self, path: &Path, start_ns: u64) {
+        let Some(dir) = path.parent() else {
+            return;
+        };
+        if let Some(set) = self.by_dir.get_mut(dir) {
+            set.remove(&(start_ns, path.to_path_buf()));
+            if set.is_empty() {
+                self.by_dir.remove(dir);
+            }
+        }
+    }
 }
 
 /// A parked segment chosen to be deleted for space. Holds its claim, so no
-/// uploader takes it up meanwhile.
+/// uploader or the drainer takes it up meanwhile.
 struct Victim {
     path: PathBuf,
     entry: Entry,
@@ -555,9 +647,9 @@ impl Parking {
     }
 
     /// Index what is parked under the root, once. The scan runs without the
-    /// index's lock and is merged when done. With `wait`, a scan that runs
-    /// elsewhere is waited for; without, the caller goes on with what the
-    /// index holds, so a park never waits for the startup scan.
+    /// index's lock, so a park (on a streaming thread) is not held up by it,
+    /// and is merged when done. With `wait`, a scan that runs elsewhere is
+    /// waited for; without, the caller goes on with what the index holds.
     fn ensure_scanned(&self, wait: bool) {
         let mut done = if wait {
             self.scanned.lock().unwrap_or_else(|e| e.into_inner())
@@ -594,10 +686,11 @@ impl Parking {
     /// enough, nothing is deleted or written and [`ParkError::Refused`] is
     /// returned; the caller then drops the segment.
     ///
-    /// A segment that is parked already (its sidecar exists: a retry that
-    /// failed again) takes no new space: neither limit is checked and nothing
-    /// is deleted for it, so a retry never loses a segment for space. If its
-    /// sidecar cannot be rewritten, the one it has is kept.
+    /// A segment that is parked already (the index holds it, or its sidecar
+    /// exists: a drain retry that failed) takes no new space: neither limit
+    /// is checked and nothing is deleted for it, or a volume filled by
+    /// something else would delete the older backlog and then this segment
+    /// too. If its sidecar cannot be rewritten, the one it has is kept.
     ///
     /// Blocking; the index's lock is not held over file I/O.
     pub fn park(
@@ -607,68 +700,81 @@ impl Parking {
         sidecar_contents: &str,
     ) -> Result<(), ParkError> {
         let bytes = std::fs::metadata(segment).map_err(ParkError::Io)?.len();
-        let parked_already = crate::tams::uploader::sidecar_path(segment).exists();
+        let entry = Entry::from_sidecar(sidecar_contents, bytes, Instant::now())
+            .filter(|e| e.start_ns == start_ns)
+            .ok_or_else(|| {
+                ParkError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "sidecar contents do not parse, or do not start at the segment's start",
+                ))
+            })?;
+        let sidecar = crate::tams::uploader::sidecar_path(segment);
+        let on_disk = sidecar.exists();
         self.ensure_scanned(false);
         let mut limits = None;
-        if !parked_already {
+        let parked_already = {
             let mut st = self.lock();
-            let space = self.space(&mut st);
-            let l = self.limits(space);
-            let victims = self.reserve(&mut st, segment, start_ns, bytes, space, &l)?;
-            drop(st);
-            self.evict(victims, &l);
-            limits = Some(l);
-        }
-
-        if let Err(e) = write_sidecar(segment, sidecar_contents) {
-            if parked_already {
-                warn!(
-                    "TAMS: could not rewrite the sidecar of parked segment {} ({}); it keeps \
-                     the one it has",
-                    segment.display(),
-                    e
-                );
-            } else {
-                self.lock().remove(segment);
-                return Err(ParkError::Io(e));
+            let parked_already =
+                (on_disk || st.entries.contains_key(segment)) && !st.reserved.contains(segment);
+            if !parked_already {
+                let space = self.space(&mut st);
+                let l = self.limits(space);
+                let victims = self.reserve(&mut st, segment, &entry, space, &l)?;
+                drop(st);
+                self.evict(victims, &l);
+                limits = Some(l);
             }
+            parked_already
+        };
+
+        if parked_already {
+            let same = std::fs::read_to_string(&sidecar)
+                .ok()
+                .is_some_and(|s| s == sidecar_contents);
+            if !same {
+                if let Err(e) = write_sidecar(segment, sidecar_contents) {
+                    warn!(
+                        "TAMS: could not rewrite the sidecar of parked segment {} ({}); it \
+                         keeps the one it has",
+                        segment.display(),
+                        e
+                    );
+                }
+            }
+        } else if let Err(e) = write_sidecar(segment, sidecar_contents) {
+            self.lock().remove(segment);
+            return Err(ParkError::Io(e));
         }
         let mut st = self.lock();
         st.reserved.remove(segment);
-        st.insert(
-            segment.to_path_buf(),
-            Entry {
-                start_ns,
-                bytes,
-                seen: Instant::now(),
-            },
-        );
+        st.insert(segment.to_path_buf(), entry);
         if let Some(l) = limits {
             self.warn_usage(&mut st, &l);
         }
+        drop(st);
+        crate::tams::drain::wake();
         Ok(())
     }
 
-    /// Make room for a new segment of `bytes`, under the lock: choose the
-    /// oldest parked segments (never `segment`, one being parked, or one an
-    /// uploader is busy with) whose deletion brings `bytes` more under the
-    /// cap and keeps the free space, take them out of the index and reserve
-    /// `segment`'s bytes. Deletes nothing: the caller deletes the victims
-    /// ([`Self::evict`]) without the lock. When even all of them would not
-    /// be enough, nothing is chosen and the park is refused.
+    /// Make room for a new segment, under the lock: choose the oldest parked
+    /// segments (never `segment`, one being parked, or one an uploader or the
+    /// drainer is busy with) whose deletion brings `entry.bytes` more under
+    /// the cap and keeps the free space, take them out of the index and
+    /// reserve `segment`'s bytes. Deletes nothing: the caller deletes the
+    /// victims ([`Self::evict`]) without the lock. When even all of them
+    /// would not be enough, nothing is chosen and the park is refused.
     fn reserve(
         &self,
         st: &mut State,
         segment: &Path,
-        start_ns: u64,
-        bytes: u64,
+        entry: &Entry,
         space: Option<Space>,
         limits: &ParkLimits,
     ) -> Result<Vec<Victim>, ParkError> {
         st.remove(segment);
         let need_cap = st
             .total
-            .saturating_add(bytes)
+            .saturating_add(entry.bytes)
             .saturating_sub(limits.max_total_bytes);
         let need_free = space.map_or(0, |s| limits.min_free_bytes.saturating_sub(s.free));
         let need = need_cap.max(need_free);
@@ -689,13 +795,13 @@ impl Parking {
                 let Some(claim) = crate::tams::uploader::Claim::take(&path) else {
                     continue;
                 };
-                let Some(entry) = st.entries.get(&path).copied() else {
+                let Some(victim) = st.entries.get(&path).cloned() else {
                     continue;
                 };
-                planned = planned.saturating_add(entry.bytes);
+                planned = planned.saturating_add(victim.bytes);
                 victims.push(Victim {
                     path,
-                    entry,
+                    entry: victim,
                     _claim: claim,
                 });
             }
@@ -729,14 +835,7 @@ impl Parking {
             st.adjust_free(planned, 0);
         }
         st.reserved.insert(segment.to_path_buf());
-        st.insert(
-            segment.to_path_buf(),
-            Entry {
-                start_ns,
-                bytes,
-                seen: Instant::now(),
-            },
-        );
+        st.insert(segment.to_path_buf(), entry.clone());
         Ok(victims)
     }
 
@@ -766,11 +865,12 @@ impl Parking {
                 }
             }
             let _ = std::fs::remove_file(crate::tams::uploader::sidecar_path(&v.path));
+            crate::tams::uploader::forget_allocation(&v.path);
         }
         let mut st = self.lock();
         for v in kept {
             st.adjust_free(0, v.entry.bytes);
-            st.insert(v.path.clone(), v.entry);
+            st.insert(v.path.clone(), v.entry.clone());
         }
         if count > 0 {
             st.evicted.0 += count;
@@ -823,42 +923,102 @@ impl Parking {
 
     /// Forget a parked segment that was deleted (uploaded, or given up).
     pub fn forget(&self, segment: &Path) {
-        self.lock().remove(segment);
+        let mut st = self.lock();
+        st.remove(segment);
+        st.forgotten.insert(segment.to_path_buf(), Instant::now());
     }
 
     /// Replace what the index knows of `dir` with a fresh scan of it, taken
     /// at `scanned_at`: corrects segments deleted or added behind its back.
-    /// A segment parked after the scan began is kept.
-    pub fn sync_dir(
+    /// A segment parked after the scan began is kept, and one forgotten after
+    /// it began (the drainer uploaded it while the scan ran) is not brought
+    /// back.
+    pub(crate) fn sync_dir(
         &self,
         dir: &Path,
         scanned_at: Instant,
-        parked: impl IntoIterator<Item = (PathBuf, u64, u64)>,
+        parked: impl IntoIterator<Item = crate::tams::uploader::Parked>,
     ) {
         let mut st = self.lock();
         let stale: Vec<PathBuf> = st
-            .entries
-            .iter()
-            .filter(|(p, e)| {
-                p.parent() == Some(dir) && e.seen < scanned_at && !st.reserved.contains(*p)
+            .by_dir
+            .get(dir)
+            .into_iter()
+            .flatten()
+            .filter(|(_, p)| {
+                !st.reserved.contains(p) && st.entries.get(p).is_some_and(|e| e.seen < scanned_at)
             })
-            .map(|(p, _)| p.clone())
+            .map(|(_, p)| p.clone())
             .collect();
         for p in stale {
             st.remove(&p);
         }
-        for (path, start_ns, bytes) in parked {
-            if !st.entries.contains_key(&path) {
+        for p in parked {
+            let gone_since = st.forgotten.get(&p.path).is_some_and(|t| *t >= scanned_at);
+            if !gone_since && !st.entries.contains_key(&p.path) {
                 st.insert(
-                    path,
+                    p.path,
                     Entry {
-                        start_ns,
-                        bytes,
+                        start_ns: p.start_ns,
+                        end_ns: p.end_ns,
+                        target: p.target,
+                        bytes: p.bytes,
                         seen: scanned_at,
                     },
                 );
             }
         }
+        // Rescans run one directory at a time: what was forgotten before
+        // this one began can no longer be in a listing still to come.
+        st.forgotten.retain(|_, t| *t >= scanned_at);
+    }
+
+    /// The flow directories that hold parked segments, in order.
+    pub fn dirs(&self) -> Vec<PathBuf> {
+        self.lock().by_dir.keys().cloned().collect()
+    }
+
+    /// Up to `limit` parked segments of `dir`, oldest first, after `after`
+    /// (a `(start_ns, path)` of an earlier page).
+    pub fn page(
+        &self,
+        dir: &Path,
+        after: Option<&(u64, PathBuf)>,
+        limit: usize,
+    ) -> Vec<ParkedSegment> {
+        use std::ops::Bound;
+        let st = self.lock();
+        let Some(set) = st.by_dir.get(dir) else {
+            return Vec::new();
+        };
+        let from = match after {
+            Some(a) => Bound::Excluded(a.clone()),
+            None => Bound::Unbounded,
+        };
+        set.range((from, Bound::Unbounded))
+            .filter(|(_, path)| !st.reserved.contains(path))
+            .take(limit)
+            .filter_map(|(_, path)| {
+                let e = st.entries.get(path)?;
+                Some(ParkedSegment {
+                    path: path.clone(),
+                    start_ns: e.start_ns,
+                    end_ns: e.end_ns,
+                    target: e.target.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Whether the index holds `segment`.
+    pub fn contains(&self, segment: &Path) -> bool {
+        let st = self.lock();
+        st.entries.contains_key(segment) && !st.reserved.contains(segment)
+    }
+
+    /// The root this index covers.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// Total size of what is parked, as the index knows it.
@@ -931,20 +1091,14 @@ fn scan_root(root: &Path) -> Vec<(PathBuf, Entry)> {
             else {
                 continue;
             };
-            let start = std::fs::read_to_string(&sidecar)
+            let Some(bytes) = std::fs::metadata(&segment).ok().map(|m| m.len()) else {
+                continue;
+            };
+            let entry = std::fs::read_to_string(&sidecar)
                 .ok()
-                .and_then(|s| crate::tams::uploader::parse_sidecar(&s))
-                .map(|(start_ns, _, _)| start_ns);
-            let bytes = std::fs::metadata(&segment).ok().map(|m| m.len());
-            if let (Some(start_ns), Some(bytes)) = (start, bytes) {
-                found.push((
-                    segment,
-                    Entry {
-                        start_ns,
-                        bytes,
-                        seen: now,
-                    },
-                ));
+                .and_then(|s| Entry::from_sidecar(&s, bytes, now));
+            if let Some(entry) = entry {
+                found.push((segment, entry));
             }
         }
     }
@@ -963,11 +1117,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tams_park_dir_is_one_level_per_tams_flow() {
+    fn tams_park_dir_is_one_level_per_tams_flow_and_gateway() {
         let id = "6f1c2a4e-0b7d-5c3e-9a1f-2d4b6c8e0a1b";
-        assert_eq!(flow_dir(id), root().join(id));
+        let gw = "https://gw.example/tams";
+        let dir = flow_dir(gw, id);
+        assert_eq!(dir.parent(), Some(root().as_path()));
+        assert!(dir.file_name().unwrap().to_string_lossy().starts_with(id));
+        // The same gateway, written another way, is the same directory.
+        assert_eq!(flow_dir("https://user:secret@gw.example/tams/", id), dir);
+        // Another gateway is another directory.
+        assert_ne!(flow_dir("https://other.example/tams", id), dir);
         // An id never escapes the root or adds a level.
-        let odd = flow_dir("../x/y");
+        let odd = flow_dir(gw, "../x/y");
         assert_eq!(odd.strip_prefix(root()).unwrap().iter().count(), 1);
     }
 
@@ -1081,9 +1242,8 @@ mod tests {
         assert!(r.is_ok() && parked(&b40) && parked(&a50));
     }
 
-    /// Short of free space, the oldest parked segments go first; when even
-    /// deleting all of them is not enough (the volume is filled by something
-    /// else), the new segment is refused and nothing is deleted for it.
+    /// Short of free space, the oldest parked segments go first; when that is
+    /// not enough, the new segment is refused and nothing is written for it.
     #[test]
     fn tams_park_keeps_free_space_or_refuses() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1139,80 +1299,6 @@ mod tests {
         assert_eq!(p.total_bytes(), 200);
     }
 
-    /// A segment parked again (a retry that failed again) is on disk and
-    /// counted already: short of free space, it deletes no older segment and
-    /// is not refused, so the caller never deletes it for space.
-    #[test]
-    fn tams_park_again_needs_no_new_space() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let limits = ParkLimits {
-            max_total_bytes: 200,
-            min_free_bytes: 2_000,
-        };
-        let space = fake(10_000);
-        let p = Parking::new(root.into(), Some(limits), Box::new(space.clone()));
-        let (a10, _) = park_one(&p, root, "a", 10);
-        let (b20, _) = park_one(&p, root, "b", 20);
-
-        // The volume fills with something else.
-        space.0.lock().unwrap().free = 500;
-        std::thread::sleep(SPACE_CACHE);
-        let start_ns = 20 * 1_000_000_000;
-        let contents = format!("{} {}", start_ns, start_ns + 1_000_000_000);
-        let r = p.park(&b20, start_ns, &contents);
-        assert!(r.is_ok(), "{:?}", r);
-        assert!(parked(&a10) && parked(&b20));
-        assert_eq!(p.total_bytes(), 200);
-        // Also when the index has not seen it (a new process before its scan).
-        let fresh = Parking::new(root.into(), Some(limits), Box::new(space.clone()));
-        *fresh.scanned.lock().unwrap() = true;
-        assert!(fresh.park(&b20, start_ns, &contents).is_ok());
-        assert!(parked(&a10) && parked(&b20));
-    }
-
-    /// A park does not wait for the startup scan, which runs without the
-    /// index's lock; the scan's merge then counts what was parked before,
-    /// and does not bring back what went meanwhile.
-    #[test]
-    fn tams_park_does_not_wait_for_the_startup_scan() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().to_path_buf();
-        let limits = ParkLimits::UNLIMITED;
-        let before = Parking::new(root.clone(), Some(limits), Box::new(fake(u64::MAX)));
-        let (a10, _) = park_one(&before, &root, "a", 10);
-        let (a11, _) = park_one(&before, &root, "a", 11);
-
-        let p = std::sync::Arc::new(Parking::new(
-            root.clone(),
-            Some(limits),
-            Box::new(fake(u64::MAX)),
-        ));
-        // A scan runs elsewhere.
-        let gate = p.scanned.lock().unwrap();
-        p.lock().scanning = true;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (p2, root2) = (p.clone(), root.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(park_one(&p2, &root2, "b", 20));
-            // The index can be read meanwhile.
-            let _ = p2.total_bytes();
-        });
-        let (b20, r) = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the park waited for the scan");
-        assert!(r.is_ok() && parked(&b20));
-        // Uploaded while the scan runs.
-        std::fs::remove_file(&a11).unwrap();
-        p.forget(&a11);
-        drop(gate);
-
-        p.warm_up();
-        let has = |seg: &Path| p.lock().entries.contains_key(seg);
-        assert!(has(&a10) && has(&b20) && !has(&a11));
-        assert_eq!(p.total_bytes(), 200);
-    }
-
     /// Parks from many threads at once, with deletions for space, keep the
     /// index and the disk in step and the total under the cap.
     #[test]
@@ -1263,6 +1349,128 @@ mod tests {
         assert!(done_rx.try_recv().is_err(), "the job ran on the caller");
         release_tx.send(()).unwrap();
         done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    /// A rescan lists a segment, the drainer uploads and forgets it, and the
+    /// rescan's result comes in after: the segment is not brought back, so
+    /// the total does not count it and no older segment is deleted for it.
+    #[test]
+    fn tams_sync_does_not_bring_back_a_segment_forgotten_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let p = Parking::new(root.into(), None, Box::new(fake(u64::MAX)));
+        let (a10, _) = park_one(&p, root, "a", 10);
+        let (a20, _) = park_one(&p, root, "a", 20);
+        let listed = |seg: &Path, start_s: u64| crate::tams::uploader::Parked {
+            path: seg.to_path_buf(),
+            start_ns: start_s * 1_000_000_000,
+            end_ns: (start_s + 1) * 1_000_000_000,
+            target: None,
+            bytes: 100,
+        };
+        // The rescan begins and lists both.
+        let scanned_at = Instant::now();
+        let scan = vec![listed(&a10, 10), listed(&a20, 20)];
+        // Meanwhile the drainer uploads a10.
+        std::fs::remove_file(&a10).unwrap();
+        p.forget(&a10);
+        p.sync_dir(&root.join("a"), scanned_at, scan);
+        assert_eq!(p.total_bytes(), 100);
+        let page: Vec<PathBuf> = p
+            .page(&root.join("a"), None, 10)
+            .into_iter()
+            .map(|s| s.path)
+            .collect();
+        assert_eq!(page, vec![a20.clone()]);
+        // A later rescan that finds it on disk again (it was not deleted
+        // after all) takes it in.
+        std::fs::write(&a10, [0u8; 100]).unwrap();
+        p.sync_dir(
+            &root.join("a"),
+            Instant::now(),
+            vec![listed(&a10, 10), listed(&a20, 20)],
+        );
+        assert_eq!(p.total_bytes(), 200);
+    }
+
+    /// A segment parked again (a drain retry that failed) is on disk and
+    /// counted already: short of free space, it deletes no older segment and
+    /// is not refused.
+    #[test]
+    fn tams_park_again_needs_no_new_space() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let limits = ParkLimits {
+            max_total_bytes: u64::MAX,
+            min_free_bytes: 2_000,
+        };
+        let space = fake(10_000);
+        let p = Parking::new(root.into(), Some(limits), Box::new(space.clone()));
+        let (a10, _) = park_one(&p, root, "a", 10);
+        let (b20, _) = park_one(&p, root, "b", 20);
+
+        // The volume fills with something else.
+        space.0.lock().unwrap().free = 500;
+        std::thread::sleep(SPACE_CACHE);
+        let start_ns = 20 * 1_000_000_000;
+        let contents = format!("{} {}", start_ns, start_ns + 1_000_000_000);
+        let r = p.park(&b20, start_ns, &contents);
+        assert!(r.is_ok(), "{:?}", r);
+        assert!(parked(&a10) && parked(&b20));
+        assert_eq!(p.total_bytes(), 200);
+        // Also when the index has not seen it (a new process before its scan).
+        let fresh = Parking::new(root.into(), Some(limits), Box::new(space.clone()));
+        *fresh.scanned.lock().unwrap() = true;
+        assert!(fresh.park(&b20, start_ns, &contents).is_ok());
+        assert!(parked(&a10) && parked(&b20));
+    }
+
+    /// A park (on a streaming thread) does not wait for the startup scan,
+    /// which runs without the index's lock; the scan's merge then counts what
+    /// was parked before, and does not bring back what went meanwhile.
+    #[test]
+    fn tams_park_does_not_wait_for_the_startup_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let limits = ParkLimits {
+            max_total_bytes: u64::MAX,
+            min_free_bytes: 0,
+        };
+        let before = Parking::new(root.clone(), Some(limits), Box::new(fake(u64::MAX)));
+        let (a10, _) = park_one(&before, &root, "a", 10);
+        let (a11, _) = park_one(&before, &root, "a", 11);
+
+        let p = std::sync::Arc::new(Parking::new(
+            root.clone(),
+            Some(limits),
+            Box::new(fake(u64::MAX)),
+        ));
+        // A scan runs elsewhere.
+        let gate = p.scanned.lock().unwrap();
+        p.lock().scanning = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (p2, root2) = (p.clone(), root.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(park_one(&p2, &root2, "b", 20));
+        });
+        let (b20, r) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the park waited for the scan");
+        assert!(r.is_ok() && parked(&b20));
+        // Uploaded while the scan runs.
+        p.forget(&a11);
+        drop(gate);
+
+        p.warm_up();
+        assert!(p.contains(&a10) && p.contains(&b20) && !p.contains(&a11));
+        assert_eq!(p.total_bytes(), 200);
+        assert_eq!(p.dirs(), vec![root.join("a"), root.join("b")]);
+        let page = p.page(&root.join("a"), None, 10);
+        assert_eq!(page.len(), 1);
+        assert_eq!(
+            (page[0].start_ns, page[0].end_ns),
+            (10_000_000_000, 11_000_000_000)
+        );
     }
 
     #[test]
