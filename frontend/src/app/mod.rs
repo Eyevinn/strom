@@ -554,6 +554,10 @@ where
 
 /// The main Strom application.
 pub struct StromApp {
+    /// WebSocket client, kept so its native task stops when it is replaced or dropped
+    /// (logout, session expiry). WASM reloads the page instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    ws_client: Option<crate::ws::WebSocketClient>,
     /// API client for backend communication
     api: ApiClient,
     /// List of all flows
