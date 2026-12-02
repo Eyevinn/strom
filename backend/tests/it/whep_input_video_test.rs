@@ -371,3 +371,50 @@ fn unlinked_video_out_is_discarded_undecoded() {
     drop(client);
     drop(server);
 }
+
+/// Wiring guard for #953: the WHEP Input built with `whepclientsrc` must catch
+/// anything its bin removes from itself while still above NULL (see
+/// `strom::gst::orphan_guard`).
+///
+/// webrtcsrc's own task takes each session bin to NULL and removes it from a
+/// thread of its own, a race this test cannot force. It checks the wiring
+/// instead: a child at READY is removed from the `whepclientsrc` bin of a
+/// running WHEP Input, and must be at NULL afterwards. Without the
+/// `orphan_guard::install` call in `build_whepclientsrc` it stays at READY.
+#[test]
+fn whepclientsrc_bin_drives_a_removed_child_to_null() {
+    if !available() {
+        return;
+    }
+    let server = start_server("whep-in-video-d");
+    let (client, _) = build_client(&server.url, "whepclientsrc", false);
+
+    let bin = client.by_id["cli:whepclientsrc"]
+        .clone()
+        .downcast::<gst::Bin>()
+        .expect("whepclientsrc is a bin");
+
+    // Stand-in for a session bin: a child above NULL that the bin lets go of.
+    let child = gst::ElementFactory::make("fakesink")
+        .name("orphan-guard-probe")
+        .build()
+        .expect("fakesink is part of gstreamer core");
+    bin.add(&child).unwrap();
+    child
+        .set_state(gst::State::Ready)
+        .expect("child reaches READY");
+    assert_eq!(child.current_state(), gst::State::Ready);
+
+    bin.remove(&child).unwrap();
+    assert_eq!(
+        child.current_state(),
+        gst::State::Null,
+        "child removed from the whepclientsrc bin was left above NULL: \
+         orphan_guard::install is missing from build_whepclientsrc"
+    );
+
+    drop(child);
+    drop(bin);
+    drop(client);
+    drop(server);
+}
