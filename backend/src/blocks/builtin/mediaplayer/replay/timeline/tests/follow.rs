@@ -68,6 +68,23 @@ fn a_follower_has_the_leaders_cursor_and_speed() {
     assert_eq!(cams.cursor_tai(TICK).unwrap().0, BASE + 10 * S + TICK / 2);
 }
 
+/// The players ask a group for its cursor through `cursor_item`, once per
+/// tick. A follower answers with its leader's cursor and no queued clip: it
+/// read its own, parked anchor before, and the angles of a following group
+/// showed one frozen picture.
+#[test]
+fn a_follower_answers_the_players_with_its_leaders_cursor() {
+    let (clip, cams, _keep) = groups();
+    cams.apply_at(seek_tai(BASE + 40 * S), 0).unwrap();
+    cams.apply_at(follow("clip", None), 0).unwrap();
+    for k in 1..10 {
+        let rt = k * TICK;
+        let (t, item) = cams.cursor_item(rt).unwrap();
+        assert_eq!(t, clip.cursor_tai(rt).unwrap().0, "tick {}", k);
+        assert_eq!(item, 0);
+    }
+}
+
 #[test]
 fn the_offset_moves_the_follower_on_the_axis() {
     let (clip, cams, _keep) = groups();
