@@ -10,6 +10,8 @@
 //!   every connected track before data flows.
 //! - `stalled_track`, in `recorder_stall_test`: a track that stops delivering
 //!   must not freeze the rest.
+//! - `late_first_data`: a recorder whose first buffer arrives after the flow is
+//!   PLAYING must not pull the pipeline back to PAUSED.
 //! - `splitmux_threading`: one upstream streaming task feeding every track must
 //!   not deadlock `splitmuxsink`.
 
@@ -428,7 +430,7 @@ mod unfed_track {
 
     /// Demux a recording and report which media kinds it contains, as
     /// `(has_video, has_audio)`.
-    fn stream_kinds(path: &Path, container: &str) -> (bool, bool) {
+    pub(super) fn stream_kinds(path: &Path, container: &str) -> (bool, bool) {
         let demux_factory = match container {
             "mkv" => "matroskademux",
             "mpegts" => "tsdemux",
@@ -934,5 +936,159 @@ mod splitmux_threading {
             files
         );
         assert!(total_bytes(&files) > 0, "recorded fragments were empty");
+    }
+}
+
+/// A recorder whose input carries its first buffer after the flow is PLAYING —
+/// a guest joining an empty mixer channel — must not report the flow as PAUSED.
+///
+/// The recorder's `splitmuxsink` is locked until the first caps, then brought in
+/// with `sync_state_with_parent()`. The sink is async, so without
+/// `async-handling` its ASYNC_START reaches the pipeline, which drops to PAUSED
+/// until the sink prerolls and then returns to PLAYING. Strom broadcasts each of
+/// those as `FlowStateChanged`, so clients saw a Paused event on every late join.
+/// The media is not disturbed; only the reported state flips.
+///
+/// The tests watch the pipeline's own STATE_CHANGED messages after it reached
+/// PLAYING. Remove `async-handling` from the recorder and they report
+/// `Paused->Paused` / `Paused->Playing` changes and fail.
+mod late_first_data {
+    use super::*;
+
+    /// How long the input is held back after the pipeline reached PLAYING.
+    const HOLD_BACK: Duration = Duration::from_millis(1500);
+
+    /// Run a flow whose recorder `rec_late` gets its first event and buffer
+    /// `HOLD_BACK` after PLAYING, optionally next to a recorder `rec_idle` that
+    /// never gets data. Returns the pipeline state changes seen after PLAYING
+    /// that left it in PAUSED, whether EOS arrived, and the files `rec_late`
+    /// wrote.
+    fn run(media_root: &Path, with_idle_recorder: bool) -> (Vec<String>, bool, Vec<PathBuf>) {
+        let pipeline = gst::Pipeline::new();
+        let late = add_mp4_recorder(&pipeline, "rec_late", media_root, 1, 0);
+        let enc = video_source(&pipeline, 60, true);
+        enc.link(&late.input("video_input_0"))
+            .expect("link video into recorder");
+        late.run_setups();
+        if with_idle_recorder {
+            let idle = add_mp4_recorder(&pipeline, "rec_idle", media_root, 1, 0);
+            feed_nothing(&pipeline, &idle.input("video_input_0"));
+            idle.run_setups();
+        }
+
+        // Hold back everything, stream-start and caps included: the recorder
+        // activates its sink on the first caps, which must come after PLAYING.
+        let enc_src = enc.static_pad("src").expect("encoder src pad");
+        let mut probe = enc_src.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
+            gst::PadProbeReturn::Ok
+        });
+        assert!(probe.is_some(), "could not block the encoder output");
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline accepts PLAYING");
+        assert_reached_playing(
+            pipeline.state(gst::ClockTime::from_seconds(15)),
+            "a recorder whose input is held back",
+        );
+
+        let bus = pipeline.bus().expect("pipeline has a bus");
+        // Everything up to PLAYING is expected; only what follows is the bug.
+        while let Some(msg) = bus.pop() {
+            if let gst::MessageView::Error(err) = msg.view() {
+                panic!("pipeline error while starting: {}", err.error());
+            }
+        }
+
+        let mut paused: Vec<String> = Vec::new();
+        let started = Instant::now();
+        let mut released = false;
+        let mut reached_eos = false;
+        let deadline = started + Duration::from_secs(30);
+        while Instant::now() < deadline && !reached_eos {
+            if let Some(id) = probe.take_if(|_| started.elapsed() >= HOLD_BACK) {
+                enc_src.remove_probe(id);
+                released = true;
+            }
+            let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(50)) else {
+                continue;
+            };
+            match msg.view() {
+                gst::MessageView::StateChanged(sc)
+                    if msg.src().is_some_and(|s| s.is::<gst::Pipeline>()) =>
+                {
+                    if sc.current() == gst::State::Paused {
+                        paused.push(format!(
+                            "{}ms {:?}->{:?} (pending {:?})",
+                            started.elapsed().as_millis(),
+                            sc.old(),
+                            sc.current(),
+                            sc.pending()
+                        ));
+                    }
+                }
+                gst::MessageView::Eos(_) => reached_eos = true,
+                gst::MessageView::Error(err) => panic!(
+                    "pipeline error from {:?}: {} ({:?})",
+                    err.src().map(|s| s.path_string()),
+                    err.error(),
+                    err.debug()
+                ),
+                _ => {}
+            }
+        }
+        assert!(released, "the input was never released");
+
+        let files = recordings(media_root, "rec_late");
+        pipeline
+            .set_state(gst::State::Null)
+            .expect("pipeline to NULL");
+        (paused, reached_eos, files)
+    }
+
+    fn assert_late_join_is_quiet(with_idle_recorder: bool) {
+        if !plugins_available() || !common::plugins_available(&["qtdemux", "mp4mux"]) {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let media_root = tmp.path();
+
+        let (paused, reached_eos, files) = run(media_root, with_idle_recorder);
+
+        assert!(
+            paused.is_empty(),
+            "the pipeline went back to PAUSED after PLAYING when a recorder's first buffer \
+             arrived: {paused:?}"
+        );
+        assert!(reached_eos, "pipeline never reached EOS within 30s");
+        assert!(
+            total_bytes(&files) > 0,
+            "the late recorder wrote nothing; files present: {:?}",
+            recordings(media_root, "")
+        );
+        // Counterpart: absorbing the sink's async state change must not
+        // leave a file that does not play.
+        let (has_video, _) = super::unfed_track::stream_kinds(&files[0], "mp4");
+        assert!(has_video, "the recording has no video stream: {files:?}");
+        if with_idle_recorder {
+            assert_eq!(
+                total_bytes(&recordings(media_root, "rec_idle")),
+                0,
+                "the recorder with no data wrote content"
+            );
+        }
+    }
+
+    /// One recorder, first buffer 1.5 s after PLAYING.
+    #[test]
+    fn late_first_buffer_does_not_pause_the_pipeline() {
+        assert_late_join_is_quiet(false);
+    }
+
+    /// The live-show case: a second recorder never gets data, and the first
+    /// one's late input must still not pause the flow.
+    #[test]
+    fn late_first_buffer_next_to_a_recorder_without_data_does_not_pause_the_pipeline() {
+        assert_late_join_is_quiet(true);
     }
 }

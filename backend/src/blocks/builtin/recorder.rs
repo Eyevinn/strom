@@ -72,7 +72,15 @@ pub const SPLITMUXSINK_SUFFIX: &str = "splitmuxsink";
 /// PLAYING — and a flow where only some inputs are live has recorders in
 /// exactly that position. Locked, the sink sits in NULL and writes no file
 /// until `activate_recording_sink` brings it in on a track's first caps.
+///
+/// `async-handling` is the second half. Unlocked in a running pipeline, the sink
+/// still has to preroll, and its ASYNC_START would otherwise reach the pipeline
+/// and flip a PLAYING flow to PAUSED (and broadcast `FlowStateChanged`) until the
+/// first buffers land. With it the splitmuxsink bin absorbs its own async state
+/// change, as the late-joining decodebins of the WHIP and TS inputs do. It does
+/// not hide a preroll failure: an ERROR still reaches the pipeline bus.
 fn prepare_idle_recording_sink(sink: &gst::Element) {
+    sink.set_property("async-handling", true);
     sink.set_locked_state(true);
 }
 
