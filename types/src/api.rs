@@ -1387,3 +1387,26 @@ pub struct WhepEndpointResponse {
 /// Former name of [`WhepEndpointResponse`], kept for existing clients. The
 /// JSON shape is the same.
 pub type MultiviewEndpointResponse = WhepEndpointResponse;
+
+/// One input's tile in a Strip Switcher's strip, in pixels of the strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StripTile {
+    /// Input number (`video_in_<input>`).
+    pub input: usize,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A Strip Switcher's strip: its canvas and where each input's tile sits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StripLayout {
+    pub width: u32,
+    pub height: u32,
+    pub columns: usize,
+    pub rows: usize,
+    pub tiles: Vec<StripTile>,
+}

@@ -2803,6 +2803,53 @@
         }
       }
     },
+    "/api/flows/{flow_id}/blocks/{block_id}/strip-layout": {
+      "get": {
+        "tags": [
+          "blocks"
+        ],
+        "summary": "Get the strip layout of a Strip Switcher block: the strip's size and each\ninput's tile, for a page that maps a click on the strip to an input.",
+        "operationId": "get_strip_layout",
+        "parameters": [
+          {
+            "name": "flow_id",
+            "in": "path",
+            "description": "Flow ID (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "block_id",
+            "in": "path",
+            "description": "Strip Switcher block ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The strip's canvas and tiles",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StripLayout"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The block's settings do not make a valid strip"
+          },
+          "404": {
+            "description": "Flow not found, or the block is not a Strip Switcher"
+          }
+        }
+      }
+    },
     "/api/flows/{flow_id}/blocks/{block_id}/transition": {
       "post": {
         "tags": [
@@ -14019,6 +14066,81 @@
       },
       "String": {
         "type": "string"
+      },
+      "StripLayout": {
+        "type": "object",
+        "description": "A Strip Switcher's strip: its canvas and where each input's tile sits.",
+        "required": [
+          "width",
+          "height",
+          "columns",
+          "rows",
+          "tiles"
+        ],
+        "properties": {
+          "columns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "height": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StripTile"
+            }
+          },
+          "width": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "StripTile": {
+        "type": "object",
+        "description": "One input's tile in a Strip Switcher's strip, in pixels of the strip.",
+        "required": [
+          "input",
+          "x",
+          "y",
+          "width",
+          "height"
+        ],
+        "properties": {
+          "height": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "input": {
+            "type": "integer",
+            "description": "Input number (`video_in_<input>`).",
+            "minimum": 0
+          },
+          "width": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "x": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "y": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
       },
       "StromEvent": {
         "oneOf": [

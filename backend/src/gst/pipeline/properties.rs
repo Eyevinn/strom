@@ -211,6 +211,18 @@ impl PipelineManager {
             return Ok(());
         }
 
+        // Strip Switcher: `program` is an input number, and the selector takes
+        // a pad.
+        if let Some(result) =
+            crate::blocks::builtin::strip_switcher::set_program(element, property_name, value)
+        {
+            return result.map_err(|reason| PipelineError::InvalidProperty {
+                element: element_id.to_string(),
+                property: property_name.to_string(),
+                reason,
+            });
+        }
+
         // HTML Input: cefsrc loads a new URL into a running browser, but does
         // not flag the property as mutable in PLAYING.
         if let Some(result) = crate::blocks::builtin::html_input::try_apply_live_url(
@@ -302,6 +314,11 @@ impl PipelineManager {
             element_id,
             property_name,
         ) {
+            return Ok(v);
+        }
+
+        if let Some(v) = crate::blocks::builtin::strip_switcher::program_of(element, property_name)
+        {
             return Ok(v);
         }
 

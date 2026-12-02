@@ -1,0 +1,178 @@
+//! Block definition for the Strip Switcher.
+
+use super::builder::{ACTIVE_INPUT_PROPERTY, SELECTOR_ID};
+use super::BLOCK_ID;
+use strom_types::block::*;
+use strom_types::{
+    common_video_framerate_enum_values, common_video_resolution_enum_values, MediaType,
+    PropertyValue,
+};
+
+pub const MAX_INPUTS: usize = 16;
+pub const DEFAULT_INPUTS: usize = 4;
+pub const DEFAULT_COLUMNS: usize = 4;
+pub const DEFAULT_TILE_WIDTH: u32 = 320;
+pub const DEFAULT_TILE_HEIGHT: u32 = 180;
+pub const DEFAULT_PGM_RESOLUTION: &str = "1280x720";
+pub const DEFAULT_FRAMERATE: &str = "25/1";
+pub const DEFAULT_LATENCY_MS: u64 = 200;
+
+pub fn get_blocks() -> Vec<BlockDefinition> {
+    vec![definition()]
+}
+
+fn block_property(
+    name: &str,
+    label: &str,
+    description: &str,
+    property_type: PropertyType,
+    default: PropertyValue,
+) -> ExposedProperty {
+    ExposedProperty {
+        name: name.to_string(),
+        label: label.to_string(),
+        description: description.to_string(),
+        property_type,
+        default_value: Some(default),
+        mapping: PropertyMapping {
+            element_id: "_block".to_string(),
+            property_name: name.to_string(),
+            transform: None,
+        },
+        live: false,
+        persist: None,
+        visible_when: None,
+    }
+}
+
+fn definition() -> BlockDefinition {
+    let exposed_properties = vec![
+        block_property(
+            "num_inputs",
+            "Number of Inputs",
+            "Video inputs (1-16). Every input can go to program.",
+            PropertyType::UInt,
+            PropertyValue::UInt(DEFAULT_INPUTS as u64),
+        ),
+        block_property(
+            "strip_inputs",
+            "Inputs in the Strip",
+            "The first this many inputs are in the strip; the rest are program-only. 0 = all inputs.",
+            PropertyType::UInt,
+            PropertyValue::UInt(0),
+        ),
+        block_property(
+            "columns",
+            "Tiles per Row",
+            "Tiles in a row of the strip (1-5). The strip is 1 or 2 rows.",
+            PropertyType::UInt,
+            PropertyValue::UInt(DEFAULT_COLUMNS as u64),
+        ),
+        block_property(
+            "tile_width",
+            "Tile Width",
+            "Width of one strip tile in pixels (even, 16-960).",
+            PropertyType::UInt,
+            PropertyValue::UInt(DEFAULT_TILE_WIDTH as u64),
+        ),
+        block_property(
+            "tile_height",
+            "Tile Height",
+            "Height of one strip tile in pixels (even, 16-960).",
+            PropertyType::UInt,
+            PropertyValue::UInt(DEFAULT_TILE_HEIGHT as u64),
+        ),
+        block_property(
+            "strip_framerate",
+            "Strip Framerate",
+            "Framerate of the strip video.",
+            PropertyType::Enum {
+                values: common_video_framerate_enum_values(false),
+            },
+            PropertyValue::String(DEFAULT_FRAMERATE.to_string()),
+        ),
+        block_property(
+            "pgm_resolution",
+            "PGM Resolution",
+            "Resolution of the program output. The selected input is scaled to it, keeping its aspect ratio.",
+            PropertyType::Enum {
+                values: common_video_resolution_enum_values(false),
+            },
+            PropertyValue::String(DEFAULT_PGM_RESOLUTION.to_string()),
+        ),
+        block_property(
+            "pgm_framerate",
+            "PGM Framerate",
+            "Framerate of the program output.",
+            PropertyType::Enum {
+                values: common_video_framerate_enum_values(false),
+            },
+            PropertyValue::String(DEFAULT_FRAMERATE.to_string()),
+        ),
+        block_property(
+            "latency",
+            "Latency (ms)",
+            "How long the strip compositor waits for a late input before it goes on without it.",
+            PropertyType::UInt,
+            PropertyValue::UInt(DEFAULT_LATENCY_MS),
+        ),
+        ExposedProperty {
+            name: "program".to_string(),
+            label: "Program Input".to_string(),
+            description: "The input on the program output. Cut only; changes the picture at once."
+                .to_string(),
+            property_type: PropertyType::UInt,
+            default_value: Some(PropertyValue::UInt(0)),
+            mapping: PropertyMapping {
+                element_id: SELECTOR_ID.to_string(),
+                property_name: ACTIVE_INPUT_PROPERTY.to_string(),
+                transform: None,
+            },
+            live: true,
+            persist: None,
+            visible_when: None,
+        },
+    ];
+
+    BlockDefinition {
+        id: BLOCK_ID.to_string(),
+        name: "Strip Switcher".to_string(),
+        description: "Cut-only switcher with a strip: the selected input as program, and all the inputs as tiles in one video (1 or 2 rows) for a monitor. One encode for the whole strip instead of one per source.".to_string(),
+        category: "Video".to_string(),
+        exposed_properties,
+        external_pads: ExternalPads {
+            inputs: (0..DEFAULT_INPUTS)
+                .map(|i| ExternalPad {
+                    label: Some(format!("V{}", i)),
+                    name: format!("video_in_{}", i),
+                    media_type: MediaType::Video,
+                    internal_element_id: format!("queue_{}", i),
+                    internal_pad_name: "sink".to_string(),
+                })
+                .collect(),
+            outputs: vec![
+                ExternalPad {
+                    label: Some("PGM".to_string()),
+                    name: "pgm_out".to_string(),
+                    media_type: MediaType::Video,
+                    internal_element_id: "pgm_caps".to_string(),
+                    internal_pad_name: "src".to_string(),
+                },
+                ExternalPad {
+                    label: Some("Strip".to_string()),
+                    name: "strip_out".to_string(),
+                    media_type: MediaType::Video,
+                    internal_element_id: "strip_caps".to_string(),
+                    internal_pad_name: "src".to_string(),
+                },
+            ],
+        },
+        built_in: true,
+        ui_metadata: Some(BlockUIMetadata {
+            icon: Some("🎞".to_string()),
+            width: Some(2.0),
+            height: Some(2.5),
+            ..Default::default()
+        }),
+    }
+}

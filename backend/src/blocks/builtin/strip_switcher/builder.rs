@@ -1,0 +1,502 @@
+//! Pipeline construction for the Strip Switcher block (CPU backend).
+
+use super::definition::{
+    DEFAULT_COLUMNS, DEFAULT_FRAMERATE, DEFAULT_INPUTS, DEFAULT_LATENCY_MS, DEFAULT_PGM_RESOLUTION,
+    DEFAULT_TILE_HEIGHT, DEFAULT_TILE_WIDTH, MAX_INPUTS,
+};
+use super::layout::{self, StripLayout, StripParams};
+use crate::blocks::builtin::vision_mixer::properties::{parse_framerate, parse_resolution};
+use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
+use crate::gst::download_front;
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use std::collections::HashMap;
+use strom_types::{
+    block::{ExternalPad, ExternalPads},
+    element::ElementPadRef,
+    MediaType, PropertyValue,
+};
+use tracing::info;
+
+/// The id of the program selector inside the block (the live `program`
+/// property maps to it).
+pub const SELECTOR_ID: &str = "selector";
+
+/// The name `program` has on the selector: not a GStreamer property (the
+/// selector takes a pad), so the pipeline's live-property path hands it to
+/// [`set_program`].
+pub const ACTIVE_INPUT_PROPERTY: &str = "active_input";
+
+pub struct StripSwitcherBuilder;
+
+fn uint(properties: &HashMap<String, PropertyValue>, key: &str, default: u64) -> u64 {
+    match properties.get(key) {
+        Some(PropertyValue::UInt(u)) => *u,
+        Some(PropertyValue::Int(i)) if *i >= 0 => *i as u64,
+        _ => default,
+    }
+}
+
+/// The block's settings, read from its properties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    pub num_inputs: usize,
+    pub strip: StripParams,
+    pub program: usize,
+}
+
+impl Settings {
+    pub fn parse(properties: &HashMap<String, PropertyValue>) -> Self {
+        let num_inputs =
+            (uint(properties, "num_inputs", DEFAULT_INPUTS as u64) as usize).clamp(1, MAX_INPUTS);
+        let strip_inputs = match uint(properties, "strip_inputs", 0) as usize {
+            0 => num_inputs,
+            n => n.min(num_inputs),
+        };
+        Settings {
+            num_inputs,
+            strip: StripParams {
+                strip_inputs,
+                columns: uint(properties, "columns", DEFAULT_COLUMNS as u64) as usize,
+                tile_width: uint(properties, "tile_width", DEFAULT_TILE_WIDTH as u64) as u32,
+                tile_height: uint(properties, "tile_height", DEFAULT_TILE_HEIGHT as u64) as u32,
+            },
+            program: (uint(properties, "program", 0) as usize).min(num_inputs - 1),
+        }
+    }
+
+    /// The strip's geometry.
+    pub fn layout(&self) -> Result<StripLayout, String> {
+        layout::compute(&self.strip)
+    }
+}
+
+fn make(factory: &str, name: &str) -> Result<gst::Element, BlockBuildError> {
+    gst::ElementFactory::make(factory)
+        .name(name)
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", name, e)))
+}
+
+fn caps_of(s: &str) -> Result<gst::Caps, BlockBuildError> {
+    s.parse::<gst::Caps>()
+        .map_err(|_| BlockBuildError::InvalidConfiguration(format!("Invalid caps: {}", s)))
+}
+
+impl BlockBuilder for StripSwitcherBuilder {
+    fn get_external_pads(
+        &self,
+        properties: &HashMap<String, PropertyValue>,
+    ) -> Option<ExternalPads> {
+        let n = Settings::parse(properties).num_inputs;
+        Some(ExternalPads {
+            inputs: (0..n)
+                .map(|i| ExternalPad {
+                    label: Some(format!("V{}", i)),
+                    name: format!("video_in_{}", i),
+                    media_type: MediaType::Video,
+                    internal_element_id: format!("queue_{}", i),
+                    internal_pad_name: "sink".to_string(),
+                })
+                .collect(),
+            outputs: vec![
+                ExternalPad {
+                    label: Some("PGM".to_string()),
+                    name: "pgm_out".to_string(),
+                    media_type: MediaType::Video,
+                    internal_element_id: "pgm_caps".to_string(),
+                    internal_pad_name: "src".to_string(),
+                },
+                ExternalPad {
+                    label: Some("Strip".to_string()),
+                    name: "strip_out".to_string(),
+                    media_type: MediaType::Video,
+                    internal_element_id: "strip_caps".to_string(),
+                    internal_pad_name: "src".to_string(),
+                },
+            ],
+        })
+    }
+
+    fn build(
+        &self,
+        instance_id: &str,
+        properties: &HashMap<String, PropertyValue>,
+        _ctx: &BlockBuildContext,
+    ) -> Result<BlockBuildResult, BlockBuildError> {
+        let settings = Settings::parse(properties);
+        let layout = settings
+            .layout()
+            .map_err(BlockBuildError::InvalidConfiguration)?;
+        let (pgm_w, pgm_h) = parse_resolution(properties, "pgm_resolution", DEFAULT_PGM_RESOLUTION);
+        let (pgm_n, pgm_d) = parse_framerate(properties, "pgm_framerate", DEFAULT_FRAMERATE);
+        let (strip_n, strip_d) = parse_framerate(properties, "strip_framerate", DEFAULT_FRAMERATE);
+        let latency_ms = uint(properties, "latency", DEFAULT_LATENCY_MS);
+        info!(
+            "Building Strip Switcher {}: {} inputs, strip {}x{} ({} rows), program {}x{}@{}/{}",
+            instance_id,
+            settings.num_inputs,
+            layout.width,
+            layout.height,
+            layout.rows,
+            pgm_w,
+            pgm_h,
+            pgm_n,
+            pgm_d
+        );
+
+        let id = |name: &str| format!("{}:{}", instance_id, name);
+        let mut elements: Vec<(String, gst::Element)> = Vec::new();
+        let mut links: Vec<(ElementPadRef, ElementPadRef)> = Vec::new();
+
+        // The strip: the CPU compositor. A pad that has not delivered a buffer
+        // is not waited for, so an input that never starts does not hold the
+        // strip back; a stalled one repeats its last frame.
+        let strip_mixer_id = id("strip_mixer");
+        let strip_mixer = gst::ElementFactory::make("compositor")
+            .name(&strip_mixer_id)
+            .property("force-live", true)
+            .build()
+            .map_err(|e| BlockBuildError::ElementCreation(format!("compositor: {}", e)))?;
+        strip_mixer.set_property_from_str("background", "black");
+        if strip_mixer.has_property("latency") {
+            strip_mixer.set_property_from_str("latency", &(latency_ms * 1_000_000).to_string());
+        }
+        if strip_mixer.has_property("ignore-inactive-pads") {
+            strip_mixer.set_property("ignore-inactive-pads", true);
+        }
+        crate::gst::aggregator_start::disarm_start_time_selection(&strip_mixer);
+
+        // The program: one input at a time.
+        let selector_id = id(SELECTOR_ID);
+        let selector = make("input-selector", &selector_id)?;
+        selector.set_property("sync-streams", true);
+        selector.set_property("cache-buffers", false);
+
+        let mut selector_pads = Vec::with_capacity(settings.num_inputs);
+        for i in 0..settings.num_inputs {
+            let queue_id = id(&format!("queue_{}", i));
+            let input_id = id(&format!("input_{}", i));
+            let convert_id = id(&format!("videoconvert_{}", i));
+            let pgm_queue_id = id(&format!("pgm_queue_{}", i));
+
+            let queue = gst::ElementFactory::make("queue")
+                .name(&queue_id)
+                .property("flush-on-eos", true)
+                .build()
+                .map_err(|e| BlockBuildError::ElementCreation(format!("queue_{}: {}", i, e)))?;
+            // GPU memory is downloaded in front of the converter: the CPU
+            // compositor and selector path take system memory.
+            let input = gst::ElementFactory::make("identity")
+                .name(&input_id)
+                .property("silent", true)
+                .build()
+                .map_err(|e| BlockBuildError::ElementCreation(format!("input_{}: {}", i, e)))?;
+            let convert = make("videoconvert", &convert_id)?;
+            let convert_sink = convert.static_pad("sink").ok_or_else(|| {
+                BlockBuildError::ElementCreation(format!("videoconvert_{} has no sink pad", i))
+            })?;
+            download_front::install(
+                &input,
+                &convert_sink,
+                &input_id,
+                &format!("Strip Switcher input {}", i),
+            );
+            // A deselected input must never hold back the strip: its branch to
+            // the selector drops the oldest frames when it is not read.
+            let pgm_queue = gst::ElementFactory::make("queue")
+                .name(&pgm_queue_id)
+                .property("max-size-buffers", 3u32)
+                .property("max-size-bytes", 0u32)
+                .property("max-size-time", 0u64)
+                .build()
+                .map_err(|e| BlockBuildError::ElementCreation(format!("pgm_queue_{}: {}", i, e)))?;
+            pgm_queue.set_property_from_str("leaky", "downstream");
+
+            links.push((
+                ElementPadRef::pad(&queue_id, "src"),
+                ElementPadRef::pad(&input_id, "sink"),
+            ));
+            links.push((
+                ElementPadRef::pad(&input_id, "src"),
+                ElementPadRef::pad(&convert_id, "sink"),
+            ));
+
+            let selector_pad = selector.request_pad_simple("sink_%u").ok_or_else(|| {
+                BlockBuildError::ElementCreation(format!("selector sink pad {}", i))
+            })?;
+            links.push((
+                ElementPadRef::pad(&pgm_queue_id, "src"),
+                ElementPadRef::pad(&selector_id, selector_pad.name().as_str()),
+            ));
+            selector_pads.push(selector_pad);
+
+            elements.push((queue_id, queue));
+            elements.push((input_id, input));
+            elements.push((convert_id.clone(), convert));
+            elements.push((pgm_queue_id.clone(), pgm_queue));
+
+            if let Some(tile) = layout.tiles.get(i) {
+                let tee_id = id(&format!("tee_{}", i));
+                let tee = gst::ElementFactory::make("tee")
+                    .name(&tee_id)
+                    .property("allow-not-linked", true)
+                    .build()
+                    .map_err(|e| BlockBuildError::ElementCreation(format!("tee_{}: {}", i, e)))?;
+                let mixer_pad = strip_mixer.request_pad_simple("sink_%u").ok_or_else(|| {
+                    BlockBuildError::ElementCreation(format!("strip mixer sink pad {}", i))
+                })?;
+                for (name, value) in [
+                    ("xpos", tile.x),
+                    ("ypos", tile.y),
+                    ("width", tile.width),
+                    ("height", tile.height),
+                    ("zorder", i as u32),
+                ] {
+                    mixer_pad.set_property_from_str(name, &value.to_string());
+                }
+                if mixer_pad.has_property("sizing-policy") {
+                    mixer_pad.set_property_from_str("sizing-policy", "keep-aspect-ratio");
+                }
+                links.push((
+                    ElementPadRef::pad(&convert_id, "src"),
+                    ElementPadRef::pad(&tee_id, "sink"),
+                ));
+                links.push((
+                    ElementPadRef::pad(&tee_id, "src_0"),
+                    ElementPadRef::pad(&strip_mixer_id, mixer_pad.name().as_str()),
+                ));
+                links.push((
+                    ElementPadRef::pad(&tee_id, "src_1"),
+                    ElementPadRef::pad(&pgm_queue_id, "sink"),
+                ));
+                elements.push((tee_id, tee));
+            } else {
+                links.push((
+                    ElementPadRef::pad(&convert_id, "src"),
+                    ElementPadRef::pad(&pgm_queue_id, "sink"),
+                ));
+            }
+        }
+        if let Some(pad) = selector_pads.get(settings.program) {
+            selector.set_property("active-pad", pad);
+        }
+
+        // Program: the selected input, scaled with its aspect kept, at the
+        // program's rate.
+        let pgm_convert_id = id("pgm_convert");
+        let pgm_scale_id = id("pgm_scale");
+        let pgm_rate_id = id("pgm_rate");
+        let pgm_caps_id = id("pgm_caps");
+        let pgm_scale = make("videoscale", &pgm_scale_id)?;
+        pgm_scale.set_property("add-borders", true);
+        let pgm_caps = gst::ElementFactory::make("capsfilter")
+            .name(&pgm_caps_id)
+            .property(
+                "caps",
+                caps_of(&format!(
+                    "video/x-raw,width={},height={},framerate={}/{},pixel-aspect-ratio=1/1",
+                    pgm_w, pgm_h, pgm_n, pgm_d
+                ))?,
+            )
+            .build()
+            .map_err(|e| BlockBuildError::ElementCreation(format!("pgm_caps: {}", e)))?;
+        for (from, to) in [
+            (&selector_id, &pgm_convert_id),
+            (&pgm_convert_id, &pgm_scale_id),
+            (&pgm_scale_id, &pgm_rate_id),
+            (&pgm_rate_id, &pgm_caps_id),
+        ] {
+            links.push((
+                ElementPadRef::pad(from, "src"),
+                ElementPadRef::pad(to, "sink"),
+            ));
+        }
+        elements.push((selector_id, selector));
+        elements.push((
+            pgm_convert_id.clone(),
+            make("videoconvert", &pgm_convert_id)?,
+        ));
+        elements.push((pgm_scale_id, pgm_scale));
+        elements.push((pgm_rate_id.clone(), make("videorate", &pgm_rate_id)?));
+        elements.push((pgm_caps_id, pgm_caps));
+
+        // Strip: the compositor's canvas.
+        let strip_caps_id = id("strip_caps");
+        let strip_caps = gst::ElementFactory::make("capsfilter")
+            .name(&strip_caps_id)
+            .property(
+                "caps",
+                caps_of(&format!(
+                    "video/x-raw,width={},height={},framerate={}/{}",
+                    layout.width, layout.height, strip_n, strip_d
+                ))?,
+            )
+            .build()
+            .map_err(|e| BlockBuildError::ElementCreation(format!("strip_caps: {}", e)))?;
+        links.push((
+            ElementPadRef::pad(&strip_mixer_id, "src"),
+            ElementPadRef::pad(&strip_caps_id, "sink"),
+        ));
+        elements.push((strip_mixer_id, strip_mixer));
+        elements.push((strip_caps_id, strip_caps));
+
+        Ok(BlockBuildResult {
+            elements,
+            internal_links: links,
+            bus_message_handler: None,
+            pad_properties: HashMap::new(),
+        })
+    }
+}
+
+fn input_of(value: &PropertyValue) -> Option<usize> {
+    match value {
+        PropertyValue::UInt(u) => Some(*u as usize),
+        PropertyValue::Int(i) if *i >= 0 => Some(*i as usize),
+        _ => None,
+    }
+}
+
+/// Cut the program to input `value`: for the live path of
+/// `update_element_property`, which has `element` and the property name the
+/// block's `program` maps to. `None` when it is not this block's selector.
+pub fn set_program(
+    element: &gst::Element,
+    property_name: &str,
+    value: &PropertyValue,
+) -> Option<Result<(), String>> {
+    if property_name != ACTIVE_INPUT_PROPERTY
+        || element
+            .factory()
+            .is_none_or(|f| f.name() != "input-selector")
+    {
+        return None;
+    }
+    let Some(input) = input_of(value) else {
+        return Some(Err("program: must be an input number".to_string()));
+    };
+    let pad = element.static_pad(&format!("sink_{}", input));
+    Some(match pad {
+        Some(pad) => {
+            element.set_property("active-pad", &pad);
+            Ok(())
+        }
+        None => Err(format!("program: the block has no input {}", input)),
+    })
+}
+
+/// The input on program, read from the selector. `None` until the selector has committed a pad (it does so when data reaches it).
+pub fn program_of(element: &gst::Element, property_name: &str) -> Option<PropertyValue> {
+    if property_name != ACTIVE_INPUT_PROPERTY
+        || element
+            .factory()
+            .is_none_or(|f| f.name() != "input-selector")
+    {
+        return None;
+    }
+    let pad = element.property::<Option<gst::Pad>>("active-pad")?;
+    let n = pad.name().strip_prefix("sink_")?.parse::<u64>().ok()?;
+    Some(PropertyValue::UInt(n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn props(pairs: &[(&str, PropertyValue)]) -> HashMap<String, PropertyValue> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn defaults_make_a_one_row_strip_of_every_input() {
+        let s = Settings::parse(&HashMap::new());
+        assert_eq!(s.num_inputs, 4);
+        assert_eq!(s.strip.strip_inputs, 4);
+        assert_eq!(s.layout().unwrap().width, 1280);
+    }
+
+    #[test]
+    fn strip_inputs_limits_the_strip_and_zero_means_all() {
+        let s = Settings::parse(&props(&[
+            ("num_inputs", PropertyValue::UInt(6)),
+            ("strip_inputs", PropertyValue::UInt(4)),
+        ]));
+        assert_eq!((s.num_inputs, s.strip.strip_inputs), (6, 4));
+        let s = Settings::parse(&props(&[
+            ("num_inputs", PropertyValue::UInt(3)),
+            ("strip_inputs", PropertyValue::UInt(9)),
+        ]));
+        assert_eq!(s.strip.strip_inputs, 3);
+        let s = Settings::parse(&props(&[("num_inputs", PropertyValue::UInt(99))]));
+        assert_eq!(s.num_inputs, MAX_INPUTS);
+    }
+
+    #[test]
+    fn the_program_is_kept_inside_the_inputs() {
+        let s = Settings::parse(&props(&[
+            ("num_inputs", PropertyValue::UInt(3)),
+            ("program", PropertyValue::UInt(7)),
+        ]));
+        assert_eq!(s.program, 2);
+    }
+
+    fn built(pairs: &[(&str, PropertyValue)]) -> Result<BlockBuildResult, BlockBuildError> {
+        gst::init().unwrap();
+        StripSwitcherBuilder.build(
+            "t",
+            &props(pairs),
+            &BlockBuildContext::new(vec![], "all".into()),
+        )
+    }
+
+    #[test]
+    fn the_block_builds_with_cameras_in_the_strip_and_clips_program_only() {
+        let r = built(&[
+            ("num_inputs", PropertyValue::UInt(6)),
+            ("strip_inputs", PropertyValue::UInt(4)),
+        ])
+        .unwrap();
+        let ids: Vec<&str> = r.elements.iter().map(|(i, _)| i.as_str()).collect();
+        for i in 0..4 {
+            assert!(ids.contains(&format!("t:tee_{}", i).as_str()), "tee {}", i);
+        }
+        for i in 4..6 {
+            assert!(!ids.contains(&format!("t:tee_{}", i).as_str()), "tee {}", i);
+            assert!(ids.contains(&format!("t:pgm_queue_{}", i).as_str()));
+        }
+        assert!(ids.contains(&"t:selector"));
+        assert!(ids.contains(&"t:strip_caps"));
+        assert!(ids.contains(&"t:pgm_caps"));
+    }
+
+    #[test]
+    fn nine_tiles_in_four_columns_is_refused() {
+        let err = built(&[("num_inputs", PropertyValue::UInt(9))])
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("rows"), "{}", err);
+    }
+
+    #[test]
+    fn program_accepts_known_inputs_and_refuses_others() {
+        let r = built(&[("num_inputs", PropertyValue::UInt(3))]).unwrap();
+        let (_, selector) = r.elements.iter().find(|(i, _)| i == "t:selector").unwrap();
+        set_program(selector, ACTIVE_INPUT_PROPERTY, &PropertyValue::UInt(2))
+            .unwrap()
+            .unwrap();
+        // The selector commits `active-pad` when the next buffer or stream
+        // start reaches it, so the readback is only meaningful once the flow
+        // runs (see the integration test).
+        assert!(program_of(selector, "other").is_none());
+        assert!(
+            set_program(selector, ACTIVE_INPUT_PROPERTY, &PropertyValue::UInt(3))
+                .unwrap()
+                .is_err()
+        );
+        assert!(set_program(selector, "other", &PropertyValue::UInt(1)).is_none());
+    }
+}
