@@ -172,6 +172,7 @@ impl BlockBuilder for StripSwitcherBuilder {
         let selector = make("input-selector", &selector_id)?;
         selector.set_property("sync-streams", true);
         selector.set_property("cache-buffers", false);
+        keep_program_stream_continuous(&selector);
 
         let mut selector_pads = Vec::with_capacity(settings.num_inputs);
         for i in 0..settings.num_inputs {
@@ -400,6 +401,66 @@ pub fn program_of(element: &gst::Element, property_name: &str) -> Option<Propert
     Some(PropertyValue::UInt(n))
 }
 
+/// Program downstream sees one continuous stream, however often the program
+/// changes input.
+///
+/// A cut makes the selector forward the new input's sticky `stream-start` and
+/// `segment` events. They say nothing new (every input is a stream of the same
+/// kind on the same clock), but a WebRTC viewer's sink (webrtcsink's
+/// StreamProducer) takes them as a restart and re-bases its timestamps: the
+/// RTP timestamps jump forward by the pipeline latency (about 300 ms) while
+/// frames keep arriving, and the browser holds its picture until they catch
+/// up. Measured at the player on a cut: a frame gap of 300-440 ms with the
+/// events, 50 ms (one frame) without. A probe on the selector's source pad
+/// passes the first `stream-start` and drops the rest, and passes a `segment`
+/// only when it differs from the one before it (position and duration do not
+/// count).
+fn keep_program_stream_continuous(selector: &gst::Element) {
+    let Some(src) = selector.static_pad("src") else {
+        return;
+    };
+    let stream_started = std::sync::atomic::AtomicBool::new(false);
+    let last_segment = std::sync::Mutex::new(None::<gst::FormattedSegment<gst::ClockTime>>);
+    src.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_pad, info| {
+        let Some(gst::PadProbeData::Event(event)) = &info.data else {
+            return gst::PadProbeReturn::Ok;
+        };
+        match event.view() {
+            gst::EventView::StreamStart(_) => {
+                if stream_started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return gst::PadProbeReturn::Drop;
+                }
+            }
+            gst::EventView::Segment(e) => {
+                if let Ok(segment) = e.segment().clone().downcast::<gst::ClockTime>() {
+                    let mut last = last_segment.lock().unwrap_or_else(|p| p.into_inner());
+                    if last.as_ref().is_some_and(|l| same_timeline(l, &segment)) {
+                        return gst::PadProbeReturn::Drop;
+                    }
+                    *last = Some(segment);
+                }
+            }
+            _ => {}
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+/// Two segments map buffer timestamps to running time the same way.
+fn same_timeline(
+    a: &gst::FormattedSegment<gst::ClockTime>,
+    b: &gst::FormattedSegment<gst::ClockTime>,
+) -> bool {
+    a.start() == b.start()
+        && a.stop() == b.stop()
+        && a.time() == b.time()
+        && a.base() == b.base()
+        && a.offset() == b.offset()
+        && a.rate() == b.rate()
+        && a.applied_rate() == b.applied_rate()
+        && a.flags() == b.flags()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,5 +559,81 @@ mod tests {
                 .is_err()
         );
         assert!(set_program(selector, "other", &PropertyValue::UInt(1)).is_none());
+    }
+    /// A cut does not send the sink a second `stream-start` or `segment`:
+    /// webrtcsink re-bases its RTP timestamps on them, which froze a viewer's
+    /// picture for about 300 ms on every cut.
+    #[test]
+    fn a_cut_sends_no_new_stream_start_or_segment() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let selector = gst::ElementFactory::make("input-selector").build().unwrap();
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .unwrap();
+        pipeline.add_many([&selector, &sink]).unwrap();
+        selector.link(&sink).unwrap();
+        let mut pads = Vec::new();
+        for _ in 0..2 {
+            let src = gst::ElementFactory::make("videotestsrc")
+                .property("is-live", true)
+                .build()
+                .unwrap();
+            pipeline.add(&src).unwrap();
+            let pad = selector.request_pad_simple("sink_%u").unwrap();
+            src.static_pad("src").unwrap().link(&pad).unwrap();
+            pads.push(pad);
+        }
+        keep_program_stream_continuous(&selector);
+        let starts = Arc::new(AtomicUsize::new(0));
+        let segments = Arc::new(AtomicUsize::new(0));
+        let buffers = Arc::new(AtomicUsize::new(0));
+        {
+            let (starts, segments, buffers) = (starts.clone(), segments.clone(), buffers.clone());
+            sink.static_pad("sink").unwrap().add_probe(
+                gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::BUFFER,
+                move |_, info| {
+                    match &info.data {
+                        Some(gst::PadProbeData::Event(e)) => match e.type_() {
+                            gst::EventType::StreamStart => {
+                                starts.fetch_add(1, Ordering::SeqCst);
+                            }
+                            gst::EventType::Segment => {
+                                segments.fetch_add(1, Ordering::SeqCst);
+                            }
+                            _ => {}
+                        },
+                        Some(gst::PadProbeData::Buffer(_)) => {
+                            buffers.fetch_add(1, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                    gst::PadProbeReturn::Ok
+                },
+            );
+        }
+        selector.set_property("active-pad", &pads[0]);
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let wait_for = |n: usize| {
+            for _ in 0..100 {
+                if buffers.load(Ordering::SeqCst) >= n {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("no buffers after the cut");
+        };
+        wait_for(3);
+        for pad in pads.iter().cycle().skip(1).take(3) {
+            selector.set_property("active-pad", pad);
+            let n = buffers.load(Ordering::SeqCst) + 3;
+            wait_for(n);
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "one stream-start");
+        assert_eq!(segments.load(Ordering::SeqCst), 1, "one segment");
     }
 }
