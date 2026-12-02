@@ -23,7 +23,7 @@
 //! healthy session should never be asked at all, and a stalled one should be
 //! asked a bounded number of times and then left alone.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// How persistently to ask for a keyframe before giving up.
@@ -104,6 +104,10 @@ pub struct VideoDamage {
     /// Access units out of the depayloader since the decoder last produced a
     /// picture.
     undecoded: AtomicU32,
+    /// Access units out of the depayloader since the slot existed. Never
+    /// cleared, so a reader that sees it stand still knows nothing arrived,
+    /// and one that sees it move knows something did. See [`Recovery::observe`].
+    arrivals: AtomicU64,
 }
 
 /// Access units the decoder may take without producing a picture before the
@@ -123,6 +127,7 @@ impl VideoDamage {
     /// does not raise the flag either, which is how every session starts.
     pub fn depayloaded(&self, discont: bool, keyframe: bool) {
         self.undecoded.fetch_add(1, Ordering::Relaxed);
+        self.arrivals.fetch_add(1, Ordering::Relaxed);
         let gap = self.gap.load(Ordering::Relaxed);
         if keyframe {
             if gap && !discont {
@@ -138,6 +143,12 @@ impl VideoDamage {
         if self.undecoded.load(Ordering::Relaxed) != 0 {
             self.undecoded.store(0, Ordering::Relaxed);
         }
+    }
+
+    /// Access units that have left the depayloader, ever. Wraps never in
+    /// practice; compare for change only.
+    pub fn arrivals(&self) -> u64 {
+        self.arrivals.load(Ordering::Relaxed)
     }
 
     pub fn is_damaged(&self) -> bool {
@@ -164,6 +175,12 @@ pub struct RecoveryPolicy {
     pub attempts: u32,
     /// How often the session checks the slot's damage flag.
     pub poll: Duration,
+    /// A stop in the arrival of video this long or longer, followed by video
+    /// again, ends the episode's spent budget: the publisher was not there to
+    /// answer, so the requests sent into the outage say nothing about whether
+    /// it would answer now. Shorter gaps do not count, so a decoder that
+    /// stays wedged while frames keep arriving remains one bounded episode.
+    pub resume_pause: Duration,
 }
 
 impl Default for RecoveryPolicy {
@@ -175,6 +192,9 @@ impl Default for RecoveryPolicy {
             interval: Duration::from_secs(1),
             attempts: 10,
             poll: Duration::from_millis(100),
+            // The same pause the seat liveness judgement calls a new run of
+            // arrivals.
+            resume_pause: crate::whip_session_manager::ARRIVAL_PAUSE,
         }
     }
 }
@@ -200,8 +220,15 @@ pub struct Recovery {
     policy: RecoveryPolicy,
     damaged_since: Option<Duration>,
     last_request: Option<Duration>,
+    /// Requests sent for this episode, for the report.
     requests: u32,
+    /// Requests counted against `attempts`. Starts over when video resumes
+    /// after a pause; `requests` does not.
+    spent: u32,
     gave_up: bool,
+    /// The arrival count last seen, and when it last changed.
+    arrivals: u64,
+    arrivals_changed: Duration,
 }
 
 impl Recovery {
@@ -211,7 +238,29 @@ impl Recovery {
             damaged_since: None,
             last_request: None,
             requests: 0,
+            spent: 0,
             gave_up: false,
+            arrivals: 0,
+            arrivals_changed: Duration::ZERO,
+        }
+    }
+
+    /// Tell the policy how many access units have arrived so far, before each
+    /// [`Recovery::poll`]. When video resumes after a pause of at least
+    /// `resume_pause` while still damaged, the attempts spent so far are
+    /// forgotten: an outage longer than the budget spends it with nothing
+    /// arriving, and nobody would ask again until the publisher's next
+    /// keyframe. The interval between requests still holds.
+    pub fn observe(&mut self, now: Duration, arrivals: u64) {
+        if arrivals == self.arrivals {
+            return;
+        }
+        let paused = now.saturating_sub(self.arrivals_changed) >= self.policy.resume_pause;
+        self.arrivals = arrivals;
+        self.arrivals_changed = now;
+        if paused && self.damaged_since.is_some() && self.spent > 0 {
+            self.spent = 0;
+            self.gave_up = false;
         }
     }
 
@@ -221,6 +270,7 @@ impl Recovery {
                 return RecoveryStep::Wait;
             };
             let requests = std::mem::take(&mut self.requests);
+            self.spent = 0;
             self.gave_up = false;
             return RecoveryStep::Recovered {
                 after: now.saturating_sub(since),
@@ -228,7 +278,7 @@ impl Recovery {
             };
         }
         self.damaged_since.get_or_insert(now);
-        if self.requests >= self.policy.attempts {
+        if self.spent >= self.policy.attempts {
             if self.gave_up {
                 return RecoveryStep::Wait;
             }
@@ -245,15 +295,17 @@ impl Recovery {
         }
         self.last_request = Some(now);
         self.requests += 1;
+        self.spent += 1;
         RecoveryStep::Request {
-            attempt: self.requests,
+            attempt: self.spent,
         }
     }
 }
 
 /// Watch a slot's damage flag for the life of a session and act on it.
 ///
-/// Runs until `ended` returns true. `ended`, `now`, `sleep` and `step` are
+/// Reads the damage flag and the arrival count, so a pause in arrival ends a
+/// spent budget; see [`Recovery::observe`]. Runs until `ended` returns true. `ended`, `now`, `sleep` and `step` are
 /// injected so the loop can be tested without a pipeline or a clock; `step`
 /// receives every step but [`RecoveryStep::Wait`], and sends the request for
 /// `Request`.
@@ -267,7 +319,9 @@ pub fn recover_while(
 ) {
     let mut recovery = Recovery::new(policy);
     while !ended() {
-        match recovery.poll(now(), damage.is_damaged()) {
+        let at = now();
+        recovery.observe(at, damage.arrivals());
+        match recovery.poll(at, damage.is_damaged()) {
             RecoveryStep::Wait => {}
             other => step(other),
         }
@@ -375,6 +429,7 @@ mod tests {
             interval: ms(1000),
             attempts: 3,
             poll: ms(100),
+            resume_pause: ms(1000),
         })
     }
 
@@ -551,6 +606,94 @@ mod tests {
         );
     }
 
+    /// The outage case of #1022: the budget runs out while nothing arrives,
+    /// video then resumes still damaged, and the publisher is asked again.
+    #[test]
+    fn video_resuming_after_a_pause_gets_a_fresh_budget() {
+        let mut r = recovery();
+        // One access unit arrived, then the sender went quiet.
+        r.observe(ms(0), 1);
+        for t in [0, 1000, 2000] {
+            r.observe(ms(t), 1);
+            assert!(matches!(r.poll(ms(t), true), RecoveryStep::Request { .. }));
+        }
+        r.observe(ms(3000), 1);
+        assert_eq!(r.poll(ms(3000), true), RecoveryStep::GaveUp { requests: 3 });
+        r.observe(ms(12_000), 1);
+        assert_eq!(r.poll(ms(12_000), true), RecoveryStep::Wait);
+        // Packets resume after a 12 s pause, and the video is still damaged.
+        r.observe(ms(12_100), 2);
+        assert_eq!(
+            r.poll(ms(12_100), true),
+            RecoveryStep::Request { attempt: 1 }
+        );
+        assert_eq!(
+            r.poll(ms(13_100), true),
+            RecoveryStep::Request { attempt: 2 }
+        );
+    }
+
+    /// The same damage with video arriving the whole time stays one bounded
+    /// episode, so a wedged decoder is not turned into a request loop.
+    #[test]
+    fn damage_without_a_pause_stays_given_up() {
+        let mut r = recovery();
+        let mut requests = 0;
+        let mut gave_up = 0;
+        // Access units every poll for a minute; the damage never clears.
+        for t in 0..600u64 {
+            r.observe(ms(t * 100), t + 1);
+            match r.poll(ms(t * 100), true) {
+                RecoveryStep::Request { .. } => requests += 1,
+                RecoveryStep::GaveUp { .. } => gave_up += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(requests, 3);
+        assert_eq!(gave_up, 1);
+    }
+
+    /// A gap shorter than the pause is not an outage.
+    #[test]
+    fn a_short_gap_in_arrival_does_not_reset_the_budget() {
+        let mut r = recovery();
+        let mut arrivals = 0;
+        let mut steps = Vec::new();
+        for t in 0..40u64 {
+            // Video arrives every poll except for the 800 ms after 2.1 s (a 900 ms gap between arrivals).
+            if !(22..=29).contains(&t) {
+                arrivals += 1;
+            }
+            r.observe(ms(t * 100), arrivals);
+            match r.poll(ms(t * 100), true) {
+                RecoveryStep::Wait => {}
+                other => steps.push(other),
+            }
+        }
+        assert_eq!(
+            steps,
+            vec![
+                RecoveryStep::Request { attempt: 1 },
+                RecoveryStep::Request { attempt: 2 },
+                RecoveryStep::Request { attempt: 3 },
+                RecoveryStep::GaveUp { requests: 3 },
+            ]
+        );
+    }
+
+    /// Resumed video that is already repaired is a recovery, not a new episode.
+    #[test]
+    fn video_resuming_undamaged_is_reported_as_recovered() {
+        let mut r = recovery();
+        r.observe(ms(0), 1);
+        assert!(matches!(r.poll(ms(0), true), RecoveryStep::Request { .. }));
+        r.observe(ms(5000), 2);
+        assert!(matches!(
+            r.poll(ms(5000), false),
+            RecoveryStep::Recovered { requests: 1, .. }
+        ));
+    }
+
     /// Damage that keeps coming back right after each repair is still asked
     /// for at most once per interval.
     #[test]
@@ -579,6 +722,7 @@ mod tests {
                 interval: ms(1000),
                 attempts: 10,
                 poll: ms(100),
+                resume_pause: ms(1000),
             },
             &damage,
             || stop.load(Ordering::SeqCst),

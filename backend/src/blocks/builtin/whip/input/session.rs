@@ -21,23 +21,24 @@ use uuid::Uuid;
 use super::bridge::install_slot_bridge;
 use super::watchdog::{wait_for_inactivity, INACTIVITY_TIMEOUT};
 
-/// Report a mid-session recovery step for `slot`.
-fn log_recovery_step(step: RecoveryStep, slot: usize) {
+/// Report a mid-session recovery step for `slot` of the WHIP endpoint `endpoint_id`.
+fn log_recovery_step(step: RecoveryStep, endpoint_id: &str, slot: usize) {
     match step {
         RecoveryStep::Wait => {}
-        RecoveryStep::Request { attempt } => debug!(
-            "WHIP Input: slot {} video damaged (a gap, or the decoder stopped producing), requesting keyframe (PLI) attempt {}",
-            slot, attempt
+        RecoveryStep::Request { attempt } => info!(
+            "WHIP Input: endpoint {} slot {} video damaged (a gap, or the decoder stopped producing), requesting keyframe (PLI) attempt {}",
+            endpoint_id, slot, attempt
         ),
         RecoveryStep::Recovered { after, requests } => info!(
-            "WHIP Input: slot {} video recovered after {} ms ({} keyframe request(s))",
+            "WHIP Input: endpoint {} slot {} video recovered after {} ms ({} keyframe request(s))",
+            endpoint_id,
             slot,
             after.as_millis(),
             requests
         ),
         RecoveryStep::GaveUp { requests } => warn!(
-            "WHIP Input: slot {} video still damaged after {} keyframe request(s); not asking again until it recovers",
-            slot, requests
+            "WHIP Input: endpoint {} slot {} video still damaged after {} keyframe request(s); not asking again until it recovers or video resumes after a pause",
+            endpoint_id, slot, requests
         ),
     }
 }
@@ -438,6 +439,7 @@ pub fn create_whipserversrc_for_session(
         let video_connected = Arc::new(AtomicBool::new(false));
         let activity_for_pads = activity.clone();
         let cleanup_sent_for_pads = cleanup_sent.clone();
+        let endpoint_id_for_pads = config.endpoint_id.clone();
 
         whipserversrc.connect_pad_added(move |_src, pad| {
             let pad_name = pad.name();
@@ -545,6 +547,7 @@ pub fn create_whipserversrc_for_session(
                         let repair_damage = video_damage.clone();
                         let repair_stop = cleanup_sent_for_pads.clone();
                         let repair_slot = slot;
+                        let repair_endpoint = endpoint_id_for_pads.clone();
                         if let Err(e) = std::thread::Builder::new()
                             .name(format!("whip-repair-{}", repair_slot))
                             .spawn(move || {
@@ -565,7 +568,7 @@ pub fn create_whipserversrc_for_session(
                                     || epoch.elapsed(),
                                     std::thread::sleep,
                                     |step| {
-                                        log_recovery_step(step, repair_slot);
+                                        log_recovery_step(step, &repair_endpoint, repair_slot);
                                         if let RecoveryStep::Request { .. } = step {
                                             if let Some(pad) = repair_pad.upgrade() {
                                                 pad.send_event(
