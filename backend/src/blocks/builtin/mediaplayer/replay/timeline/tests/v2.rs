@@ -159,7 +159,9 @@ fn every_command_from_every_state_does_what_the_table_says() {
                     Command::Mark { .. }
                     | Command::Source { .. }
                     | Command::CueNext { .. }
-                    | Command::ClearQueue {} => (
+                    | Command::ClearQueue {}
+                    | Command::Follow { .. }
+                    | Command::Unfollow {} => (
                         cur,
                         cur_speed,
                         held.map(|r| (r.start, r.end)),

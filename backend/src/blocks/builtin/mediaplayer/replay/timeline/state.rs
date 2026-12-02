@@ -309,12 +309,24 @@ impl ReplayTimeline {
             range: None,
             angles: players.iter().map(|p| self.angle_state(p, &v)).collect(),
             queue: ReplayQueueState::default(),
+            following: self.following(),
         };
         let Some(b) = bounds else {
             return s;
         };
-        let (cursor, speed) = self.advance(&mut lock(&self.anchor), now, &b);
-        let a = *lock(&self.anchor);
+        let following = self.following().is_some();
+        let (cursor, speed) = match following.then(|| self.cursor_tai(now)).flatten() {
+            Some(c) => c,
+            None => self.advance(&mut lock(&self.anchor), now, &b),
+        };
+        let mut a = *lock(&self.anchor);
+        if following {
+            // The anchor is not in use while following: the leader's motion
+            // is the group's, and it has no cue of its own.
+            a.live = false;
+            a.region = None;
+            a.ramp = None;
+        }
         s.queue = ReplayQueueState {
             clip_ref: a.region.and_then(|_| lock(&self.cue_ref).clone()),
             waiting: self.queued(),

@@ -29,6 +29,7 @@ pub const REPLAY_FEATURES: &[&str] = &[
     "source_switch",
     "cue_next",
     "source_offsets",
+    "follow",
 ];
 
 /// Largest time offset of a source (or a player), ms: 24 h either way.
@@ -282,6 +283,19 @@ pub enum ReplayCommand {
     },
     /// Empty the queue. The clip playing goes on to its out point.
     ClearQueue {},
+    /// Take this group's cursor and speed from another group of the same
+    /// flow, `offset_ms` later on the time axis. The group's own motion is
+    /// not used while it follows, and every command but `follow` and
+    /// `unfollow` is refused (409).
+    Follow {
+        group: String,
+        /// Added to the leader's cursor; default 0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset_ms: Option<i64>,
+    },
+    /// Stop following. The cursor and the speed go on from where they were,
+    /// with no cue, and not live.
+    Unfollow {},
     /// Drop the cue. The cursor, the speed and a running ramp stay.
     Uncue {},
     /// Play at 1x from the live edge minus the margin. `margin_ms` sets the
@@ -323,6 +337,8 @@ impl ReplayCommand {
             Self::Source { .. } => "source",
             Self::CueNext { .. } => "cue_next",
             Self::ClearQueue {} => "clear_queue",
+            Self::Follow { .. } => "follow",
+            Self::Unfollow {} => "unfollow",
         }
     }
 
@@ -344,6 +360,8 @@ impl ReplayCommand {
             Self::Source { .. } => ReplayCause::Source,
             Self::CueNext { .. } => ReplayCause::CueNext,
             Self::ClearQueue {} => ReplayCause::ClearQueue,
+            Self::Follow { .. } => ReplayCause::Follow,
+            Self::Unfollow {} => ReplayCause::Unfollow,
         }
     }
 }
@@ -531,6 +549,17 @@ pub struct ReplayState {
     pub range: Option<ReplayRange>,
     pub angles: Vec<ReplayAngleState>,
     pub queue: ReplayQueueState,
+    /// The group this one takes its cursor from (`follow`), if any.
+    #[serde(default)]
+    pub following: Option<ReplayFollowing>,
+}
+
+/// The leader of a group that follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReplayFollowing {
+    pub group: String,
+    pub offset_ms: i64,
 }
 
 /// The group's clip queue (`cue_next`).
@@ -675,6 +704,8 @@ pub enum ReplayCause {
     Source,
     CueNext,
     ClearQueue,
+    Follow,
+    Unfollow,
     /// Bounded play reached the end of its cue (and, with a clip queued,
     /// the queue started it).
     CueEnd,

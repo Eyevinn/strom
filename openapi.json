@@ -10817,6 +10817,8 @@
           "source",
           "cue_next",
           "clear_queue",
+          "follow",
+          "unfollow",
           "cue_end",
           "caught_up",
           "edge_moved",
@@ -11129,6 +11131,48 @@
                 "type": "string",
                 "enum": [
                   "clear_queue"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Take this group's cursor and speed from another group of the same\nflow, `offset_ms` later on the time axis. The group's own motion is\nnot used while it follows, and every command but `follow` and\n`unfollow` is refused (409).",
+            "required": [
+              "group",
+              "cmd"
+            ],
+            "properties": {
+              "cmd": {
+                "type": "string",
+                "enum": [
+                  "follow"
+                ]
+              },
+              "group": {
+                "type": "string"
+              },
+              "offset_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "Added to the leader's cursor; default 0."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Stop following. The cursor and the speed go on from where they were,\nwith no cue, and not live.",
+            "required": [
+              "cmd"
+            ],
+            "properties": {
+              "cmd": {
+                "type": "string",
+                "enum": [
+                  "unfollow"
                 ]
               }
             }
@@ -11596,6 +11640,23 @@
           },
           "start": {
             "$ref": "#/components/schemas/ReplayInstant"
+          }
+        }
+      },
+      "ReplayFollowing": {
+        "type": "object",
+        "description": "The leader of a group that follows.",
+        "required": [
+          "group",
+          "offset_ms"
+        ],
+        "properties": {
+          "group": {
+            "type": "string"
+          },
+          "offset_ms": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -12159,6 +12220,17 @@
           },
           "follow_live": {
             "type": "boolean"
+          },
+          "following": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReplayFollowing",
+                "description": "The group this one takes its cursor from (`follow`), if any."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "grid": {
             "$ref": "#/components/schemas/ReplayGrid"

@@ -1,0 +1,197 @@
+//! `follow`: a group takes its cursor and speed from another group of the
+//! flow.
+
+use super::*;
+use strom_types::replay::ReplayErrorCode;
+
+const TICK: i64 = 20 * MS;
+
+fn cue(start: i64, end: i64) -> Command {
+    Command::Cue {
+        in_point: at_tai(start),
+        out: at_tai(end),
+        end_action: None,
+        source: None,
+        block: None,
+    }
+}
+
+fn follow(group: &str, offset_ms: Option<i64>) -> Command {
+    Command::Follow {
+        group: group.to_string(),
+        offset_ms,
+    }
+}
+
+/// Two groups of one flow in the registry: "clip" playing a cue from
+/// running time 0, and "cams" with its own motion.
+fn groups() -> (
+    Arc<ReplayTimeline>,
+    Arc<ReplayTimeline>,
+    Vec<Arc<PlayerStats>>,
+) {
+    let flow = FlowId::new_v4();
+    let clip = get_or_create(flow, "clip");
+    let cams = get_or_create(flow, "cams");
+    let keep: Vec<_> = (0..2)
+        .map(|i| player(&format!("p{}", i), BASE, BASE + 60 * S, Some((50, 1))))
+        .collect();
+    clip.register_player(&keep[0]);
+    cams.register_player(&keep[1]);
+    for tl in [&clip, &cams] {
+        tl.apply_at(Command::FollowLive { on: false }, 0).unwrap();
+    }
+    clip.apply_at(cue(BASE + 10 * S, BASE + 20 * S), 0).unwrap();
+    clip.apply_at(
+        Command::Play {
+            speed: Some(0.5),
+            until: None,
+            end_action: None,
+        },
+        0,
+    )
+    .unwrap();
+    (clip, cams, keep)
+}
+
+#[test]
+fn a_follower_has_the_leaders_cursor_and_speed() {
+    let (clip, cams, _keep) = groups();
+    cams.apply_at(seek_tai(BASE + 40 * S), 0).unwrap();
+    let applied = cams.apply_at(follow("clip", None), 0).unwrap();
+    assert_eq!(applied.tai, BASE + 10 * S);
+    assert_eq!(applied.speed, 0.5);
+    for k in 0..10 {
+        let rt = k * TICK;
+        assert_eq!(cams.cursor_tai(rt), clip.cursor_tai(rt), "tick {}", k);
+    }
+    assert_eq!(cams.cursor_tai(TICK).unwrap().0, BASE + 10 * S + TICK / 2);
+}
+
+#[test]
+fn the_offset_moves_the_follower_on_the_axis() {
+    let (clip, cams, _keep) = groups();
+    cams.apply_at(follow("clip", Some(-2000)), 0).unwrap();
+    let (c, _) = clip.cursor_tai(5 * TICK).unwrap();
+    let (f, speed) = cams.cursor_tai(5 * TICK).unwrap();
+    assert_eq!(f, c - 2 * S);
+    assert_eq!(speed, 0.5);
+    assert_eq!(cams.following().unwrap().offset_ms, -2000);
+}
+
+#[test]
+fn a_follower_follows_the_leaders_pause_and_seek() {
+    let (clip, cams, _keep) = groups();
+    cams.apply_at(follow("clip", None), 0).unwrap();
+    clip.apply_at(Command::Pause {}, 10 * TICK).unwrap();
+    let held = cams.cursor_tai(10 * TICK).unwrap();
+    assert_eq!(held.1, 0.0);
+    assert_eq!(cams.cursor_tai(50 * TICK).unwrap(), held);
+    clip.apply_at(seek_tai(BASE + 30 * S), 60 * TICK).unwrap();
+    assert_eq!(cams.cursor_tai(60 * TICK).unwrap().0, BASE + 30 * S);
+}
+
+#[test]
+fn other_commands_are_refused_while_following() {
+    let (_clip, cams, _keep) = groups();
+    cams.apply_at(follow("clip", None), 0).unwrap();
+    for cmd in [
+        Command::Pause {},
+        seek_tai(BASE + 5 * S),
+        Command::Live { margin_ms: None },
+    ] {
+        let err = cams.apply_at(cmd, TICK).unwrap_err();
+        assert_eq!(err.code(), ReplayErrorCode::Conflict);
+        assert!(err.message().contains("following"), "{}", err.message());
+    }
+    assert_eq!(cams.following().unwrap().group, "clip");
+}
+
+#[test]
+fn unfollow_goes_on_from_where_the_group_was() {
+    let (clip, cams, _keep) = groups();
+    cams.apply_at(follow("clip", None), 0).unwrap();
+    let at = cams.cursor_tai(10 * TICK).unwrap();
+    let applied = cams.apply_at(Command::Unfollow {}, 10 * TICK).unwrap();
+    assert_eq!((applied.tai, applied.speed), at);
+    assert!(cams.following().is_none());
+    // On its own: the leader's changes no longer reach it.
+    clip.apply_at(Command::Pause {}, 11 * TICK).unwrap();
+    let (t, speed) = cams.cursor_tai(20 * TICK).unwrap();
+    assert_eq!(speed, 0.5);
+    assert_eq!(t, at.0 + 10 * TICK / 2);
+    // And it takes commands again.
+    cams.apply_at(Command::Pause {}, 20 * TICK).unwrap();
+    // Not following: unfollow is refused.
+    let err = cams.apply_at(Command::Unfollow {}, 21 * TICK).unwrap_err();
+    assert_eq!(err.code(), ReplayErrorCode::Conflict);
+}
+
+#[test]
+fn follow_is_refused_for_a_missing_group_itself_and_a_cycle() {
+    let (clip, cams, _keep) = groups();
+    for (tl, group) in [(&cams, "nope"), (&cams, "cams"), (&clip, "clip")] {
+        let err = tl.apply_at(follow(group, None), 0).unwrap_err();
+        assert_eq!(err.code(), ReplayErrorCode::Conflict, "{}", group);
+    }
+    cams.apply_at(follow("clip", None), 0).unwrap();
+    let err = clip.apply_at(follow("cams", None), TICK).unwrap_err();
+    assert_eq!(err.code(), ReplayErrorCode::Conflict);
+    assert!(err.message().contains("follows"), "{}", err.message());
+    let err = cams
+        .apply_at(follow("clip", Some(i64::MAX / MS)), TICK)
+        .unwrap_err();
+    assert_eq!(err.code(), ReplayErrorCode::Invalid);
+}
+
+#[test]
+fn the_state_says_who_is_followed_and_has_no_cue_of_its_own() {
+    let (_clip, cams, _keep) = groups();
+    assert!(cams.state().following.is_none());
+    cams.apply_at(follow("clip", Some(500)), 0).unwrap();
+    let s = cams.state();
+    assert_eq!(s.following.as_ref().unwrap().group, "clip");
+    assert_eq!(s.following.as_ref().unwrap().offset_ms, 500);
+    let m = s.motion.unwrap();
+    assert!(!m.live);
+    assert!(m.cue.is_none());
+    assert_eq!(m.speed, 0.5);
+}
+
+#[test]
+fn a_follower_holds_where_it_was_when_the_leader_goes_away() {
+    let flow = FlowId::new_v4();
+    let cams = get_or_create(flow, "cams");
+    let keep = player("p1", BASE, BASE + 60 * S, Some((50, 1)));
+    cams.register_player(&keep);
+    cams.apply_at(Command::FollowLive { on: false }, 0).unwrap();
+    let held = {
+        let clip = get_or_create(flow, "clip");
+        let p0 = player("p0", BASE, BASE + 60 * S, Some((50, 1)));
+        clip.register_player(&p0);
+        clip.apply_at(Command::FollowLive { on: false }, 0).unwrap();
+        clip.apply_at(cue(BASE + 10 * S, BASE + 20 * S), 0).unwrap();
+        clip.apply_at(
+            Command::Play {
+                speed: None,
+                until: None,
+                end_action: None,
+            },
+            0,
+        )
+        .unwrap();
+        cams.apply_at(follow("clip", None), 0).unwrap();
+        let at = cams.cursor_tai(5 * TICK).unwrap().0;
+        // Drop the leader's players and the registry's entry.
+        clip.unregister_player(&p0);
+        at
+    };
+    TIMELINES
+        .lock()
+        .unwrap()
+        .retain(|(f, g), _| !(*f == flow && g == "clip"));
+    let (t, speed) = cams.cursor_tai(6 * TICK).unwrap();
+    assert_eq!(speed, 0.0);
+    assert_eq!(t, held);
+    assert!(cams.following().is_none());
+}

@@ -216,6 +216,20 @@ impl ReplayTimeline {
         let b = self
             .bounds()
             .ok_or_else(|| conflict("the group has no media yet"))?;
+        match &cmd {
+            Command::Follow { group, offset_ms } => {
+                return self.apply_follow(group, offset_ms.unwrap_or(0), client_ref, now);
+            }
+            Command::Unfollow {} => return self.apply_unfollow(client_ref, now, &b),
+            _ => {
+                if let Some(f) = self.following() {
+                    return Err(conflict(format!(
+                        "following group '{}': unfollow first",
+                        f.group
+                    )));
+                }
+            }
+        }
         let reference = self.reference();
         let domain = self.time_domain();
         if let Command::Mark { label, at } = cmd {
@@ -457,7 +471,9 @@ impl ReplayTimeline {
             Command::Mark { .. }
             | Command::Source { .. }
             | Command::CueNext { .. }
-            | Command::ClearQueue {} => unreachable!("handled above"),
+            | Command::ClearQueue {}
+            | Command::Follow { .. }
+            | Command::Unfollow {} => unreachable!("handled above"),
         };
         // Clamp to the media, so later moves start from what is shown, then
         // keep the cue only if it holds the cursor.

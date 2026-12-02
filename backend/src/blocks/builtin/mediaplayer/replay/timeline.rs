@@ -35,6 +35,7 @@
 
 mod command;
 mod edge;
+mod follow;
 mod queue;
 mod state;
 mod stats;
@@ -538,6 +539,8 @@ pub struct ReplayTimeline {
     /// The clip queue (`cue_next`). Taken after `anchor`; nothing else is
     /// taken while it is held.
     queue: Mutex<queue::Queue>,
+    /// The group this one takes its cursor from, while it follows.
+    follow: Mutex<Option<follow::FollowLink>>,
     /// What the group does by itself (a bounded play ends, it goes live).
     events: tokio::sync::broadcast::Sender<ReplayEvent>,
 }
@@ -621,6 +624,7 @@ impl ReplayTimeline {
             watch: Mutex::new(state::Watch::default()),
             event_seq: Mutex::new(0),
             queue: Mutex::new(queue::Queue::default()),
+            follow: Mutex::new(None),
             events: tokio::sync::broadcast::channel(64).0,
         }
     }
@@ -1190,6 +1194,12 @@ impl ReplayTimeline {
 
     /// The cursor at a running time, and the speed.
     pub fn cursor_tai(&self, rt: i64) -> Option<(i64, f64)> {
+        if let Some((leader, offset)) = self.leader(rt) {
+            let (t, speed) = leader.cursor_tai(rt)?;
+            let t = t.saturating_add(offset);
+            self.note_followed(t);
+            return Some((t, speed));
+        }
         let b = self.bounds()?;
         Some(self.advance(&mut lock(&self.anchor), rt, &b))
     }
@@ -1201,6 +1211,9 @@ impl ReplayTimeline {
 
     /// The cue the group holds, if any.
     pub fn cue(&self) -> Option<Region> {
+        if lock(&self.follow).is_some() {
+            return None;
+        }
         lock(&self.anchor).region
     }
 
