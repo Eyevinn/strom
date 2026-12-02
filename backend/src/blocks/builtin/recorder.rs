@@ -73,15 +73,28 @@ pub const SPLITMUXSINK_SUFFIX: &str = "splitmuxsink";
 /// exactly that position. Locked, the sink sits in NULL and writes no file
 /// until `activate_recording_sink` brings it in on a track's first caps.
 ///
-/// `async-handling` is the second half. Unlocked in a running pipeline, the sink
-/// still has to preroll, and its ASYNC_START would otherwise reach the pipeline
-/// and flip a PLAYING flow to PAUSED (and broadcast `FlowStateChanged`) until the
-/// first buffers land. With it the splitmuxsink bin absorbs its own async state
-/// change, as the late-joining decodebins of the WHIP and TS inputs do. It does
-/// not hide a preroll failure: an ERROR still reaches the pipeline bus.
+/// Lock only. The sink is a `splitmuxsink` or, for `ts_passthrough`, a
+/// `multifilesink`, and only the first is a `GstBin`: see
+/// `absorb_recording_sink_async_start` for the second half.
 fn prepare_idle_recording_sink(sink: &gst::Element) {
-    sink.set_property("async-handling", true);
     sink.set_locked_state(true);
+}
+
+/// Let the `splitmuxsink` bin absorb its own async state change.
+///
+/// Unlocked in a running pipeline, the sink still has to preroll, and its
+/// ASYNC_START would otherwise reach the pipeline and flip a PLAYING flow to
+/// PAUSED (and broadcast `FlowStateChanged`) until the first buffers land. With
+/// `async-handling` the bin absorbs it, as the late-joining decodebins of the WHIP
+/// and TS inputs do. It does not hide a preroll failure: an ERROR still reaches
+/// the pipeline bus.
+///
+/// `async-handling` is a `GstBin` property; setting it on a non-bin element panics.
+/// The `ts_passthrough` `multifilesink` is a `GstBaseSink`, has no such property,
+/// and keeps its previous behaviour (locked only).
+fn absorb_recording_sink_async_start(splitmuxsink: &gst::Element) {
+    debug_assert!(splitmuxsink.is::<gst::Bin>());
+    splitmuxsink.set_property("async-handling", true);
 }
 
 /// Bring the recording sink into the running pipeline, from the caps probe of a
@@ -741,6 +754,7 @@ impl BlockBuilder for RecorderBuilder {
             .map_err(|e| BlockBuildError::ElementCreation(format!("splitmuxsink: {}", e)))?;
 
         prepare_idle_recording_sink(&splitmuxsink);
+        absorb_recording_sink_async_start(&splitmuxsink);
 
         splitmuxsink.set_property("location", &location);
         splitmuxsink.set_property("muxer", &mux);

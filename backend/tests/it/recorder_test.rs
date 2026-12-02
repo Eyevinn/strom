@@ -961,9 +961,12 @@ mod late_first_data {
     /// Run a flow whose recorder `rec_late` gets its first event and buffer
     /// `HOLD_BACK` after PLAYING, optionally next to a recorder `rec_idle` that
     /// never gets data. Returns the pipeline state changes seen after PLAYING
-    /// that left it in PAUSED, whether EOS arrived, and the files `rec_late`
-    /// wrote.
-    fn run(media_root: &Path, with_idle_recorder: bool) -> (Vec<String>, bool, Vec<PathBuf>) {
+    /// that left it in PAUSED, whether EOS arrived, the files `rec_late` wrote,
+    /// and the other bus messages seen while waiting.
+    fn run(
+        media_root: &Path,
+        with_idle_recorder: bool,
+    ) -> (Vec<String>, bool, Vec<PathBuf>, Vec<String>) {
         let pipeline = gst::Pipeline::new();
         let late = add_mp4_recorder(&pipeline, "rec_late", media_root, 1, 0);
         let enc = video_source(&pipeline, 60, true);
@@ -1001,6 +1004,9 @@ mod late_first_data {
         }
 
         let mut paused: Vec<String> = Vec::new();
+        // Every message but the pipeline's own state changes, so a run that
+        // never reaches EOS says what it did see instead.
+        let mut seen: Vec<String> = Vec::new();
         let started = Instant::now();
         let mut released = false;
         let mut reached_eos = false;
@@ -1034,7 +1040,12 @@ mod late_first_data {
                     err.error(),
                     err.debug()
                 ),
-                _ => {}
+                _ => seen.push(format!(
+                    "{}ms {:?} from {:?}",
+                    started.elapsed().as_millis(),
+                    msg.type_(),
+                    msg.src().map(|s| s.path_string())
+                )),
             }
         }
         assert!(released, "the input was never released");
@@ -1043,7 +1054,7 @@ mod late_first_data {
         pipeline
             .set_state(gst::State::Null)
             .expect("pipeline to NULL");
-        (paused, reached_eos, files)
+        (paused, reached_eos, files, seen)
     }
 
     fn assert_late_join_is_quiet(with_idle_recorder: bool) {
@@ -1053,14 +1064,18 @@ mod late_first_data {
         let tmp = tempfile::tempdir().expect("tempdir");
         let media_root = tmp.path();
 
-        let (paused, reached_eos, files) = run(media_root, with_idle_recorder);
+        let (paused, reached_eos, files, seen) = run(media_root, with_idle_recorder);
 
         assert!(
             paused.is_empty(),
             "the pipeline went back to PAUSED after PLAYING when a recorder's first buffer \
              arrived: {paused:?}"
         );
-        assert!(reached_eos, "pipeline never reached EOS within 30s");
+        assert!(
+            reached_eos,
+            "pipeline never reached EOS within 30s (idle recorder: {with_idle_recorder}); \
+             other bus messages seen: {seen:#?}"
+        );
         assert!(
             total_bytes(&files) > 0,
             "the late recorder wrote nothing; files present: {:?}",
