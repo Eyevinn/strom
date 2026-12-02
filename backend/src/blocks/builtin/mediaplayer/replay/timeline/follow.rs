@@ -21,6 +21,9 @@ pub(super) struct FollowLink {
     leader: Weak<ReplayTimeline>,
     group: String,
     offset_ns: i64,
+    /// Show the live picture while the leader is held on the first frame of
+    /// its cue.
+    live_while_held: bool,
     /// The cursor of the last look, for holding where it was if the leader
     /// goes away.
     last: Option<i64>,
@@ -68,6 +71,23 @@ impl ReplayTimeline {
         None
     }
 
+    /// Whether this group shows the live picture while the leader is held on
+    /// the first frame of its cue.
+    pub(super) fn live_while_held(&self) -> bool {
+        lock(&self.follow)
+            .as_ref()
+            .is_some_and(|f| f.live_while_held)
+    }
+
+    /// Whether the group is cued and held on the first frame of its cue, at
+    /// `rt`: the cursor stands on the cue's start and does not move.
+    pub(super) fn held_on_cue_start(&self, rt: i64) -> bool {
+        let Some((t, speed)) = self.cursor_tai(rt) else {
+            return false;
+        };
+        speed == 0.0 && self.cue().is_some_and(|r| t <= r.start)
+    }
+
     /// Remember where the follower was, for `leader`'s hold.
     pub(super) fn note_followed(&self, tai: i64) {
         if let Some(f) = lock(&self.follow).as_mut() {
@@ -94,6 +114,7 @@ impl ReplayTimeline {
         &self,
         group: &str,
         offset_ms: i64,
+        live_while_held: bool,
         client_ref: Option<String>,
         now: i64,
     ) -> Result<Applied, CommandError> {
@@ -125,6 +146,7 @@ impl ReplayTimeline {
             leader: Arc::downgrade(&leader),
             group: group.to_string(),
             offset_ns,
+            live_while_held,
             last: Some(tai),
         });
         self.commanded

@@ -1195,6 +1195,13 @@ impl ReplayTimeline {
     /// The cursor at a running time, and the speed.
     pub fn cursor_tai(&self, rt: i64) -> Option<(i64, f64)> {
         if let Some((leader, offset)) = self.leader(rt) {
+            // A leader that is only cued: the live picture, not its first frame.
+            if self.live_while_held() && leader.held_on_cue_start(rt) {
+                let b = self.bounds()?;
+                let t = self.live_target(&b);
+                self.note_followed(t);
+                return Some((t, 1.0));
+            }
             let (t, speed) = leader.cursor_tai(rt)?;
             let t = t.saturating_add(offset);
             self.note_followed(t);

@@ -217,8 +217,18 @@ impl ReplayTimeline {
             .bounds()
             .ok_or_else(|| conflict("the group has no media yet"))?;
         match &cmd {
-            Command::Follow { group, offset_ms } => {
-                return self.apply_follow(group, offset_ms.unwrap_or(0), client_ref, now);
+            Command::Follow {
+                group,
+                offset_ms,
+                live_while_held,
+            } => {
+                return self.apply_follow(
+                    group,
+                    offset_ms.unwrap_or(0),
+                    live_while_held.unwrap_or(false),
+                    client_ref,
+                    now,
+                );
             }
             Command::Unfollow {} => return self.apply_unfollow(client_ref, now, &b),
             _ => {

@@ -292,6 +292,12 @@ pub enum ReplayCommand {
         /// Added to the leader's cursor; default 0.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offset_ms: Option<i64>,
+        /// While the leader is held on the first frame of its cue (cued, not
+        /// rolled), show the live picture instead of that frame. The group
+        /// follows the leader from the first moment it plays or is
+        /// moved. Default false.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_while_held: Option<bool>,
     },
     /// Stop following. The cursor and the speed go on from where they were,
     /// with no cue, and not live.

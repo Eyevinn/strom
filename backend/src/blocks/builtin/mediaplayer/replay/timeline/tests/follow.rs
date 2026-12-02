@@ -20,6 +20,7 @@ fn follow(group: &str, offset_ms: Option<i64>) -> Command {
     Command::Follow {
         group: group.to_string(),
         offset_ms,
+        live_while_held: None,
     }
 }
 
@@ -211,4 +212,48 @@ fn a_follower_holds_where_it_was_when_the_leader_goes_away() {
     assert_eq!(speed, 0.0);
     assert_eq!(t, held);
     assert!(cams.following().is_none());
+}
+
+#[test]
+fn a_leader_held_on_its_cue_shows_live_when_asked_and_is_followed_once_it_plays() {
+    let (clip, cams, _keep) = groups();
+    // Cued again: held on the first frame, not rolled.
+    clip.apply_at(cue(BASE + 30 * S, BASE + 40 * S), 10 * TICK)
+        .unwrap();
+    assert_eq!(clip.cursor_tai(11 * TICK).unwrap(), (BASE + 30 * S, 0.0));
+    cams.apply_at(
+        Command::Follow {
+            group: "clip".to_string(),
+            offset_ms: None,
+            live_while_held: Some(true),
+        },
+        11 * TICK,
+    )
+    .unwrap();
+    let (t, speed) = cams.cursor_tai(12 * TICK).unwrap();
+    assert_eq!(speed, 1.0);
+    assert!(t > BASE + 50 * S, "live, not the cue's first frame: {}", t);
+    // Rolled: the cameras are at the clip's moment, in step with it.
+    clip.apply_at(
+        Command::Play {
+            speed: Some(1.0),
+            until: None,
+            end_action: None,
+        },
+        20 * TICK,
+    )
+    .unwrap();
+    for k in 21..25 {
+        assert_eq!(
+            cams.cursor_tai(k * TICK),
+            clip.cursor_tai(k * TICK),
+            "tick {}",
+            k
+        );
+    }
+    assert!(cams.cursor_tai(24 * TICK).unwrap().0 < BASE + 31 * S);
+    // Held mid-clip (paused): they stay on its moment.
+    clip.apply_at(Command::Pause {}, 30 * TICK).unwrap();
+    assert_eq!(cams.cursor_tai(40 * TICK), clip.cursor_tai(40 * TICK));
+    assert_eq!(cams.cursor_tai(40 * TICK).unwrap().1, 0.0);
 }

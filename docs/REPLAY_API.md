@@ -179,7 +179,7 @@ Every command may carry `client_ref` (a string of at most 64 characters). It is 
 
 ### Follow
 
-A group that follows has the leader's cursor and speed at the same running time, plus `offset_ms`: the group's players show that instant. The state has `following: {group, offset_ms}` (null otherwise), and its motion is the leader's with `live` false and no cue. `follow` is refused (409) for a group the flow does not have, for the group itself and for a cycle. If the leader goes away the group stops following and holds where it was. The leader does not know it is followed. A use: a wall of angles that follows the player that plays a clip.
+A group that follows has the leader's cursor and speed at the same running time, plus `offset_ms`: the group's players show that instant. The state has `following: {group, offset_ms}` (null otherwise), and its motion is the leader's with `live` false and no cue. `follow` is refused (409) for a group the flow does not have, for the group itself and for a cycle. If the leader goes away the group stops following and holds where it was. The leader does not know it is followed. A use: a wall of angles that follows the player that plays a clip. `live_while_held: true` shows the live picture while the leader is only cued, held on the first frame of its cue; from the moment it plays or is moved (held mid-clip too) the group is at its moment.
 
 `cue_next` queues clips that play one after the other without a gap, each from its `in` at its own `speed`. The queue only runs clips: the playlist (order, editing, several operators) is the client's, which fills the queue one clip ahead or more.
 
