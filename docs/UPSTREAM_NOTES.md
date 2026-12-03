@@ -606,15 +606,20 @@ workaround can go once we move past that version.
 ## Machine learning runtimes
 
 ### tract: a GRU keeps its hidden state between runs of one session
-- **Seen on:** `tract` 0.23.10, macOS arm64.
-- **Symptom:** a second run of one session does not start from the model's `initial_h`. DPDFNet's
-  GRUs run across frequency inside each frame, so each frame leaked into the next. Measured: in a
-  live call a guest's speech was cut by 36-98 dB; a reused session differs by 1.02e-4 in the guard
-  test. A single frame still matched onnxruntime.
-- **Repro:** untested outside Strom: run a model with a GRU twice through one session and compare
-  with two fresh sessions.
-- **Hint:** guess: the GRU op's state in the session keeps the final hidden state. Source not
-  cited.
-- **Tests:** `reset_engine_matches_a_fresh_one`.
+- **Seen on:** `tract` 0.23.8 (the live call), macOS arm64. The source cited below was read in
+  0.23.10.
+- **Symptom:** the second and later runs of one session (`SimpleState`) start from the previous
+  run's final hidden state, not from the model's `initial_h` as ONNX specifies. DPDFNet has GRUs
+  that run across frequency inside each frame, so each frame leaked into the next. A single frame
+  still matched onnxruntime. In a live call a guest's channel came out 36-98 dB down. In the
+  guard test a reused session differs by 1.02e-4.
+- **Repro:** untested outside Strom: run a model with a GRU twice through one `spawn()`ed
+  session with the same input, and compare with `SimplePlan::run`, which spawns a session per
+  call.
+- **Hint:** read in the 0.23.10 source, and intended there. The ONNX importer builds the GRU
+  with `reset_every_turn: false` (`tract-onnx/src/ops/rec/gru.rs`), and the doc comment on
+  `GruSeq` (`tract-core/src/ops/gru_seq.rs`) says the state then persists across calls, while
+  `true` is the ONNX contract.
+- **Tests:** `gst::voice_isolation::tests::reset_engine_matches_a_fresh_one`.
 - **Upstream:** not searched.
-- **Found in:** https://github.com/Eyevinn/strom/pull/1036
+- **Found in:** [#1036](https://github.com/Eyevinn/strom/pull/1036)
