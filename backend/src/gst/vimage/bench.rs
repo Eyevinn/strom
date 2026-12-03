@@ -42,6 +42,8 @@ use std::time::Instant;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
+use timed_run::run_once;
+
 /// Frames per run. Matches the figure the work was scoped against.
 const FRAMES: u32 = 300;
 const WIDTH: u32 = 1920;
@@ -76,48 +78,6 @@ impl XorShift {
         self.0 = x;
         x
     }
-}
-
-/// Time one pass of `frames` buffers through `converter`, from the pipeline
-/// reaching PLAYING to end of stream.
-///
-/// `converter` is a `gst-launch`-style fragment so an arm can be a single
-/// element, a configured element, or nothing at all. `tail` is everything
-/// after it — usually a capsfilter pinning the output format, but for the
-/// encoder experiment a real encoder with its own format preferences.
-fn run_once(converter: &str, tail: &str) -> f64 {
-    let description = format!(
-        "videotestsrc num-buffers={FRAMES} is-live=false pattern=smpte \
-         ! video/x-raw,format=RGBA,width={WIDTH},height={HEIGHT},framerate=30/1 \
-         {converter} {tail} \
-         ! fakesink sync=false"
-    );
-
-    let pipeline = gst::parse::launch(&description)
-        .unwrap_or_else(|e| panic!("pipeline {description:?}: {e}"))
-        .downcast::<gst::Pipeline>()
-        .expect("parse::launch returns a pipeline");
-
-    // Reach PLAYING before starting the clock: state changes allocate and
-    // negotiate, and neither is what is being measured.
-    pipeline.set_state(gst::State::Playing).expect("play");
-    let _ = pipeline.state(gst::ClockTime::from_seconds(10));
-
-    let start = Instant::now();
-    let bus = pipeline.bus().expect("pipeline bus");
-    let message = bus.timed_pop_filtered(
-        gst::ClockTime::from_seconds(120),
-        &[gst::MessageType::Eos, gst::MessageType::Error],
-    );
-    let elapsed = start.elapsed();
-
-    if let Some(gst::MessageView::Error(err)) = message.as_ref().map(|m| m.view()) {
-        panic!("pipeline {description:?} failed: {}", err.error());
-    }
-    assert!(message.is_some(), "pipeline {description:?} never finished");
-
-    pipeline.set_state(gst::State::Null).expect("null");
-    elapsed.as_secs_f64() * 1000.0
 }
 
 /// Run one paired experiment and print its rows as CSV.
@@ -259,4 +219,53 @@ fn ab_vimage() {
         NV12_TAIL,
         seed,
     );
+}
+
+// An inline test module at the end of the file is what
+// `pipeline_thread_reset_test` recognises as test code.
+#[cfg(test)]
+mod timed_run {
+    use super::*;
+
+    /// Time one pass of `frames` buffers through `converter`, from the pipeline
+    /// reaching PLAYING to end of stream.
+    ///
+    /// `converter` is a `gst-launch`-style fragment so an arm can be a single
+    /// element, a configured element, or nothing at all. `tail` is everything
+    /// after it — usually a capsfilter pinning the output format, but for the
+    /// encoder experiment a real encoder with its own format preferences.
+    pub(super) fn run_once(converter: &str, tail: &str) -> f64 {
+        let description = format!(
+            "videotestsrc num-buffers={FRAMES} is-live=false pattern=smpte \
+             ! video/x-raw,format=RGBA,width={WIDTH},height={HEIGHT},framerate=30/1 \
+             {converter} {tail} \
+             ! fakesink sync=false"
+        );
+
+        let pipeline = gst::parse::launch(&description)
+            .unwrap_or_else(|e| panic!("pipeline {description:?}: {e}"))
+            .downcast::<gst::Pipeline>()
+            .expect("parse::launch returns a pipeline");
+
+        // Reach PLAYING before starting the clock: state changes allocate and
+        // negotiate, and neither is what is being measured.
+        pipeline.set_state(gst::State::Playing).expect("play");
+        let _ = pipeline.state(gst::ClockTime::from_seconds(10));
+
+        let start = Instant::now();
+        let bus = pipeline.bus().expect("pipeline bus");
+        let message = bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(120),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        let elapsed = start.elapsed();
+
+        if let Some(gst::MessageView::Error(err)) = message.as_ref().map(|m| m.view()) {
+            panic!("pipeline {description:?} failed: {}", err.error());
+        }
+        assert!(message.is_some(), "pipeline {description:?} never finished");
+
+        pipeline.set_state(gst::State::Null).expect("null");
+        elapsed.as_secs_f64() * 1000.0
+    }
 }
