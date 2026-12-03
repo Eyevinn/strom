@@ -247,10 +247,12 @@ impl Recovery {
 
     /// Tell the policy how many access units have arrived so far, before each
     /// [`Recovery::poll`]. When video resumes after a pause of at least
-    /// `resume_pause` while still damaged, the attempts spent so far are
-    /// forgotten: an outage longer than the budget spends it with nothing
-    /// arriving, and nobody would ask again until the publisher's next
-    /// keyframe. The interval between requests still holds.
+    /// `resume_pause` while still damaged and with the whole budget spent, the
+    /// attempts spent are forgotten: an outage longer than the budget spends
+    /// it with nothing arriving, and nobody would ask again until the
+    /// publisher's next keyframe. A pause with part of the budget left changes
+    /// nothing; the budget carries on. The interval between requests still
+    /// holds.
     pub fn observe(&mut self, now: Duration, arrivals: u64) {
         if arrivals == self.arrivals {
             return;
@@ -258,7 +260,7 @@ impl Recovery {
         let paused = now.saturating_sub(self.arrivals_changed) >= self.policy.resume_pause;
         self.arrivals = arrivals;
         self.arrivals_changed = now;
-        if paused && self.damaged_since.is_some() && self.spent > 0 {
+        if paused && self.damaged_since.is_some() && self.spent >= self.policy.attempts {
             self.spent = 0;
             self.gave_up = false;
         }
@@ -305,10 +307,10 @@ impl Recovery {
 /// Watch a slot's damage flag for the life of a session and act on it.
 ///
 /// Reads the damage flag and the arrival count, so a pause in arrival ends a
-/// spent budget; see [`Recovery::observe`]. Runs until `ended` returns true. `ended`, `now`, `sleep` and `step` are
-/// injected so the loop can be tested without a pipeline or a clock; `step`
-/// receives every step but [`RecoveryStep::Wait`], and sends the request for
-/// `Request`.
+/// spent budget; see [`Recovery::observe`]. Runs until `ended` returns true.
+/// `ended`, `now`, `sleep` and `step` are injected so the loop can be tested
+/// without a pipeline or a clock; `step` receives every step but
+/// [`RecoveryStep::Wait`], and sends the request for `Request`.
 pub fn recover_while(
     policy: RecoveryPolicy,
     damage: &VideoDamage,
@@ -631,6 +633,22 @@ mod tests {
             r.poll(ms(13_100), true),
             RecoveryStep::Request { attempt: 2 }
         );
+    }
+
+    /// A publisher that stalls briefly, with part of the budget left, does not
+    /// get a new budget: only a spent one is renewed after a pause.
+    #[test]
+    fn a_pause_with_budget_left_does_not_reset_it() {
+        let mut r = recovery();
+        r.observe(ms(0), 1);
+        assert_eq!(r.poll(ms(0), true), RecoveryStep::Request { attempt: 1 });
+        r.observe(ms(1000), 1);
+        assert_eq!(r.poll(ms(1000), true), RecoveryStep::Request { attempt: 2 });
+        // Two of three spent; video stops for 4 s, then resumes still damaged.
+        r.observe(ms(5000), 2);
+        assert_eq!(r.poll(ms(5000), true), RecoveryStep::Request { attempt: 3 });
+        // No further arrival: the budget is now spent and the policy gives up.
+        assert_eq!(r.poll(ms(6000), true), RecoveryStep::GaveUp { requests: 3 });
     }
 
     /// The same damage with video arriving the whole time stays one bounded
