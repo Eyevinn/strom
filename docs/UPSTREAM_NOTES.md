@@ -602,3 +602,19 @@ workaround can go once we move past that version.
 - **Tests:** `tams_output_test::close_at_boundary::mp4_segments_are_complete_files`.
 - **Upstream:** not searched.
 - **Found in:** TAMS Output segmenter.
+
+## Machine learning runtimes
+
+### tract: a GRU keeps its hidden state between runs of one session
+- **Seen on:** `tract` 0.23.10, macOS arm64.
+- **Symptom:** a second run of one session does not start from the model's `initial_h`. DPDFNet's
+  GRUs run across frequency inside each frame, so each frame leaked into the next. Measured: in a
+  live call a guest's speech was cut by 36-98 dB; a reused session differs by 1.02e-4 in the guard
+  test. A single frame still matched onnxruntime.
+- **Repro:** untested outside Strom: run a model with a GRU twice through one session and compare
+  with two fresh sessions.
+- **Hint:** guess: the GRU op's state in the session keeps the final hidden state. Source not
+  cited.
+- **Tests:** `reset_engine_matches_a_fresh_one`.
+- **Upstream:** not searched.
+- **Found in:** https://github.com/Eyevinn/strom/pull/1036
