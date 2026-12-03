@@ -25,6 +25,19 @@
 
 use super::super::bridge::NetworkBuffer;
 use super::backoff::{worth_warning, Backoff};
+/// How much of a looping cue's start stays decoded (source time).
+const LOOP_HEAD_NS: i64 = 2 * S;
+
+/// Add the segments at a loop's start to the wanted set (once each), so
+/// they are not evicted while play runs towards the loop's end.
+fn pin_loop_head(wanted: &mut Vec<Arc<Segment>>, head: Vec<Arc<Segment>>) {
+    for s in head {
+        if !wanted.iter().any(|w| w.start_ns == s.start_ns) {
+            wanted.push(s);
+        }
+    }
+}
+
 #[cfg(test)]
 use super::cache::Hold;
 use super::cache::{by_urgency, within_budget, Fetcher, SegmentStore};
@@ -629,10 +642,20 @@ impl ReplayPlayer {
             near.insert(0, h.seg);
         }
         // The most urgent segments whose frames fit the memory budget.
-        let wanted = {
+        let mut wanted = {
             let decoded = lock(&lane.decoded);
             within_budget(&near, |s| decoded.size_of(s), budget, MIN_DECODED_SEGMENTS)
         };
+        // A looping cue wraps to its In point: keep the segments there
+        // decoded, so the wrap does not wait for a decode.
+        if let Some(r) = self
+            .timeline
+            .cue()
+            .filter(|r| r.end_action == super::timeline::EndAction::Loop)
+        {
+            let head = r.start.saturating_sub(stats.offset_ns());
+            pin_loop_head(&mut wanted, store.segments_in(head, head + LOOP_HEAD_NS));
+        }
         {
             let decoded = lock(&lane.decoded);
             let mut inflight = lock(&lane.inflight);
@@ -1315,6 +1338,14 @@ mod tests {
             .set_features(0, Some(gst::CapsFeatures::new(["memory:CUDAMemory"])));
         assert!(!same_layout(&caps(1280, 50), &cuda));
         assert!(same_layout(&cuda, &cuda.clone()));
+    }
+
+    #[test]
+    fn a_loop_head_is_pinned_once() {
+        let mut wanted: Vec<_> = (5..8).map(seg).collect();
+        pin_loop_head(&mut wanted, vec![seg(0), seg(1), seg(5)]);
+        let keys: Vec<_> = wanted.iter().map(|s| s.start_ns / S).collect();
+        assert_eq!(keys, vec![5, 6, 7, 0, 1]);
     }
 
     #[test]
