@@ -36,11 +36,11 @@ Four calls do all the work:
 
 ### On a vision mixer, the take is a swap
 
-`POST .../transition` takes `from_input` and `to_input`, but a vision mixer ignores them
+`POST .../transition` accepts `from_input` and `to_input`, but a vision mixer ignores them
 and swaps whatever is currently on PGM and PVW. The block's own bus state is authoritative,
-because an index you computed before the call can be stale by the time it arrives. The two
-fields are still required (only a stinger take may leave them out), so send `0` for both. What matters is `transition_type` and `duration_ms`. The same endpoint on a plain
-compositor block (deprecated), which has no PGM/PVW state, does use the two indices.
+because an index you computed before the call can be stale by the time it arrives. Leave both
+out, or send any value. What matters is `transition_type` and `duration_ms`. The same endpoint
+on a plain compositor block (deprecated), which has no PGM/PVW state, requires the two indices.
 
 ```bash
 FLOW=945fa329-...   BLOCK=vmix
