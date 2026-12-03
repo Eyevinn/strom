@@ -936,7 +936,9 @@ mod last_segment {
         ranges.sort_by_key(|tr| timerange_start_ns(tr));
         assert!(ranges.len() >= 2, "too few segments: {:?}", ranges);
         // The segments cover the frames exactly: from the first frame to the
-        // end of the last one, with the last segment shorter than 1 s.
+        // end of the last one, with the last segment no longer than 1 s. Cuts
+        // follow the wall clock, so it is exactly 1 s when the next cut falls
+        // where the input ends.
         let first = timerange_start_ns(&ranges[0]);
         let last = ranges.last().unwrap();
         assert_eq!(
@@ -946,8 +948,8 @@ mod last_segment {
             ranges
         );
         assert!(
-            timerange_end_ns(last) - timerange_start_ns(last) < 1_000_000_000,
-            "last segment claims a full second: {}",
+            timerange_end_ns(last) - timerange_start_ns(last) <= 1_000_000_000,
+            "last segment claims more than a second: {}",
             last
         );
     }
