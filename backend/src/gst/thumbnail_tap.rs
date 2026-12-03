@@ -586,7 +586,11 @@ fn thumbnail_size(tee_caps: &gst::Caps, config: &ThumbnailTapConfig) -> (u32, u3
     ) else {
         return fallback;
     };
-    fit_size((width, height), (par_n, par_d), (config.width, config.height))
+    fit_size(
+        (width, height),
+        (par_n, par_d),
+        (config.width, config.height),
+    )
 }
 
 /// The largest even size that keeps the shape a `source` frame of `par`
