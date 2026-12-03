@@ -32,8 +32,10 @@ const QUIET: Duration = Duration::from_millis(500);
 const GAP_MARGIN: gst::ClockTime = gst::ClockTime::from_mseconds(300);
 
 /// How long a lag measurement counts. The lag is the smallest measured over
-/// the last one to two windows: a measurement can only come out too high (a
-/// reordered frame, a moment of backpressure), never too low.
+/// the last one to two windows: a measurement comes out too high on a
+/// reordered frame or a moment of backpressure. A lag that really grew is
+/// underestimated until the windows pass, so a GAP never reaches past a buffer
+/// that is still arriving (see `Track::fill_gap`).
 const LAG_WINDOW: Duration = Duration::from_secs(5);
 
 /// The most lag a GAP makes room for. A GAP held back further would keep the
@@ -370,6 +372,17 @@ impl Track {
             && seen_ts < self.gap_until_ns.load(Ordering::Relaxed)
     }
 
+    /// DTS (else PTS) of the last buffer to arrive, if one arrived within
+    /// [`QUIET`] of `now_ms`.
+    fn arriving_ts(&self, now_ms: u64) -> Option<u64> {
+        let seen_ms = self.last_seen_ms.load(Ordering::Acquire);
+        if seen_ms == 0 || now_ms.saturating_sub(seen_ms) >= QUIET.as_millis() as u64 {
+            return None;
+        }
+        let ts = self.last_seen_ts_ns.load(Ordering::Relaxed);
+        (ts != NONE).then_some(ts)
+    }
+
     /// Send a GAP from where the track stands to where its data would be by
     /// `running_time`: less its `lag` and the margin. Returns whether one went
     /// out.
@@ -390,7 +403,14 @@ impl Track {
             (NONE, g) => g,
             (e, g) => e.max(g),
         };
-        let position = position.nseconds();
+        let mut position = position.nseconds();
+        // Buffers are still arriving, only dropped while the video waits for a
+        // keyframe. Their time is not empty: a GAP past them would drop the
+        // keyframe too, and every frame after it until the lag estimate caught
+        // up with a lag that grew.
+        if let Some(arriving) = self.arriving_ts(self.epoch.elapsed().as_millis() as u64) {
+            position = position.min(arriving);
+        }
         if position <= start {
             return false;
         }
