@@ -9434,19 +9434,6 @@
           "not_produced"
         ]
       },
-      "MultiviewEndpointResponse": {
-        "type": "object",
-        "description": "Response for a vision mixer multiview endpoint query.",
-        "required": [
-          "endpoint"
-        ],
-        "properties": {
-          "endpoint": {
-            "type": "string",
-            "description": "WHEP endpoint path (e.g. \"/whep/my-endpoint\"), empty if not connected."
-          }
-        }
-      },
       "NdiDiscoveryStatus": {
         "type": "object",
         "description": "NDI discovery status response.",
