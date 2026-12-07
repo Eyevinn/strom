@@ -37,7 +37,11 @@ pub(super) fn set_av1_properties(
         // svtav1enc stalls after its first frames in that mode.
         if tune == "zerolatency" {
             let version = svtav1_library_version(encoder);
-            set_encoder_property(encoder, "parameters-string", svtav1_live_parameters(version))?;
+            set_encoder_property(
+                encoder,
+                "parameters-string",
+                svtav1_live_parameters(version),
+            )?;
         }
     } else if encoder_name == "av1enc" {
         // libaom AV1: target-bitrate in kbps

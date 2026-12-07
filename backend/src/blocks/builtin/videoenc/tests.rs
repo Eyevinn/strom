@@ -1894,10 +1894,22 @@ fn profile_options_carry_their_codec_condition() {
 /// older require, and whenever the version is unknown (#1252).
 #[test]
 fn test_svtav1_live_parameters_follow_the_library_version() {
-    assert_eq!(svtav1_live_parameters(Some((2, 3, 0))), SVTAV1_LIVE_PARAMETERS);
-    assert_eq!(svtav1_live_parameters(Some((3, 9, 9))), SVTAV1_LIVE_PARAMETERS);
-    assert_eq!(svtav1_live_parameters(Some((4, 0, 0))), SVTAV1_LIVE_PARAMETERS_V4);
-    assert_eq!(svtav1_live_parameters(Some((4, 2, 0))), SVTAV1_LIVE_PARAMETERS_V4);
+    assert_eq!(
+        svtav1_live_parameters(Some((2, 3, 0))),
+        SVTAV1_LIVE_PARAMETERS
+    );
+    assert_eq!(
+        svtav1_live_parameters(Some((3, 9, 9))),
+        SVTAV1_LIVE_PARAMETERS
+    );
+    assert_eq!(
+        svtav1_live_parameters(Some((4, 0, 0))),
+        SVTAV1_LIVE_PARAMETERS_V4
+    );
+    assert_eq!(
+        svtav1_live_parameters(Some((4, 2, 0))),
+        SVTAV1_LIVE_PARAMETERS_V4
+    );
     assert_eq!(svtav1_live_parameters(None), SVTAV1_LIVE_PARAMETERS);
     assert!(SVTAV1_LIVE_PARAMETERS.ends_with("hierarchical-levels=2"));
     assert!(SVTAV1_LIVE_PARAMETERS_V4.ends_with("hierarchical-levels=1"));
