@@ -336,6 +336,36 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** [#1265](https://github.com/Eyevinn/strom/issues/1265)
 
+### `srtsrc`: a caller that dies uncleanly takes the next caller down with it
+- **Seen on:** GStreamer 1.28.6 (macOS, Strom's MPEG-TS/SRT Input block, measured) and
+  GStreamer 1.26.10 (Windows, plain `srtsrc`, measured). Linux not run.
+- **Symptom:** a listener `srtsrc` with `keep-listening=true` keeps reading a caller that
+  was killed without an SRT shutdown until SRT's peer idle timeout, about 5 s. A
+  replacement caller that connects meanwhile completes its handshake but is never read,
+  and is dropped when the source restarts. Measured with plain `srtsrc` on Windows: caller
+  B delivered zero bytes in a 12 s window; about 4.8 s after B's connection request
+  `gst_srt_object_read()` logged `Error on SRT socket: Unknown or erroneous (0)`, the
+  listener reopened, and B exited with an I/O error about 7 s after it started. In Strom
+  the loss is about 7 s, not about 1 s. A clean close from the caller is not affected. A
+  shorter `peeridletimeo` only shortens the loss; it does not fix it.
+- **Repro:** from the issue thread (Windows, GStreamer 1.26.10): run
+  `gst-launch-1.0 srtsrc uri="srt://127.0.0.1:<port>?mode=listener" latency=200 keep-listening=true auto-reconnect=true wait-for-connection=false ! fdsink fd=1 sync=false`,
+  send an MPEG-TS stream to it with FFmpeg as caller A, confirm data flows, kill A without
+  a shutdown handshake, and at once start caller B against the same listener. Not run on
+  Linux or with a one-line caller.
+- **Hint:** from reading the 1.28.6 source, not measured on 1.28.6. In `gstsrtobject.c`
+  `thread_func()` accepts a caller, and for a source the accept loop then ends.
+  `gst_srt_object_read()` keeps reading that caller until it disconnects or times out. A
+  read error returns 0 to `gst_srt_src_fill()`, and in `gstsrtsrc.c` a zero-length read
+  calls `gst_srt_src_stop()`, after which `keep-listening` starts the source again.
+  Stopping closes the listener and its connections, so B's pending connection goes with
+  it. The commenter suggests that a failed caller should be retired without closing the listener, so
+  a queued caller can be accepted. Whether a new caller should replace a live one at once
+  is a separate policy question.
+- **Tests:** none.
+- **Upstream:** not reported. The owner found no upstream issue (comment on #968); not searched further.
+- **Found in:** [#968](https://github.com/Eyevinn/strom/issues/968)
+
 ### `srtsink`: a caller without a peer blocks the streaming thread
 - **Seen on:** GStreamer 1.28.2 (Linux) and 1.28.6 (macOS, Homebrew). 1.22 read in the source, not run.
 - **Symptom:** an `srtsink` in caller mode with `auto-reconnect=true` (the default) holds
