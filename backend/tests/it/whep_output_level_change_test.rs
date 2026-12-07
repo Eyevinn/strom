@@ -89,21 +89,18 @@ fn whep_output_starts_and_follows_a_size_change_vp9() {
 /// av1parse refines its caps the same way as vp9parse.
 #[test]
 fn whep_output_starts_and_follows_a_size_change_av1() {
+    // Open on Linux (#1252): the 360p to 1080p switch ends in an error from
+    // whepserversink. The cause is not located. webrtcsink's renegotiation check
+    // (it lets only size, frame rate and colorimetry change for AV1) would reject
+    // a level or tier change, but the block strips both before the sink
+    // (`whep/output/caps_change.rs`) and that check logs a different message; no
+    // source of this message was found in gst-plugins-rs main. Seen with SVT-AV1
+    // 2.3 and GStreamer 1.28 in the ubuntu:26.04 CI image; passes on Windows.
     if common::skip_known_ci_failure(
         &["linux"],
         "whepserversink posts \"There is no codec present that can handle the stream's type\" \
-         on the 360p to 1080p switch with SVT-AV1 2.3 on the Linux runner (#1252)",
-    ) {
-        return;
-    }
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "SVT-AV1 4.2 (Homebrew) deadlocks with hierarchical-levels=2 under the load of the \
-         parallel test run on the 3-vCPU macOS runner: \"bug, no frame in undisplayed queue\", \
-         then svt_av1_enc_send_picture or svt_av1_enc_deinit waits forever. Main run \
-         42829059439 hung the job; in diag runs 42839687702, 42845199548 and 42849724251 it \
-         hung in 11 of 95 loaded runs with hierarchical-levels=2, 0 of 30 with 1; alone it \
-         passed 80 of 80 (42837468782) (#1252)",
+         on the 360p to 1080p switch with SVT-AV1 2.3 on the Linux runner; the cause is not \
+         found yet (#1252)",
     ) {
         return;
     }

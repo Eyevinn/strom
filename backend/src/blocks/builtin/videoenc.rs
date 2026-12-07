@@ -1622,13 +1622,18 @@ mod keyframe_requests;
 mod level;
 mod mediafoundation;
 mod selection;
+mod svtav1_version;
 #[cfg(test)]
-use av1::{svtav1_intra_period, SVTAV1_LIVE_PARAMETERS};
+use av1::{
+    svtav1_intra_period, svtav1_live_parameters, SVTAV1_LIVE_PARAMETERS, SVTAV1_LIVE_PARAMETERS_V4,
+};
 use level::{applied_h264_level, parse_h264_level};
 use mediafoundation::{
     is_media_foundation_plugin, set_mf_encoder_properties, MEDIA_FOUNDATION_PLUGIN,
 };
 use selection::{choose_encoder, named, registry_snapshot, Candidate, EncoderOutput};
+#[cfg(test)]
+use svtav1_version::svtav1_library_version;
 
 #[cfg(test)]
 mod tests;
