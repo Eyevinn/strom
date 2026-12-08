@@ -354,6 +354,10 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
             (id, element)
         };
 
+        if decode {
+            fresh_decodebin_per_caller(&srtsrc, &demux_element, instance_id);
+        }
+
         let mut elements = vec![
             (src_id.clone(), srtsrc),
             (demux_id.clone(), demux_element.clone()),
@@ -563,6 +567,75 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
             pad_properties: HashMap::new(),
         })
     }
+}
+
+/// Give every new SRT caller a fresh decodebin (decode mode).
+///
+/// decodebin keeps one stream group per caller and switches to the next group
+/// only once the old one has drained. When a caller drops before any frame got
+/// through (for example a sender cut a few seconds after connecting), a parser
+/// ends with "No valid frames found before end of stream", decodebin warns
+/// "all streams without buffers", and the next caller's group is built but
+/// never exposed: its elements stay in PAUSED and the input outputs nothing
+/// until the flow is restarted (reproduced by cutting a live sender for 8 s a
+/// few times in a row). Starting each caller on an empty decodebin
+/// means no group switch is ever needed.
+///
+/// `srtsrc` signals `caller-added` for a new caller; the reset is done on the
+/// streaming thread at that caller's first buffer, before the buffer reaches
+/// the decodebin: unlink, decodebin to NULL and back to the parent's state,
+/// relink (so the sticky events are sent again). Removing the decodebin's pads
+/// frees the outputs they fed (see [`release_output`]); the new pads take them
+/// again as on any reconnect, and the new tsdemux is retimed by the
+/// `deep-element-added` handler. The first caller is skipped: the decodebin is
+/// still idle then (see [`activate_decodebin_on_first_data`]).
+fn fresh_decodebin_per_caller(srtsrc: &gst::Element, decodebin: &gst::Element, instance_id: &str) {
+    let Some(src_pad) = srtsrc.static_pad("src") else {
+        return;
+    };
+    let new_caller = Arc::new(AtomicBool::new(false));
+    {
+        let new_caller = new_caller.clone();
+        srtsrc.connect("caller-added", false, move |_| {
+            new_caller.store(true, Ordering::SeqCst);
+            None
+        });
+    }
+    let decodebin_weak = decodebin.downgrade();
+    let instance_id = instance_id.to_string();
+    // A BUFFER probe: per buffer it only reads one atomic. The reset below runs
+    // once per new caller.
+    src_pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |pad, _| {
+        if !new_caller.load(Ordering::Relaxed) || !new_caller.swap(false, Ordering::SeqCst) {
+            return gst::PadProbeReturn::Ok;
+        }
+        let Some(decodebin) = decodebin_weak.upgrade() else {
+            return gst::PadProbeReturn::Remove;
+        };
+        if decodebin.is_locked_state() {
+            return gst::PadProbeReturn::Ok; // first caller: decodebin not started yet
+        }
+        let Some(sink_pad) = decodebin.static_pad("sink") else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let _ = pad.unlink(&sink_pad);
+        let state = decodebin
+            .set_state(gst::State::Null)
+            .map_err(|e| e.to_string())
+            .and_then(|_| decodebin.sync_state_with_parent().map_err(|e| e.to_string()));
+        let link = pad.link(&sink_pad);
+        match (state, link) {
+            (Ok(()), Ok(_)) => info!(
+                "MPEGTSSRT Input {}: new SRT caller, started it on a fresh decodebin",
+                instance_id
+            ),
+            (st, l) => error!(
+                "MPEGTSSRT Input {}: fresh decodebin for new caller failed (state: {:?}, link: {:?})",
+                instance_id, st, l
+            ),
+        }
+        gst::PadProbeReturn::Ok
+    });
 }
 
 /// The outputs of one medium, in the order of their `identity` elements.
