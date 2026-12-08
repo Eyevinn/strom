@@ -315,6 +315,15 @@ impl PipelineManager {
         let base_time = self.pipeline.base_time();
         let clock_time: Option<gst::ClockTime> = clock.as_ref().map(|c| c.time());
 
+        // Wall-clock sample taken right next to the pipeline clock read. A new
+        // SystemClock instance, never the singleton and not the pipeline's clock, so
+        // it reports UTC whatever clock type the flow runs on (see `construction.rs`
+        // for why `clock-type` is not set on the singleton).
+        let wall_clock: gst::SystemClock = gst::glib::Object::builder()
+            .property("clock-type", gst::ClockType::Realtime)
+            .build();
+        let wall_clock_ns = wall_clock.time().nseconds();
+
         // Calculate running_time = clock_time - base_time
         let running_time: Option<gst::ClockTime> = match (clock_time, base_time) {
             (Some(ct), Some(bt)) if ct >= bt => Some(ct - bt),
@@ -381,6 +390,7 @@ impl PipelineManager {
             clock_time_ns: clock_time.map(|t| t.nseconds()),
             running_time_ns: running_time.map(|t| t.nseconds()),
             running_time_formatted: running_time.map(|t| format_duration(t.nseconds())),
+            wall_clock_ns: Some(wall_clock_ns),
             clock_type,
             ptp_grandmaster,
             latency_min_ns,

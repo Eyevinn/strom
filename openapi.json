@@ -8451,6 +8451,15 @@
             "format": "int64",
             "description": "Current running time in nanoseconds (clock_time - base_time)",
             "minimum": 0
+          },
+          "wall_clock_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Wall-clock (UTC) time in nanoseconds since the UNIX epoch, sampled from an\nindependent realtime system clock right next to `base_time_ns` and `clock_time_ns`.\nIt is read whatever clock the flow itself runs on, so it is available on the\ndefault monotonic clock too.\n\nTogether with `running_time_ns` it anchors the pipeline's running time to the\nwall clock: a buffer with running time `R` was on air at about\n`wall_clock_ns - running_time_ns + R`.\n\nThe anchor holds for one PLAYING episode only. The pipeline's base time can change\non a state transition (for example pause and resume, or a restart), which moves the\nrunning-time origin; a changed `base_time_ns` shows a new episode, and an anchor\ntaken before it must be dropped. Even within an episode the realtime clock is\nslewed by NTP against the pipeline clock, so this is an observation at one\ninstant, not a constant: re-anchor often enough for the precision needed. It is\na single sample, not a per-buffer mapping.",
+            "minimum": 0
           }
         }
       },
