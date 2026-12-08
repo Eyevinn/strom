@@ -303,6 +303,27 @@ workaround can go once we move past that version.
 - **Upstream:** not searched. Possibly intended: without a PCR there is no clock to follow.
 - **Found in:** [#1265](https://github.com/Eyevinn/strom/issues/1265)
 
+### `decodebin`: a stream group that ends without buffers blocks the switch to the next one
+- **Seen on:** GStreamer 1.28.2, Linux (Docker image), MPEG-TS over SRT (`srtsrc` listener ->
+  `decodebin` with `tsdemux`, H.264 + AAC, NVDEC).
+- **Symptom:** a live sender is cut a few seconds after it (re)connects. `h264parse` inside the
+  decodebin posts "No valid frames found before end of stream" and decodebin warns "all streams
+  without buffers". When the sender comes back, decodebin builds the new caller's stream group
+  (a new `h264parse` and `multiqueue`) but never exposes it: those elements stay in PAUSED, no
+  new pad appears, and the input outputs nothing while data keeps arriving (measured: frozen
+  for more than 18 minutes). A flow stop/start then failed to reach PLAYING; only a new
+  process cleared it.
+- **Repro:** on a live MPEG-TS SRT input, drop the sender's UDP for 8 s, five times, with 2-20 s
+  gaps. Froze on the first burst of five on 1.28.2. Untested as a `gst-launch` line; a caller
+  that sends only the first packets of a stream and disconnects did not trigger it.
+- **Hint:** `gstdecodebin2.c` `gst_decode_bin_expose`: with all streams finished without
+  buffers and not the last group, it calls `drain_and_switch_chains` and returns until the new
+  group is complete; here it never becomes complete. A guess from reading, not traced.
+- **Tests:** none (needs a live sender cut at the right moment).
+- **Upstream:** not searched.
+- **Found in:** fix/srt-input-fresh-decodebin-per-caller. The MPEG-TS/SRT input now starts each
+  new SRT caller on a fresh decodebin, so the switch never happens.
+
 ### `srtsrc`: stamps a connect burst up to its send time and reports the configured latency
 - **Seen on:** GStreamer 1.28.6 with libsrt 1.5.7 (macOS, Homebrew). Linux not run.
 - **Symptom:** `srtsrc` stamps a buffer `now - (srt_time - srctime)`. While data flows
