@@ -2330,3 +2330,16 @@ fn every_offered_codec_states_whether_it_has_a_profile() {
         assert_eq!(visible, with, "profile visibility for {c}");
     }
 }
+
+#[test]
+fn the_environment_default_only_changes_auto() {
+    use super::{with_default_preference, EncoderPreference::*};
+    assert_eq!(with_default_preference(Auto, None), Auto);
+    assert_eq!(with_default_preference(Auto, Some("software")), SoftwareOnly);
+    assert_eq!(with_default_preference(Auto, Some("hardware")), HardwareOnly);
+    assert_eq!(with_default_preference(Auto, Some("auto")), Auto);
+    assert_eq!(with_default_preference(Auto, Some("nonsense")), Auto);
+    // A block that asks for one keeps it.
+    assert_eq!(with_default_preference(HardwareOnly, Some("software")), HardwareOnly);
+    assert_eq!(with_default_preference(SoftwareOnly, Some("hardware")), SoftwareOnly);
+}

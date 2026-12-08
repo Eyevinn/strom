@@ -359,8 +359,33 @@ fn parse_codec(properties: &HashMap<String, PropertyValue>) -> Result<Codec, Blo
     }
 }
 
+/// Environment variable that sets the process-wide default encoder preference (`software` or
+/// `hardware`). It only changes what `auto` means: a block that asks for `hardware` or `software`
+/// itself keeps that. Unset, or any other value, leaves `auto` as it is (hardware first, then
+/// software). For a machine whose GPU encoders should not be used, such as a development laptop.
+const ENCODER_PREFERENCE_ENV: &str = "STROM_ENCODER_PREFERENCE";
+
+/// Apply the process-wide default (`env_value`) to a preference that came out as `Auto`.
+fn with_default_preference(pref: EncoderPreference, env_value: Option<&str>) -> EncoderPreference {
+    if pref != EncoderPreference::Auto {
+        return pref;
+    }
+    match env_value {
+        Some("software") => EncoderPreference::SoftwareOnly,
+        Some("hardware") => EncoderPreference::HardwareOnly,
+        _ => EncoderPreference::Auto,
+    }
+}
+
 /// Parse encoder preference from properties.
 fn parse_encoder_preference(properties: &HashMap<String, PropertyValue>) -> EncoderPreference {
+    with_default_preference(
+        parse_block_encoder_preference(properties),
+        strom_types::env::var_opt(ENCODER_PREFERENCE_ENV).as_deref(),
+    )
+}
+
+fn parse_block_encoder_preference(properties: &HashMap<String, PropertyValue>) -> EncoderPreference {
     properties
         .get("encoder_preference")
         .and_then(|v| match v {
