@@ -12,8 +12,9 @@
 //!   carrying its TAI as a reference timestamp. Pause repeats a frame, slow
 //!   motion repeats frames, reverse walks backwards: the output never stops,
 //!   flushes or seeks, and never waits on the network.
-//! - Offline (a [`Clip`] to export), the group runs on a frame counter
-//!   instead ([`super::timeline::TimeSource::Counter`]): the tick is output
+//! - Offline (a [`Clip`] to export), the player's own group (never shared)
+//!   runs on a frame counter instead
+//!   ([`super::timeline::TimeSource::Counter`]): the tick is output
 //!   frame `k`, running time `k * period`. It waits for the frame to be
 //!   decoded instead of repeating the last one, pushes with backpressure
 //!   (a blocking, non-live appsrc), and ends the stream at the clip's out
@@ -43,7 +44,7 @@ use super::cache::Hold;
 use super::cache::{by_urgency, within_budget, Fetcher, SegmentStore};
 use super::decode::{
     caps_frame_rate, choose_memory, decode_timeout, map_to_grid, pick_decoder, DecodeError,
-    FrameMemory, SegmentDecoder,
+    FrameMemory, PipelineThreads, SegmentDecoder,
 };
 use super::source::{Segment, SourceIndex};
 use super::timeline::{
@@ -196,6 +197,8 @@ pub struct ReplayPlayer {
     decoder: &'static str,
     /// The memory frames are decoded into, chosen once for all workers.
     memory: OnceLock<FrameMemory>,
+    /// Whose threads the decode pipelines' are: the block's, in its flow.
+    threads: PipelineThreads,
     workers: usize,
     /// Decoded window around the cursor, in its direction of travel.
     decode_behind_ns: i64,
@@ -219,6 +222,7 @@ pub struct ReplayPlayer {
 }
 
 impl ReplayPlayer {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         block_id: &str,
         source: Arc<dyn SourceIndex>,
@@ -227,6 +231,7 @@ impl ReplayPlayer {
         cache_ahead_s: u64,
         prefetch_s: u64,
         output: Output,
+        threads: PipelineThreads,
     ) -> Arc<Self> {
         let Output {
             rate: output_rate,
@@ -279,6 +284,7 @@ impl ReplayPlayer {
             caps: Mutex::new(None),
             decoder,
             memory: OnceLock::new(),
+            threads,
             workers: DECODE_WORKERS,
             decode_behind_ns: 2 * S,
             decode_ahead_ns: cache_ahead_s.clamp(1, MAX_DECODE_AHEAD_S) as i64 * S,
@@ -380,7 +386,8 @@ impl ReplayPlayer {
         // One long-lived decoder per worker, kept across segments.
         let anchor = self.appsrc.upgrade().map(|a| a.upcast::<gst::Element>());
         let mut decoder =
-            SegmentDecoder::with_memory(self.decoder, self.frame_memory(), anchor.as_ref());
+            SegmentDecoder::with_memory(self.decoder, self.frame_memory(), anchor.as_ref())
+                .with_threads(self.threads.clone());
         drop(anchor);
         while self.alive() {
             let job = lock(&rx).recv_timeout(Duration::from_millis(100));
@@ -1489,6 +1496,100 @@ mod tests {
         assert!(held_in(&store, &h.seg).is_none());
     }
 
+    /// An index that is never read.
+    struct NoIndex;
+
+    #[async_trait::async_trait]
+    impl SourceIndex for NoIndex {
+        fn describe(&self) -> String {
+            "none".into()
+        }
+        fn may_grow(&self) -> bool {
+            false
+        }
+        async fn info(&self) -> anyhow::Result<super::super::source::SourceInfo> {
+            anyhow::bail!("not read")
+        }
+        async fn list(&self, _: i64, _: i64) -> anyhow::Result<Vec<Segment>> {
+            anyhow::bail!("not read")
+        }
+        async fn first(&self) -> anyhow::Result<Option<Segment>> {
+            anyhow::bail!("not read")
+        }
+        async fn last(&self) -> anyhow::Result<Option<Segment>> {
+            anyhow::bail!("not read")
+        }
+        async fn fetch(&self, _: &Segment) -> anyhow::Result<Vec<u8>> {
+            anyhow::bail!("not read")
+        }
+    }
+
+    fn opened(uri: &str) -> Result<OpenedSource, String> {
+        Ok(OpenedSource {
+            index: Arc::new(NoIndex),
+            uri: uri.to_string(),
+            ident: SourceIdent {
+                source: Some(uri.to_string()),
+                ..Default::default()
+            },
+        })
+    }
+
+    /// A switch that replaces the lane prepared for a queued clip: once the
+    /// switch is over, the clip is prepared again (on the source the angle
+    /// shows then), so it has a lane when the queue starts it.
+    #[test]
+    fn a_switch_over_a_prepared_clip_prepares_it_again() {
+        use super::super::timeline::{get_or_create, parse_command, TimeDomain};
+        const BASE: i64 = 1_800_000_000_000_000_000;
+        gst::init().unwrap();
+        let appsrc = gst::ElementFactory::make("appsrc")
+            .build()
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let tl = get_or_create(uuid::Uuid::new_v4(), "g");
+        let open: Arc<OpenSource> = Arc::new(opened);
+        let player = ReplayPlayer::new(
+            "a",
+            Arc::new(NoIndex),
+            Arc::clone(&tl),
+            &appsrc,
+            2,
+            4,
+            Output {
+                switching: Some(("cam1".into(), open)),
+                ..Default::default()
+            },
+            super::super::decode::PipelineThreads::Outside,
+        );
+        player.stats.start_tai.store(BASE, Ordering::Relaxed);
+        player.stats.end_tai.store(BASE + 60 * S, Ordering::Relaxed);
+        player.stats.init_grid(50, 1, BASE);
+        player.stats.set_time_domain(TimeDomain::Tai);
+        // Running, without its threads: the test drives it.
+        player.started.store(true, Ordering::SeqCst);
+        tl.apply(
+            parse_command(serde_json::json!({"cmd": "cue_next",
+                "in": {"t": (BASE + 10 * S).to_string()},
+                "out": {"t": (BASE + 11 * S).to_string()},
+                "source": "cam2", "block": "a"}))
+            .unwrap(),
+        )
+        .unwrap();
+        let pending_item = || player.lanes().1.map(|p| (p.item, p.uri.clone()));
+        player.prepare_queued();
+        assert_eq!(pending_item(), Some((1, Some("cam2".into()))));
+        // A switch of the angle meanwhile replaces the clip's lane.
+        player.begin_switch(opened("cam3").unwrap(), None);
+        assert_eq!(pending_item(), Some((0, Some("cam3".into()))));
+        // The switch is over (as if shown): the clip is prepared again.
+        lock(&player.lanes).pending.take().unwrap().halt();
+        player.prepare_queued();
+        assert_eq!(pending_item(), Some((1, Some("cam2".into()))));
+        player.shutdown();
+    }
+
     #[test]
     fn a_frame_holds_the_instants_of_its_period() {
         let p = 20_000_000;
@@ -1594,6 +1695,7 @@ mod tests {
             2,
             4,
             Output::default(),
+            PipelineThreads::Outside,
         );
         pipeline.set_state(gst::State::Playing).unwrap();
         player.start();

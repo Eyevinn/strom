@@ -307,7 +307,7 @@ pub fn channel() -> (mpsc::Sender<FragmentReady>, mpsc::Receiver<FragmentReady>)
 /// sidecar. The drainer only uploads segments parked for their manifest's target,
 /// so changing a block's gateway or flow id never sends old segments to the
 /// new one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ParkTarget {
     /// Gateway URL without credentials, query or fragment.
     pub gateway: String,
@@ -584,6 +584,7 @@ pub fn spawn_uploader(
             failing: false,
             next_probe: None,
             auth_reported_at: None,
+            auth_refused: false,
             manifest: Some(ManifestState {
                 dir: temp_dir.clone(),
                 retention_s,
@@ -647,6 +648,10 @@ pub(crate) struct UploadCtx<'a> {
     /// When refused credentials were last reported (error log and event);
     /// `None` once a segment goes through again.
     pub(crate) auth_reported_at: Option<Instant>,
+    /// The last segment parked was parked because the gateway refused the
+    /// credentials (401/403), not for a transient failure. The drainer backs
+    /// off that flow alone, not the gateway: credentials are per flow.
+    pub(crate) auth_refused: bool,
     /// The live uploader keeps its directory's park manifest up to date; the
     /// drainer (`None`) does not write it.
     pub(crate) manifest: Option<ManifestState>,
@@ -1073,6 +1078,7 @@ pub(crate) async fn upload_segment(
                     debug!("TAMS {}: {}", ctx.block_id, msg);
                 }
                 ctx.set_failing(true);
+                ctx.auth_refused = true;
                 return park_kept(ctx, frag, slot, "credentials refused").await;
             }
             Failure::Rejected => {
@@ -1105,6 +1111,7 @@ pub(crate) async fn upload_segment(
                     );
                 }
                 ctx.set_failing(true);
+                ctx.auth_refused = false;
                 return park_kept(ctx, frag, slot, &format!("{:#}", e)).await;
             }
         }
@@ -2266,6 +2273,7 @@ mod tests {
             failing: false,
             next_probe: None,
             auth_reported_at: None,
+            auth_refused: false,
             manifest: None,
         };
         assert!(ensure_flow(&mut ctx, 1).await);
@@ -2359,6 +2367,7 @@ mod tests {
             failing: false,
             next_probe: None,
             auth_reported_at: None,
+            auth_refused: false,
             manifest: None,
         };
         let collection = |body: &serde_json::Value| -> Vec<String> {
@@ -2553,6 +2562,7 @@ mod tests {
                 .filter(|f| *f)
                 .map(|_| Instant::now() + RECOVERY_SWEEP_INTERVAL),
             auth_reported_at: None,
+            auth_refused: false,
             manifest: None,
         };
         let dir =
@@ -2796,6 +2806,7 @@ mod tests {
                 failing: false,
                 next_probe: None,
                 auth_reported_at: None,
+                auth_refused: false,
                 manifest: None,
             }
         }

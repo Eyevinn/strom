@@ -21,6 +21,8 @@
 //! with an encoder, a muxer and a sink with `sync=false` (e.g. `filesink`).
 //! The clip starts with the frame that covers `clip_in`, the frame the player
 //! shows at that instant.
+//! An offline player always has a group of its own (`group` must be empty):
+//! export each angle with its own player over the same clip in and out.
 
 pub mod backoff;
 pub mod cache;
@@ -37,6 +39,7 @@ use crate::blocks::{
     APPSRC_MAX_BYTES_VIDEO,
 };
 use crate::client_auth::AuthMethod;
+use crate::gst::SessionThreadConfig;
 use crate::tams::auth::TamsAuth;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -281,6 +284,18 @@ fn clip_of(properties: &HashMap<String, PropertyValue>) -> Result<Option<timelin
             Ok(None)
         }
         PACING_OFFLINE => {
+            // The frame counter, the clip's anchor and its end are group
+            // state, but each offline player drives them from its own loop:
+            // a second player in the group would be cut short when the first
+            // reaches the out point. Clip in and out are absolute times, so
+            // angles line up without a shared group.
+            if prop_str(properties, GROUP_PROPERTY).is_some() {
+                return Err(format!(
+                    "{}={} plays on a group of its own: leave {} empty (clip in and out \
+                     are absolute times, so exports of several angles line up)",
+                    PACING_PROPERTY, PACING_OFFLINE, GROUP_PROPERTY
+                ));
+            }
             let (Some(i), Some(o)) = (clip_in, clip_out) else {
                 return Err(format!(
                     "{}={} needs {} and {}",
@@ -328,9 +343,12 @@ fn prop_str(properties: &HashMap<String, PropertyValue>, key: &str) -> Option<St
 }
 
 /// Build a timeline player. `properties` are current names (migrated).
+/// `thread_config` is the flow's (`BlockBuildContext::session_thread_config`):
+/// the player's decode pipelines run with the flow's thread settings.
 pub fn build(
     instance_id: &str,
     properties: &HashMap<String, PropertyValue>,
+    thread_config: SessionThreadConfig,
 ) -> Result<BlockBuildResult, BlockBuildError> {
     let media_path = prop_str(properties, "_media_path").unwrap_or_else(|| "./media".to_string());
     let invalid =
@@ -443,6 +461,7 @@ pub fn build(
                 source_opener(properties, &media_path, flow_id, spec),
             )),
         },
+        decode::PipelineThreads::block(thread_config, instance_id),
     );
 
     // The bus handler owns the player for the flow's run: when the flow
@@ -505,7 +524,9 @@ mod tests {
     fn a_player_without_a_flow_id_is_not_built() {
         // Its groups would be shared with every other flow's.
         let props = props(&[(SOURCE_PROPERTY, st("tams+https://gateway.example/flows/f"))]);
-        let e = build("p", &props).err().expect("an error");
+        let e = build("p", &props, SessionThreadConfig::new())
+            .err()
+            .expect("an error");
         assert!(e.to_string().contains("flow id"), "{}", e);
     }
 
@@ -568,16 +589,48 @@ mod tests {
         assert!(clip_of(&props(&[(PACING_PROPERTY, st("fast"))])).is_err());
     }
 
+    #[test]
+    fn an_offline_player_refuses_a_shared_group() {
+        // Two offline players in one group would share the frame counter and
+        // the clip's end: the slower one would end its file early.
+        let grouped = props(&[
+            (PACING_PROPERTY, st("offline")),
+            (CLIP_IN_PROPERTY, st("1:0")),
+            (CLIP_OUT_PROPERTY, st("2:0")),
+            (GROUP_PROPERTY, st("angles")),
+            (SOURCE_PROPERTY, st("segs")),
+        ]);
+        let err = clip_of(&grouped).unwrap_err();
+        assert!(err.contains(GROUP_PROPERTY), "{}", err);
+        let err = build("offline_grouped", &grouped, SessionThreadConfig::new())
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains(GROUP_PROPERTY), "{}", err);
+        // Real time still shares a group.
+        assert_eq!(clip_of(&props(&[(GROUP_PROPERTY, st("angles"))])), Ok(None));
+    }
+
     /// The same under `root/dir`, of videotestsrc `pattern`; `absolute`:
     /// the index says its times are real TAI.
     fn write_segments_as(root: &std::path::Path, dir: &str, pattern: &str, absolute: bool) {
+        write_segments_with(root, dir, pattern, absolute, 2);
+    }
+
+    /// The same with `bframes` B-frames.
+    fn write_segments_with(
+        root: &std::path::Path,
+        dir: &str,
+        pattern: &str,
+        absolute: bool,
+        bframes: u32,
+    ) {
         const BASE: i64 = 1_800_000_000_000_000_000;
         let p = gst::parse::launch(&format!(
             "videotestsrc num-buffers=25 pattern={} ! \
              video/x-raw,width=320,height=240,framerate=25/1 ! \
-             x264enc bframes=2 key-int-max=25 ! h264parse ! mpegtsmux ! \
+             x264enc bframes={} key-int-max=25 ! h264parse ! mpegtsmux ! \
              appsink name=sink sync=false",
-            pattern
+            pattern, bframes
         ))
         .unwrap()
         .downcast::<gst::Pipeline>()
@@ -637,7 +690,12 @@ mod tests {
             (CLIP_OUT_PROPERTY, st(clip_out)),
             (CLIP_SPEED_PROPERTY, PropertyValue::Float(speed)),
         ]);
-        let built = build(&format!("export_test_{}_{}", clip_in, speed), &props).unwrap();
+        let built = build(
+            &format!("export_test_{}_{}", clip_in, speed),
+            &props,
+            SessionThreadConfig::new(),
+        )
+        .unwrap();
         let pipeline = gst::Pipeline::new();
         let mut elements = HashMap::new();
         for (id, e) in &built.elements {
@@ -683,6 +741,113 @@ mod tests {
         pipeline.set_state(gst::State::Null).unwrap();
         bus.disconnect(handler);
         frames
+    }
+
+    /// GL frames from the player's decode pipeline convert in the flow: the
+    /// decode session shares the flow's GL context through
+    /// `context_forward::install`. Without it `vtdec_hw` makes a GL context
+    /// of its own, and the flow's first GL converter fails on the first
+    /// frame: "input memory OpenGL context is different" in the log, "Failed
+    /// to convert video buffer" on the bus (#1099).
+    ///
+    /// The real block, an offline clip over a local `index.json`, into
+    /// `glcolorconvert` (to RGBA, so it converts rather than passes through).
+    /// Runs only where `vtdec_hw` exists, the one decoder that outputs GL
+    /// memory (macOS: this runs in the macOS CI job); skipped elsewhere.
+    #[test]
+    fn gl_frames_from_the_decode_pipeline_convert_in_the_flow() {
+        gst::init().unwrap();
+        if ["vtdec_hw", "glcolorconvert", "gldownload", "x264enc"]
+            .iter()
+            .any(|f| gst::ElementFactory::find(f).is_none())
+        {
+            eprintln!("skipped: needs vtdec_hw and GL (macOS)");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        // No B-frames: vtdec_hw loses two frames of the first segment a
+        // session decodes with them, and an offline clip waits for every
+        // source frame.
+        write_segments_with(root.path(), "segs", "smpte", false, 0);
+        let flow_id = Uuid::new_v4().to_string();
+        let props = props(&[
+            ("_flow_id", st(&flow_id)),
+            ("_media_path", st(root.path().to_str().unwrap())),
+            (SOURCE_PROPERTY, st("segs")),
+            (PACING_PROPERTY, st("offline")),
+            (CLIP_IN_PROPERTY, st("1800000001:0")),
+            (CLIP_OUT_PROPERTY, st("1800000003:0")),
+        ]);
+        decode::test_decoder::set(Some("vtdec_hw"));
+        let built = build("gl_context_test", &props, SessionThreadConfig::new());
+        decode::test_decoder::set(None);
+        let built = built.unwrap();
+
+        let pipeline = gst::Pipeline::new();
+        let mut elements = HashMap::new();
+        for (id, e) in &built.elements {
+            pipeline.add(e).unwrap();
+            elements.insert(id.clone(), e.clone());
+        }
+        for (a, b) in &built.internal_links {
+            elements[&a.element_id]
+                .link_pads(
+                    a.pad_name.as_deref(),
+                    &elements[&b.element_id],
+                    b.pad_name.as_deref(),
+                )
+                .unwrap();
+        }
+        let consumer = gst::parse::bin_from_description(
+            "glcolorconvert ! video/x-raw(memory:GLMemory),format=RGBA ! gldownload ! \
+             appsink name=sink sync=false",
+            true,
+        )
+        .unwrap();
+        pipeline.add(&consumer).unwrap();
+        elements["gl_context_test:video_out"]
+            .link(&consumer)
+            .unwrap();
+        let sink = consumer
+            .by_name("sink")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        let bus = pipeline.bus().unwrap();
+        let handler = (built.bus_message_handler.unwrap())(
+            &bus,
+            Uuid::nil(),
+            crate::events::EventBroadcaster::default(),
+        );
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let mut frames = 0;
+        let mut error = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline && !sink.is_eos() {
+            if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
+                if let gst::MessageView::Error(e) = msg.view() {
+                    error = Some(format!("{} ({:?})", e.error(), e.debug()));
+                }
+                break;
+            }
+            if sink
+                .try_pull_sample(gst::ClockTime::from_mseconds(50))
+                .is_some()
+            {
+                frames += 1;
+            }
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        bus.disconnect(handler);
+
+        assert!(
+            error.is_none(),
+            "the flow's GL converter failed on the player's frames: {:?}",
+            error
+        );
+        // [1 s, 3 s) of 25p: 50 frames, then end of stream.
+        assert_eq!(frames, 50, "frames that reached the flow's sink");
     }
 
     #[test]
@@ -818,7 +983,7 @@ mod tests {
             (GROUP_PROPERTY, st("g")),
             (OFFSET_MS_PROPERTY, PropertyValue::Int(500)),
         ]);
-        let built = build("switch_test", &props).unwrap();
+        let built = build("switch_test", &props, SessionThreadConfig::new()).unwrap();
         let pipeline = gst::Pipeline::new();
         let mut elements = HashMap::new();
         for (id, e) in &built.elements {
@@ -957,7 +1122,7 @@ mod tests {
             (SOURCE_PROPERTY, st("black")),
             (GROUP_PROPERTY, st("g")),
         ]);
-        let built = build("queue_test", &props).unwrap();
+        let built = build("queue_test", &props, SessionThreadConfig::new()).unwrap();
         let pipeline = gst::Pipeline::new();
         let mut elements = HashMap::new();
         for (id, e) in &built.elements {
