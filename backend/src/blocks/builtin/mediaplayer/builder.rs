@@ -106,7 +106,7 @@ impl BlockBuilder for MediaPlayerBuilder {
         let mode = PlayerMode::from_properties(properties)
             .map_err(|e| BlockBuildError::InvalidProperty(format!("Media Player: {}", e)))?;
         if mode == PlayerMode::Timeline {
-            return super::replay::build(instance_id, properties);
+            return super::replay::build(instance_id, properties, ctx.session_thread_config());
         }
 
         let loop_playlist = properties
@@ -1116,14 +1116,19 @@ mod tests {
 
     #[test]
     fn a_timeline_player_is_built_by_the_timeline_engine() {
+        // The flow builder injects `_flow_id`; `replay::build` refuses without it.
+        let flow_id = (
+            "_flow_id",
+            PropertyValue::String(uuid::Uuid::new_v4().to_string()),
+        );
         // Only `replay::build` asks for a source.
-        let err = build_error(&props_of(&[mode("timeline")]));
+        let err = build_error(&props_of(&[mode("timeline"), flow_id.clone()]));
         assert!(err.contains("timeline mode: source is required"), "{}", err);
         // A flow written with the legacy names, not migrated on load.
-        let err = build_error(&props_of(&[(
-            "replay_group",
-            PropertyValue::String("g".to_string()),
-        )]));
+        let err = build_error(&props_of(&[
+            ("replay_group", PropertyValue::String("g".to_string())),
+            flow_id,
+        ]));
         assert!(err.contains("timeline mode: source is required"), "{}", err);
     }
 

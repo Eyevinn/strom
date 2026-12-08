@@ -11,11 +11,15 @@
 //!   `<temp_dir>/strom-tams-park`.
 //! - One directory per TAMS flow the block writes to and gateway it writes
 //!   it on, named by the flow id and a hash of the gateway URL (without
-//!   credentials). The TAMS flow id is the recording's identity: it survives
-//!   a restart of the Strom flow, and a production that recreates its Strom
-//!   flow (new flow id, new random block ids) with the same TAMS ids finds its
-//!   backlog again. A Strom flow id or block id in the path would orphan that
-//!   backlog. The gateway is in it because the directory's `park.json` names
+//!   credentials). The TAMS flow id is the recording's identity: it derives
+//!   from the block's `tams_key` when set, else from the Strom flow id and the
+//!   block id (see `crate::blocks::builtin::tams_output::tams_id_key`).
+//!   Without a `tams_key` only the same Strom flow (a restart of the flow or
+//!   of Strom) writes to that directory again; a production that recreates
+//!   its Strom flow (new flow id, new random block ids) continues next to its
+//!   backlog only when it sets the same `tams_key`. Otherwise it writes new
+//!   TAMS flows, and the drainer uploads the old backlog to the old ones. The
+//!   gateway is in it because the directory's `park.json` names
 //!   one gateway: a run that writes the same TAMS flow on another gateway
 //!   would otherwise point a backlog parked for the first one at the second,
 //!   and the drainer would keep it for ever. Two running blocks never write
@@ -368,7 +372,10 @@ fn volume_space(path: &Path) -> Option<Space> {
 
 #[cfg(not(unix))]
 fn volume_space(path: &Path) -> Option<Space> {
-    let path = std::fs::canonicalize(path).ok()?;
+    // `std::fs::canonicalize` gives a verbatim path on Windows (`\\?\C:\...`),
+    // whose prefix never matches a mount point (`C:\`); `dunce` gives the
+    // plain form when one exists.
+    let path = dunce::canonicalize(path).ok()?;
     let disks = sysinfo::Disks::new_with_refreshed_list();
     disks
         .list()
@@ -1138,6 +1145,22 @@ mod tests {
         std::fs::write(empty.join("seg_r1_00001.ts"), "").unwrap();
         std::fs::write(tests.join("seg_r1_00001.ts.meta"), "{}").unwrap();
         assert_eq!(legacy_parked_dirs(tmp.path()), vec![parked]);
+    }
+
+    /// The real volume is found for the temp dir and for a directory under
+    /// it that does not exist yet (the park root before the first park). On
+    /// Windows a canonicalised (verbatim) path matched no mount point, so the
+    /// free-space floor was never applied.
+    #[test]
+    fn tams_park_volume_space_finds_the_real_volume() {
+        let tmp = tempfile::tempdir().unwrap();
+        for p in [tmp.path().to_path_buf(), tmp.path().join("a").join("b")] {
+            let space = VolumeSpace
+                .space(&p)
+                .unwrap_or_else(|| panic!("no volume found for {}", p.display()));
+            assert!(space.total > 0, "{}: {:?}", p.display(), space);
+            assert!(space.free <= space.total, "{}: {:?}", p.display(), space);
+        }
     }
 
     /// A [`FreeSpace`] whose value the test sets.

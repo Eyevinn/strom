@@ -137,8 +137,8 @@ Every command may carry `client_ref` (a string of at most 64 characters). It is 
 
 | `cmd` | cursor | speed | cue | live | ramp |
 |---|---|---|---|---|---|
-| `seek` | → `to` (clamped) | `=` (the ramp's now), or `speed` | kept if it holds `to` | Live\* | ends |
-| `jog` | ± frames on `jog_grid` | 0 | kept if it holds the target | off | ends |
+| `seek` | → `to` (clamped) | `=` (the ramp's now), or `speed` | kept if it holds `to`; else dropped (the queue is emptied) | Live\* | ends |
+| `jog` | ± frames on `jog_grid` | 0 | kept if it holds the target; else dropped (the queue is emptied) | off | ends |
 | `speed` | `=` | `speed` | kept | Live\* | ends |
 | `play` | `=`, at the cue's end → the other end | `speed` (1) | kept; `until` sets a new one | Live\* | ends |
 | `pause` | `=` | 0 | kept | off | ends |
@@ -178,11 +178,11 @@ Every command may carry `client_ref` (a string of at most 64 characters). It is 
 `cue_next` queues clips that play one after the other without a gap, each from its `in` at its own `speed`. The queue only runs clips: the playlist (order, editing, several operators) is the client's, which fills the queue one clip ahead or more.
 
 - The clip playing is the group's cue. When forward play reaches its `out` and a clip is queued, the group plays that clip from the running time the out point was reached: the tick before shows the last frame before `out`, the next tick the new clip's `in` (moved on by the time since the out was reached, at the clip's speed). The clip becomes the cue, with its `end_action`, and its `client_ref` is the cue's.
-- With a clip queued the clip playing ends at its `out` even with `end_action: loop`. With nothing queued its own `end_action` applies (`freeze`, `loop`, `live`). A clip queued after the clip playing has ended (frozen) waits for the next `out` reached; `cue` and `play` start it by hand.
+- With a clip queued the clip playing ends at its `out` even with `end_action: loop`. With nothing queued its own `end_action` applies (`freeze`, `loop`, `live`). A clip queued after the clip playing has ended (frozen at its `out`) waits: `play` starts it, from its `in` at its `speed` (or the `speed` the `play` gives), with `item_started` (cause `play`). Without a clip queued, `play` on a frozen clip plays it again from its `in`. A `cue` drops the clip playing, not the queue: the queue starts its next clip at the new cue's `out`.
 - Each player prepares the next clip while the current one plays: a second lane, fetched and decoded at the clip's `in` with the clip's `source` for angle `block`, else with the source the angle shows. It is shown from the tick the clip starts on, with what is decoded by then (the last picture holds until the rest is). One clip ahead is prepared at a time; while it is, each lane gets half the decoded budget.
 - `source` and `block` are checked as for `source` (409 without a common time, 400 for an unknown angle or a source that does not open); `source_changed` (or `source_failed`) comes with the clip's `client_ref` when the angle shows it. A clip on the source the angle shows sends no source event.
 - `rel_ms` targets count from the cursor when `cue_next` arrives. `out` not after `in`, or a speed that is not forward, is 400; a range outside the media is 409 `out_of_range`; a full queue (64 clips) is 409 `conflict`.
-- `replace: true` empties the queue before the clip is added. `clear_queue` empties it. `live` and `end` leave clip play and empty it too, and so does `uncue` (a queue without a clip to follow means nothing); other commands keep it (pause a clip, play on, and the queue goes on at its out).
+- `replace: true` empties the queue before the clip is added. `clear_queue` empties it. `live` and `end` leave clip play and empty it too, and so does any command that drops the cue: `uncue`, or a `seek` or `jog` out of the cue (a queue without a clip to follow means nothing); other commands keep it (pause a clip, play on, and the queue goes on at its out).
 - Events: `ended` with the ref of the clip that ended, then `item_started` with the ref of the clip that started, both with cause `cue_end`. The state's `queue` has the clip's ref (`clip_ref`) and how many clips wait (`waiting`).
 - `play {speed}` changes the clip playing only; the next clip plays at its own `speed`. Transitions other than a cut (a mix, a wipe) take two clip groups, A/B, through the mixer.
 
@@ -193,7 +193,7 @@ A time offset belongs to the source (the camera), not to the player that shows i
 - The key is the source as the angle shows it: its `source` (the URI without credentials, e.g. `tams+https://<gateway>/flows/<flow_id>`) or its `source_id` (the TAMS flow id, or the directory name). The URI wins when both are listed.
 - The value is ms, within ±86400000 (a day), positive later on the group's axis, as `offset_ms`.
 - `PATCH /api/flows/{flow_id}/source-offsets` with `{"offsets_ms": {"<source>": 2500, "<other>": null}}` sets the named sources and removes those given `null`; the others stay. An empty source or a value out of range refuses the whole change (400 `invalid`). The flow is saved, and a running flow's players move at once (the state's `offset_ms` per angle shows the offset in use). `GET` returns `{"offsets_ms": {...}}`.
-- Saving the flow's properties (`PATCH /api/flows/{id}/properties`, or the flow itself) sets them too; there, an entry out of range is left out with a warning.
+- Saving the whole flow (`PUT /api/flows/{flow_id}`) with offsets in its body sets them too; there, an entry out of range is left out with a warning. A body without any keeps the stored ones, and `PATCH /api/flows/{flow_id}/properties` always keeps them: a client that does not know them cannot move the players back. Remove them through `source-offsets`.
 
 ### Going live by itself
 

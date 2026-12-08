@@ -96,7 +96,7 @@ impl Queue {
     }
 
     /// Empty the queue (and forget the clip playing): a new run, `live`,
-    /// `end`, `uncue`.
+    /// `end`, `uncue`, any command that leaves the cue.
     pub(super) fn clear(&mut self) {
         self.items.clear();
         self.current = None;
@@ -223,6 +223,15 @@ impl ReplayTimeline {
     pub fn queue_view(&self) -> (u64, Option<Arc<QueueItem>>) {
         let q = lock(&self.queue);
         (q.current_seq(), q.items.front().cloned())
+    }
+
+    /// Take the next clip from the queue as the clip playing, and how many
+    /// wait after it: `play` on a clip frozen at its out starts it by hand.
+    pub(super) fn take_next(&self) -> Option<(Arc<QueueItem>, usize)> {
+        let mut q = lock(&self.queue);
+        let next = q.items.pop_front()?;
+        q.current = Some(Arc::clone(&next));
+        Some((next, q.items.len()))
     }
 
     /// Clips waiting in the queue.

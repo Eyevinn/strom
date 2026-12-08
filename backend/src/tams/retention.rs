@@ -16,11 +16,17 @@
 //! are deleted by the next one. A store error is logged and retried on the
 //! next round; it never stops the writer.
 //!
+//! While a task runs, its flows are listed as trimmed ([`runs_for`]): the
+//! parked-segment drainer drops only what such a task deletes anyway, and
+//! keeps (and uploads) the parked media of a flow that no longer runs.
+//!
 //! [`ProtectedRanges`] is the hook for ranges that must survive the window
 //! (clips with their handles). Nothing provides one yet.
 
 use super::client::{DeleteOutcome, TamsClient};
-use std::sync::Arc;
+use super::uploader::ParkTarget;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use strom_types::tams::format_timestamp;
 use tracing::{debug, info, warn};
@@ -107,6 +113,46 @@ fn range(from: Option<u64>, to: u64) -> String {
     }
 }
 
+/// The (gateway, TAMS flow) pairs a retention task currently trims, with how
+/// many tasks trim each.
+static RUNNING: LazyLock<Mutex<HashMap<ParkTarget, usize>>> = LazyLock::new(Default::default);
+
+fn running() -> std::sync::MutexGuard<'static, HashMap<ParkTarget, usize>> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether a retention task trims `target` now, i.e. its writer runs.
+pub fn runs_for(target: &ParkTarget) -> bool {
+    running().get(target).is_some_and(|&n| n > 0)
+}
+
+/// Lists its targets as trimmed (see [`runs_for`]) until dropped.
+pub struct Running(Vec<ParkTarget>);
+
+impl Running {
+    pub fn new(targets: Vec<ParkTarget>) -> Self {
+        let mut r = running();
+        for t in &targets {
+            *r.entry(t.clone()).or_default() += 1;
+        }
+        Self(targets)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut r = running();
+        for t in &self.0 {
+            if let Some(n) = r.get_mut(t) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    r.remove(t);
+                }
+            }
+        }
+    }
+}
+
 /// Run `r` against `client` every [`interval`] (the first round at once),
 /// as long as `alive()` says the writer runs. `now_ns` is TAI now. `label`
 /// names the writer in logs.
@@ -130,7 +176,15 @@ pub fn spawn_every(
     alive: impl Fn() -> bool + Send + 'static,
     now_ns: impl Fn() -> u64 + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
+    // Listed from now until the task ends (or is aborted).
+    let listed = Running::new(
+        r.flow_ids
+            .iter()
+            .map(|f| ParkTarget::new(client.base_url(), f))
+            .collect(),
+    );
     tokio::spawn(async move {
+        let _listed = listed;
         info!(
             "TAMS {}: retention keeps {} s of {} flow(s), deleting every {} s",
             label,
@@ -371,23 +425,42 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
         assert!(!task.is_finished());
         down.store(false, Ordering::Relaxed);
-        let got = wait_for(&seen, 4).await;
+        // The store can come back in the middle of a round: then that round
+        // deletes only the later flows, and the next one deletes them all
+        // again. So wait for every deletion, in any order.
+        let expected = [
+            ("video".to_string(), "_900:0)".to_string()),
+            ("video".to_string(), "[910:0_940:0)".to_string()),
+            ("audio-0".to_string(), "_900:0)".to_string()),
+            ("audio-0".to_string(), "[910:0_940:0)".to_string()),
+        ];
+        for _ in 0..200 {
+            let got = seen.lock().unwrap().clone();
+            if expected.iter().all(|e| got.contains(e)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let got = seen.lock().unwrap().clone();
+        for e in &expected {
+            assert!(got.contains(e), "{:?} not deleted: {:?}", e, got);
+        }
+        // Once a round has deleted everything, the same cutoff is not asked
+        // for again.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let settled = seen.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(seen.lock().unwrap().len(), settled);
+        // Time goes on: the next cutoff, with the store up all round.
+        now.store(1010 * S + S / 3, Ordering::Relaxed);
+        let got = wait_for(&seen, settled + 4).await;
         assert_eq!(
-            got[..4],
+            got[settled..settled + 2],
             [
                 ("video".to_string(), "_900:0)".to_string()),
-                ("video".to_string(), "[910:0_940:0)".to_string()),
-                ("audio-0".to_string(), "_900:0)".to_string()),
-                ("audio-0".to_string(), "[910:0_940:0)".to_string()),
+                ("video".to_string(), "[910:0_950:0)".to_string()),
             ]
         );
-        // The same cutoff is not asked for again.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(seen.lock().unwrap().len(), 4);
-        // Time goes on: the next cutoff.
-        now.store(1010 * S + S / 3, Ordering::Relaxed);
-        let got = wait_for(&seen, 8).await;
-        assert_eq!(got[5], ("video".to_string(), "[910:0_950:0)".to_string()));
         // The writer stops: so does retention.
         alive.store(false, Ordering::Relaxed);
         tokio::time::timeout(Duration::from_secs(2), task)

@@ -531,6 +531,11 @@ pub struct ReplayTimeline {
     /// The flow played again after a pause while the group followed live:
     /// the next look at the cursor takes it to the live point.
     resume_live: AtomicBool,
+    /// The flow is paused ("now" is frozen): the group does not jump to the
+    /// live point by itself, as the live edge (polled outside the pipeline)
+    /// moves on while the cursor stands still. [`Self::resume`] takes a
+    /// group that follows live there when the flow plays again.
+    flow_paused: AtomicBool,
     /// What the events last said (readiness, range).
     watch: Mutex<state::Watch>,
     /// Number of the next event.
@@ -618,6 +623,7 @@ impl ReplayTimeline {
             commanded: AtomicBool::new(false),
             start_live: AtomicBool::new(false),
             resume_live: AtomicBool::new(false),
+            flow_paused: AtomicBool::new(false),
             watch: Mutex::new(state::Watch::default()),
             event_seq: Mutex::new(0),
             queue: Mutex::new(queue::Queue::default()),
@@ -676,6 +682,7 @@ impl ReplayTimeline {
             self.commanded.store(false, Ordering::Relaxed);
             self.start_live.store(false, Ordering::Relaxed);
             self.resume_live.store(false, Ordering::Relaxed);
+            self.flow_paused.store(false, Ordering::Relaxed);
             *lock(&self.watch) = state::Watch::default();
             lock(&self.queue).clear();
             self.cmd_to_push_us.store(0, Ordering::Relaxed);
@@ -692,10 +699,14 @@ impl ReplayTimeline {
     }
 
     /// Resolve every angle's offset again (the flow's source offsets
-    /// changed).
+    /// changed), and that of a lane an angle prepares (a source switch or a
+    /// queued clip), so it fetches and decodes the right stretch.
     pub fn refresh_offsets(&self) {
         for p in self.players() {
             p.refresh_offset();
+            if let Some(pending) = p.control().and_then(|c| c.pending_stats()) {
+                pending.refresh_offset();
+            }
         }
     }
 
@@ -847,6 +858,7 @@ impl ReplayTimeline {
                 base: None,
                 paused: None,
             });
+            self.flow_paused.store(false, Ordering::Relaxed);
             let after = self.rt_of(&mut src);
             // Still holding `clock_source`: no command reads "now" between.
             self.shift_rt(after - before);
@@ -874,6 +886,7 @@ impl ReplayTimeline {
     fn resume(&self, s: &mut ClockSource, el: &gst::Element, base: i64, now: i64) {
         let rebased = s.base.replace(base).is_some_and(|old| old != base);
         let frozen = s.paused.take();
+        self.flow_paused.store(false, Ordering::Relaxed);
         if let Some(f) = frozen {
             let at = if rebased {
                 start_time_of(el).unwrap_or(now)
@@ -929,6 +942,7 @@ impl ReplayTimeline {
                     if el.current_state() != gst::State::Playing
                         || el.pending_state() == gst::State::Paused
                     {
+                        self.flow_paused.store(true, Ordering::Relaxed);
                         return *s
                             .paused
                             .get_or_insert_with(|| start_time_of(&el).unwrap_or(now));
@@ -1081,6 +1095,13 @@ impl ReplayTimeline {
         };
         if rt < a.rt {
             // A tick from before the last command: report, do not commit.
+            return (e.tai, e.speed);
+        }
+        if matches!(hit, Hit::CaughtUp | Hit::EdgeMoved) && self.flow_paused.load(Ordering::Relaxed)
+        {
+            // The flow is paused: the edge moves on while "now" stands still.
+            // Committing would jump the cursor (and send an event) every
+            // `live_slack` of the pause; `resume` goes live once instead.
             return (e.tai, e.speed);
         }
         let client_ref = match hit {

@@ -435,11 +435,25 @@ impl SourceControl for ReplayPlayer {
         self.stats.set_pending_source(lane.ident.source.clone());
         if let Some(old) = replaced {
             old.halt();
+            if old.item != 0 {
+                // A queued clip's lane: prepare that clip again once this
+                // switch has settled.
+                let _ = self.prepared.compare_exchange(
+                    old.item,
+                    0,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
             self.lane_failed(&old, "replaced by a later switch".into());
         }
         // Shut down meanwhile: the shutdown may not have seen the new lane.
         if !self.alive() {
             lane.halt();
         }
+    }
+
+    fn pending_stats(&self) -> Option<Arc<PlayerStats>> {
+        lock(&self.lanes).pending.as_ref().map(|p| p.stats())
     }
 }
