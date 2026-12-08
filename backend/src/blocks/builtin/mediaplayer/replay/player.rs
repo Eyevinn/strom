@@ -105,6 +105,8 @@ struct DecodedSegment {
 struct FrameStore {
     frames: BTreeMap<i64, gst::Buffer>,
     segments: HashMap<i64, DecodedSegment>,
+    /// The layout each decoded segment came out in, by segment start.
+    layouts: HashMap<i64, gst::Caps>,
     /// Decoded bytes per second of media, from the latest decode: the size
     /// estimate of a segment not decoded yet.
     bytes_per_s: f64,
@@ -123,6 +125,7 @@ impl FrameStore {
             .map(|(_, d)| *d)
             .collect();
         self.segments.retain(|k, _| keep.contains(k));
+        self.layouts.retain(|k, _| keep.contains(k));
         let kept: Vec<(i64, i64)> = self.segments.values().map(|d| (d.first, d.last)).collect();
         let mut doomed = Vec::new();
         for d in evict {
@@ -135,6 +138,14 @@ impl FrameStore {
             doomed.extend(frames.iter().filter_map(|f| self.frames.remove(f)));
         }
         doomed
+    }
+
+    /// The layout of the decoded segment that holds the frame at `ts`.
+    fn caps_at(&self, ts: i64) -> Option<gst::Caps> {
+        self.segments
+            .iter()
+            .find(|(_, d)| d.first <= ts && ts <= d.last)
+            .and_then(|(k, _)| self.layouts.get(k).cloned())
     }
 
     /// Decoded size of a segment, or an estimate.
@@ -542,29 +553,17 @@ impl ReplayPlayer {
             self.block_id, seg.object_id, ms
         );
         {
-            // A source decodes to one layout: a segment in another one would
-            // go out under the wrong caps. Another source may be of another
-            // size (the output follows the lane shown, see `run_output`).
+            // A source may change layout over time (a flow written scaled,
+            // then at its own size): each segment keeps the layout it decoded
+            // to, and the output follows the frame shown (see `run_output`).
             let mut lane_caps = lock(&lane.caps);
-            match lane_caps.as_ref() {
-                Some(own) if !same_layout(own, &decoded.caps) => {
-                    let e = format!(
-                        "decoded as {}, the source is {}; not shown",
-                        decoded.caps, own
-                    );
-                    drop(lane_caps);
-                    if !self.is_current(lane) {
-                        *lock(&lane.error) = Some(e.clone());
-                    }
-                    return Err(e);
-                }
-                Some(_) => {}
-                None => *lane_caps = Some(decoded.caps.clone()),
+            if lane_caps.is_none() {
+                *lane_caps = Some(decoded.caps.clone());
             }
             // The output starts in the first layout decoded.
             let mut caps = lock(&self.caps);
             if caps.is_none() {
-                *caps = Some(decoded.caps);
+                *caps = Some(decoded.caps.clone());
             }
         }
         if let (Some(lo), Some(hi)) = (frames.first().map(|f| f.0), frames.last().map(|f| f.0)) {
@@ -581,6 +580,7 @@ impl ReplayPlayer {
                     bytes,
                 },
             );
+            store.layouts.insert(seg.start_ns, decoded.caps.clone());
             store.frames.extend(frames);
             lane.frame_ready.notify_all();
         }
@@ -909,7 +909,10 @@ impl ReplayPlayer {
                     }
                     last_hit = Some(f);
                     last = Some((ft, b));
-                    last_caps = lock(&self.current().caps).clone();
+                    let cur = self.current();
+                    last_caps = lock(&cur.decoded)
+                        .caps_at(ft)
+                        .or_else(|| lock(&cur.caps).clone());
                     self.stats.shown_frame.store(f, Ordering::Relaxed);
                     self.stats.shown_tai.store(ft, Ordering::Relaxed);
                     Some(t)
@@ -1346,6 +1349,32 @@ mod tests {
         let later = t0 + Duration::from_millis(250);
         let retry = pick_decodes(&wanted, |_| false, &mut inflight, &failed, 2, later);
         assert_eq!(keys(retry), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_source_that_changes_size_is_followed_per_segment() {
+        gst::init().unwrap();
+        let caps = |h: i32| {
+            gst::Caps::builder("video/x-raw")
+                .field("format", "NV12")
+                .field("width", 1280)
+                .field("height", h)
+                .field("framerate", gst::Fraction::new(25, 1))
+                .build()
+        };
+        let mut store = FrameStore::default();
+        for (start, first, last, h) in [(0, 0, 9, 720), (10, 10, 19, 534)] {
+            store
+                .segments
+                .insert(start, DecodedSegment { first, last, bytes: 1 });
+            store.layouts.insert(start, caps(h));
+        }
+        assert_eq!(store.caps_at(5), Some(caps(720)));
+        assert_eq!(store.caps_at(15), Some(caps(534)));
+        assert_eq!(store.caps_at(25), None);
+        store.evict_except(&HashSet::from([10]));
+        assert_eq!(store.caps_at(5), None);
+        assert_eq!(store.caps_at(15), Some(caps(534)));
     }
 
     #[test]
