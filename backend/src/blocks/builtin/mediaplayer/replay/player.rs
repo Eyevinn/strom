@@ -542,26 +542,29 @@ impl ReplayPlayer {
             self.block_id, seg.object_id, ms
         );
         {
-            // The output caps are those of the first decoded segment; a
-            // segment in another layout would go out under the wrong caps.
-            let mut caps = lock(&self.caps);
-            match caps.as_ref() {
-                Some(out) if !same_layout(out, &decoded.caps) => {
+            // A source decodes to one layout: a segment in another one would
+            // go out under the wrong caps. Another source may be of another
+            // size (the output follows the lane shown, see `run_output`).
+            let mut lane_caps = lock(&lane.caps);
+            match lane_caps.as_ref() {
+                Some(own) if !same_layout(own, &decoded.caps) => {
                     let e = format!(
-                        "decoded as {}, the output is {}; not shown",
-                        decoded.caps, out
+                        "decoded as {}, the source is {}; not shown",
+                        decoded.caps, own
                     );
-                    // A source switched to that cannot go out: the switch
-                    // gives up, instead of holding the last picture until
-                    // it times out.
-                    drop(caps);
+                    drop(lane_caps);
                     if !self.is_current(lane) {
                         *lock(&lane.error) = Some(e.clone());
                     }
                     return Err(e);
                 }
                 Some(_) => {}
-                None => *caps = Some(decoded.caps),
+                None => *lane_caps = Some(decoded.caps.clone()),
+            }
+            // The output starts in the first layout decoded.
+            let mut caps = lock(&self.caps);
+            if caps.is_none() {
+                *caps = Some(decoded.caps);
             }
         }
         if let (Some(lo), Some(hi)) = (frames.first().map(|f| f.0), frames.last().map(|f| f.0)) {
@@ -769,8 +772,9 @@ impl ReplayPlayer {
         let mut caps = lock(&self.caps).clone().expect("caps checked above");
         caps.make_mut()
             .set("framerate", gst::Fraction::new(on as i32, od_ as i32));
-        let video_info = gst_video::VideoInfo::from_caps(&caps).ok();
+        let mut video_info = gst_video::VideoInfo::from_caps(&caps).ok();
         appsrc.set_caps(Some(&caps));
+        let mut out_caps = caps.clone();
         info!(
             "Replay {}: output running, source {}/{} fps, caps {}",
             self.block_id, grid.fps_n, grid.fps_d, caps
@@ -786,6 +790,8 @@ impl ReplayPlayer {
         let mut k = ((now_rt(base) as f64 / fd).ceil() as i64).max(0);
         // Shown TAI and buffer of the last picture.
         let mut last: Option<(i64, gst::Buffer)> = None;
+        // The layout of that picture's source.
+        let mut last_caps: Option<gst::Caps> = None;
         let mut last_hit: Option<i64> = None;
         let mut period_ns = grid.frame_ns().ceil() as i64;
 
@@ -903,6 +909,7 @@ impl ReplayPlayer {
                     }
                     last_hit = Some(f);
                     last = Some((ft, b));
+                    last_caps = lock(&self.current().caps).clone();
                     self.stats.shown_frame.store(f, Ordering::Relaxed);
                     self.stats.shown_tai.store(ft, Ordering::Relaxed);
                     Some(t)
@@ -915,6 +922,21 @@ impl ReplayPlayer {
                 }
             };
             if let Some((shown_tai, b)) = &last {
+                // The source shown is of another size than the output so far
+                // (a switch between cameras of different sizes): the output
+                // goes on in the new layout from this picture.
+                if let Some(lc) = last_caps.as_ref().filter(|lc| !same_layout(&out_caps, lc)) {
+                    let mut next = lc.clone();
+                    next.make_mut()
+                        .set("framerate", gst::Fraction::new(on as i32, od_ as i32));
+                    info!(
+                        "Replay {}: output changes layout, {} -> {}",
+                        self.block_id, out_caps, next
+                    );
+                    appsrc.set_caps(Some(&next));
+                    video_info = gst_video::VideoInfo::from_caps(&next).ok();
+                    out_caps = next;
+                }
                 let out = out_buffer(b, rt, fd as i64, *shown_tai, &grid, &tai_caps);
                 let pushed = appsrc.push_buffer(out);
                 if let Some(t) = hit {
