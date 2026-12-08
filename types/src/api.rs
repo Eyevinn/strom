@@ -709,10 +709,10 @@ pub struct FlowDebugInfo {
     /// wall clock: a buffer with running time `R` was on air at about
     /// `wall_clock_ns - running_time_ns + R`.
     ///
-    /// The anchor holds for one PLAYING episode only. The pipeline's base time can change
-    /// on a state transition (for example pause and resume, or a restart), which moves the
-    /// running-time origin; a changed `base_time_ns` shows a new episode, and an anchor
-    /// taken before it must be dropped. Even within an episode the realtime clock is
+    /// The anchor holds for one PLAYING episode only. Pause and resume, or a restart, change
+    /// the pipeline's base time and with it the offset between wall clock and running
+    /// time; a changed `base_time_ns` shows a new episode, and an anchor taken before it
+    /// must be dropped. Even within an episode the realtime clock is
     /// slewed by NTP against the pipeline clock, so this is an observation at one
     /// instant, not a constant: re-anchor often enough for the precision needed. It is
     /// a single sample, not a per-buffer mapping.
