@@ -203,19 +203,24 @@ impl ReplayTimeline {
     /// that plays then (0: none). A player shows the lane it prepared for a
     /// clip from the first tick that clip plays on.
     pub fn cursor_item(&self, rt: i64) -> Option<(i64, u64)> {
+        self.cursor_item_speed(rt).map(|(t, i, _)| (t, i))
+    }
+
+    /// [`Self::cursor_item`], and the speed at `rt` too.
+    pub fn cursor_item_speed(&self, rt: i64) -> Option<(i64, u64, f64)> {
         // A follower shows its leader's cursor, and has no queue of its own.
         if self.following().is_some() {
-            return self.cursor_tai(rt).map(|(t, _)| (t, 0));
+            return self.cursor_tai(rt).map(|(t, s)| (t, 0, s));
         }
         let b = self.bounds()?;
         let mut a = lock(&self.anchor);
-        let (t, _) = self.advance(&mut a, rt, &b);
+        let (t, speed) = self.advance(&mut a, rt, &b);
         let q = lock(&self.queue);
         let seq = match &q.before {
             Some((prev, seq)) if rt < a.rt && rt >= prev.rt => *seq,
             _ => q.current_seq(),
         };
-        Some((t, seq))
+        Some((t, seq, speed))
     }
 
     /// The cursor now, and the queued clip playing.

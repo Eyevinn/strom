@@ -1,0 +1,541 @@
+//! The replay player's audio: a store of decoded audio on the same TAI
+//! timeline as the frame store, and the output that turns it into one audio
+//! buffer per video tick.
+//!
+//! The audio is the camera's own, decoded to one fixed format: [`RATE`] Hz,
+//! [`CHANNELS`] channels, interleaved F32. A segment's audio is kept as one
+//! [`AudioClip`] placed by sample number on the absolute sample grid
+//! (`sample_of(TAI)`), and evicted with the frames of the same segment.
+//!
+//! [`AudioOut`] is the output side. Per video tick it makes the audio of that
+//! tick's running time span. The audio clock is the running time itself: a
+//! tick's buffer starts at the sample after the last one pushed, so the audio
+//! timestamps never have a hole or an overlap, whatever the video does.
+//! The audio is heard only when the player runs forward at exactly 1x (and
+//! the group's audio switch is on); otherwise the buffer is silence. The
+//! edges are smoothed so nothing clicks: a few ms of fade where audio starts
+//! or stops, a crossfade over a jump (seek, cue, loop), and a fade-out of the
+//! audio that would have gone on when play leaves 1x.
+//!
+//! Nothing here runs per buffer in a pad probe: it all runs on the player's
+//! tick thread.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+/// Sample rate of the stored and output audio.
+pub const RATE: i64 = 48_000;
+/// Channels of the stored and output audio.
+pub const CHANNELS: usize = 2;
+/// Fade at the edges of a span of audio and over a jump: 5 ms.
+const FADE: usize = 240;
+/// Gaps up to this many samples between clips count as no gap.
+const SEAM: i64 = 2;
+/// A source position within this many samples of where the last chunk ended
+/// is the same run (2 ms): a re-anchor of the cursor is not a jump.
+const CONTINUE_TOLERANCE: i64 = 96;
+/// A chunk longer than this many samples (200 ms) is not made up for: the
+/// audio clock restarts at the tick instead (a long stall, a pause).
+const MAX_CATCH_UP: i64 = 9_600;
+
+/// Absolute sample number of a TAI instant, ns.
+pub fn sample_of(ns: i64) -> i64 {
+    ((ns as i128 * RATE as i128 + 500_000_000).div_euclid(1_000_000_000)) as i64
+}
+
+/// The instant of a sample number, ns.
+pub fn ns_of(sample: i64) -> i64 {
+    ((sample as i128 * 1_000_000_000 + RATE as i128 / 2).div_euclid(RATE as i128)) as i64
+}
+
+/// One segment's decoded audio: interleaved F32, from `start` (absolute
+/// sample number).
+#[derive(Debug, Clone)]
+pub struct AudioClip {
+    /// The segment's start (its key in the frame store), for eviction.
+    pub seg: i64,
+    pub start: i64,
+    pub data: Arc<Vec<f32>>,
+}
+
+impl AudioClip {
+    /// Sample frames in the clip.
+    pub fn frames(&self) -> i64 {
+        (self.data.len() / CHANNELS) as i64
+    }
+
+    pub fn end(&self) -> i64 {
+        self.start + self.frames()
+    }
+
+    pub fn bytes(&self) -> u64 {
+        (self.data.len() * 4) as u64
+    }
+}
+
+/// Build a segment's clip from decoded pieces `(TAI ns of the piece's first
+/// sample, interleaved samples)`, each placed by its time (a gap between
+/// pieces stays silent), keeping `[lo_ns, hi_ns)` only. `None` when nothing
+/// is left.
+pub fn assemble(seg: i64, pieces: &[(i64, Vec<f32>)], lo_ns: i64, hi_ns: i64) -> Option<AudioClip> {
+    let (lo, hi) = (sample_of(lo_ns), sample_of(hi_ns));
+    let placed: Vec<(i64, &Vec<f32>)> = pieces
+        .iter()
+        .map(|(t, d)| (sample_of(*t), d))
+        .filter(|(s, d)| *s + (d.len() / CHANNELS) as i64 > lo && *s < hi)
+        .collect();
+    let start = placed.iter().map(|(s, _)| *s).min()?.max(lo);
+    let end = placed
+        .iter()
+        .map(|(s, d)| *s + (d.len() / CHANNELS) as i64)
+        .max()?
+        .min(hi);
+    if end <= start {
+        return None;
+    }
+    let mut data = vec![0.0f32; (end - start) as usize * CHANNELS];
+    for (s, d) in placed {
+        let from = start.max(s);
+        let to = end.min(s + (d.len() / CHANNELS) as i64);
+        if to <= from {
+            continue;
+        }
+        let src = &d[(from - s) as usize * CHANNELS..(to - s) as usize * CHANNELS];
+        data[(from - start) as usize * CHANNELS..(to - start) as usize * CHANNELS]
+            .copy_from_slice(src);
+    }
+    Some(AudioClip {
+        seg,
+        start,
+        data: Arc::new(data),
+    })
+}
+
+/// Decoded audio by position, kept and evicted with the frames of the same
+/// segments.
+#[derive(Default)]
+pub struct AudioStore {
+    /// By first sample.
+    clips: BTreeMap<i64, AudioClip>,
+}
+
+impl AudioStore {
+    /// Add a segment's clip (replacing the one it had).
+    pub fn insert(&mut self, clip: AudioClip) {
+        self.remove_seg(clip.seg);
+        self.clips.insert(clip.start, clip);
+    }
+
+    fn remove_seg(&mut self, seg: i64) {
+        self.clips.retain(|_, c| c.seg != seg);
+    }
+
+    /// Drop the clips of the segments not in `keep`.
+    pub fn evict_except(&mut self, keep: &HashSet<i64>) {
+        self.clips.retain(|_, c| keep.contains(&c.seg));
+    }
+
+    /// Bytes held by the clip of the segment, 0 if none.
+    pub fn bytes_of(&self, seg: i64) -> u64 {
+        self.clips
+            .values()
+            .filter(|c| c.seg == seg)
+            .map(AudioClip::bytes)
+            .sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.clips.is_empty()
+    }
+
+    /// The covered spans `[a, b)` (samples) that touch `[from, to)`, with
+    /// clips that abut or overlap merged.
+    pub fn spans(&self, from: i64, to: i64) -> Vec<(i64, i64)> {
+        let mut spans: Vec<(i64, i64)> = Vec::new();
+        for c in self.clips.range(..to).map(|(_, c)| c).rev().take(8) {
+            if c.end() > from {
+                spans.push((c.start, c.end()));
+            }
+        }
+        spans.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::new();
+        for (a, b) in spans {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 + SEAM => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        merged
+    }
+
+    /// Copy the audio at `[from, from + out.len()/CHANNELS)` into `out`
+    /// (which the caller has zeroed): what is not covered stays as it is.
+    pub fn read(&self, from: i64, out: &mut [f32]) {
+        let to = from + (out.len() / CHANNELS) as i64;
+        for c in self.clips.range(..to).map(|(_, c)| c).rev().take(8) {
+            let a = from.max(c.start);
+            let b = to.min(c.end());
+            if b <= a {
+                continue;
+            }
+            let src = &c.data[(a - c.start) as usize * CHANNELS..(b - c.start) as usize * CHANNELS];
+            out[(a - from) as usize * CHANNELS..(b - from) as usize * CHANNELS]
+                .copy_from_slice(src);
+        }
+    }
+}
+
+/// Multiply a run of interleaved samples (starting at sample frame `at` of
+/// the buffer) by a ramp `gain(i)`.
+fn ramp(buf: &mut [f32], at: usize, len: usize, gain: impl Fn(usize) -> f32) {
+    let frames = buf.len() / CHANNELS;
+    for i in 0..len {
+        let f = at + i;
+        if f >= frames {
+            break;
+        }
+        let g = gain(i);
+        for c in 0..CHANNELS {
+            buf[f * CHANNELS + c] *= g;
+        }
+    }
+}
+
+/// One tick's audio, made by [`AudioOut::chunk`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chunk {
+    /// Running time of the first sample, ns.
+    pub pts_ns: i64,
+    /// Length, ns.
+    pub duration_ns: i64,
+    /// Interleaved F32, `CHANNELS` per sample frame.
+    pub samples: Vec<f32>,
+    /// Whether the chunk carries any audio (not only silence).
+    pub audible: bool,
+}
+
+/// What a tick asks of the audio.
+#[derive(Debug, Clone, Copy)]
+pub struct Want {
+    /// The group's time at the tick's running time, in this source's own
+    /// time (TAI ns); `None` when the tick has no time.
+    pub source_ns: Option<i64>,
+    /// Audio is to be heard: the audio switch is on, forward at exactly 1x,
+    /// and the player is showing its own source.
+    pub active: bool,
+}
+
+/// The audio clock and the state between ticks.
+#[derive(Default)]
+pub struct AudioOut {
+    /// The next sample to push, on the running-time sample clock.
+    clock: Option<i64>,
+    /// The source sample the next chunk continues with, while audio plays.
+    next_src: Option<i64>,
+}
+
+impl AudioOut {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The audio for the tick that spans running time `[rt, rt + period)`.
+    /// `None` when the clock is already past the tick's end (nothing to
+    /// make).
+    pub fn chunk(
+        &mut self,
+        store: &AudioStore,
+        rt_ns: i64,
+        period_ns: i64,
+        want: Want,
+    ) -> Option<Chunk> {
+        let tick_start = sample_of(rt_ns.max(0));
+        let tick_end = sample_of((rt_ns + period_ns).max(0));
+        let first = match self.clock {
+            Some(c) if (tick_start - c).abs() <= MAX_CATCH_UP => c,
+            _ => tick_start,
+        };
+        let n = tick_end - first;
+        if n <= 0 {
+            return None;
+        }
+        self.clock = Some(tick_end);
+        let n = n as usize;
+        let mut samples = vec![0.0f32; n * CHANNELS];
+        let mut audible = false;
+        // Where the source is for the chunk's first sample.
+        let src_start = want
+            .source_ns
+            .map(|t| sample_of(t) + (first - tick_start));
+        match (want.active, src_start) {
+            (true, Some(src)) => {
+                let continues = self
+                    .next_src
+                    .is_some_and(|ns| (src - ns).abs() <= CONTINUE_TOLERANCE);
+                let start = if continues { self.next_src.unwrap() } else { src };
+                audible = read_faded(store, start, &mut samples);
+                if !continues {
+                    // A jump: the new audio fades in over the old one
+                    // fading out, or from silence when none was playing.
+                    ramp(&mut samples, 0, FADE.min(n), |i| (i + 1) as f32 / FADE as f32);
+                    if let Some(old) = self.next_src {
+                        let mut tail = vec![0.0f32; FADE.min(n) * CHANNELS];
+                        read_faded(store, old, &mut tail);
+                        let len = tail.len() / CHANNELS;
+                        ramp(&mut tail, 0, len, |i| 1.0 - (i + 1) as f32 / FADE as f32);
+                        for (s, t) in samples.iter_mut().zip(&tail) {
+                            *s += *t;
+                        }
+                        audible |= tail.iter().any(|v| *v != 0.0);
+                    }
+                }
+                self.next_src = Some(start + n as i64);
+            }
+            _ => {
+                // Silence. Audio that was playing fades out over what it
+                // would have gone on with.
+                if let Some(old) = self.next_src.take() {
+                    let len = FADE.min(n);
+                    let mut tail = vec![0.0f32; len * CHANNELS];
+                    read_faded(store, old, &mut tail);
+                    ramp(&mut tail, 0, len, |i| 1.0 - (i + 1) as f32 / FADE as f32);
+                    samples[..tail.len()].copy_from_slice(&tail);
+                    audible = tail.iter().any(|v| *v != 0.0);
+                }
+            }
+        }
+        Some(Chunk {
+            pts_ns: ns_of(first),
+            duration_ns: ns_of(first + n as i64) - ns_of(first),
+            samples,
+            audible,
+        })
+    }
+}
+
+/// Read `out.len()/CHANNELS` samples from `from`, with a fade where covered
+/// audio starts or ends inside the span (a gap, the edge of what is
+/// decoded). Whether any audio was found.
+///
+/// The fades are functions of the absolute position, so the chunks on both
+/// sides of a boundary fade consistently. A span that ends right after the
+/// chunk is faded out inside it: the next chunk would be silent, and what
+/// was already pushed cannot be changed.
+fn read_faded(store: &AudioStore, from: i64, out: &mut [f32]) -> bool {
+    let n = out.len() / CHANNELS;
+    store.read(from, out);
+    let to = from + n as i64;
+    let spans = store.spans(from - FADE as i64, to + FADE as i64);
+    let mut any = false;
+    for (a, b) in spans {
+        if b <= from || a >= to {
+            continue;
+        }
+        any = true;
+        // Fade in after the start of the span.
+        if a > from - FADE as i64 {
+            let at = (a - from).max(0) as usize;
+            let done = (from - a).max(0) as usize;
+            ramp(out, at, FADE.saturating_sub(done), |i| {
+                ((done + i + 1) as f32 / FADE as f32).min(1.0)
+            });
+        }
+        // Fade out before the end of the span.
+        if b < to + FADE as i64 {
+            let begin = b - FADE as i64;
+            let at = (begin - from).max(0) as usize;
+            let skip = (from - begin).max(0) as usize;
+            let len = (b - from).max(0) as usize - at;
+            ramp(out, at, len.min(n), |i| {
+                1.0 - ((skip + i + 1) as f32 / FADE as f32).min(1.0)
+            });
+        }
+    }
+    any
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip(seg: i64, start: i64, frames: usize, v: f32) -> AudioClip {
+        AudioClip {
+            seg,
+            start,
+            data: Arc::new(vec![v; frames * CHANNELS]),
+        }
+    }
+
+    fn period_ns() -> i64 {
+        20_000_000
+    }
+
+    fn play(src_ns: i64) -> Want {
+        Want {
+            source_ns: Some(src_ns),
+            active: true,
+        }
+    }
+
+    #[test]
+    fn sample_numbers_round_trip() {
+        for t in [0, 1_000_000_000, 1_795_526_557_010_000_000i64] {
+            assert!((ns_of(sample_of(t)) - t).abs() <= 21_000);
+        }
+        assert_eq!(sample_of(1_000_000_000), RATE);
+    }
+
+    #[test]
+    fn pieces_are_placed_by_their_time_with_gaps_left_silent() {
+        let one = vec![1.0f32; 100 * CHANNELS];
+        let two = vec![2.0f32; 100 * CHANNELS];
+        let t0 = ns_of(1000);
+        let c = assemble(7, &[(t0, one), (ns_of(1150), two)], 0, ns_of(100_000)).unwrap();
+        assert_eq!(c.start, 1000);
+        assert_eq!(c.frames(), 250);
+        assert_eq!(c.data[0], 1.0);
+        assert_eq!(c.data[120 * CHANNELS], 0.0, "the gap");
+        assert_eq!(c.data[249 * CHANNELS], 2.0);
+    }
+
+    #[test]
+    fn assemble_keeps_only_the_range() {
+        let d = vec![1.0f32; 1000 * CHANNELS];
+        let c = assemble(1, &[(ns_of(0), d)], ns_of(200), ns_of(700)).unwrap();
+        assert_eq!((c.start, c.frames()), (200, 500));
+        assert!(assemble(1, &[], 0, 10).is_none());
+    }
+
+    #[test]
+    fn the_store_reads_across_clips_and_evicts_with_its_segments() {
+        let mut s = AudioStore::default();
+        s.insert(clip(1, 0, 1000, 0.5));
+        s.insert(clip(2, 1000, 1000, 0.25));
+        let mut out = vec![0.0f32; 200 * CHANNELS];
+        s.read(900, &mut out);
+        assert_eq!(out[0], 0.5);
+        assert_eq!(out[199 * CHANNELS], 0.25);
+        assert_eq!(s.spans(0, 2000), vec![(0, 2000)], "abutting clips are one span");
+        s.evict_except(&HashSet::from([2]));
+        let mut out = vec![0.0f32; 10 * CHANNELS];
+        s.read(0, &mut out);
+        assert_eq!(out[0], 0.0);
+        assert_eq!(s.bytes_of(1), 0);
+        assert!(s.bytes_of(2) > 0);
+    }
+
+    #[test]
+    fn a_running_clock_gives_contiguous_chunks_of_the_right_length() {
+        let mut s = AudioStore::default();
+        s.insert(clip(1, 0, 48_000, 0.5));
+        let mut out = AudioOut::new();
+        let mut end = None;
+        let mut total = 0;
+        // 29.97 fps: 1601.6 samples a tick.
+        let fd = 33_366_667i64;
+        for k in 0..30 {
+            let rt = k * fd;
+            let c = out.chunk(&s, rt, fd, play(10_000_000 + rt)).unwrap();
+            if let Some(e) = end {
+                assert_eq!(sample_of(c.pts_ns), e, "no hole, no overlap");
+            }
+            end = Some(sample_of(c.pts_ns) + (c.samples.len() / CHANNELS) as i64);
+            total += c.samples.len() / CHANNELS;
+        }
+        assert_eq!(total as i64, sample_of(30 * fd));
+    }
+
+    #[test]
+    fn audio_at_1x_continues_and_is_the_stored_signal() {
+        let mut s = AudioStore::default();
+        // A ramp, to see which samples come out.
+        let data: Vec<f32> = (0..48_000)
+            .flat_map(|i| [i as f32 / 48_000.0; CHANNELS])
+            .collect();
+        s.insert(AudioClip {
+            seg: 1,
+            start: 0,
+            data: Arc::new(data),
+        });
+        let mut out = AudioOut::new();
+        let c1 = out.chunk(&s, 0, period_ns(), play(ns_of(10_000))).unwrap();
+        let c2 = out
+            .chunk(&s, period_ns(), period_ns(), play(ns_of(10_000) + period_ns()))
+            .unwrap();
+        assert!(c1.audible && c2.audible);
+        // Past the fade at the start of the first chunk it is the signal.
+        let mid = 500;
+        assert!((c1.samples[mid * CHANNELS] - (10_000 + mid) as f32 / 48_000.0).abs() < 1e-3);
+        assert!((c2.samples[0] - (10_960) as f32 / 48_000.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn leaving_1x_is_silence_after_a_short_fade_out() {
+        let mut s = AudioStore::default();
+        s.insert(clip(1, 0, 48_000, 0.5));
+        let mut out = AudioOut::new();
+        out.chunk(&s, 0, period_ns(), play(ns_of(5_000))).unwrap();
+        let silent = Want {
+            source_ns: Some(ns_of(5_960)),
+            active: false,
+        };
+        let c = out.chunk(&s, period_ns(), period_ns(), silent).unwrap();
+        assert_eq!(c.samples.len(), 960 * CHANNELS, "silence is a buffer, not a hole");
+        assert!(c.samples[0] > 0.4, "the audio goes on, fading");
+        assert_eq!(c.samples[FADE * CHANNELS + 2], 0.0);
+        let c = out.chunk(&s, 2 * period_ns(), period_ns(), silent).unwrap();
+        assert!(!c.audible && c.samples.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn a_jump_crossfades_instead_of_clicking() {
+        let mut s = AudioStore::default();
+        s.insert(clip(1, 0, 96_000, 0.5));
+        let mut out = AudioOut::new();
+        out.chunk(&s, 0, period_ns(), play(ns_of(5_000))).unwrap();
+        // The source jumps by a second.
+        let c = out
+            .chunk(&s, period_ns(), period_ns(), play(ns_of(50_000)))
+            .unwrap();
+        assert!((c.samples[0] - 0.5).abs() < 0.05, "starts where the old audio was");
+        assert!((c.samples[600 * CHANNELS] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn missing_audio_is_silence_with_faded_edges() {
+        let mut s = AudioStore::default();
+        // 10 ms of audio, then nothing.
+        s.insert(clip(1, 0, 480, 0.5));
+        let mut out = AudioOut::new();
+        let c = out.chunk(&s, 0, period_ns(), play(0)).unwrap();
+        assert!(c.audible);
+        assert_eq!(c.samples[600 * CHANNELS], 0.0);
+        // Faded out before its end, not cut at 0.5.
+        assert!(c.samples[479 * CHANNELS] < 0.01);
+        // Nothing at all: silence.
+        let c = out
+            .chunk(&AudioStore::default(), period_ns(), period_ns(), play(0))
+            .unwrap();
+        assert!(!c.audible);
+    }
+
+    #[test]
+    fn a_tick_that_would_repeat_the_clock_makes_nothing() {
+        let s = AudioStore::default();
+        let mut out = AudioOut::new();
+        assert!(out.chunk(&s, 0, period_ns(), play(0)).is_some());
+        assert!(out.chunk(&s, 0, period_ns(), play(0)).is_none());
+    }
+
+    #[test]
+    fn a_long_stall_restarts_the_clock_at_the_tick() {
+        let s = AudioStore::default();
+        let mut out = AudioOut::new();
+        out.chunk(&s, 0, period_ns(), play(0)).unwrap();
+        let c = out
+            .chunk(&s, 10_000_000_000, period_ns(), play(0))
+            .unwrap();
+        assert_eq!(c.samples.len(), 960 * CHANNELS);
+        assert_eq!(c.pts_ns, 10_000_000_000);
+    }
+}

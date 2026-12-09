@@ -41,10 +41,11 @@ fn pin_loop_head(wanted: &mut Vec<Arc<Segment>>, head: Vec<Arc<Segment>>) {
 
 #[cfg(test)]
 use super::cache::Hold;
+use super::audio::{self, AudioClip, AudioOut, AudioStore, Want};
 use super::cache::{by_urgency, within_budget, Fetcher, SegmentStore};
 use super::decode::{
-    caps_frame_rate, choose_memory, decode_timeout, map_to_grid, pick_decoder, DecodeError,
-    FrameMemory, PipelineThreads, SegmentDecoder,
+    caps_frame_rate, choose_memory, decode_timeout, map_to_grid, origin_pts, pick_decoder,
+    DecodeError, FrameMemory, PipelineThreads, SegmentDecoder, AUDIO_PREROLL,
 };
 use super::source::{Segment, SourceIndex};
 use super::timeline::{
@@ -110,6 +111,9 @@ struct FrameStore {
     /// Decoded bytes per second of media, from the latest decode: the size
     /// estimate of a segment not decoded yet.
     bytes_per_s: f64,
+    /// The segments' audio, on the same timeline, kept and evicted with
+    /// their frames (its bytes count in the segment's).
+    audio: AudioStore,
 }
 
 impl FrameStore {
@@ -126,6 +130,7 @@ impl FrameStore {
             .collect();
         self.segments.retain(|k, _| keep.contains(k));
         self.layouts.retain(|k, _| keep.contains(k));
+        self.audio.evict_except(keep);
         let kept: Vec<(i64, i64)> = self.segments.values().map(|d| (d.first, d.last)).collect();
         let mut doomed = Vec::new();
         for d in evict {
@@ -204,6 +209,9 @@ pub struct ReplayPlayer {
     /// Seconds of coded bytes a fetcher reads ahead.
     prefetch_s: u64,
     appsrc: gst::glib::WeakRef<gst_app::AppSrc>,
+    /// The audio output (`attach_audio`), when the block has one: the
+    /// segments' audio is decoded and an audio buffer goes out per tick.
+    audio_appsrc: OnceLock<gst::glib::WeakRef<gst_app::AppSrc>>,
     caps: Mutex<Option<gst::Caps>>,
     decoder: &'static str,
     /// The memory frames are decoded into, chosen once for all workers.
@@ -292,6 +300,7 @@ impl ReplayPlayer {
             timeline,
             stats,
             appsrc: appsrc.downgrade(),
+            audio_appsrc: OnceLock::new(),
             caps: Mutex::new(None),
             decoder,
             memory: OnceLock::new(),
@@ -317,6 +326,19 @@ impl ReplayPlayer {
             player.stats.set_control(control);
         }
         player
+    }
+
+    /// Give the player an audio output: before `start`. Without one the
+    /// players decodes video only, as it always did. Real-time output only.
+    pub fn attach_audio(&self, appsrc: &gst_app::AppSrc) {
+        if self.clip.is_none() && super::decode::audio_available() {
+            let _ = self.audio_appsrc.set(appsrc.downgrade());
+        } else if self.clip.is_none() {
+            warn!(
+                "Replay {}: no AAC decoder (avdec_aac, aacparse): the audio output stays silent",
+                self.block_id
+            );
+        }
     }
 
     /// Start the threads, once, when the flow starts.
@@ -472,6 +494,7 @@ impl ReplayPlayer {
         let stats = lane.stats();
         let container = lane.store().info().and_then(|i| i.container);
         let started = Instant::now();
+        let audio_bytes = self.audio_appsrc.get().map(|_| Arc::clone(&bytes));
         let result = decoder.decode(
             bytes,
             container.as_deref(),
@@ -523,6 +546,7 @@ impl ReplayPlayer {
         };
         stats.frame_rate_missing.store(false, Ordering::Relaxed);
         let n_decoded = decoded.frames.len();
+        let origin = origin_pts(&decoded.frames, decoded.first_pts);
         let frames = map_to_grid(seg, &grid, decoded.frames, decoded.first_pts);
         if frames.is_empty() {
             return Err(format!(
@@ -566,9 +590,20 @@ impl ReplayPlayer {
                 *caps = Some(decoded.caps.clone());
             }
         }
+        // The audio of the same segment, after the picture: audio that
+        // cannot be decoded leaves the segment without sound, never without
+        // its picture.
+        let audio_clip = match (audio_bytes, origin) {
+            (Some(b), Some(o)) => self.decode_audio_clip(lane, seg, b, container.as_deref(), o),
+            _ => None,
+        };
         if let (Some(lo), Some(hi)) = (frames.first().map(|f| f.0), frames.last().map(|f| f.0)) {
-            let bytes: u64 = frames.iter().map(|(_, b)| b.size() as u64).sum();
+            let bytes: u64 = frames.iter().map(|(_, b)| b.size() as u64).sum::<u64>()
+                + audio_clip.as_ref().map_or(0, AudioClip::bytes);
             let mut store = lock(&lane.decoded);
+            if let Some(c) = audio_clip {
+                store.audio.insert(c);
+            }
             if seg.duration_ns() > 0 {
                 store.bytes_per_s = bytes as f64 * 1e9 / seg.duration_ns() as f64;
             }
@@ -592,6 +627,65 @@ impl ReplayPlayer {
             error: None,
         });
         Ok(())
+    }
+
+    /// The audio of `seg` as a clip on the timeline, decoded from the same
+    /// bytes as its picture, or `None` (no audio in the segment, or it did
+    /// not decode; the reason is logged at debug level). `origin` is the PTS
+    /// the segment's picture times start from.
+    fn decode_audio_clip(
+        &self,
+        lane: &Arc<Lane>,
+        seg: &Segment,
+        bytes: Arc<Vec<u8>>,
+        container: Option<&str>,
+        origin: u64,
+    ) -> Option<AudioClip> {
+        let timeout = decode_timeout(seg.duration_ns());
+        let fail = |e: DecodeError| {
+            debug!(
+                "Replay {}: segment {} has no audio: {}",
+                self.block_id, seg.object_id, e
+            );
+        };
+        let frames = match super::decode::demux_audio(bytes, container, timeout, &self.threads) {
+            Ok(f) if !f.is_empty() => f,
+            Ok(_) => return None,
+            Err(e) => {
+                fail(e);
+                return None;
+            }
+        };
+        // The end of the segment before it, when it is at hand and ends
+        // where this one starts: the decoder's overlap.
+        let preroll = {
+            const SLACK: i64 = 100_000_000;
+            let store = lane.store();
+            let prev = store
+                .segments_in(seg.start_ns - SLACK, seg.start_ns)
+                .into_iter()
+                .filter(|s| s.start_ns < seg.start_ns && (s.end_ns - seg.start_ns).abs() <= SLACK)
+                .max_by_key(|s| s.start_ns);
+            prev.and_then(|p| store.bytes(p.start_ns))
+                .and_then(|b| super::decode::demux_audio(b, container, timeout, &self.threads).ok())
+                .map(|f| f[f.len().saturating_sub(AUDIO_PREROLL)..].to_vec())
+                .unwrap_or_default()
+        };
+        let pieces = match super::decode::decode_audio(&preroll, &frames, timeout, &self.threads) {
+            Ok(p) => p,
+            Err(e) => {
+                fail(e);
+                return None;
+            }
+        };
+        let base = seg.first_sample_tai();
+        let pieces: Vec<(i64, Vec<f32>)> = pieces
+            .into_iter()
+            .map(|(pts, d)| (base + (pts - origin as i64), d))
+            .collect();
+        // A little beyond the segment: its last AAC frame may end after it.
+        const BEYOND: i64 = 25_000_000;
+        audio::assemble(seg.start_ns, &pieces, seg.start_ns - BEYOND, seg.end_ns + BEYOND)
     }
 
     fn scheduler(self: Arc<Self>, tx: mpsc::Sender<DecodeJob>) {
@@ -782,6 +876,19 @@ impl ReplayPlayer {
         let weak = appsrc.downgrade();
         drop(appsrc);
         let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
+        // The audio output, if the block has one: one buffer per tick.
+        let mut audio_out = self.audio_appsrc.get().and_then(|w| w.upgrade()).map(|a| {
+            a.set_caps(Some(
+                &gst::Caps::builder("audio/x-raw")
+                    .field("format", "F32LE")
+                    .field("layout", "interleaved")
+                    .field("rate", audio::RATE as i32)
+                    .field("channels", audio::CHANNELS as i32)
+                    .field("channel-mask", gst::Bitmask::new(0x3))
+                    .build(),
+            ));
+            (a.downgrade(), AudioOut::new())
+        });
 
         // Output tick period.
         let fd = 1e9 * od_ as f64 / on as f64;
@@ -848,10 +955,10 @@ impl ReplayPlayer {
 
             // The group's time at this tick, and this angle's frame for it.
             // And the queued clip that plays then (0: none).
-            let (want_group, item) = self
+            let (want_group, item, speed) = self
                 .timeline
-                .cursor_item(rt)
-                .map_or((None, 0), |(t, i)| (Some(t), i));
+                .cursor_item_speed(rt)
+                .map_or((None, 0, 0.0), |(t, i, s)| (Some(t), i, s));
             if let Some(t) = want_group {
                 self.stats.wanted_tai.store(t, Ordering::Relaxed);
             }
@@ -924,6 +1031,42 @@ impl ReplayPlayer {
                     None
                 }
             };
+            if let Some((aw, ao)) = audio_out.as_mut() {
+                // Heard: the group's audio switch is on, forward at exactly
+                // 1x, and this player shows its own source (not mid-switch).
+                let active = self.timeline.audio_on()
+                    && !switching
+                    && (speed - 1.0).abs() < 1e-9
+                    && want.is_some();
+                if let Some(a) = aw.upgrade() {
+                    let chunk = {
+                        let cur = self.current();
+                        let d = lock(&cur.decoded);
+                        ao.chunk(
+                            &d.audio,
+                            rt,
+                            fd as i64,
+                            Want {
+                                source_ns: want,
+                                active,
+                            },
+                        )
+                    };
+                    if let Some(c) = chunk {
+                        let bytes: Vec<u8> =
+                            c.samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        let mut buf = gst::Buffer::from_mut_slice(bytes);
+                        if let Some(m) = buf.get_mut() {
+                            m.set_pts(gst::ClockTime::from_nseconds(c.pts_ns.max(0) as u64));
+                            m.set_duration(gst::ClockTime::from_nseconds(c.duration_ns as u64));
+                        }
+                        // A refusal of the audio never stops the picture.
+                        if let Err(e) = a.push_buffer(buf) {
+                            debug!("Replay {}: audio push: {:?}", self.block_id, e);
+                        }
+                    }
+                }
+            }
             if let Some((shown_tai, b)) = &last {
                 // The source shown is of another size than the output so far
                 // (a switch between cameras of different sizes): the output

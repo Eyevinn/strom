@@ -8,7 +8,7 @@ use strom_types::mediaplayer::{
     PACING_OFFLINE, PACING_PROPERTY, PACING_REALTIME, READ_AHEAD_PROPERTY, SOURCE_PROPERTY,
 };
 use strom_types::mediaplayer::{
-    FOLLOW_LIVE_PROPERTY, JOG_GRID_PROPERTY, LIVE_MARGIN_PROPERTY, OFFSET_MS_PROPERTY,
+    AUDIO_PROPERTY, FOLLOW_LIVE_PROPERTY, JOG_GRID_PROPERTY, LIVE_MARGIN_PROPERTY, OFFSET_MS_PROPERTY,
     START_MODE_PROPERTY,
 };
 use strom_types::{MediaType, PropertyValue};
@@ -223,6 +223,18 @@ pub fn media_player_definition() -> BlockDefinition {
                 property_type: PropertyType::Bool,
                 default_value: Some(PropertyValue::Bool(true)),
                 mapping: block_mapping(FOLLOW_LIVE_PROPERTY),
+                live: false,
+                persist: None,
+                visible_when: in_modes(&[PlayerMode::Timeline]),
+            },
+            ExposedProperty {
+                name: AUDIO_PROPERTY.to_string(),
+                label: "Audio".to_string(),
+                description: "Real-time replay: decode the camera's audio and add an audio_out pad. Heard at 1x forward only, silent otherwise. Off = video only."
+                    .to_string(),
+                property_type: PropertyType::Bool,
+                default_value: Some(PropertyValue::Bool(false)),
+                mapping: block_mapping(AUDIO_PROPERTY),
                 live: false,
                 persist: None,
                 visible_when: in_modes(&[PlayerMode::Timeline]),
@@ -550,6 +562,7 @@ mod tests {
                 "decoded_ahead_s",
                 "live_margin_ms",
                 "follow_live",
+                "audio",
                 "jog_grid",
                 "start_mode",
                 "offset_ms",

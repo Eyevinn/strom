@@ -134,6 +134,9 @@ pub const JOG_GRID_PROPERTY: &str = "jog_grid";
 /// Timeline mode, replay group: how the group starts, `paused`, `first` or
 /// `live`.
 pub const START_MODE_PROPERTY: &str = "start_mode";
+/// Timeline mode, real-time: the player also decodes the camera's audio and
+/// has an `audio_out` pad (default off: video only).
+pub const AUDIO_PROPERTY: &str = "audio";
 /// Timeline mode: trim, ms; the angle's media moves this much on the group's
 /// axis, positive later.
 pub const OFFSET_MS_PROPERTY: &str = "offset_ms";

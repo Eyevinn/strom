@@ -1093,10 +1093,9 @@ pub fn map_to_grid<T>(
     frames: Vec<(u64, T)>,
     first_pts: Option<u64>,
 ) -> Vec<(i64, T)> {
-    let Some(decoded_min) = frames.iter().map(|(p, _)| *p).min() else {
+    let Some(min_pts) = origin_pts(&frames, first_pts) else {
         return Vec::new();
     };
-    let min_pts = first_pts.map_or(decoded_min, |p| p.min(decoded_min));
     let half = (grid.frame_ns() / 2.0) as i64;
     let base = seg.first_sample_tai();
     let Some(run) = FrameGrid::new(grid.fps_n, grid.fps_d, base) else {
@@ -1113,6 +1112,243 @@ pub fn map_to_grid<T>(
     out.sort_by_key(|(k, _)| *k);
     out.dedup_by_key(|(k, _)| *k);
     out
+}
+
+/// The PTS the object's time starts from: the earliest demuxed video PTS
+/// (`first_pts`) or, if that is not known or later, the earliest decoded one.
+/// [`map_to_grid`] and the audio take their instants from the same origin, so
+/// picture and sound keep the offset the muxer wrote.
+pub fn origin_pts<T>(frames: &[(u64, T)], first_pts: Option<u64>) -> Option<u64> {
+    let decoded_min = frames.iter().map(|(p, _)| *p).min()?;
+    Some(first_pts.map_or(decoded_min, |p| p.min(decoded_min)))
+}
+
+// ---------------------------------------------------------------------------
+// Audio
+//
+// The camera's own AAC, from the same segment bytes as the video. Two short
+// pipelines, apart from the video's so that audio that cannot be decoded
+// never costs a picture:
+// - demux: `appsrc ! demux ! aacparse ! appsink`, the object's AAC frames as
+//   ADTS with their PTS;
+// - decode: `appsrc ! avdec_aac ! audioconvert ! audioresample ! appsink`, to
+//   interleaved F32, 48 kHz, stereo. A decoder that starts on a segment has
+//   no previous frame to overlap with, so its first output is a ramp (the
+//   MDCT overlap is missing) and the previous segment's last output is a
+//   frame short. The decode therefore starts [`AUDIO_PREROLL`] frames before
+//   the segment, taken from the end of the segment before it when its bytes
+//   are at hand, and drops what the preroll decodes to.
+
+/// AAC frames decoded before a segment's own and thrown away, to give the
+/// decoder the overlap its first frame needs.
+pub const AUDIO_PREROLL: usize = 2;
+
+/// Rate and channels of decoded audio (see `audio.rs`).
+const AUDIO_CAPS: &str = "audio/x-raw,format=F32LE,rate=48000,channels=2,layout=interleaved";
+
+/// One coded AAC frame (ADTS): its PTS and duration in the object's time.
+#[derive(Clone)]
+pub struct CodedFrame {
+    pub pts: u64,
+    pub duration: u64,
+    pub buffer: gst::Buffer,
+}
+
+/// Whether an AAC decoder exists here.
+pub fn audio_available() -> bool {
+    gst::ElementFactory::find("avdec_aac").is_some()
+        && gst::ElementFactory::find("aacparse").is_some()
+}
+
+/// The AAC frames of an object, none if it has no AAC audio.
+pub fn demux_audio(
+    bytes: Arc<Vec<u8>>,
+    container: Option<&str>,
+    timeout: Duration,
+    threads: &PipelineThreads,
+) -> Result<Vec<CodedFrame>, DecodeError> {
+    let (demux, src_caps) = demux_for(container).map_err(DecodeError::Unsupported)?;
+    let desc = format!(
+        "appsrc name=src format=bytes is-live=false caps=\"{}\" ! {} name=demux \
+         demux. ! aacparse ! audio/mpeg,mpegversion=(int)4,stream-format=(string)adts ! \
+         appsink name=sink sync=false async=false",
+        src_caps, demux
+    );
+    let pipeline = gst::parse::launch(&desc)
+        .map_err(|e| e.to_string())?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| "not a pipeline".to_string())?;
+    let result = (|| -> Result<Vec<CodedFrame>, DecodeError> {
+        let sink = pipeline
+            .by_name("sink")
+            .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+            .ok_or("no appsink")?;
+        let errors = ErrorSlot::install(&pipeline, None)?;
+        let out: SharedOut = Arc::default();
+        collect_into(&sink, &out, false);
+        // A stream with no audio never reaches the appsink's end of stream:
+        // once the demuxer has exposed all its pads and none was audio, the
+        // answer is "none".
+        let no_more_pads = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let has_audio = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Some(d) = pipeline.by_name("demux") {
+            let seen = Arc::clone(&has_audio);
+            d.connect_pad_added(move |_, pad| {
+                let audio = pad
+                    .current_caps()
+                    .and_then(|c| c.structure(0).map(|s| s.name().starts_with("audio/")))
+                    .unwrap_or(false);
+                if audio {
+                    seen.store(true, Ordering::SeqCst);
+                }
+            });
+            let done = Arc::clone(&no_more_pads);
+            d.connect_no_more_pads(move |_| done.store(true, Ordering::SeqCst));
+        }
+        threads.install(&pipeline);
+        feed_appsrc(&pipeline, bytes)?;
+        let deadline = Instant::now() + timeout;
+        pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| e.to_string())?;
+        let got = {
+            let mut o = lock(&out.0);
+            loop {
+                if o.eos {
+                    break std::mem::take(&mut *o);
+                }
+                if let Some(e) = errors.take() {
+                    return Err(e.into());
+                }
+                if no_more_pads.load(Ordering::SeqCst) && !has_audio.load(Ordering::SeqCst) {
+                    break SinkOut::default();
+                }
+                if Instant::now() >= deadline {
+                    return Err("no end of audio stream in time".into());
+                }
+                o = out
+                    .1
+                    .wait_timeout(o, Duration::from_millis(5))
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0;
+            }
+        };
+        Ok(got
+            .frames
+            .into_iter()
+            .filter(|(p, _)| *p != u64::MAX)
+            .map(|(pts, buffer)| CodedFrame {
+                pts,
+                duration: buffer.duration().map_or(0, |d| d.nseconds()),
+                buffer,
+            })
+            .collect())
+    })();
+    if result.is_ok() {
+        let _ = pipeline.set_state(gst::State::Null);
+    } else {
+        retire_on_thread("replay-audio-retire", move || {
+            let _ = pipeline.set_state(gst::State::Null);
+        });
+    }
+    result
+}
+
+/// Decode AAC frames to interleaved F32 at 48 kHz stereo: pieces
+/// `(PTS in the object's time, samples)`. `preroll` are frames before
+/// `frames[0]` (decoded and dropped); they must be contiguous with it.
+pub fn decode_audio(
+    preroll: &[CodedFrame],
+    frames: &[CodedFrame],
+    timeout: Duration,
+    threads: &PipelineThreads,
+) -> Result<Vec<(i64, Vec<f32>)>, DecodeError> {
+    let Some(first) = frames.first() else {
+        return Ok(Vec::new());
+    };
+    let desc = format!(
+        "appsrc name=src format=time is-live=false \
+         caps=\"audio/mpeg,mpegversion=(int)4,stream-format=(string)adts\" ! \
+         avdec_aac ! audioconvert ! audioresample ! {} ! \
+         appsink name=sink sync=false",
+        AUDIO_CAPS
+    );
+    let pipeline = gst::parse::launch(&desc)
+        .map_err(|e| e.to_string())?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| "not a pipeline".to_string())?;
+    let result = (|| -> Result<Vec<(i64, Vec<f32>)>, DecodeError> {
+        let src = pipeline
+            .by_name("src")
+            .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+            .ok_or("no appsrc")?;
+        let sink = pipeline
+            .by_name("sink")
+            .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+            .ok_or("no appsink")?;
+        let errors = ErrorSlot::install(&pipeline, None)?;
+        let out: SharedOut = Arc::default();
+        collect_into(&sink, &out, false);
+        threads.install(&pipeline);
+        let total: usize = preroll.iter().chain(frames).map(|f| f.buffer.size()).sum();
+        src.set_max_bytes(total as u64 + 1);
+        let deadline = Instant::now() + timeout;
+        pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| e.to_string())?;
+        // The frames on a time line of their own, from 0: the stream's own
+        // PTS may jump between objects.
+        let mut t = 0u64;
+        let mut preroll_ns = 0u64;
+        for (i, f) in preroll.iter().chain(frames).enumerate() {
+            let mut b = f.buffer.copy();
+            if let Some(m) = b.get_mut() {
+                m.set_pts(gst::ClockTime::from_nseconds(t));
+                m.set_dts(gst::ClockTime::NONE);
+                m.set_duration(gst::ClockTime::from_nseconds(f.duration));
+                // A DISCONT (the first frame of an object has one) resets
+                // the decoder, and with it the overlap this is meant to
+                // give it. The frames are one run.
+                m.unset_flags(gst::BufferFlags::DISCONT | gst::BufferFlags::RESYNC);
+            }
+            src.push_buffer(b).map_err(|e| format!("push: {:?}", e))?;
+            t += f.duration;
+            if i + 1 == preroll.len() {
+                preroll_ns = t;
+            }
+        }
+        let _ = src.end_of_stream();
+        let got = wait_eos(&out, &errors, deadline)?;
+        let mut pieces = Vec::new();
+        for (rel, buf) in got.frames {
+            if rel == u64::MAX {
+                continue;
+            }
+            let dur = buf.duration().map_or(0, |d| d.nseconds());
+            // Wholly in the preroll: dropped.
+            if rel + dur <= preroll_ns {
+                continue;
+            }
+            let Ok(map) = buf.map_readable() else {
+                continue;
+            };
+            let samples: Vec<f32> = map
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let at = first.pts as i64 + rel as i64 - preroll_ns as i64;
+            pieces.push((at, samples));
+        }
+        Ok(pieces)
+    })();
+    if result.is_ok() {
+        let _ = pipeline.set_state(gst::State::Null);
+    } else {
+        retire_on_thread("replay-audio-retire", move || {
+            let _ = pipeline.set_state(gst::State::Null);
+        });
+    }
+    result
 }
 
 /// Frame rate from decoded caps, if fixed and non-zero.

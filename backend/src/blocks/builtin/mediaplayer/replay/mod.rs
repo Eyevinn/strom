@@ -13,7 +13,11 @@
 //! - `timeline`: the group's shared cursor (a TAI instant), range and live
 //!   edge; each player shows its latest frame at or before the cursor;
 //! - `player`: decode scheduling, frame store and the output tick; a source
-//!   switch at runtime (`cue {source}`, `source`) without a rebuild.
+//!   switch at runtime (`cue {source}`, `source`) without a rebuild;
+//! - `audio`: with `audio=true` the player also decodes the camera's AAC from
+//!   the same segments (`decode`), keeps it beside the frames on the same
+//!   timeline and outputs one audio buffer per tick on `audio_out`: heard at
+//!   exactly 1x forward with the group's audio switch on, silence otherwise.
 //!
 //! `pacing=offline` exports a clip (`clip_in`, `clip_out`, `clip_speed`):
 //! the same player on a frame counter instead of the flow clock, with a
@@ -24,6 +28,7 @@
 //! An offline player always has a group of its own (`group` must be empty):
 //! export each angle with its own player over the same clip in and out.
 
+pub mod audio;
 pub mod backoff;
 pub mod cache;
 pub mod decode;
@@ -36,7 +41,7 @@ pub mod timeline;
 use super::bridge::NetworkBuffer;
 use crate::blocks::{
     live_bridge_appsrc, BlockBuildError, BlockBuildResult, BusMessageConnectFn,
-    APPSRC_MAX_BYTES_VIDEO,
+    APPSRC_MAX_BYTES_AUDIO, APPSRC_MAX_BYTES_VIDEO,
 };
 use crate::client_auth::AuthMethod;
 use crate::gst::SessionThreadConfig;
@@ -47,7 +52,7 @@ use gstreamer_app as gst_app;
 use std::collections::HashMap;
 use strom_types::element::ElementPadRef;
 use strom_types::mediaplayer::{
-    timeline_group, CLIP_IN_PROPERTY, CLIP_OUT_PROPERTY, CLIP_SPEED_PROPERTY,
+    timeline_group, AUDIO_PROPERTY, CLIP_IN_PROPERTY, CLIP_OUT_PROPERTY, CLIP_SPEED_PROPERTY,
     DECODED_AHEAD_PROPERTY, DEFAULT_DECODED_AHEAD_S, FOLLOW_LIVE_PROPERTY, GROUP_PROPERTY,
     JOG_GRID_PROPERTY, LIVE_MARGIN_PROPERTY, OFFSET_MS_PROPERTY, OUTPUT_FRAMERATE_PROPERTY,
     PACING_OFFLINE, PACING_PROPERTY, PACING_REALTIME, PRIVATE_GROUP_PREFIX, READ_AHEAD_PROPERTY,
@@ -342,6 +347,17 @@ fn prop_str(properties: &HashMap<String, PropertyValue>, key: &str) -> Option<St
     }
 }
 
+/// Whether a timeline player has an audio output: `audio` is on, and the
+/// player is real-time (an export has no audio output).
+pub fn audio_wanted(properties: &HashMap<String, PropertyValue>) -> bool {
+    let on = match properties.get(AUDIO_PROPERTY) {
+        Some(PropertyValue::Bool(b)) => *b,
+        Some(PropertyValue::String(s)) => s.trim() == "true",
+        _ => false,
+    };
+    on && prop_str(properties, PACING_PROPERTY).as_deref() != Some(PACING_OFFLINE)
+}
+
 /// Build a timeline player. `properties` are current names (migrated).
 /// `thread_config` is the flow's (`BlockBuildContext::session_thread_config`):
 /// the player's decode pipelines run with the flow's thread settings.
@@ -444,6 +460,29 @@ pub fn build(
         .build()
         .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", out_id, e)))?;
 
+    // The audio output: one more appsrc, fed by the player in step with the
+    // pictures.
+    let audio = if audio_wanted(properties) && clip.is_none() {
+        let id = format!("{}:appsrc_audio", instance_id);
+        let appsrc = live_bridge_appsrc(APPSRC_MAX_BYTES_AUDIO)
+            .name(&id)
+            .leaky_type(gst_app::AppLeakyType::Upstream)
+            .build();
+        let queue_id = format!("{}:queue_audio", instance_id);
+        let queue = gst::ElementFactory::make("queue")
+            .name(&queue_id)
+            .build()
+            .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", queue_id, e)))?;
+        let out_id = format!("{}:audio_out", instance_id);
+        let out = gst::ElementFactory::make("identity")
+            .name(&out_id)
+            .build()
+            .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", out_id, e)))?;
+        Some((id, appsrc, queue_id, queue, out_id, out))
+    } else {
+        None
+    };
+
     let timeline = timeline::get_or_create(flow_id, &group);
     let player = player::ReplayPlayer::new(
         instance_id,
@@ -464,6 +503,10 @@ pub fn build(
         decode::PipelineThreads::block(thread_config, instance_id),
     );
 
+    if let Some((_, audio_appsrc, ..)) = &audio {
+        player.attach_audio(audio_appsrc);
+    }
+
     // The bus handler owns the player for the flow's run: when the flow
     // stops, the handler is disconnected and dropped, and the guard shuts the
     // player down. A flow built but never started drops the guard with the
@@ -476,22 +519,38 @@ pub fn build(
         })
     });
 
+    let mut elements = vec![
+        (appsrc_id.clone(), appsrc.upcast()),
+        (queue_id.clone(), queue),
+        (out_id.clone(), out),
+    ];
+    let mut internal_links = vec![
+        (
+            ElementPadRef::pad(&appsrc_id, "src"),
+            ElementPadRef::pad(&queue_id, "sink"),
+        ),
+        (
+            ElementPadRef::pad(&queue_id, "src"),
+            ElementPadRef::pad(&out_id, "sink"),
+        ),
+    ];
+    if let Some((id, appsrc, queue_id, queue, out_id, out)) = audio {
+        internal_links.push((
+            ElementPadRef::pad(&id, "src"),
+            ElementPadRef::pad(&queue_id, "sink"),
+        ));
+        internal_links.push((
+            ElementPadRef::pad(&queue_id, "src"),
+            ElementPadRef::pad(&out_id, "sink"),
+        ));
+        elements.push((id, appsrc.upcast()));
+        elements.push((queue_id, queue));
+        elements.push((out_id, out));
+    }
+
     Ok(BlockBuildResult {
-        elements: vec![
-            (appsrc_id.clone(), appsrc.upcast()),
-            (queue_id.clone(), queue),
-            (out_id.clone(), out),
-        ],
-        internal_links: vec![
-            (
-                ElementPadRef::pad(&appsrc_id, "src"),
-                ElementPadRef::pad(&queue_id, "sink"),
-            ),
-            (
-                ElementPadRef::pad(&queue_id, "src"),
-                ElementPadRef::pad(&out_id, "sink"),
-            ),
-        ],
+        elements,
+        internal_links,
         bus_message_handler: Some(bus_message_handler),
         pad_properties: HashMap::new(),
     })
@@ -1280,5 +1339,284 @@ mod tests {
         pipeline.set_state(gst::State::Null).unwrap();
         bus.disconnect(handler);
         source_offsets::remove_flow(flow_id);
+    }
+
+    /// Four one-second MPEG-TS segments of one continuous stream, cut by
+    /// time as a live writer does: H.264 with B-frames and a 440 Hz sine in
+    /// AAC, encoded once; each segment muxes the pictures of one GOP and the
+    /// AAC frames that start in its second, keeping the stream's timestamps.
+    /// `None` without the AAC elements.
+    fn write_av_segments(root: &std::path::Path, dir: &str) -> Option<()> {
+        const BASE: i64 = 1_800_000_000_000_000_000;
+        for e in ["avenc_aac", "avdec_aac", "aacparse", "mpegtsmux", "x264enc"] {
+            gst::ElementFactory::find(e)?;
+        }
+        let dir = root.join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Encode once.
+        let collect = |desc: &str| -> Vec<gst::Buffer> {
+            let p = gst::parse::launch(desc)
+                .unwrap()
+                .downcast::<gst::Pipeline>()
+                .unwrap();
+            let sink = p
+                .by_name("sink")
+                .unwrap()
+                .downcast::<gst_app::AppSink>()
+                .unwrap();
+            p.set_state(gst::State::Playing).unwrap();
+            let mut out = Vec::new();
+            while let Ok(s) = sink.pull_sample() {
+                out.push(s.buffer_owned().unwrap());
+            }
+            p.set_state(gst::State::Null).unwrap();
+            out
+        };
+        let video = collect(
+            "videotestsrc num-buffers=100 ! video/x-raw,width=320,height=240,framerate=25/1 ! \
+             x264enc bframes=2 key-int-max=25 ! h264parse ! \
+             video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false",
+        );
+        let audio = collect(
+            "audiotestsrc num-buffers=190 samplesperbuffer=1024 wave=sine freq=440 volume=0.5 ! \
+             audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! \
+             audio/mpeg,mpegversion=4,stream-format=adts ! appsink name=sink sync=false",
+        );
+        // GOPs: from each picture that is not a delta unit.
+        let mut gops: Vec<Vec<gst::Buffer>> = Vec::new();
+        for b in video {
+            if !b.flags().contains(gst::BufferFlags::DELTA_UNIT) || gops.is_empty() {
+                gops.push(Vec::new());
+            }
+            gops.last_mut().unwrap().push(b);
+        }
+        assert!(gops.len() >= 4, "{} GOPs", gops.len());
+        let start_of = |g: &Vec<gst::Buffer>| g.iter().filter_map(|b| b.pts()).min().unwrap();
+        // x264enc stamps video 1000 hours ahead (room for B-frames); the
+        // audio starts at 0: put it on the video's time.
+        let shift = start_of(&gops[0]);
+        let audio: Vec<gst::Buffer> = audio
+            .into_iter()
+            .map(|mut b| {
+                let b_mut = b.make_mut();
+                b_mut.set_pts(b_mut.pts().unwrap() + shift);
+                b_mut.set_dts(gst::ClockTime::NONE);
+                b
+            })
+            .collect();
+        let mut segs = Vec::new();
+        for i in 0..4usize {
+            let lo = start_of(&gops[i]);
+            let hi = gops.get(i + 1).map(start_of);
+            let a: Vec<&gst::Buffer> = audio
+                .iter()
+                .filter(|b| b.pts().is_some_and(|p| p >= lo && hi.is_none_or(|h| p < h)))
+                .collect();
+            let p = gst::parse::launch(
+                "appsrc name=v format=time ! h264parse ! mpegtsmux name=m ! \
+                 appsink name=sink sync=false \
+                 appsrc name=a format=time ! aacparse ! m.",
+            )
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            let feed = |name: &str, caps: &str, bufs: Vec<&gst::Buffer>| {
+                let src = p
+                    .by_name(name)
+                    .unwrap()
+                    .downcast::<gst_app::AppSrc>()
+                    .unwrap();
+                src.set_caps(Some(&caps.parse::<gst::Caps>().unwrap()));
+                for b in bufs {
+                    src.push_buffer(b.clone()).unwrap();
+                }
+                let _ = src.end_of_stream();
+            };
+            feed(
+                "v",
+                "video/x-h264,stream-format=byte-stream,alignment=au",
+                gops[i].iter().collect(),
+            );
+            feed("a", "audio/mpeg,mpegversion=4,stream-format=adts", a);
+            let sink = p
+                .by_name("sink")
+                .unwrap()
+                .downcast::<gst_app::AppSink>()
+                .unwrap();
+            p.set_state(gst::State::Playing).unwrap();
+            let mut ts = Vec::new();
+            while let Ok(s) = sink.pull_sample() {
+                ts.extend_from_slice(&s.buffer().unwrap().map_readable().unwrap());
+            }
+            p.set_state(gst::State::Null).unwrap();
+            let name = format!("seg_{}.ts", i);
+            std::fs::write(dir.join(&name), ts).unwrap();
+            segs.push(serde_json::json!({
+                "object": name,
+                "start_ns": BASE + i as i64 * 1_000_000_000,
+                "end_ns": BASE + (i as i64 + 1) * 1_000_000_000,
+            }));
+        }
+        let index = serde_json::json!({
+            "container": "video/mp2t",
+            "codec": "video/h264",
+            "frame_rate": {"numerator": 25, "denominator": 1},
+            "absolute_time": true,
+            "segments": segs,
+        });
+        std::fs::write(dir.join("index.json"), index.to_string()).unwrap();
+        Some(())
+    }
+
+    /// The audio of a player on a source with sound: nothing but silence
+    /// unless it plays forward at 1x with the audio switch on, one buffer
+    /// per tick without a hole, the tone itself without a click or a dip at
+    /// the seams between segments; a source without sound keeps working.
+    #[test]
+    fn audio_plays_at_1x_and_is_silent_otherwise() {
+        gst::init().unwrap();
+        const BASE: i64 = 1_800_000_000_000_000_000;
+        let root = tempfile::tempdir().unwrap();
+        if write_av_segments(root.path(), "av").is_none() {
+            eprintln!("no AAC elements: skipped");
+            return;
+        }
+        // The same picture without sound beside it.
+        write_segments_as(root.path(), "mute", "smpte", true);
+        for (source, sound) in [("av", true), ("mute", false)] {
+            let flow_id = Uuid::new_v4();
+            let id = format!("audio_test_{}", source);
+            let props = props(&[
+                ("_media_path", st(root.path().to_str().unwrap())),
+                ("_flow_id", st(&flow_id.to_string())),
+                (SOURCE_PROPERTY, st(source)),
+                (GROUP_PROPERTY, st("g")),
+                (AUDIO_PROPERTY, PropertyValue::Bool(true)),
+            ]);
+            let built = build(&id, &props, SessionThreadConfig::new()).unwrap();
+            let pipeline = gst::Pipeline::new();
+            let mut elements = HashMap::new();
+            for (eid, e) in &built.elements {
+                pipeline.add(e).unwrap();
+                elements.insert(eid.clone(), e.clone());
+            }
+            for (a, b) in &built.internal_links {
+                elements[&a.element_id]
+                    .link_pads(
+                        a.pad_name.as_deref(),
+                        &elements[&b.element_id],
+                        b.pad_name.as_deref(),
+                    )
+                    .unwrap();
+            }
+            let vsink = gst_app::AppSink::builder()
+                .caps(&gst::Caps::builder("video/x-raw").build())
+                .sync(false)
+                .max_buffers(2)
+                .drop(true)
+                .build();
+            let asink = gst_app::AppSink::builder().sync(false).build();
+            pipeline.add_many([vsink.upcast_ref::<gst::Element>(), asink.upcast_ref()]).unwrap();
+            elements[&format!("{}:video_out", id)].link(&vsink).unwrap();
+            elements[&format!("{}:audio_out", id)].link(&asink).unwrap();
+            let bus = pipeline.bus().unwrap();
+            let handler = (built.bus_message_handler.unwrap())(
+                &bus,
+                flow_id,
+                crate::events::EventBroadcaster::default(),
+            );
+            pipeline.set_state(gst::State::Playing).unwrap();
+            let tl = timeline::get(flow_id, "g").unwrap();
+            let cmd = |v: serde_json::Value| {
+                tl.apply(timeline::parse_command(v).unwrap()).unwrap();
+            };
+            // A picture first, so the media is there.
+            let t0 = std::time::Instant::now();
+            while vsink
+                .try_pull_sample(gst::ClockTime::from_seconds(5))
+                .is_none()
+            {
+                assert!(t0.elapsed().as_secs() < 20, "no picture");
+            }
+            let t = |ms: u64| (BASE + ms as i64 * 1_000_000).to_string();
+            // Paused: silence, but a buffer every tick.
+            // Collect what arrives for `ms`: (pts, duration, samples).
+            let collect = |ms: u64| {
+                let t0 = std::time::Instant::now();
+                let mut got: Vec<(u64, u64, Vec<f32>)> = Vec::new();
+                while t0.elapsed().as_millis() < ms as u128 {
+                    let _ = vsink.try_pull_sample(gst::ClockTime::from_mseconds(1));
+                    if let Some(s) = asink.try_pull_sample(gst::ClockTime::from_mseconds(20)) {
+                        let b = s.buffer().unwrap();
+                        let m = b.map_readable().unwrap();
+                        let v: Vec<f32> = m
+                            .chunks_exact(4)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect();
+                        got.push((b.pts().unwrap().nseconds(), b.duration().unwrap().nseconds(), v));
+                    }
+                }
+                got
+            };
+            let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len().max(1) as f32).sqrt();
+            let paused = collect(400);
+            assert!(!paused.is_empty(), "{}: no audio buffers while paused", source);
+            assert!(paused.iter().all(|(_, _, v)| v.iter().all(|x| *x == 0.0)));
+
+            // 1x from 0.2 s: crosses the seams at 1 s and 2 s.
+            cmd(serde_json::json!({"cmd": "seek", "to": {"t": t(200)}, "speed": 1.0}));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = collect(1);
+            let playing = collect(2200);
+            let all: Vec<f32> = playing.iter().flat_map(|(_, _, v)| v.iter().copied()).collect();
+            if sound {
+                // Contiguous: every buffer starts where the one before ended.
+                for w in playing.windows(2) {
+                    let end = w[0].0 as i64 + w[0].1 as i64;
+                    assert!((w[1].0 as i64 - end).abs() <= 1, "hole or overlap: {:?}", (w[0].0, w[0].1, w[1].0));
+                }
+                // Tone, a sine at 0.5: find the longest audible run.
+                let left: Vec<f32> = all.iter().step_by(2).copied().collect();
+                let loud = left.iter().position(|x| x.abs() > 0.05).expect("no sound at 1x");
+                let run = &left[loud..];
+                assert!(run.len() > 48_000, "sound too short: {}", run.len());
+                let body = &run[480..run.len() - 480];
+                // Window RMS of a 0.5 sine is 0.35: no dip at the seams.
+                for (i, win) in body.chunks(480).filter(|w| w.len() == 480).enumerate() {
+                    let r = rms(win);
+                    assert!((0.28..0.42).contains(&r), "level {} at window {} (a dip or click at a seam?)", r, i);
+                }
+                // A sine moves by at most 2*pi*440/48000*0.5 = 0.029 a sample.
+                let max_step = body.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+                assert!(max_step < 0.06, "click: a step of {}", max_step);
+            } else {
+                // No audio in the segments: silence, and the video went on.
+                assert!(!playing.is_empty());
+                assert!(all.iter().all(|x| *x == 0.0), "{}: sound from a source without", source);
+            }
+
+            // Half speed: silence once the fade is over.
+            cmd(serde_json::json!({"cmd": "speed", "speed": 0.5}));
+            let _ = collect(100);
+            let slow = collect(500);
+            assert!(!slow.is_empty());
+            assert!(slow.iter().all(|(_, _, v)| rms(v) == 0.0), "{}: sound at 0.5x", source);
+
+            // Back to 1x, then the switch off: silence again at 1x.
+            cmd(serde_json::json!({"cmd": "play", "speed": 1.0}));
+            if sound {
+                let again = collect(600);
+                assert!(again.iter().any(|(_, _, v)| rms(v) > 0.1), "no sound back at 1x");
+            }
+            cmd(serde_json::json!({"cmd": "audio", "on": false}));
+            assert!(!tl.state().audio);
+            let _ = collect(100);
+            let off = collect(400);
+            assert!(off.iter().all(|(_, _, v)| rms(v) == 0.0), "sound with the switch off");
+            // The video was running throughout.
+            assert!(tl.state().motion.is_some());
+            pipeline.set_state(gst::State::Null).unwrap();
+            bus.disconnect(handler);
+        }
     }
 }
