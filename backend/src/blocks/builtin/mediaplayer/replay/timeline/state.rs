@@ -126,7 +126,7 @@ fn rate(g: &FrameGrid) -> ReplayGridRate {
 }
 
 /// UTC ns now, from the host's wall clock.
-fn wall_utc_ns() -> i64 {
+pub(super) fn wall_utc_ns() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i64)

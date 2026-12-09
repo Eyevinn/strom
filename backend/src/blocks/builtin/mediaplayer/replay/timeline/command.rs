@@ -255,7 +255,7 @@ impl ReplayTimeline {
             // Before the anchor is locked: a mark reads the players.
             let at = {
                 let a = lock(&self.anchor);
-                let cur = eval(&a, now, &b, self.live_params(&b)).tai;
+                let cur = eval(&a, now, &b, self.live_params(&b, now)).tai;
                 let output = self.output_grid();
                 at.map(|at| self.resolve(&at, &b, cur, domain, output, "mark at"))
                     .transpose()?
@@ -481,7 +481,7 @@ impl ReplayTimeline {
                     }
                     self.margin_set_ns.store(ms_to_ns(*ms), Ordering::Relaxed);
                 }
-                (self.live_target(&b), 1.0, Cue::Drop)
+                (self.live_target(&b, now), 1.0, Cue::Drop)
             }
             Command::Cue {
                 in_point,
@@ -539,7 +539,7 @@ impl ReplayTimeline {
             ramp,
             region,
             live,
-            catch_up: tai < self.live_target(&b),
+            catch_up: tai < self.live_target(&b, now),
         };
         // The cue's ref: a new cue takes the command's; a play of the held
         // cue with a ref takes that; a queued clip a play starts, the clip's;

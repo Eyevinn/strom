@@ -751,6 +751,7 @@ impl Fetcher {
         let mut end = last.end_ns;
         let mut seg_ns = last.duration_ns().clamp(S / 5, 5 * S);
         self.publish_extent(start, end);
+        self.stats().set_segment_ns(seg_ns);
         let mut coverage = Coverage::default();
         for seg in [&first, &last] {
             coverage.add_listed(seg.start_ns, seg.end_ns);
@@ -837,6 +838,7 @@ impl Fetcher {
                             self.merge_newest(end, newest, &mut coverage)
                         {
                             seg_ns = new_seg_ns;
+                            self.stats().set_segment_ns(seg_ns);
                             if new_end > end {
                                 end = new_end;
                                 self.publish_extent(start, end);

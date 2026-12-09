@@ -1865,3 +1865,146 @@ mod v2;
 
 mod follow;
 mod queue;
+
+thread_local! {
+    /// The wall clock (TAI ns) of a test that simulates one.
+    pub(crate) static TEST_WALL: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// One flow of a simulated live recording: its polls see the index at a
+/// phase of their own.
+struct SimFlow {
+    tl: ReplayTimeline,
+    p: Arc<PlayerStats>,
+    /// Wall time (ns since the simulation's start) the flow started at.
+    started: i64,
+    /// Phase of its polls within a segment.
+    phase: i64,
+    polled: i64,
+}
+
+const WALL0: i64 = 1_800_000_000_000_000_000;
+const SEG: i64 = 500 * MS;
+/// A segment ending at `e` is in the index `UPLOAD` after `e`.
+const UPLOAD: i64 = 300 * MS;
+/// The recorder's segment ends sit at this phase on the wall clock.
+const REC_PHASE: i64 = 123 * MS;
+
+impl SimFlow {
+    fn new(store: &str, started: i64, phase: i64) -> Self {
+        let p = player_with(
+            "cam",
+            WALL0 - 100 * S,
+            WALL0 - 100 * S + SEG,
+            Some((25, 1)),
+            PlayerConfig {
+                live_margin_ms: Some(800),
+                store: Some(store.to_string()),
+                ..Default::default()
+            },
+        );
+        p.set_time_domain(TimeDomain::Tai);
+        p.set_segment_ns(SEG);
+        let tl = timeline_of(std::slice::from_ref(&p));
+        tl.wall_k.store(WALL0 + started, Ordering::Relaxed);
+        Self {
+            tl,
+            p,
+            started,
+            phase,
+            polled: 0,
+        }
+    }
+
+    /// The flow's running time at simulation time `t`.
+    fn rt(&self, t: i64) -> i64 {
+        t - self.started
+    }
+
+    /// The poll at simulation time `t` (one per segment): the newest segment
+    /// in the index then.
+    fn poll(&mut self, t: i64) {
+        TEST_WALL.with(|w| w.set(Some(WALL0 + t)));
+        let newest = (WALL0 + t - UPLOAD - REC_PHASE).div_euclid(SEG) * SEG + REC_PHASE;
+        self.p.end_tai.store(newest, Ordering::Relaxed);
+        self.polled = t;
+        self.tl.bounds();
+    }
+}
+
+/// Two flows of one store that start at different moments, polling at
+/// different phases, follow the same live edge: the cursors agree to a few
+/// ms, where each on the edge it knew at its start would be a step apart.
+#[test]
+fn two_flows_of_one_store_follow_the_same_live_edge() {
+    let store = "sim://two-flows";
+    // A starts at 10.0 s, B at 13.3 s; A polls 100 ms and B 400 ms after
+    // each segment boundary.
+    let mut a = SimFlow::new(store, 10 * S, 100 * MS);
+    let mut b = SimFlow::new(store, 13_300 * MS, 400 * MS);
+    let mut anchored = [false; 2];
+    let mut worst = 0;
+    let mut t = 10 * S;
+    while t <= 30 * S {
+        for (i, f) in [&mut a, &mut b].into_iter().enumerate() {
+            if t < f.started {
+                continue;
+            }
+            // Polls every segment, at the flow's phase.
+            if (t - f.phase).rem_euclid(SEG) == 0 || t == f.started {
+                f.poll(t);
+            }
+            TEST_WALL.with(|w| w.set(Some(WALL0 + t)));
+            if !anchored[i] && t == f.started {
+                f.tl.apply_at(Command::Live { margin_ms: None }, f.rt(t))
+                    .unwrap();
+                anchored[i] = true;
+            }
+        }
+        if t >= 16 * S && t % (10 * MS) == 0 {
+            let ca = a.tl.tai_at(a.rt(t)).unwrap();
+            let cb = b.tl.tai_at(b.rt(t)).unwrap();
+            worst = worst.max((ca - cb).abs());
+            // The margin is kept: behind the wall clock by the least lag any
+            // flow has seen, a step and the margin.
+            let lag = edge::shared_lag(store, mono_ns()).unwrap();
+            let behind = WALL0 + t - ca;
+            assert!(
+                (behind - (lag + SEG + 800 * MS)).abs() < 10 * MS,
+                "t {} behind {} ms, lag {} ms",
+                t,
+                behind / MS,
+                lag / MS
+            );
+        }
+        t += 10 * MS;
+    }
+    assert!(worst < 20 * MS, "cursors {} ms apart", worst / MS);
+    TEST_WALL.with(|w| w.set(None));
+}
+
+/// The wall clock's edge is used only where the index has media: with a
+/// segment not uploaded yet, or the store down, the cursor stays on media.
+#[test]
+fn the_wall_clock_edge_never_points_past_the_media() {
+    let store = "sim://store-down";
+    let mut f = SimFlow::new(store, 10 * S, 100 * MS);
+    let mut t = 10 * S;
+    while t <= 12 * S {
+        if (t - f.phase).rem_euclid(SEG) == 0 || t == f.started {
+            f.poll(t);
+        }
+        t += 10 * MS;
+    }
+    TEST_WALL.with(|w| w.set(Some(WALL0 + 12 * S)));
+    f.tl.apply_at(Command::Live { margin_ms: None }, f.rt(12 * S))
+        .unwrap();
+    // The store goes down: no more polls, the wall clock goes on.
+    let live_end = f.p.end_tai.load(Ordering::Relaxed);
+    for t in (12 * S..40 * S).step_by(100 * MS as usize) {
+        TEST_WALL.with(|w| w.set(Some(WALL0 + t)));
+        let c = f.tl.tai_at(f.rt(t)).unwrap();
+        assert!(c < live_end, "t {}: cursor past the media", t / S);
+    }
+    TEST_WALL.with(|w| w.set(None));
+}
