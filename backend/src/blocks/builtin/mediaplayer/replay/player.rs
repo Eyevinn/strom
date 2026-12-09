@@ -331,6 +331,9 @@ impl ReplayPlayer {
     /// Give the player an audio output: before `start`. Without one the
     /// players decodes video only, as it always did. Real-time output only.
     pub fn attach_audio(&self, appsrc: &gst_app::AppSrc) {
+        if self.clip.is_none() {
+            self.stats.has_audio.store(true, Ordering::Relaxed);
+        }
         if self.clip.is_none() && super::decode::audio_available() {
             let _ = self.audio_appsrc.set(appsrc.downgrade());
         } else if self.clip.is_none() {
@@ -1057,6 +1060,9 @@ impl ReplayPlayer {
                             },
                         )
                     };
+                    self.stats
+                        .audio_levels
+                        .update(chunk.as_ref().map(|c| &c.samples[..]), fd as i64);
                     if let Some(c) = chunk {
                         let bytes: Vec<u8> =
                             c.samples.iter().flat_map(|v| v.to_le_bytes()).collect();

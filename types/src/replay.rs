@@ -9,6 +9,7 @@
 //! lengths milliseconds, and frames only relative steps (`jog`).
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[cfg(feature = "openapi")]
 use utoipa::ToSchema;
@@ -31,6 +32,7 @@ pub const REPLAY_FEATURES: &[&str] = &[
     "source_offsets",
     "follow",
     "audio",
+    "audio_levels",
 ];
 
 /// Largest time offset of a source (or a player), ms: 24 h either way.
@@ -545,6 +547,16 @@ pub struct ReplayAngleState {
     pub gaps: Vec<ReplaySpan>,
 }
 
+/// The level of one player's audio, per channel `[left, right]`, in dBFS
+/// (floor -120; mono is repeated). `peak` is the loudest sample of the last
+/// tick(s), falling about 20 dB in 300 ms; `rms` is of the last tick.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReplayAudioLevel {
+    pub peak: [f32; 2],
+    pub rms: [f32; 2],
+}
+
 /// The state of a replay group. Unknown values are `null`, never `0`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -558,6 +570,11 @@ pub struct ReplayState {
     /// it is on and the group plays forward at 1x.
     #[serde(default = "default_audio")]
     pub audio: bool,
+    /// The audio level of each player with `audio` on, by block id (`{}`
+    /// when none has). Of the audio actually pushed, so -120 whenever it is
+    /// silent (below 1x, paused, reverse, the switch off, a gap).
+    #[serde(default)]
+    pub audio_levels: BTreeMap<String, ReplayAudioLevel>,
     pub live_margin: ReplayLiveMargin,
     /// `null` until the group has media.
     pub motion: Option<ReplayMotion>,

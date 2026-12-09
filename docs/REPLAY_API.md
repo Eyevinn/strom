@@ -34,7 +34,7 @@ The schema is in the OpenAPI spec under the `replay` tag. Every WebSocket messag
 ```json
 {
   "api_version": 2,
-  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio"],
+  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels"],
   "groups": [
     {
       "flow_id": "...", "group": "r1", "time_domain": "tai", "ready": "ready",
@@ -259,6 +259,7 @@ The result is the group's motion after the command, the command's `client_ref`, 
 | `ready` | `indexing` (an index is not read), `warming` (read, but frames are not decoded in time yet), `ready`. The group is ready when every angle is; an angle is ready for the run once ten ticks in a row found their frame. |
 | `grid` | `output` and `source`, each `{fps, frame_ns}` or `null`. |
 | `jog_grid`, `follow_live` | As the properties and commands set them. |
+| `audio_levels` | Per player with `audio` on, keyed by block id (`{}` when none has): `{"peak": [L, R], "rms": [L, R]}` in dBFS, floor -120, mono repeated. Of the audio actually pushed, so -120 whenever it is silent. `peak` is the loudest sample of the last tick, falling about 20 dB in 300 ms; `rms` is of the last tick. |
 | `live_margin` | `{ms, source}`: `computed` (the edge's step + 400 ms, clamped to 800–3000 ms) or `set` (a property, or `live {margin_ms}`). |
 | `motion` | `cursor` (`at`, `frame`), `speed`, `live`, `cue`, `ramp` (`from`, `to`, `duration_ms`, `remaining_ms`). `null` until there is media. |
 | `on_air` | The picture going out: `at`, `frame`, `behind_live_ms` (against `live_edge`, a sawtooth), `behind_live_estimate_ms` (against the estimate, smooth: the one to show), `age_ms` (only `tai`). `null` until a picture went out. |

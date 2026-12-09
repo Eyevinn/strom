@@ -10845,6 +10845,30 @@
           }
         }
       },
+      "ReplayAudioLevel": {
+        "type": "object",
+        "description": "The level of one player's audio, per channel `[left, right]`, in dBFS\n(floor -120; mono is repeated). `peak` is the loudest sample of the last\ntick(s), falling about 20 dB in 300 ms; `rms` is of the last tick.",
+        "required": [
+          "peak",
+          "rms"
+        ],
+        "properties": {
+          "peak": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "float"
+            }
+          },
+          "rms": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "float"
+            }
+          }
+        }
+      },
       "ReplayCause": {
         "type": "string",
         "description": "Why an event came: the command that caused it, or something that happened\nby itself.",
@@ -12295,6 +12319,16 @@
           "audio": {
             "type": "boolean",
             "description": "The audio switch (`audio` command; default true). Audio is heard when\nit is on and the group plays forward at 1x."
+          },
+          "audio_levels": {
+            "type": "object",
+            "description": "The audio level of each player with `audio` on, by block id (`{}`\nwhen none has). Of the audio actually pushed, so -120 whenever it is\nsilent (below 1x, paused, reverse, the switch off, a gap).",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ReplayAudioLevel"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "follow_live": {
             "type": "boolean"

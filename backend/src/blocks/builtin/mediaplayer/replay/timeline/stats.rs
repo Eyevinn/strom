@@ -110,6 +110,11 @@ pub struct DecodeRecord {
 /// State and telemetry of one player in the group.
 pub struct PlayerStats {
     pub block_id: String,
+    /// The player has an audio output (`audio` on, real time): it appears in
+    /// the state's `audio_levels`.
+    pub has_audio: AtomicBool,
+    /// Level of the audio pushed (tick thread writes).
+    pub audio_levels: super::super::audio::AudioLevels,
     pub config: PlayerConfig,
     /// TAI extent of the player's source, `[start, end)` (source time).
     pub start_tai: AtomicI64,
@@ -198,6 +203,8 @@ impl PlayerStats {
         let offset_ns = source_offsets::lookup(config.flow_id, &ident).unwrap_or(config.offset_ns);
         Self {
             block_id: block_id.to_string(),
+            has_audio: AtomicBool::new(false),
+            audio_levels: Default::default(),
             ident: Mutex::new(ident),
             offset_ns: AtomicI64::new(offset_ns),
             pending_source: Mutex::new(None),

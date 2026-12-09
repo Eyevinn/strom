@@ -21,6 +21,7 @@
 //! tick thread.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 /// Sample rate of the stored and output audio.
@@ -358,9 +359,137 @@ fn read_faded(store: &AudioStore, from: i64, out: &mut [f32]) -> bool {
     any
 }
 
+/// Floor of a level, dBFS: silence and anything below.
+pub const LEVEL_FLOOR_DB: f32 = -120.0;
+/// How fast the peak falls: 20 dB in 300 ms.
+const PEAK_FALL_DB_PER_NS: f32 = 20.0 / 300_000_000.0;
+
+fn to_db(lin: f32) -> f32 {
+    if lin.is_finite() && lin > 1e-6 {
+        (20.0 * lin.log10()).clamp(LEVEL_FLOOR_DB, 6.0)
+    } else {
+        LEVEL_FLOOR_DB
+    }
+}
+
+/// A player's audio level, per channel, in dBFS, of the audio it pushed:
+/// the peak (with a decay) and the RMS of the last tick. Written by the tick
+/// thread only; read by the state builder. Atomics (f32 bits), no locks and
+/// no allocation.
+#[derive(Debug)]
+pub struct AudioLevels {
+    peak: [AtomicU32; CHANNELS],
+    rms: [AtomicU32; CHANNELS],
+}
+
+impl Default for AudioLevels {
+    fn default() -> Self {
+        let f = || AtomicU32::new(LEVEL_FLOOR_DB.to_bits());
+        Self {
+            peak: [f(), f()],
+            rms: [f(), f()],
+        }
+    }
+}
+
+impl AudioLevels {
+    /// Take one tick's pushed audio (`None`: nothing was pushed, which is
+    /// silence) of `duration_ns`.
+    pub fn update(&self, samples: Option<&[f32]>, duration_ns: i64) {
+        let fall = PEAK_FALL_DB_PER_NS * duration_ns.max(0) as f32;
+        for ch in 0..CHANNELS {
+            let (mut peak, mut sum, mut n) = (0f32, 0f64, 0usize);
+            if let Some(s) = samples {
+                for v in s.iter().skip(ch).step_by(CHANNELS) {
+                    let v = if v.is_finite() { *v } else { 0.0 };
+                    peak = peak.max(v.abs());
+                    sum += (v as f64) * (v as f64);
+                    n += 1;
+                }
+            }
+            let rms = if n > 0 {
+                (sum / n as f64).sqrt() as f32
+            } else {
+                0.0
+            };
+            let held = f32::from_bits(self.peak[ch].load(Ordering::Relaxed)) - fall;
+            let peak_db = to_db(peak).max(held).max(LEVEL_FLOOR_DB);
+            self.peak[ch].store(peak_db.to_bits(), Ordering::Relaxed);
+            self.rms[ch].store(to_db(rms).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// `(peak, rms)` per channel, dBFS.
+    pub fn read(&self) -> ([f32; CHANNELS], [f32; CHANNELS]) {
+        let g = |a: &[AtomicU32; CHANNELS]| {
+            let mut o = [LEVEL_FLOOR_DB; CHANNELS];
+            for (o, a) in o.iter_mut().zip(a) {
+                let v = f32::from_bits(a.load(Ordering::Relaxed));
+                *o = if v.is_finite() {
+                    v.max(LEVEL_FLOOR_DB)
+                } else {
+                    LEVEL_FLOOR_DB
+                };
+            }
+            o
+        };
+        (g(&self.peak), g(&self.rms))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn levels_silence_is_the_floor() {
+        let l = AudioLevels::default();
+        l.update(Some(&vec![0.0; 1920]), 20_000_000);
+        assert_eq!(l.read(), ([-120.0; 2], [-120.0; 2]));
+        l.update(None, 20_000_000);
+        assert_eq!(l.read(), ([-120.0; 2], [-120.0; 2]));
+    }
+
+    #[test]
+    fn levels_full_scale_sine() {
+        let l = AudioLevels::default();
+        let mut s = Vec::new();
+        for i in 0..4800 {
+            let v = (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48000.0).sin();
+            s.push(v);
+            s.push(0.0); // right is silent
+        }
+        l.update(Some(&s), 100_000_000);
+        let (p, r) = l.read();
+        assert!(p[0] > -0.1 && p[0] <= 0.0, "{p:?}");
+        assert!((r[0] + 3.01).abs() < 0.1, "{r:?}");
+        assert_eq!((p[1], r[1]), (-120.0, -120.0));
+    }
+
+    #[test]
+    fn levels_peak_decays_20db_in_300ms_and_rms_does_not_hold() {
+        let l = AudioLevels::default();
+        l.update(Some(&vec![1.0; 1920]), 20_000_000);
+        assert!(l.read().0[0] > -0.1);
+        for _ in 0..15 {
+            l.update(None, 20_000_000);
+        }
+        let (p, r) = l.read();
+        assert!((p[0] + 20.0).abs() < 0.5, "{p:?}");
+        assert_eq!(r[0], -120.0);
+        for _ in 0..1000 {
+            l.update(None, 20_000_000);
+        }
+        assert_eq!(l.read().0, [-120.0; 2]);
+    }
+
+    #[test]
+    fn levels_never_nan() {
+        let l = AudioLevels::default();
+        l.update(Some(&[f32::NAN, f32::INFINITY, 0.5, -0.5]), 20_000_000);
+        let (p, r) = l.read();
+        assert!(p.iter().chain(&r).all(|v| v.is_finite() && *v >= -120.0));
+    }
 
     fn clip(seg: i64, start: i64, frames: usize, v: f32) -> AudioClip {
         AudioClip {

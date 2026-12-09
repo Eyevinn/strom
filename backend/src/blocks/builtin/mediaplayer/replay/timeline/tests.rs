@@ -1459,6 +1459,37 @@ fn reverse_play_until_the_cursor_is_refused_as_forward_is() {
 }
 
 #[test]
+fn audio_levels_are_keyed_by_block_id_and_only_for_players_with_audio() {
+    let (tl, p) = one_player(INGEST, TimeDomain::Tai);
+    // No audio output: nothing listed.
+    let s = tl.state();
+    assert!(s.audio_levels.is_empty());
+    assert_eq!(
+        serde_json::to_value(&s).unwrap()["audio_levels"],
+        serde_json::json!({})
+    );
+    // An audio output, silent: -120, never null.
+    p.has_audio.store(true, Ordering::Relaxed);
+    let v = serde_json::to_value(tl.state()).unwrap();
+    assert_eq!(
+        v["audio_levels"][p.block_id.as_str()],
+        serde_json::json!({"peak": [-120.0, -120.0], "rms": [-120.0, -120.0]})
+    );
+    // A tick of full-scale audio, then a silent one (muted, paused...).
+    p.audio_levels.update(Some(&vec![1.0; 1920]), 20_000_000);
+    let l = &tl.state().audio_levels[&p.block_id];
+    assert!(l.peak[0] > -0.1 && l.rms[1] > -0.1);
+    p.audio_levels.update(None, 20_000_000);
+    let l = &tl.state().audio_levels[&p.block_id];
+    assert_eq!(l.rms, [-120.0, -120.0]);
+    assert!(
+        l.peak[0] < -1.0 && l.peak[0] > -3.0,
+        "peak decays: {:?}",
+        l.peak
+    );
+}
+
+#[test]
 fn the_audio_switch_is_on_by_default_and_does_not_move_the_group() {
     let p = player("cam0", BASE, BASE + 60 * S, Some((50, 1)));
     let tl = timeline_of(std::slice::from_ref(&p));

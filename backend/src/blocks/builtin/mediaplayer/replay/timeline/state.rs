@@ -3,14 +3,15 @@
 
 use super::super::grid::FrameGrid;
 use super::{lock, mono_ns, Applied, Bounds, PlayerStats, Region, ReplayTimeline, TimeDomain, MS};
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use strom_types::replay::{
-    ReplayAngleDiagnostics, ReplayAngleInfo, ReplayAngleState, ReplayCause, ReplayCommandResult,
-    ReplayCue, ReplayDecodeRecord, ReplayDiagnostics, ReplayEventKind, ReplayExtent, ReplayFrame,
-    ReplayGrid, ReplayGridRate, ReplayGroupInfo, ReplayInstant, ReplayLiveMargin, ReplayMotion,
-    ReplayOnAir, ReplayPosition, ReplayQueueState, ReplayRampState, ReplayRange, ReplayReady,
-    ReplaySpan, ReplayState, ReplayTimeDomain,
+    ReplayAngleDiagnostics, ReplayAngleInfo, ReplayAngleState, ReplayAudioLevel, ReplayCause,
+    ReplayCommandResult, ReplayCue, ReplayDecodeRecord, ReplayDiagnostics, ReplayEventKind,
+    ReplayExtent, ReplayFrame, ReplayGrid, ReplayGridRate, ReplayGroupInfo, ReplayInstant,
+    ReplayLiveMargin, ReplayMotion, ReplayOnAir, ReplayPosition, ReplayQueueState, ReplayRampState,
+    ReplayRange, ReplayReady, ReplaySpan, ReplayState, ReplayTimeDomain,
 };
 use strom_types::tai::{format_utc_ms, tai_to_utc_ns};
 use strom_types::FlowId;
@@ -301,6 +302,7 @@ impl ReplayTimeline {
             jog_grid: self.jog_grid(),
             follow_live: self.follow_live(),
             audio: self.audio_on(),
+            audio_levels: audio_levels(&players),
             live_margin: ReplayLiveMargin {
                 ms: (margin_ns / MS).max(0) as u64,
                 source: margin_source,
@@ -472,4 +474,16 @@ impl ReplayTimeline {
             source,
         }
     }
+}
+
+/// The audio level of each player with an audio output, by block id.
+pub fn audio_levels(players: &[Arc<PlayerStats>]) -> BTreeMap<String, ReplayAudioLevel> {
+    players
+        .iter()
+        .filter(|p| p.has_audio.load(Ordering::Relaxed))
+        .map(|p| {
+            let (peak, rms) = p.audio_levels.read();
+            (p.block_id.clone(), ReplayAudioLevel { peak, rms })
+        })
+        .collect()
 }
