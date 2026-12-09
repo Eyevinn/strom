@@ -763,6 +763,8 @@ impl Fetcher {
         let mut inflight: HashSet<i64> = HashSet::new();
         let mut list_failed: Backoff<i64> = Backoff::new(LIST_RETRY, LIST_RETRY_MAX);
         let mut failed: Backoff<i64> = Backoff::new(FETCH_RETRY, FETCH_RETRY_MAX);
+        // When a late segment was last logged (at most one warning a second).
+        let mut last_late_warn: Option<Instant> = None;
         let mut jobs: JoinSet<(anyhow::Result<Vec<u8>>, Duration)> = JoinSet::new();
         // The segment of each fetch task, also when the task panics.
         let mut tasks: HashMap<tokio::task::Id, Arc<Segment>> = HashMap::new();
@@ -1037,7 +1039,29 @@ impl Fetcher {
                                 stats
                                     .last_fetch_ms
                                     .store(took.as_millis() as u64, Ordering::Relaxed);
+                                let attempts = failed.attempts(&seg.start_ns);
                                 failed.succeed(&seg.start_ns);
+                                // A segment that arrives after the cursor
+                                // reached it is a hole at its time: the
+                                // picture held and the audio gapped. Say how
+                                // late, to line freezes up with the log.
+                                if grows
+                                    && speed > 0.0
+                                    && cursor >= seg.start_ns
+                                    && cursor < seg.end_ns
+                                    && last_late_warn
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                                {
+                                    last_late_warn = Some(Instant::now());
+                                    warn!(
+                                        "Replay {}: segment {} was missing at its time: late by {} ms (fetch {} ms, {} failed attempts)",
+                                        self.block_id,
+                                        seg.object_id,
+                                        (cursor - seg.start_ns) / 1_000_000,
+                                        took.as_millis(),
+                                        attempts
+                                    );
+                                }
                                 bitrate.add(bytes.len(), seg.duration_ns());
                                 lock(&self.store.bytes)
                                     .insert(seg.start_ns, (seg.end_ns, Arc::new(bytes)));
