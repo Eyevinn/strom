@@ -62,6 +62,64 @@ const FIRST_POLL_MIN: Duration = Duration::from_secs(1);
 /// cadence doubling per consecutive failure, up to this.
 const LIVE_POLL_RETRY_MAX: Duration = Duration::from_secs(5);
 
+/// How long the gateway may hold a live poll (`wait_ms`) until a segment is
+/// registered, unless `STROM_REPLAY_LONG_POLL_MS` says otherwise (0: never
+/// hold, poll at segment cadence).
+const LONG_POLL_DEFAULT_MS: u32 = 3000;
+/// The least time between the starts of two live polls when they are held:
+/// a gateway that ignores the parameters answers at once.
+const LONG_POLL_FLOOR: Duration = Duration::from_millis(100);
+/// A held poll that comes back sooner than this without news was not held:
+/// the gateway does not know the long-poll parameters.
+const LONG_POLL_IMMEDIATE: Duration = Duration::from_millis(50);
+/// After that, how long the live poll keeps to segment cadence before it
+/// tries the long form again (the gateway may have been upgraded).
+const LONG_POLL_RETRY: Duration = Duration::from_secs(300);
+
+/// `wait_ms` of the live poll from the environment.
+fn long_poll_ms() -> u32 {
+    strom_types::env::var_opt("STROM_REPLAY_LONG_POLL_MS")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(LONG_POLL_DEFAULT_MS)
+}
+
+/// Whether the live poll asks the gateway to hold it, and the memory of a
+/// gateway that does not.
+#[derive(Debug)]
+struct LongPoll {
+    wait_ms: u32,
+    /// Poll plainly (at segment cadence) until then.
+    plain_until: Option<Instant>,
+}
+
+impl LongPoll {
+    fn new(wait_ms: u32) -> Self {
+        Self {
+            wait_ms,
+            plain_until: None,
+        }
+    }
+
+    /// The `wait_ms` for a poll started at `now`; 0 for a plain one.
+    fn wait_ms(&self, now: Instant) -> u32 {
+        match self.plain_until {
+            Some(t) if now < t => 0,
+            _ => self.wait_ms,
+        }
+    }
+
+    /// A poll asked to wait `asked_ms` and answered after `took`, with or
+    /// without a segment past the edge. True when that shows a gateway that
+    /// does not hold: the polls stay plain for a while.
+    fn answered(&mut self, asked_ms: u32, took: Duration, news: bool, now: Instant) -> bool {
+        if asked_ms == 0 || news || took >= LONG_POLL_IMMEDIATE {
+            return false;
+        }
+        self.plain_until = Some(now + LONG_POLL_RETRY);
+        true
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -580,6 +638,8 @@ pub struct Fetcher {
     coded_budget: u64,
     /// How often the start of a growing source is looked up.
     first_every: Duration,
+    /// `wait_ms` of the live poll: how long a gateway may hold it (0: not).
+    long_poll_ms: u32,
     /// Fetch around this group time instead of the cursor, as if play went
     /// forward from it: a clip queued to play next, prepared while the
     /// current one plays.
@@ -610,6 +670,7 @@ impl Fetcher {
                 .unwrap_or(DEFAULT_CODED_BUDGET_MB)
                 .saturating_mul(1 << 20),
             first_every: FIRST_POLL,
+            long_poll_ms: long_poll_ms(),
             aim: Mutex::new(None),
         }
     }
@@ -768,7 +829,13 @@ impl Fetcher {
         let mut jobs: JoinSet<(anyhow::Result<Vec<u8>>, Duration)> = JoinSet::new();
         // The segment of each fetch task, also when the task panics.
         let mut tasks: HashMap<tokio::task::Id, Arc<Segment>> = HashMap::new();
-        let mut next_poll = Instant::now() + Duration::from_nanos(seg_ns as u64);
+        // Held polls start at once, so one is waiting from the start.
+        let mut next_poll = Instant::now()
+            + if self.long_poll_ms > 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_nanos(seg_ns as u64)
+            };
         let mut next_first = Instant::now() + self.first_every;
         // Segments whose media the store no longer has (deleted by
         // retention): not fetched again, dropped from the index.
@@ -780,7 +847,13 @@ impl Fetcher {
         let mut poll_failures: u32 = 0;
         // The live poll's requests run as tasks of their own, so a slow
         // gateway does not hold up the fetches and their collection.
-        let mut poll_job: Job<anyhow::Result<Since>> = Job::default();
+        let mut poll_job: Job<(anyhow::Result<Since>, Duration)> = Job::default();
+        let mut long_poll = LongPoll::new(self.long_poll_ms);
+        // The running poll: when it started, the edge it was asked from, and
+        // its `wait_ms`.
+        let mut poll_started = Instant::now();
+        let mut poll_edge = end;
+        let mut poll_wait = 0u32;
         let mut hole_job: Job<(i64, i64, i64, anyhow::Result<Vec<Segment>>)> = Job::default();
         let mut first_job: Job<anyhow::Result<Option<Segment>>> = Job::default();
         // The listing of one index chunk, and that chunk (for a task that
@@ -833,9 +906,23 @@ impl Fetcher {
 
             // Live edge, at segment cadence.
             if let Some(r) = poll_job.finished().await {
-                match r.map_err(anyhow::Error::from).and_then(|r| r) {
+                let (r, took) = match r {
+                    Ok(done) => done,
+                    Err(e) => (Err(anyhow::Error::from(e)), Duration::ZERO),
+                };
+                match r {
                     Ok(newest) => {
                         poll_failures = 0;
+                        let news = newest.segs.iter().any(|s| s.end_ns > poll_edge);
+                        if long_poll.answered(poll_wait, took, news, Instant::now()) {
+                            info!(
+                                "Replay {}: the gateway answered a held live poll at once ({} ms): not holding polls, at segment cadence for {} s",
+                                self.block_id,
+                                took.as_millis(),
+                                LONG_POLL_RETRY.as_secs()
+                            );
+                            next_poll = poll_started + Duration::from_nanos(seg_ns as u64);
+                        }
                         if let Some((new_end, new_seg_ns, page_from)) =
                             self.merge_newest(end, newest, &mut coverage)
                         {
@@ -892,11 +979,27 @@ impl Fetcher {
                 self.publish_extent(start, end);
             }
             if grows && poll_job.is_idle() && Instant::now() >= next_poll {
-                next_poll = Instant::now() + Duration::from_nanos(seg_ns as u64);
-                let source = Arc::clone(&self.source);
-                poll_job.spawn(
-                    async move { source.newest(end, LIVE_POLL_PAGE, LIVE_POLL_PAGES).await },
-                );
+                let now = Instant::now();
+                // Held: the next one goes out as soon as this one is back (so
+                // one is always waiting at the gateway), with a floor. Plain:
+                // at segment cadence.
+                poll_wait = long_poll.wait_ms(now);
+                next_poll = now
+                    + if poll_wait > 0 {
+                        LONG_POLL_FLOOR
+                    } else {
+                        Duration::from_nanos(seg_ns as u64)
+                    };
+                poll_started = now;
+                poll_edge = end;
+                let (source, wait) = (Arc::clone(&self.source), poll_wait);
+                poll_job.spawn(async move {
+                    let t0 = Instant::now();
+                    let r = source
+                        .newest_live(poll_edge, LIVE_POLL_PAGE, LIVE_POLL_PAGES, wait)
+                        .await;
+                    (r, t0.elapsed())
+                });
             }
             let first_due = (grows && Instant::now() >= next_first)
                 || (start_moved && last_first.elapsed() >= FIRST_POLL_MIN);
@@ -1442,6 +1545,11 @@ mod tests {
         /// Retention: segments that end at or before this are deleted (not
         /// listed, and their objects give 404).
         gone_before: std::sync::atomic::AtomicI64,
+        /// A gateway with the long-poll extension: `newest_live` holds the
+        /// request while nothing is newer than `after`, up to `wait_ms`.
+        holds: bool,
+        /// The live polls that came in: (`after_ns`, `wait_ms`, when).
+        live_polls: Mutex<Vec<(i64, u32, Instant)>>,
     }
 
     impl Mock {
@@ -1474,6 +1582,8 @@ mod tests {
                 grows: false,
                 live: Mutex::new(Vec::new()),
                 gone_before: std::sync::atomic::AtomicI64::new(i64::MIN),
+                holds: false,
+                live_polls: Mutex::new(Vec::new()),
             }
         }
 
@@ -1564,6 +1674,24 @@ mod tests {
                 async move { Ok((got, n, next)) }
             })
             .await
+        }
+        async fn newest_live(
+            &self,
+            after: i64,
+            page: usize,
+            max_pages: usize,
+            wait_ms: u32,
+        ) -> anyhow::Result<crate::blocks::builtin::mediaplayer::replay::source::Since> {
+            lock(&self.live_polls).push((after, wait_ms, Instant::now()));
+            if self.holds && wait_ms > 0 {
+                let t0 = Instant::now();
+                while self.all().last().is_some_and(|s| s.end_ns <= after)
+                    && t0.elapsed() < Duration::from_millis(wait_ms as u64)
+                {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+            self.newest(after, page, max_pages).await
         }
         async fn first(&self) -> anyhow::Result<Option<Segment>> {
             Ok(self.all().first().cloned())
@@ -1847,8 +1975,21 @@ mod tests {
         n: i64,
         len_ms: i64,
     ) -> (Arc<Mock>, Arc<Fetcher>, Arc<AtomicBool>) {
+        live_fetcher_long(before, n, len_ms, false, LONG_POLL_DEFAULT_MS)
+    }
+
+    /// As [`live_fetcher_from`], on a gateway that `holds` long-polls or not,
+    /// and a fetcher that asks for a hold of `long_ms`.
+    fn live_fetcher_long(
+        before: i64,
+        n: i64,
+        len_ms: i64,
+        holds: bool,
+        long_ms: u32,
+    ) -> (Arc<Mock>, Arc<Fetcher>, Arc<AtomicBool>) {
         let mock = Arc::new(Mock {
             grows: true,
+            holds,
             ..Mock::build(0, 1, false, false)
         });
         mock.register(0, len_ms);
@@ -1858,7 +1999,9 @@ mod tests {
         let timeline = super::super::timeline::get_or_create(uuid::Uuid::new_v4(), "g");
         let stats = Arc::new(PlayerStats::new("p"));
         timeline.register_player(&stats);
-        let fetcher = Arc::new(Fetcher::new("p", mock.clone(), timeline, stats, 2));
+        let mut fetcher = Fetcher::new("p", mock.clone(), timeline, stats, 2);
+        fetcher.long_poll_ms = long_ms;
+        let fetcher = Arc::new(fetcher);
         let stop = Arc::new(AtomicBool::new(false));
         Arc::clone(&fetcher).spawn(Arc::clone(&stop));
         (mock, fetcher, stop)
@@ -2043,6 +2186,92 @@ mod tests {
             "the poll skipped the stretch"
         );
         assert_eq!(hold.map(|h| h.hole), None, "no false hole at the cursor");
+    }
+
+    #[test]
+    fn the_live_poll_asks_the_gateway_to_hold_it_from_the_edge() {
+        let (mock, f, stop) = live_fetcher_long(1, 1, 1000, true, 3000);
+        assert_eq!(wait_indexed(&f, 1, 1000).len(), 1);
+        std::thread::sleep(Duration::from_millis(400));
+        stop.store(true, Ordering::Relaxed);
+        let polls = lock(&mock.live_polls).clone();
+        assert!(!polls.is_empty(), "polled");
+        // The edge the index knows: the end of the one live segment.
+        let edge = 100 * S + (LIVE0 + 1) * 1000 * 1_000_000;
+        assert!(polls
+            .iter()
+            .all(|(after, wait, _)| *after == edge && *wait == 3000));
+    }
+
+    #[test]
+    fn the_next_held_poll_goes_out_when_the_last_is_back() {
+        // 2 s segments: at segment cadence a new one is seen up to 2 s late.
+        let (mock, f, stop) = live_fetcher_long(1, 1, 2000, true, 3000);
+        assert_eq!(wait_indexed(&f, 1, 2000).len(), 1);
+        std::thread::sleep(Duration::from_millis(300));
+        let registered = Instant::now();
+        mock.register(LIVE0 + 1, 2000);
+        let have = wait_indexed(&f, 2, 2000);
+        let seen_after = registered.elapsed();
+        std::thread::sleep(Duration::from_millis(300));
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(have.len(), 2);
+        assert!(seen_after < Duration::from_millis(600), "{:?}", seen_after);
+        // A poll was out, held, from before the registration; one more went
+        // out from the new edge right after it (a floor apart).
+        let polls = lock(&mock.live_polls).clone();
+        let new_edge = 100 * S + (LIVE0 + 2) * 2000 * 1_000_000;
+        let after_new: Vec<_> = polls.iter().filter(|(a, _, _)| *a == new_edge).collect();
+        assert!(!after_new.is_empty(), "polled from the new edge");
+        assert!(after_new[0].2.duration_since(registered) < Duration::from_millis(700));
+        for w in polls.windows(2) {
+            assert!(w[1].2.duration_since(w[0].2) >= LONG_POLL_FLOOR);
+        }
+    }
+
+    #[test]
+    fn a_gateway_that_does_not_hold_gets_plain_polls_at_cadence() {
+        // 200 ms segments; the gateway answers at once, news or not.
+        let (mock, f, stop) = live_fetcher_long(1, 1, 200, false, 3000);
+        assert_eq!(wait_indexed(&f, 1, 200).len(), 1);
+        std::thread::sleep(Duration::from_millis(1500));
+        stop.store(true, Ordering::Relaxed);
+        let polls = lock(&mock.live_polls).clone();
+        let held = polls.iter().filter(|(_, w, _)| *w > 0).count();
+        let plain = polls.iter().filter(|(_, w, _)| *w == 0).count();
+        // One held poll is how it is found out; then plain at cadence, not
+        // at the floor (10 a second).
+        assert_eq!(held, 1, "{:?}", polls);
+        assert!(plain >= 2, "{:?}", polls);
+        assert!(polls.len() <= 12, "{}", polls.len());
+    }
+
+    #[test]
+    fn long_poll_off_polls_as_before() {
+        let (mock, f, stop) = live_fetcher_long(1, 1, 200, true, 0);
+        assert_eq!(wait_indexed(&f, 1, 200).len(), 1);
+        std::thread::sleep(Duration::from_millis(700));
+        stop.store(true, Ordering::Relaxed);
+        let polls = lock(&mock.live_polls).clone();
+        assert!(!polls.is_empty());
+        assert!(polls.iter().all(|(_, w, _)| *w == 0));
+    }
+
+    #[test]
+    fn long_poll_remembers_a_gateway_that_does_not_hold() {
+        let now = Instant::now();
+        let mut lp = LongPoll::new(3000);
+        assert_eq!(lp.wait_ms(now), 3000);
+        // Held for a while, or news: fine.
+        assert!(!lp.answered(3000, Duration::from_secs(2), false, now));
+        assert!(!lp.answered(3000, Duration::from_millis(5), true, now));
+        assert!(!lp.answered(0, Duration::from_millis(5), false, now));
+        assert_eq!(lp.wait_ms(now), 3000);
+        // At once and nothing new: not held.
+        assert!(lp.answered(3000, Duration::from_millis(5), false, now));
+        assert_eq!(lp.wait_ms(now), 0);
+        assert_eq!(lp.wait_ms(now + LONG_POLL_RETRY), 3000);
+        assert_eq!(LongPoll::new(0).wait_ms(now), 0);
     }
 
     #[test]

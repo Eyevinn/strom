@@ -385,7 +385,9 @@ fn parse_encoder_preference(properties: &HashMap<String, PropertyValue>) -> Enco
     )
 }
 
-fn parse_block_encoder_preference(properties: &HashMap<String, PropertyValue>) -> EncoderPreference {
+fn parse_block_encoder_preference(
+    properties: &HashMap<String, PropertyValue>,
+) -> EncoderPreference {
     properties
         .get("encoder_preference")
         .and_then(|v| match v {

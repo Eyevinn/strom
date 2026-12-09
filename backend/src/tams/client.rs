@@ -447,6 +447,20 @@ impl TamsClient {
         body: Option<&serde_json::Value>,
         headers: &[(&'static str, String)],
     ) -> Result<reqwest::Response> {
+        self.send_authed_within(method, url, body, headers, None)
+            .await
+    }
+
+    /// As [`Self::send_authed`], with `timeout` in place of the client's
+    /// own for this request (a long-poll the gateway holds).
+    async fn send_authed_within(
+        &self,
+        method: reqwest::Method,
+        url: reqwest::Url,
+        body: Option<&serde_json::Value>,
+        headers: &[(&'static str, String)],
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::Response> {
         if !same_origin(&url, &self.base) {
             bail!(
                 "refusing to send gateway credentials to {}: not the gateway origin {}",
@@ -464,6 +478,9 @@ impl TamsClient {
             }
             for (name, value) in headers {
                 req = req.header(*name, value);
+            }
+            if let Some(t) = timeout {
+                req = req.timeout(t);
             }
             let resp = match self.auth.apply(req).await?.send().await {
                 Ok(r) => r,
@@ -793,7 +810,17 @@ pub struct SegmentQuery {
     pub timerange: Option<String>,
     pub limit: Option<u32>,
     pub reverse_order: bool,
+    /// Long-poll extension of tams-gateway: `newer_than` is the `ts_end`
+    /// (`sec:nanosec`) of the newest segment the caller has. With it, the
+    /// gateway holds the first page until a segment newer than that is
+    /// registered, or `wait_ms` has passed, then answers as usual. A store
+    /// that does not know the parameters ignores them and answers at once.
+    pub newer_than: Option<String>,
+    pub wait_ms: Option<u32>,
 }
+
+/// How much longer than the gateway's hold a long-poll request may take.
+const LONG_POLL_SLACK: Duration = Duration::from_secs(10);
 
 impl SegmentQuery {
     /// Query parameters, with `page` set when following a paging key.
@@ -807,6 +834,13 @@ impl SegmentQuery {
         }
         if self.reverse_order {
             p.push(("reverse_order", "true".to_string()));
+        }
+        // Only on the first page: a later one is not held.
+        if page.is_none() {
+            if let (Some(n), Some(w)) = (&self.newer_than, self.wait_ms) {
+                p.push(("newer_than", n.clone()));
+                p.push(("wait_ms", w.to_string()));
+            }
         }
         // Lets a spec-complete store return object_timerange for partial use;
         // others ignore it.
@@ -937,8 +971,13 @@ impl TamsClient {
             Some(NextPage::Key(k)) => with_query(&first, &query.params(Some(k)))?,
             Some(NextPage::Link(l)) => self.resolve(l)?,
         };
+        // A held request outlasts the client's own timeout.
+        let timeout = match (&query.newer_than, query.wait_ms, next) {
+            (Some(_), Some(w), None) => Some(Duration::from_millis(u64::from(w)) + LONG_POLL_SLACK),
+            _ => None,
+        };
         let resp = self
-            .send_authed(reqwest::Method::GET, url, None, &[])
+            .send_authed_within(reqwest::Method::GET, url, None, &[], timeout)
             .await?;
         if !resp.status().is_success() {
             return Err(status_error(resp, format!("GET {}", first)).await);
@@ -1127,7 +1166,18 @@ mod tests {
             timerange: Some("[1:0_2:0)".into()),
             limit: Some(10),
             reverse_order: true,
+            newer_than: Some("5:6".into()),
+            wait_ms: Some(3000),
         };
+        let p = q.params(Some("k"));
+        assert!(!p.iter().any(|(k, _)| *k == "newer_than" || *k == "wait_ms"));
+        let p = q.params(None);
+        assert!(p.contains(&("newer_than", "5:6".to_string())));
+        assert!(p.contains(&("wait_ms", "3000".to_string())));
+        let plain = SegmentQuery::default().params(None);
+        assert!(!plain
+            .iter()
+            .any(|(k, _)| *k == "newer_than" || *k == "wait_ms"));
         let p = q.params(Some("k"));
         assert!(p.contains(&("timerange", "[1:0_2:0)".to_string())));
         assert!(p.contains(&("limit", "10".to_string())));

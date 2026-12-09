@@ -164,6 +164,20 @@ pub trait SourceIndex: Send + Sync {
         let segs = self.list(after_ns, i64::MAX).await?;
         Ok(Since { segs, more: false })
     }
+    /// As [`Self::newest`] for the live poll: when the source can hold the
+    /// request until it has something newer than `after_ns` (a TAMS gateway
+    /// with the long-poll extension), it holds it up to `wait_ms`. The
+    /// default does not hold and answers at once.
+    async fn newest_live(
+        &self,
+        after_ns: i64,
+        page: usize,
+        max_pages: usize,
+        wait_ms: u32,
+    ) -> Result<Since> {
+        let _ = wait_ms;
+        self.newest(after_ns, page, max_pages).await
+    }
     /// The bytes of a segment. An error that [`is_gone`] says the store
     /// no longer has it.
     async fn fetch(&self, segment: &Segment) -> Result<Vec<u8>>;
