@@ -112,7 +112,15 @@ const LAG_WINDOW_NS: i64 = 120_000_000_000;
 struct LagWindow {
     /// (host monotonic ns, lag ns), lags rising from the front.
     samples: std::collections::VecDeque<(i64, i64)>,
+    /// What the groups use: the least lag, moved towards it at most
+    /// [`LAG_SLEW_NS_PER_S`] (host time of the last move, the lag).
+    value: Option<(i64, i64)>,
 }
+
+/// The fastest the shared lag may move, ns per second. The live cursor
+/// follows the lag, so a new low sample from another flow (or an old one
+/// aging out) must be a drift, not a step.
+const LAG_SLEW_NS_PER_S: i64 = 5_000_000;
 
 impl LagWindow {
     fn add(&mut self, mono: i64, lag: i64) {
@@ -135,7 +143,17 @@ impl LagWindow {
 
     fn least(&mut self, mono: i64) -> Option<i64> {
         self.expire(mono);
-        self.samples.front().map(|&(_, l)| l)
+        let target = self.samples.front().map(|&(_, l)| l)?;
+        let v = match self.value {
+            None => target,
+            Some((m, v)) => {
+                let max =
+                    (LAG_SLEW_NS_PER_S as i128 * (mono - m).max(0) as i128 / 1_000_000_000) as i64;
+                v + (target - v).clamp(-max, max)
+            }
+        };
+        self.value = Some((mono, v));
+        Some(v)
     }
 }
 

@@ -1883,7 +1883,7 @@ struct SimFlow {
     polled: i64,
 }
 
-const WALL0: i64 = 1_800_000_000_000_000_000;
+pub(crate) const WALL0: i64 = 1_800_000_000_000_000_000;
 const SEG: i64 = 500 * MS;
 /// A segment ending at `e` is in the index `UPLOAD` after `e`.
 const UPLOAD: i64 = 300 * MS;
@@ -1891,14 +1891,14 @@ const UPLOAD: i64 = 300 * MS;
 const REC_PHASE: i64 = 123 * MS;
 
 impl SimFlow {
-    fn new(store: &str, started: i64, phase: i64) -> Self {
+    fn new(store: &str, started: i64, phase: i64, margin_ms: u64) -> Self {
         let p = player_with(
             "cam",
             WALL0 - 100 * S,
             WALL0 - 100 * S + SEG,
             Some((25, 1)),
             PlayerConfig {
-                live_margin_ms: Some(800),
+                live_margin_ms: Some(margin_ms),
                 store: Some(store.to_string()),
                 ..Default::default()
             },
@@ -1932,55 +1932,142 @@ impl SimFlow {
     }
 }
 
-/// Two flows of one store that start at different moments, polling at
-/// different phases, follow the same live edge: the cursors agree to a few
-/// ms, where each on the edge it knew at its start would be a step apart.
-#[test]
-fn two_flows_of_one_store_follow_the_same_live_edge() {
-    let store = "sim://two-flows";
-    // A starts at 10.0 s, B at 13.3 s; A polls 100 ms and B 400 ms after
-    // each segment boundary.
-    let mut a = SimFlow::new(store, 10 * S, 100 * MS);
-    let mut b = SimFlow::new(store, 13_300 * MS, 400 * MS);
-    let mut anchored = [false; 2];
-    let mut worst = 0;
+/// What a simulated run saw.
+struct SimRun {
+    /// Largest step of a cursor from one 10 ms sample to the next, less the
+    /// 10 ms it should move.
+    step: i64,
+    /// Largest distance between the two flows' cursors.
+    apart: i64,
+}
+
+/// Two flows of one store: A starts at 10.0 s, B at `b_start`; A polls the
+/// index 100 ms and B `b_phase` after each segment boundary. `skip(flow, k)`
+/// says the k-th poll of a flow (counted from t = 0) finds nothing new (late,
+/// or failed). The cursors are sampled every 10 ms from `from` to `until`.
+fn simulate(
+    store: &str,
+    b_start: i64,
+    b_phase: i64,
+    margin_ms: u64,
+    from: i64,
+    until: i64,
+    skip: impl Fn(usize, i64) -> bool,
+) -> SimRun {
+    let mut flows = [
+        SimFlow::new(store, 10 * S, 100 * MS, margin_ms),
+        SimFlow::new(store, b_start, b_phase, margin_ms),
+    ];
+    let mut run = SimRun { step: 0, apart: 0 };
+    let mut last: [Option<i64>; 2] = [None, None];
     let mut t = 10 * S;
-    while t <= 30 * S {
-        for (i, f) in [&mut a, &mut b].into_iter().enumerate() {
+    while t <= until {
+        TEST_WALL.with(|w| w.set(Some(WALL0 + t)));
+        for (i, f) in flows.iter_mut().enumerate() {
             if t < f.started {
                 continue;
             }
-            // Polls every segment, at the flow's phase.
-            if (t - f.phase).rem_euclid(SEG) == 0 || t == f.started {
+            let due = (t - f.phase).rem_euclid(SEG) == 0;
+            if (due && !skip(i, t.div_euclid(SEG))) || t == f.started {
                 f.poll(t);
             }
             TEST_WALL.with(|w| w.set(Some(WALL0 + t)));
-            if !anchored[i] && t == f.started {
+            if t == f.started {
                 f.tl.apply_at(Command::Live { margin_ms: None }, f.rt(t))
                     .unwrap();
-                anchored[i] = true;
             }
         }
-        if t >= 16 * S && t % (10 * MS) == 0 {
-            let ca = a.tl.tai_at(a.rt(t)).unwrap();
-            let cb = b.tl.tai_at(b.rt(t)).unwrap();
-            worst = worst.max((ca - cb).abs());
-            // The margin is kept: behind the wall clock by the least lag any
-            // flow has seen, a step and the margin.
-            let lag = edge::shared_lag(store, mono_ns()).unwrap();
-            let behind = WALL0 + t - ca;
-            assert!(
-                (behind - (lag + SEG + 800 * MS)).abs() < 10 * MS,
-                "t {} behind {} ms, lag {} ms",
-                t,
-                behind / MS,
-                lag / MS
-            );
+        if t % (10 * MS) == 0 {
+            let c: Vec<Option<i64>> = flows
+                .iter()
+                .map(|f| (t >= f.started).then(|| f.tl.tai_at(f.rt(t)).unwrap()))
+                .collect();
+            for i in 0..2 {
+                if let (Some(now), Some(before)) = (c[i], last[i]) {
+                    run.step = run.step.max((now - before - 10 * MS).abs());
+                }
+                last[i] = c[i];
+            }
+            if t >= from {
+                if let (Some(a), Some(b)) = (c[0], c[1]) {
+                    run.apart = run.apart.max((a - b).abs());
+                }
+            }
         }
         t += 10 * MS;
     }
-    assert!(worst < 20 * MS, "cursors {} ms apart", worst / MS);
     TEST_WALL.with(|w| w.set(None));
+    run
+}
+
+/// Two flows of one store that start at different moments, polling at
+/// different phases, follow the same live edge: where each on the edge it
+/// knew at its start would stay a step apart.
+#[test]
+fn two_flows_of_one_store_follow_the_same_live_edge() {
+    let r = simulate(
+        "sim://two-flows",
+        13_300 * MS,
+        400 * MS,
+        800,
+        16 * S,
+        40 * S,
+        |_, _| false,
+    );
+    assert!(r.apart < 40 * MS, "cursors {} ms apart", r.apart / MS);
+    assert!(r.step < 40 * MS, "a step of {} ms", r.step / MS);
+}
+
+/// A flow that starts with a lag another flow later beats: the shared lag
+/// moves slowly, so the cursor drifts to the new line (no step) and the two
+/// flows agree throughout.
+#[test]
+fn a_lag_change_from_a_second_flow_is_a_drift() {
+    let r = simulate(
+        "sim://lag-change",
+        13_300 * MS,
+        300 * MS,
+        800,
+        14 * S,
+        120 * S,
+        |_, _| false,
+    );
+    assert!(r.apart < 40 * MS, "cursors {} ms apart", r.apart / MS);
+    assert!(r.step < 40 * MS, "a step of {} ms", r.step / MS);
+}
+
+/// A poll that is a segment late (the index is stale for a while): the
+/// cursor goes on, it is not moved.
+#[test]
+fn a_late_poll_does_not_move_the_cursor() {
+    let r = simulate(
+        "sim://late-poll",
+        13_300 * MS,
+        400 * MS,
+        1500,
+        16 * S,
+        40 * S,
+        |_, k| k == 60,
+    );
+    assert!(r.apart < 40 * MS, "cursors {} ms apart", r.apart / MS);
+    assert!(r.step < 40 * MS, "a step of {} ms", r.step / MS);
+}
+
+/// The index gets nothing for two polls on both flows (a failed segment
+/// fetch or list, as the real run showed): the cursor holds at the edge of
+/// the media at most, and goes on from there; no step either way.
+#[test]
+fn failed_polls_hold_the_cursor_and_do_not_jump_it() {
+    let r = simulate(
+        "sim://failed-poll",
+        13_300 * MS,
+        400 * MS,
+        800,
+        16 * S,
+        40 * S,
+        |_, k| (60..=61).contains(&k),
+    );
+    assert!(r.step < 40 * MS, "a step of {} ms", r.step / MS);
 }
 
 /// The wall clock's edge is used only where the index has media: with a
@@ -1988,7 +2075,7 @@ fn two_flows_of_one_store_follow_the_same_live_edge() {
 #[test]
 fn the_wall_clock_edge_never_points_past_the_media() {
     let store = "sim://store-down";
-    let mut f = SimFlow::new(store, 10 * S, 100 * MS);
+    let mut f = SimFlow::new(store, 10 * S, 100 * MS, 800);
     let mut t = 10 * S;
     while t <= 12 * S {
         if (t - f.phase).rem_euclid(SEG) == 0 || t == f.started {

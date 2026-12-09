@@ -85,12 +85,18 @@ const DEFAULT_EDGE_STEP_NS: i64 = 1_000_000_000;
 /// having lost the edge (index polls and uploads jitter).
 const LIVE_SLACK_NS: i64 = 250_000_000;
 
-/// A group that follows live on the wall clock re-draws its line when the
-/// cursor is this far from it (see [`ReplayTimeline::wall_edge`]): a few
-/// ms, so two groups of one store stay within twice this of each other. The
-/// flow's clock and the wall clock run at slightly different rates; this is
-/// what catches that.
-const LIVE_TRIM_NS: i64 = 5_000_000;
+/// A group that follows live on the wall clock keeps its cursor on the
+/// line `wall edge - margin` (see [`ReplayTimeline::wall_edge`]). Errors up
+/// to this are left alone: half a frame at 25 fps, so two groups that are
+/// each inside the band are still within a frame of each other, and nothing
+/// moves for the jitter of two clocks.
+const LIVE_DEAD_BAND_NS: i64 = 20_000_000;
+/// Once correcting, it goes on until the error is under this.
+const LIVE_SETTLED_NS: i64 = 1_000_000;
+/// The fastest correction: ns of cursor per second of running time (2%: a
+/// frame is repeated or skipped about every two seconds while it lasts, and
+/// the shared lag moves slower than this, so the cursor can follow it).
+const LIVE_SLEW_NS_PER_S: i64 = 20_000_000;
 
 const MS: i64 = 1_000_000;
 
@@ -360,10 +366,11 @@ struct Live {
     /// On the wall clock's live edge when `wall`, else on the edge the index
     /// knows.
     from: i64,
-    /// `from` is on the wall clock's live edge (see
-    /// [`ReplayTimeline::wall_edge`]): the same instant for every group of
-    /// the store.
-    wall: bool,
+    /// The line of a group that follows live on the wall clock (see
+    /// [`ReplayTimeline::wall_edge`]), the same instant for every group of
+    /// the store, or `None`. Unlike `from` it is not held to the media the
+    /// index has.
+    line: Option<i64>,
     /// The same on the edge's smooth estimate (see [`EdgeTracker`]): where a
     /// group that goes live from ahead of `from` is put back to.
     smooth_from: i64,
@@ -457,6 +464,10 @@ fn wall_tai_ns() -> i64 {
 
 /// Host monotonic time, ns since the first call.
 fn mono_ns() -> i64 {
+    #[cfg(test)]
+    if let Some(t) = tests::TEST_WALL.with(|w| w.get()) {
+        return t - tests::WALL0;
+    }
     static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
     EPOCH.elapsed().as_nanos() as i64
 }
@@ -547,6 +558,8 @@ pub struct ReplayTimeline {
     /// The wall clock (TAI ns) minus the flow's running time, as of the last
     /// look at the flow clock, or [`UNKNOWN`] (no clock yet, or a counter).
     wall_k: AtomicI64,
+    /// The cursor is being steered back to the wall clock's line.
+    slewing: AtomicBool,
     /// `follow_live` as a command set it for the run.
     follow_live_set: Mutex<Option<bool>>,
     /// A command has been applied this run (`start_mode` only acts before).
@@ -650,6 +663,7 @@ impl ReplayTimeline {
             edge: Mutex::new(EdgeTracker::default()),
             margin_set_ns: AtomicI64::new(UNKNOWN),
             wall_k: AtomicI64::new(UNKNOWN),
+            slewing: AtomicBool::new(false),
             follow_live_set: Mutex::new(None),
             audio_on: AtomicBool::new(true),
             commanded: AtomicBool::new(false),
@@ -1109,17 +1123,18 @@ impl ReplayTimeline {
     }
 
     /// Where a group plays from when live at `rt`: the live edge minus the
-    /// margin, and whether that edge is the wall clock's. The wall clock's
-    /// edge is used only while the index has the media it points at; with
-    /// none yet (the segment is not uploaded, or the store is down), the
-    /// edge the index knows is, so the cursor never points at media that is
-    /// not there.
-    fn live_from(&self, b: &Bounds, rt: i64, margin: i64) -> (i64, bool) {
+    /// margin, held to the media the index has (the cursor is never put where
+    /// there is none), and the wall clock's line when there is one. The
+    /// group stays on the wall clock's line whatever the index knows at the
+    /// moment: a late poll holds the cursor at the edge of the media, it
+    /// does not change the model.
+    fn live_from(&self, b: &Bounds, rt: i64, margin: i64) -> (i64, Option<i64>) {
         match self.wall_edge(rt) {
-            Some(edge) if edge.saturating_sub(margin) < b.live_end => {
-                (edge.saturating_sub(margin), true)
+            Some(edge) => {
+                let line = edge.saturating_sub(margin);
+                (line.min(b.live_end - 1), Some(line))
             }
-            _ => (b.live_end.saturating_sub(margin), false),
+            None => (b.live_end.saturating_sub(margin), None),
         }
     }
 
@@ -1128,11 +1143,11 @@ impl ReplayTimeline {
     fn live_params(&self, b: &Bounds, rt: i64) -> Live {
         let (est, growing) = lock(&self.edge).estimate(mono_ns(), b.live_end);
         let margin = self.live_margin().0;
-        let (from, wall) = self.live_from(b, rt, margin);
+        let (from, line) = self.live_from(b, rt, margin);
         Live {
             from,
-            wall,
-            smooth_from: if wall {
+            line,
+            smooth_from: if line.is_some() {
                 from
             } else {
                 est.saturating_sub(margin)
@@ -1205,25 +1220,51 @@ impl ReplayTimeline {
                 return (e.tai, e.speed);
             }
         }
-        if l.wall
-            && rt >= a.rt
-            && a.live
-            && a.region.is_none()
-            && a.speed == 1.0
-            && a.ramp.is_none()
-            && !self.flow_paused.load(Ordering::Relaxed)
-        {
-            // Following live on the wall clock: the line is `from` at every
-            // running time. A line drawn from another edge (the index's, at
-            // start; a lower lag another group of the store has seen since),
-            // or that drifted from the wall clock, is drawn again, without an
-            // event: it is the same live, a few ms or a step away. A cursor
-            // more than `slack` behind is a lost edge, for `EdgeMoved`.
+        if let Some(line) = l.line.filter(|_| {
+            rt >= a.rt
+                && a.live
+                && a.region.is_none()
+                && a.speed == 1.0
+                && a.ramp.is_none()
+                && !self.flow_paused.load(Ordering::Relaxed)
+        }) {
+            // Following live on the wall clock. The cursor goes on at 1x; its
+            // distance from the line is closed slowly (never faster than
+            // `LIVE_SLEW_NS_PER_S`, and not at all inside the dead band), so
+            // a change of the line (the shared lag moves, a clock drifts) is
+            // a gentle change of speed, not a jump. At the end of the media
+            // the cursor holds, and the line it follows is drawn from there:
+            // when the media comes it goes on from where it held, not from
+            // where it would have been. A cursor more than `slack` behind
+            // the line is a lost edge, for `EdgeMoved`.
             let cur = a.tai.unwrap_or(b.start).saturating_add(rt - a.rt);
-            let err = cur - l.from;
-            if err.abs() > LIVE_TRIM_NS && err >= -l.slack {
+            let mut to = cur;
+            if cur >= b.live_end - 1 {
+                to = b.live_end - 1;
+            } else {
+                let err = cur - line;
+                let slewing = self.slewing.load(Ordering::Relaxed);
+                let band = if slewing {
+                    LIVE_SETTLED_NS
+                } else {
+                    LIVE_DEAD_BAND_NS
+                };
+                if err.abs() > band && err >= -l.slack {
+                    let dt = (rt - a.rt).clamp(0, 1_000_000_000);
+                    let max = (LIVE_SLEW_NS_PER_S as i128 * dt as i128 / 1_000_000_000) as i64;
+                    to = cur + (-err).clamp(-max, max);
+                    self.slewing.store(true, Ordering::Relaxed);
+                } else {
+                    self.slewing.store(false, Ordering::Relaxed);
+                }
+            }
+            if to != cur {
                 a.rt = rt;
-                a.tai = Some(l.from.clamp(b.start, b.end - 1));
+                a.tai = Some(to.clamp(b.start, b.end - 1));
+            } else if rt - a.rt > 1_000_000_000 {
+                // Keep `dt` short for the next correction.
+                a.rt = rt;
+                a.tai = Some(cur.clamp(b.start, b.end - 1));
             }
         }
         // The cue's out reached with a clip queued: the clip starts.
