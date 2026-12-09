@@ -39,9 +39,9 @@ fn pin_loop_head(wanted: &mut Vec<Arc<Segment>>, head: Vec<Arc<Segment>>) {
     }
 }
 
+use super::audio::{self, AudioClip, AudioOut, AudioStore, Want};
 #[cfg(test)]
 use super::cache::Hold;
-use super::audio::{self, AudioClip, AudioOut, AudioStore, Want};
 use super::cache::{by_urgency, within_budget, Fetcher, SegmentStore};
 use super::decode::{
     caps_frame_rate, choose_memory, decode_timeout, map_to_grid, origin_pts, pick_decoder,
@@ -685,7 +685,12 @@ impl ReplayPlayer {
             .collect();
         // A little beyond the segment: its last AAC frame may end after it.
         const BEYOND: i64 = 25_000_000;
-        audio::assemble(seg.start_ns, &pieces, seg.start_ns - BEYOND, seg.end_ns + BEYOND)
+        audio::assemble(
+            seg.start_ns,
+            &pieces,
+            seg.start_ns - BEYOND,
+            seg.end_ns + BEYOND,
+        )
     }
 
     fn scheduler(self: Arc<Self>, tx: mpsc::Sender<DecodeJob>) {
@@ -1507,9 +1512,14 @@ mod tests {
         };
         let mut store = FrameStore::default();
         for (start, first, last, h) in [(0, 0, 9, 720), (10, 10, 19, 534)] {
-            store
-                .segments
-                .insert(start, DecodedSegment { first, last, bytes: 1 });
+            store.segments.insert(
+                start,
+                DecodedSegment {
+                    first,
+                    last,
+                    bytes: 1,
+                },
+            );
             store.layouts.insert(start, caps(h));
         }
         assert_eq!(store.caps_at(5), Some(caps(720)));

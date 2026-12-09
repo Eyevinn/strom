@@ -1,8 +1,8 @@
 //! Pipeline construction for the Strip Switcher block (CPU backend).
 
 use super::definition::{
-    DEFAULT_COLUMNS, DEFAULT_FRAMERATE, DEFAULT_INPUTS, DEFAULT_LATENCY_MS, DEFAULT_PGM_RESOLUTION,
-    DEFAULT_TILE_HEIGHT, DEFAULT_TILE_WIDTH, MAX_INPUTS,
+    AUDIO_PROPERTY, DEFAULT_COLUMNS, DEFAULT_FRAMERATE, DEFAULT_INPUTS, DEFAULT_LATENCY_MS,
+    DEFAULT_PGM_RESOLUTION, DEFAULT_TILE_HEIGHT, DEFAULT_TILE_WIDTH, MAX_INPUTS,
 };
 use super::layout::{self, StripLayout, StripParams};
 use crate::blocks::builtin::vision_mixer::properties::{parse_framerate, parse_resolution};
@@ -21,6 +21,14 @@ use tracing::info;
 /// The id of the program selector inside the block (the live `program`
 /// property maps to it).
 pub const SELECTOR_ID: &str = "selector";
+
+/// The id of the audio selector (with `audio` on): `program` cuts it with
+/// the video selector.
+pub const AUDIO_SELECTOR_ID: &str = "audio_selector";
+
+/// Audio of the inputs is converted to this before the selector, so program
+/// audio is one continuous stream however the program is cut.
+const AUDIO_CAPS: &str = "audio/x-raw,format=F32LE,rate=48000,channels=2,layout=interleaved";
 
 /// The name `program` has on the selector: not a GStreamer property (the
 /// selector takes a pad), so the pipeline's live-property path hands it to
@@ -43,6 +51,9 @@ pub struct Settings {
     pub num_inputs: usize,
     pub strip: StripParams,
     pub program: usize,
+    /// The block has audio pads: `audio_in_<i>` for each input and
+    /// `audio_pgm_out`.
+    pub audio: bool,
 }
 
 impl Settings {
@@ -62,6 +73,11 @@ impl Settings {
                 tile_height: uint(properties, "tile_height", DEFAULT_TILE_HEIGHT as u64) as u32,
             },
             program: (uint(properties, "program", 0) as usize).min(num_inputs - 1),
+            audio: match properties.get(AUDIO_PROPERTY) {
+                Some(PropertyValue::Bool(b)) => *b,
+                Some(PropertyValue::String(s)) => s.trim() == "true",
+                _ => false,
+            },
         }
     }
 
@@ -88,34 +104,50 @@ impl BlockBuilder for StripSwitcherBuilder {
         &self,
         properties: &HashMap<String, PropertyValue>,
     ) -> Option<ExternalPads> {
-        let n = Settings::parse(properties).num_inputs;
-        Some(ExternalPads {
-            inputs: (0..n)
-                .map(|i| ExternalPad {
-                    label: Some(format!("V{}", i)),
-                    name: format!("video_in_{}", i),
-                    media_type: MediaType::Video,
-                    internal_element_id: format!("queue_{}", i),
-                    internal_pad_name: "sink".to_string(),
-                })
-                .collect(),
-            outputs: vec![
-                ExternalPad {
-                    label: Some("PGM".to_string()),
-                    name: "pgm_out".to_string(),
-                    media_type: MediaType::Video,
-                    internal_element_id: "pgm_caps".to_string(),
-                    internal_pad_name: "src".to_string(),
-                },
-                ExternalPad {
-                    label: Some("Strip".to_string()),
-                    name: "strip_out".to_string(),
-                    media_type: MediaType::Video,
-                    internal_element_id: "strip_caps".to_string(),
-                    internal_pad_name: "src".to_string(),
-                },
-            ],
-        })
+        let settings = Settings::parse(properties);
+        let n = settings.num_inputs;
+        let mut inputs: Vec<ExternalPad> = (0..n)
+            .map(|i| ExternalPad {
+                label: Some(format!("V{}", i)),
+                name: format!("video_in_{}", i),
+                media_type: MediaType::Video,
+                internal_element_id: format!("queue_{}", i),
+                internal_pad_name: "sink".to_string(),
+            })
+            .collect();
+        let mut outputs = vec![
+            ExternalPad {
+                label: Some("PGM".to_string()),
+                name: "pgm_out".to_string(),
+                media_type: MediaType::Video,
+                internal_element_id: "pgm_caps".to_string(),
+                internal_pad_name: "src".to_string(),
+            },
+            ExternalPad {
+                label: Some("Strip".to_string()),
+                name: "strip_out".to_string(),
+                media_type: MediaType::Video,
+                internal_element_id: "strip_caps".to_string(),
+                internal_pad_name: "src".to_string(),
+            },
+        ];
+        if settings.audio {
+            inputs.extend((0..n).map(|i| ExternalPad {
+                label: Some(format!("A{}", i)),
+                name: format!("audio_in_{}", i),
+                media_type: MediaType::Audio,
+                internal_element_id: format!("audio_queue_{}", i),
+                internal_pad_name: "sink".to_string(),
+            }));
+            outputs.push(ExternalPad {
+                label: Some("PGM Audio".to_string()),
+                name: "audio_pgm_out".to_string(),
+                media_type: MediaType::Audio,
+                internal_element_id: "audio_pgm_out".to_string(),
+                internal_pad_name: "src".to_string(),
+            });
+        }
+        Some(ExternalPads { inputs, outputs })
     }
 
     fn build(
@@ -342,6 +374,10 @@ impl BlockBuilder for StripSwitcherBuilder {
         elements.push((strip_mixer_id, strip_mixer));
         elements.push((strip_caps_id, strip_caps));
 
+        if settings.audio {
+            build_audio(instance_id, &settings, &mut elements, &mut links)?;
+        }
+
         Ok(BlockBuildResult {
             elements,
             internal_links: links,
@@ -349,6 +385,69 @@ impl BlockBuilder for StripSwitcherBuilder {
             pad_properties: HashMap::new(),
         })
     }
+}
+
+/// Program audio: each input's audio (`audio_in_<i>`) is converted to
+/// 48 kHz stereo F32 and goes to a second input-selector, which `program`
+/// cuts together with the video selector. Output `audio_pgm_out`. An input
+/// whose audio is not connected is silent when it is on program.
+fn build_audio(
+    instance_id: &str,
+    settings: &Settings,
+    elements: &mut Vec<(String, gst::Element)>,
+    links: &mut Vec<(ElementPadRef, ElementPadRef)>,
+) -> Result<(), BlockBuildError> {
+    let id = |name: &str| format!("{}:{}", instance_id, name);
+    let selector_id = id(AUDIO_SELECTOR_ID);
+    let selector = make("input-selector", &selector_id)?;
+    selector.set_property("sync-streams", true);
+    selector.set_property("cache-buffers", false);
+    keep_program_stream_continuous(&selector);
+    let mut pads = Vec::with_capacity(settings.num_inputs);
+    for i in 0..settings.num_inputs {
+        let queue_id = id(&format!("audio_queue_{}", i));
+        let convert_id = id(&format!("audio_convert_{}", i));
+        let resample_id = id(&format!("audio_resample_{}", i));
+        let caps_id = id(&format!("audio_caps_{}", i));
+        let caps = gst::ElementFactory::make("capsfilter")
+            .name(&caps_id)
+            .property("caps", caps_of(AUDIO_CAPS)?)
+            .build()
+            .map_err(|e| BlockBuildError::ElementCreation(format!("audio_caps_{}: {}", i, e)))?;
+        let pad = selector.request_pad_simple("sink_%u").ok_or_else(|| {
+            BlockBuildError::ElementCreation(format!("audio selector sink pad {}", i))
+        })?;
+        for (from, to) in [
+            (&queue_id, &convert_id),
+            (&convert_id, &resample_id),
+            (&resample_id, &caps_id),
+        ] {
+            links.push((
+                ElementPadRef::pad(from, "src"),
+                ElementPadRef::pad(to, "sink"),
+            ));
+        }
+        links.push((
+            ElementPadRef::pad(&caps_id, "src"),
+            ElementPadRef::pad(&selector_id, pad.name().as_str()),
+        ));
+        pads.push(pad);
+        elements.push((queue_id.clone(), make("queue", &queue_id)?));
+        elements.push((convert_id.clone(), make("audioconvert", &convert_id)?));
+        elements.push((resample_id.clone(), make("audioresample", &resample_id)?));
+        elements.push((caps_id, caps));
+    }
+    if let Some(pad) = pads.get(settings.program) {
+        selector.set_property("active-pad", pad);
+    }
+    let out_id = id("audio_pgm_out");
+    links.push((
+        ElementPadRef::pad(&selector_id, "src"),
+        ElementPadRef::pad(&out_id, "sink"),
+    ));
+    elements.push((selector_id, selector));
+    elements.push((out_id.clone(), make("identity", &out_id)?));
+    Ok(())
 }
 
 fn input_of(value: &PropertyValue) -> Option<usize> {
@@ -381,10 +480,25 @@ pub fn set_program(
     Some(match pad {
         Some(pad) => {
             element.set_property("active-pad", &pad);
+            // The audio follows the video cut.
+            if let Some(audio) = audio_selector_of(element) {
+                if let Some(pad) = audio.static_pad(&format!("sink_{}", input)) {
+                    audio.set_property("active-pad", &pad);
+                }
+            }
             Ok(())
         }
         None => Err(format!("program: the block has no input {}", input)),
     })
+}
+
+/// The audio selector beside the program (video) selector `element`, when
+/// the block has audio.
+fn audio_selector_of(element: &gst::Element) -> Option<gst::Element> {
+    let name = element.name();
+    let base = name.strip_suffix(SELECTOR_ID)?;
+    let bin = element.parent()?.downcast::<gst::Bin>().ok()?;
+    bin.by_name(&format!("{}{}", base, AUDIO_SELECTOR_ID))
 }
 
 /// The input on program, read from the selector. `None` until the selector has committed a pad (it does so when data reaches it).
@@ -635,5 +749,150 @@ mod tests {
         pipeline.set_state(gst::State::Null).unwrap();
         assert_eq!(starts.load(Ordering::SeqCst), 1, "one stream-start");
         assert_eq!(segments.load(Ordering::SeqCst), 1, "one segment");
+    }
+
+    fn pad_names(pairs: &[(&str, PropertyValue)]) -> (Vec<String>, Vec<String>) {
+        let pads = StripSwitcherBuilder
+            .get_external_pads(&props(pairs))
+            .unwrap();
+        (
+            pads.inputs.into_iter().map(|p| p.name).collect(),
+            pads.outputs.into_iter().map(|p| p.name).collect(),
+        )
+    }
+
+    #[test]
+    fn audio_pads_exist_only_when_asked_for() {
+        let (ins, outs) = pad_names(&[("num_inputs", PropertyValue::UInt(2))]);
+        assert_eq!(ins, ["video_in_0", "video_in_1"]);
+        assert_eq!(outs, ["pgm_out", "strip_out"]);
+        let (ins, outs) = pad_names(&[
+            ("num_inputs", PropertyValue::UInt(2)),
+            ("audio", PropertyValue::Bool(true)),
+        ]);
+        assert_eq!(
+            ins,
+            ["video_in_0", "video_in_1", "audio_in_0", "audio_in_1"]
+        );
+        assert_eq!(outs, ["pgm_out", "strip_out", "audio_pgm_out"]);
+        // The elements are the ones the pads point at.
+        let r = built(&[
+            ("num_inputs", PropertyValue::UInt(2)),
+            ("audio", PropertyValue::Bool(true)),
+        ])
+        .unwrap();
+        let ids: Vec<&str> = r.elements.iter().map(|(i, _)| i.as_str()).collect();
+        for want in [
+            "t:audio_queue_0",
+            "t:audio_queue_1",
+            "t:audio_selector",
+            "t:audio_pgm_out",
+        ] {
+            assert!(ids.contains(&want), "{}", want);
+        }
+        let r = built(&[("num_inputs", PropertyValue::UInt(2))]).unwrap();
+        assert!(r.elements.iter().all(|(i, _)| !i.contains("audio")));
+    }
+
+    /// The audio follows the video cut: two sine sources of different
+    /// level on `audio_in_0` and `audio_in_1`, and `program` (the same call
+    /// the live property path makes) moves `audio_pgm_out` from one to the
+    /// other. Without a program change the audio is the first input's.
+    #[test]
+    fn the_audio_is_cut_with_the_video() {
+        use gstreamer_app as gst_app;
+        let r = built(&[
+            ("num_inputs", PropertyValue::UInt(2)),
+            ("audio", PropertyValue::Bool(true)),
+        ])
+        .unwrap();
+        let pipeline = gst::Pipeline::new();
+        let mut elements = HashMap::new();
+        for (id, e) in &r.elements {
+            pipeline.add(e).unwrap();
+            elements.insert(id.clone(), e.clone());
+        }
+        for (a, b) in &r.internal_links {
+            elements[&a.element_id]
+                .link_pads(
+                    a.pad_name.as_deref(),
+                    &elements[&b.element_id],
+                    b.pad_name.as_deref(),
+                )
+                .unwrap();
+        }
+        for (i, volume) in [(0, 0.2f64), (1, 0.8f64)] {
+            // One source in S16 stereo and one in mono 44.1 kHz: the block
+            // adapts each input.
+            let caps = if i == 0 {
+                "audio/x-raw,format=S16LE,rate=48000,channels=2"
+            } else {
+                "audio/x-raw,format=F32LE,rate=44100,channels=1"
+            };
+            let src = gst::parse::bin_from_description(
+                &format!(
+                    "audiotestsrc is-live=true wave=sine freq=440 volume={} ! {} ! identity",
+                    volume, caps
+                ),
+                true,
+            )
+            .unwrap();
+            pipeline.add(&src).unwrap();
+            src.link(&elements[&format!("t:audio_queue_{}", i)])
+                .unwrap();
+        }
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        pipeline.add(&sink).unwrap();
+        elements["t:audio_pgm_out"].link(&sink).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let level = |sink: &gst_app::AppSink| -> f32 {
+            // The loudest sample of the next buffers that are not silence.
+            let mut peak = 0.0f32;
+            for _ in 0..6 {
+                let s = sink
+                    .try_pull_sample(gst::ClockTime::from_seconds(5))
+                    .expect("no program audio");
+                let caps = s.caps().unwrap().structure(0).unwrap().clone();
+                assert_eq!(caps.get::<i32>("rate").unwrap(), 48000);
+                assert_eq!(caps.get::<i32>("channels").unwrap(), 2);
+                assert_eq!(caps.get::<&str>("format").unwrap(), "F32LE");
+                let m = s.buffer().unwrap().map_readable().unwrap();
+                for c in m.chunks_exact(4) {
+                    peak = peak.max(f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs());
+                }
+            }
+            peak
+        };
+        // Program 0 by default: the quiet input.
+        let first = level(&sink);
+        assert!(
+            (first - 0.2).abs() < 0.05,
+            "input 0 on program: peak {}",
+            first
+        );
+        let selector = &elements["t:selector"];
+        set_program(selector, ACTIVE_INPUT_PROPERTY, &PropertyValue::UInt(1))
+            .unwrap()
+            .unwrap();
+        // Drain what was in flight, then the loud input.
+        let t0 = std::time::Instant::now();
+        let mut peak = 0.0;
+        while t0.elapsed().as_secs() < 5 && peak < 0.5 {
+            peak = level(&sink);
+        }
+        assert!(
+            (peak - 0.8).abs() < 0.1,
+            "input 1 on program: peak {}",
+            peak
+        );
+        set_program(selector, ACTIVE_INPUT_PROPERTY, &PropertyValue::UInt(0))
+            .unwrap()
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs() < 5 && peak > 0.5 {
+            peak = level(&sink);
+        }
+        assert!((peak - 0.2).abs() < 0.05, "back to input 0: peak {}", peak);
+        pipeline.set_state(gst::State::Null).unwrap();
     }
 }

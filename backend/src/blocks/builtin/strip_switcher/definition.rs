@@ -16,6 +16,8 @@ pub const DEFAULT_TILE_HEIGHT: u32 = 180;
 pub const DEFAULT_PGM_RESOLUTION: &str = "1280x720";
 pub const DEFAULT_FRAMERATE: &str = "25/1";
 pub const DEFAULT_LATENCY_MS: u64 = 200;
+/// Property that gives the block audio pads.
+pub const AUDIO_PROPERTY: &str = "audio";
 
 pub fn get_blocks() -> Vec<BlockDefinition> {
     vec![definition()]
@@ -115,6 +117,13 @@ fn definition() -> BlockDefinition {
             "How long the strip compositor waits for a late input before it goes on without it.",
             PropertyType::UInt,
             PropertyValue::UInt(DEFAULT_LATENCY_MS),
+        ),
+        block_property(
+            AUDIO_PROPERTY,
+            "Audio",
+            "Adds audio_in_<n> pads, one per input, and audio_pgm_out: the program input's audio, cut with the video. Off = video only.",
+            PropertyType::Bool,
+            PropertyValue::Bool(false),
         ),
         ExposedProperty {
             name: "program".to_string(),

@@ -264,20 +264,24 @@ impl AudioOut {
         let mut samples = vec![0.0f32; n * CHANNELS];
         let mut audible = false;
         // Where the source is for the chunk's first sample.
-        let src_start = want
-            .source_ns
-            .map(|t| sample_of(t) + (first - tick_start));
+        let src_start = want.source_ns.map(|t| sample_of(t) + (first - tick_start));
         match (want.active, src_start) {
             (true, Some(src)) => {
                 let continues = self
                     .next_src
                     .is_some_and(|ns| (src - ns).abs() <= CONTINUE_TOLERANCE);
-                let start = if continues { self.next_src.unwrap() } else { src };
+                let start = if continues {
+                    self.next_src.unwrap()
+                } else {
+                    src
+                };
                 audible = read_faded(store, start, &mut samples);
                 if !continues {
                     // A jump: the new audio fades in over the old one
                     // fading out, or from silence when none was playing.
-                    ramp(&mut samples, 0, FADE.min(n), |i| (i + 1) as f32 / FADE as f32);
+                    ramp(&mut samples, 0, FADE.min(n), |i| {
+                        (i + 1) as f32 / FADE as f32
+                    });
                     if let Some(old) = self.next_src {
                         let mut tail = vec![0.0f32; FADE.min(n) * CHANNELS];
                         read_faded(store, old, &mut tail);
@@ -415,7 +419,11 @@ mod tests {
         s.read(900, &mut out);
         assert_eq!(out[0], 0.5);
         assert_eq!(out[199 * CHANNELS], 0.25);
-        assert_eq!(s.spans(0, 2000), vec![(0, 2000)], "abutting clips are one span");
+        assert_eq!(
+            s.spans(0, 2000),
+            vec![(0, 2000)],
+            "abutting clips are one span"
+        );
         s.evict_except(&HashSet::from([2]));
         let mut out = vec![0.0f32; 10 * CHANNELS];
         s.read(0, &mut out);
@@ -460,7 +468,12 @@ mod tests {
         let mut out = AudioOut::new();
         let c1 = out.chunk(&s, 0, period_ns(), play(ns_of(10_000))).unwrap();
         let c2 = out
-            .chunk(&s, period_ns(), period_ns(), play(ns_of(10_000) + period_ns()))
+            .chunk(
+                &s,
+                period_ns(),
+                period_ns(),
+                play(ns_of(10_000) + period_ns()),
+            )
             .unwrap();
         assert!(c1.audible && c2.audible);
         // Past the fade at the start of the first chunk it is the signal.
@@ -480,7 +493,11 @@ mod tests {
             active: false,
         };
         let c = out.chunk(&s, period_ns(), period_ns(), silent).unwrap();
-        assert_eq!(c.samples.len(), 960 * CHANNELS, "silence is a buffer, not a hole");
+        assert_eq!(
+            c.samples.len(),
+            960 * CHANNELS,
+            "silence is a buffer, not a hole"
+        );
         assert!(c.samples[0] > 0.4, "the audio goes on, fading");
         assert_eq!(c.samples[FADE * CHANNELS + 2], 0.0);
         let c = out.chunk(&s, 2 * period_ns(), period_ns(), silent).unwrap();
@@ -497,7 +514,10 @@ mod tests {
         let c = out
             .chunk(&s, period_ns(), period_ns(), play(ns_of(50_000)))
             .unwrap();
-        assert!((c.samples[0] - 0.5).abs() < 0.05, "starts where the old audio was");
+        assert!(
+            (c.samples[0] - 0.5).abs() < 0.05,
+            "starts where the old audio was"
+        );
         assert!((c.samples[600 * CHANNELS] - 0.5).abs() < 1e-6);
     }
 
@@ -532,9 +552,7 @@ mod tests {
         let s = AudioStore::default();
         let mut out = AudioOut::new();
         out.chunk(&s, 0, period_ns(), play(0)).unwrap();
-        let c = out
-            .chunk(&s, 10_000_000_000, period_ns(), play(0))
-            .unwrap();
+        let c = out.chunk(&s, 10_000_000_000, period_ns(), play(0)).unwrap();
         assert_eq!(c.samples.len(), 960 * CHANNELS);
         assert_eq!(c.pts_ns, 10_000_000_000);
     }
