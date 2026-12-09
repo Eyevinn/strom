@@ -34,7 +34,7 @@ The schema is in the OpenAPI spec under the `replay` tag. Every WebSocket messag
 ```json
 {
   "api_version": 2,
-  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow"],
+  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio"],
   "groups": [
     {
       "flow_id": "...", "group": "r1", "time_domain": "tai", "ready": "ready",
@@ -125,6 +125,7 @@ Every command may carry `client_ref` (a string of at most 64 characters). It is 
 | `end` | | Go to the last frame every angle has, pause, drop the cue. |
 | `mark` | `label?` (≤ 256 characters), `at?` | Stamp the picture going out now, or the point `at`. Changes nothing. |
 | `follow_live` | `on` | Whether the group goes live by itself (`false`: review mode). |
+| `audio` | `on` | The audio switch, default `true` (state field `audio`). Audio is heard only when it is on and the group plays forward at exactly 1x; at any other speed, in reverse or paused the audio outputs are silent. The motion does not change. |
 | `source` | `source`, `block?` | Switch angle `block` to another source. The motion does not change. |
 | `cue_next` | `in`, `out`, `speed?` (0–8, not 0; default 1), `end_action?`, `source?`, `block?`, `replace?` | Queue a clip to play when the clip playing reaches its out point (see below). The motion does not change. |
 | `clear_queue` | | Empty the queue. The clip playing goes on to its out point and its end action. |

@@ -279,6 +279,21 @@ impl ReplayTimeline {
         if let Command::CueNext { .. } | Command::ClearQueue {} = cmd {
             return self.apply_queue(cmd, client_ref, now, &b, self.output_grid());
         }
+        if let Command::Audio { on } = cmd {
+            // Not motion: the switch is read by the players' audio output.
+            self.audio_on.store(on, Ordering::Relaxed);
+            let mut a = lock(&self.anchor);
+            let (cur, cur_speed) = self.advance(&mut a, now, &b);
+            return Ok(Applied {
+                tai: cur,
+                speed: cur_speed,
+                region: a.region,
+                live: a.live,
+                ramp: ramp_view(&a, now),
+                mark: None,
+                client_ref,
+            });
+        }
         if let Command::Source { .. } = cmd {
             // The switch is the player's (see `apply`): the motion stays.
             let mut a = lock(&self.anchor);
@@ -500,6 +515,7 @@ impl ReplayTimeline {
                 (cur, cur_speed, Cue::Keep)
             }
             Command::Mark { .. }
+            | Command::Audio { .. }
             | Command::Source { .. }
             | Command::CueNext { .. }
             | Command::ClearQueue {}

@@ -1459,6 +1459,23 @@ fn reverse_play_until_the_cursor_is_refused_as_forward_is() {
 }
 
 #[test]
+fn the_audio_switch_is_on_by_default_and_does_not_move_the_group() {
+    let p = player("cam0", BASE, BASE + 60 * S, Some((50, 1)));
+    let tl = timeline_of(std::slice::from_ref(&p));
+    assert!(tl.state().audio);
+    let before = tl.apply_at(Command::Speed { speed: 0.5 }, 0).unwrap();
+    let r = tl.apply_at(Command::Audio { on: false }, 0).unwrap();
+    assert_eq!(r.speed, before.speed);
+    assert!(!tl.state().audio);
+    tl.apply_at(Command::Audio { on: true }, 0).unwrap();
+    assert!(tl.state().audio);
+    tl.apply_at(Command::Audio { on: false }, 0).unwrap();
+    tl.unregister_player(&p);
+    tl.register_player(&p);
+    assert!(tl.audio_on(), "a new run starts with audio on");
+}
+
+#[test]
 fn a_new_run_resets_margin_follow_live_edge_and_latency() {
     let old = player("cam0", BASE, BASE + 60 * S, Some((50, 1)));
     let tl = timeline_of(std::slice::from_ref(&old));

@@ -525,6 +525,8 @@ pub struct ReplayTimeline {
     /// `follow_live` as a command set it for the run.
     follow_live_set: Mutex<Option<bool>>,
     /// A command has been applied this run (`start_mode` only acts before).
+    /// The audio switch (`audio` command), on by default.
+    audio_on: AtomicBool,
     commanded: AtomicBool,
     /// The group became ready with `start_mode: live`: the next look at the
     /// cursor takes it live.
@@ -623,6 +625,7 @@ impl ReplayTimeline {
             edge: Mutex::new(EdgeTracker::default()),
             margin_set_ns: AtomicI64::new(UNKNOWN),
             follow_live_set: Mutex::new(None),
+            audio_on: AtomicBool::new(true),
             commanded: AtomicBool::new(false),
             start_live: AtomicBool::new(false),
             resume_live: AtomicBool::new(false),
@@ -683,6 +686,7 @@ impl ReplayTimeline {
             *lock(&self.edge) = EdgeTracker::default();
             self.margin_set_ns.store(UNKNOWN, Ordering::Relaxed);
             *lock(&self.follow_live_set) = None;
+            self.audio_on.store(true, Ordering::Relaxed);
             self.commanded.store(false, Ordering::Relaxed);
             self.start_live.store(false, Ordering::Relaxed);
             self.resume_live.store(false, Ordering::Relaxed);
@@ -777,6 +781,11 @@ impl ReplayTimeline {
             return on;
         }
         self.players().iter().all(|p| p.config.follow_live)
+    }
+
+    /// The audio switch: off silences the audio outputs whatever the speed.
+    pub fn audio_on(&self) -> bool {
+        self.audio_on.load(Ordering::Relaxed)
     }
 
     /// The first player's start mode.

@@ -300,6 +300,7 @@ impl ReplayTimeline {
             grid: self.grid_api(),
             jog_grid: self.jog_grid(),
             follow_live: self.follow_live(),
+            audio: self.audio_on(),
             live_margin: ReplayLiveMargin {
                 ms: (margin_ns / MS).max(0) as u64,
                 source: margin_source,

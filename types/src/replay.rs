@@ -30,6 +30,7 @@ pub const REPLAY_FEATURES: &[&str] = &[
     "cue_next",
     "source_offsets",
     "follow",
+    "audio",
 ];
 
 /// Largest time offset of a source (or a player), ms: 24 h either way.
@@ -322,6 +323,11 @@ pub enum ReplayCommand {
     /// Whether the group goes live by itself when forward play reaches the
     /// live point.
     FollowLive { on: bool },
+    /// The group's audio switch (default on). Audio plays only while the
+    /// switch is on and the group plays forward at exactly 1x; otherwise the
+    /// audio outputs are silent. Changes nothing about the motion; a playlist
+    /// sends it with each play.
+    Audio { on: bool },
 }
 
 impl ReplayCommand {
@@ -340,6 +346,7 @@ impl ReplayCommand {
             Self::End {} => "end",
             Self::Mark { .. } => "mark",
             Self::FollowLive { .. } => "follow_live",
+            Self::Audio { .. } => "audio",
             Self::Source { .. } => "source",
             Self::CueNext { .. } => "cue_next",
             Self::ClearQueue {} => "clear_queue",
@@ -363,6 +370,7 @@ impl ReplayCommand {
             Self::End {} => ReplayCause::End,
             Self::Mark { .. } => ReplayCause::Mark,
             Self::FollowLive { .. } => ReplayCause::FollowLive,
+            Self::Audio { .. } => ReplayCause::Audio,
             Self::Source { .. } => ReplayCause::Source,
             Self::CueNext { .. } => ReplayCause::CueNext,
             Self::ClearQueue {} => ReplayCause::ClearQueue,
@@ -546,6 +554,10 @@ pub struct ReplayState {
     pub grid: ReplayGrid,
     pub jog_grid: ReplayJogGrid,
     pub follow_live: bool,
+    /// The audio switch (`audio` command; default true). Audio is heard when
+    /// it is on and the group plays forward at 1x.
+    #[serde(default = "default_audio")]
+    pub audio: bool,
     pub live_margin: ReplayLiveMargin,
     /// `null` until the group has media.
     pub motion: Option<ReplayMotion>,
@@ -558,6 +570,10 @@ pub struct ReplayState {
     /// The group this one takes its cursor from (`follow`), if any.
     #[serde(default)]
     pub following: Option<ReplayFollowing>,
+}
+
+fn default_audio() -> bool {
+    true
 }
 
 /// The leader of a group that follows.
@@ -707,6 +723,7 @@ pub enum ReplayCause {
     End,
     Mark,
     FollowLive,
+    Audio,
     Source,
     CueNext,
     ClearQueue,
@@ -960,6 +977,7 @@ mod tests {
             json!({"cmd": "play", "until": {"rel_ms": 3000}, "end_action": "live"}),
             json!({"cmd": "mark", "label": "goal", "at": {"t": "5"}}),
             json!({"cmd": "follow_live", "on": false}),
+            json!({"cmd": "audio", "on": true}),
             json!({"cmd": "live", "margin_ms": 900}),
             json!({"cmd": "ramp", "to": 0.25, "duration_ms": 800}),
             json!({"cmd": "cue", "in": {"t": "1"}, "out": {"t": "2"},

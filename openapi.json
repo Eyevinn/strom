@@ -10861,6 +10861,7 @@
           "end",
           "mark",
           "follow_live",
+          "audio",
           "source",
           "cue_next",
           "clear_queue",
@@ -11199,6 +11200,13 @@
               "group": {
                 "type": "string"
               },
+              "live_while_held": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "While the leader is held on the first frame of its cue (cued, not\nrolled), show the live picture instead of that frame. The group\nfollows the leader from the first moment it plays or is\nmoved. Default false."
+              },
               "offset_ms": {
                 "type": [
                   "integer",
@@ -11320,6 +11328,25 @@
                 "type": "string",
                 "enum": [
                   "follow_live"
+                ]
+              },
+              "on": {
+                "type": "boolean"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The group's audio switch (default on). Audio plays only while the\nswitch is on and the group plays forward at exactly 1x; otherwise the\naudio outputs are silent. Changes nothing about the motion; a playlist\nsends it with each play.",
+            "required": [
+              "on",
+              "cmd"
+            ],
+            "properties": {
+              "cmd": {
+                "type": "string",
+                "enum": [
+                  "audio"
                 ]
               },
               "on": {
@@ -12264,6 +12291,10 @@
             "items": {
               "$ref": "#/components/schemas/ReplayAngleState"
             }
+          },
+          "audio": {
+            "type": "boolean",
+            "description": "The audio switch (`audio` command; default true). Audio is heard when\nit is on and the group plays forward at 1x."
           },
           "follow_live": {
             "type": "boolean"
