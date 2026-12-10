@@ -120,6 +120,12 @@ impl Settings {
         }
     }
 
+    /// Whether the selectors get a queue behind them (see `decoupling_queue`):
+    /// with a second bus or strip sets. One bus and one set is as it was.
+    pub fn decoupled(&self) -> bool {
+        self.buses == 2 || self.strip_sets > 1
+    }
+
     /// Refuse settings that cannot be built: a bus count outside
     /// 1 ..= [`MAX_BUSES`], no strip sets, or strip sets that need more inputs
     /// than the block has.
@@ -167,6 +173,24 @@ fn make(factory: &str, name: &str) -> Result<gst::Element, BlockBuildError> {
         .name(name)
         .build()
         .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", name, e)))
+}
+
+/// A leaky queue behind a selector's source pad, which a block with two
+/// buses or several strip sets needs.
+///
+/// GStreamer's input-selector holds a reader lock across its downstream push
+/// (the whole chain call), and an upstream event (a keyframe request from the
+/// muxer, a QoS event from the compositor) takes the same lock. A cut waiting
+/// for the writer lock then blocks every new reader, so the event waits for
+/// the pending writer, the writer for the push, and the push, held up by a
+/// muxer or compositor that is itself sending that event, never returns.
+/// Measured on 2026-12-10 (see docs/UPSTREAM_NOTES.md). A queue that never
+/// blocks the push (it drops the oldest buffer when full) cannot be part of
+/// that cycle.
+fn decoupling_queue(name: &str) -> Result<gst::Element, BlockBuildError> {
+    let queue = make("queue", name)?;
+    queue.set_property_from_str("leaky", "downstream");
+    Ok(queue)
 }
 
 fn caps_of(s: &str) -> Result<gst::Caps, BlockBuildError> {
@@ -321,6 +345,10 @@ impl BlockBuilder for StripSwitcherBuilder {
         // to the pad.
         let strip_inputs = layout.tiles.len();
         let sets = settings.strip_sets;
+        // Selectors with a second bus or strip sets are decoupled from what
+        // is behind them (see `decoupling_queue`). A block with one bus and one
+        // set is built as it always was.
+        let decouple = settings.decoupled();
         let mut tile_pads: Vec<ElementPadRef> = Vec::with_capacity(strip_inputs);
         let mut tile_selectors: Vec<(String, gst::Element, Vec<gst::Pad>)> = Vec::new();
         for (t, tile) in layout.tiles.iter().enumerate() {
@@ -347,7 +375,13 @@ impl BlockBuilder for StripSwitcherBuilder {
                 let sel = make("input-selector", &sel_id)?;
                 sel.set_property("sync-streams", false);
                 sel.set_property("cache-buffers", false);
-                links.push((ElementPadRef::pad(&sel_id, "src"), mixer_pad_ref));
+                let q_id = id(&format!("strip_q_{}", t));
+                links.push((
+                    ElementPadRef::pad(&sel_id, "src"),
+                    ElementPadRef::pad(&q_id, "sink"),
+                ));
+                links.push((ElementPadRef::pad(&q_id, "src"), mixer_pad_ref));
+                elements.push((q_id.clone(), decoupling_queue(&q_id)?));
                 tile_selectors.push((sel_id, sel, Vec::with_capacity(sets)));
             } else {
                 tile_pads.push(mixer_pad_ref);
@@ -490,15 +524,16 @@ impl BlockBuilder for StripSwitcherBuilder {
                 )
                 .build()
                 .map_err(|e| BlockBuildError::ElementCreation(format!("{}_caps: {}", prefix, e)))?;
-            for (from, to) in [
-                (&selector_id, &convert_id),
-                (&convert_id, &scale_id),
-                (&scale_id, &rate_id),
-                (&rate_id, &caps_id),
-            ] {
+            let mut chain = vec![&selector_id, &convert_id, &scale_id, &rate_id, &caps_id];
+            let q_id = id(&format!("{}_q", bus_ids[bus]));
+            if decouple {
+                chain.insert(1, &q_id);
+                elements.push((q_id.clone(), decoupling_queue(&q_id)?));
+            }
+            for w in chain.windows(2) {
                 links.push((
-                    ElementPadRef::pad(from, "src"),
-                    ElementPadRef::pad(to, "sink"),
+                    ElementPadRef::pad(w[0], "src"),
+                    ElementPadRef::pad(w[1], "sink"),
                 ));
             }
             elements.push((selector_id, selector));
@@ -650,10 +685,23 @@ fn build_audio(
             selector.set_property("active-pad", pad);
         }
         let out_id = id(outs[bus]);
-        links.push((
-            ElementPadRef::pad(&selector_id, "src"),
-            ElementPadRef::pad(&out_id, "sink"),
-        ));
+        if settings.decoupled() {
+            let q_id = id(&format!("{}_q", ids[bus]));
+            links.push((
+                ElementPadRef::pad(&selector_id, "src"),
+                ElementPadRef::pad(&q_id, "sink"),
+            ));
+            links.push((
+                ElementPadRef::pad(&q_id, "src"),
+                ElementPadRef::pad(&out_id, "sink"),
+            ));
+            elements.push((q_id.clone(), decoupling_queue(&q_id)?));
+        } else {
+            links.push((
+                ElementPadRef::pad(&selector_id, "src"),
+                ElementPadRef::pad(&out_id, "sink"),
+            ));
+        }
         elements.push((selector_id, selector));
         elements.push((out_id.clone(), make("identity", &out_id)?));
     }
@@ -1244,6 +1292,10 @@ mod tests {
             "t:audio_tee_0",
             "t:audio_pgm_queue_1",
             "t:audio_prv_queue_1",
+            "t:selector_q",
+            "t:selector_prv_q",
+            "t:audio_selector_q",
+            "t:audio_selector_prv_q",
         ] {
             assert!(ids.contains(&want.to_string()), "{}", want);
         }
@@ -1256,8 +1308,9 @@ mod tests {
             .count();
         assert_eq!(tee_links, 3, "tile, pgm, prv");
         for (a, b) in &r.internal_links {
+            let is_sel = |id: &str| id.contains("selector") && !id.ends_with("_q");
             assert!(
-                !(a.element_id.contains("selector") && b.element_id.contains("selector")),
+                !(is_sel(&a.element_id) && is_sel(&b.element_id)),
                 "selectors in series: {} -> {}",
                 a.element_id,
                 b.element_id
