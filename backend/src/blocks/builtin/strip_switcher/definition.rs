@@ -1,6 +1,8 @@
 //! Block definition for the Strip Switcher.
 
-use super::builder::{ACTIVE_INPUT_PROPERTY, SELECTOR_ID};
+use super::builder::{
+    ACTIVE_INPUT_PROPERTY, PREVIEW_SELECTOR_ID, SELECTOR_ID, STRIP_MIXER_ID, STRIP_SET_PROPERTY,
+};
 use super::BLOCK_ID;
 use strom_types::block::*;
 use strom_types::{
@@ -8,7 +10,13 @@ use strom_types::{
     PropertyValue,
 };
 
-pub const MAX_INPUTS: usize = 16;
+/// Most video inputs. 40 is four strip sets of the ten tiles the strip
+/// layout holds (5 columns, 2 rows). A constant, not an environment setting:
+/// the limit is what the strip can show, and a flow that needs fewer sets
+/// asks for fewer.
+pub const MAX_INPUTS: usize = 40;
+/// Most buses (independent selectors over the same inputs).
+pub const MAX_BUSES: usize = 2;
 pub const DEFAULT_INPUTS: usize = 4;
 pub const DEFAULT_COLUMNS: usize = 4;
 pub const DEFAULT_TILE_WIDTH: u32 = 320;
@@ -52,14 +60,14 @@ fn definition() -> BlockDefinition {
         block_property(
             "num_inputs",
             "Number of Inputs",
-            "Video inputs (1-16). Every input can go to program.",
+            "Video inputs (1-40). Every input can go to every bus.",
             PropertyType::UInt,
             PropertyValue::UInt(DEFAULT_INPUTS as u64),
         ),
         block_property(
             "strip_inputs",
             "Inputs in the Strip",
-            "The first this many inputs are in the strip; the rest are program-only. 0 = all inputs.",
+            "Tiles in the strip. With one strip set these are the first inputs and the rest are bus-only. 0 = all inputs (needs strip sets = 1).",
             PropertyType::UInt,
             PropertyValue::UInt(0),
         ),
@@ -125,6 +133,20 @@ fn definition() -> BlockDefinition {
             PropertyType::Bool,
             PropertyValue::Bool(false),
         ),
+        block_property(
+            "buses",
+            "Buses",
+            "1 or 2 independent selectors over the same inputs. 2 adds the pad prv_out (and audio_prv_out with audio), cut by the live property preview.",
+            PropertyType::UInt,
+            PropertyValue::UInt(1),
+        ),
+        block_property(
+            "strip_sets",
+            "Strip Sets",
+            "Sets of sources the strip can show (default 1). Tile i of set s shows input s*strip_inputs+i; the live property strip_set picks the set. Needs strip_sets*strip_inputs inputs.",
+            PropertyType::UInt,
+            PropertyValue::UInt(1),
+        ),
         ExposedProperty {
             name: "program".to_string(),
             label: "Program Input".to_string(),
@@ -135,6 +157,36 @@ fn definition() -> BlockDefinition {
             mapping: PropertyMapping {
                 element_id: SELECTOR_ID.to_string(),
                 property_name: ACTIVE_INPUT_PROPERTY.to_string(),
+                transform: None,
+            },
+            live: true,
+            persist: None,
+            visible_when: None,
+        },
+        ExposedProperty {
+            name: "preview".to_string(),
+            label: "Preview Input".to_string(),
+            description: "The input on the second bus (prv_out), with buses = 2. Cut only. Same bounds as program. A PATCH of the block's properties that carries program, preview and strip_set applies them in one call, in that order.".to_string(),
+            property_type: PropertyType::UInt,
+            default_value: Some(PropertyValue::UInt(0)),
+            mapping: PropertyMapping {
+                element_id: PREVIEW_SELECTOR_ID.to_string(),
+                property_name: ACTIVE_INPUT_PROPERTY.to_string(),
+                transform: None,
+            },
+            live: true,
+            persist: None,
+            visible_when: None,
+        },
+        ExposedProperty {
+            name: STRIP_SET_PROPERTY.to_string(),
+            label: "Strip Set".to_string(),
+            description: "The set of sources the strip shows (0 .. strip_sets-1): tile i shows input strip_set*strip_inputs+i. One live call moves every tile.".to_string(),
+            property_type: PropertyType::UInt,
+            default_value: Some(PropertyValue::UInt(0)),
+            mapping: PropertyMapping {
+                element_id: STRIP_MIXER_ID.to_string(),
+                property_name: STRIP_SET_PROPERTY.to_string(),
                 transform: None,
             },
             live: true,

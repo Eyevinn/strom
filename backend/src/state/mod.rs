@@ -2231,6 +2231,19 @@ impl AppState {
         // succeed, then run the monitor-gate refresh once.
         let mut mixer_solo_changed = false;
 
+        // A Strip Switcher PATCH can carry `program`, `preview` and
+        // `strip_set` together: they are applied in that order, one call, so
+        // the result does not depend on the order of the JSON object.
+        let mut properties: Vec<(String, PropertyValue)> = properties.into_iter().collect();
+        if definition_id == crate::blocks::builtin::strip_switcher::BLOCK_ID {
+            properties.sort_by_key(|(name, _)| {
+                (
+                    crate::blocks::builtin::strip_switcher::apply_rank(name),
+                    name.clone(),
+                )
+            });
+        }
+
         for (name, value) in properties {
             let Some(exposed) = definition
                 .exposed_properties
