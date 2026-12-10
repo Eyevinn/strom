@@ -41,6 +41,22 @@ pub const STRIP_MIXER_ID: &str = "strip_mixer";
 /// Name of the live property that picks the strip's set of sources.
 pub const STRIP_SET_PROPERTY: &str = "strip_set";
 
+/// Quark under which a selector (or the strip's compositor) remembers the
+/// value last asked for. The selector commits its pad when the next buffer
+/// arrives, so the answer to a PATCH is read from here and not from
+/// `active-pad`, which still shows the old pad for up to one frame.
+const REQUESTED: &str = "strom-strip-switcher-requested";
+
+fn remember(element: &gst::Element, value: usize) {
+    // SAFETY: the key is only ever used with `usize` values (see `recall`).
+    unsafe { element.set_data(REQUESTED, value) }
+}
+
+fn recall(element: &gst::Element) -> Option<usize> {
+    // SAFETY: only `remember` stores under this key, always a `usize`.
+    unsafe { element.data::<usize>(REQUESTED).map(|p| *p.as_ref()) }
+}
+
 /// The order in which the live properties of one PATCH are applied, so the
 /// result does not depend on the order of a JSON object: `program`, then
 /// `preview`, then `strip_set`, the rest after. Used as a sort key.
@@ -175,6 +191,15 @@ fn make(factory: &str, name: &str) -> Result<gst::Element, BlockBuildError> {
         .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", name, e)))
 }
 
+/// With `decoupled`, the selectors also run with `sync-streams` off: an
+/// inactive pad's buffers are dropped at once instead of the pad's thread
+/// waiting for the active pad's running time. With sync on and an active input
+/// that has no data (a paused or empty player), the waiting pad's queue never
+/// drains, and a serialized query (the allocation query) sent through the
+/// input's tee waits for that queue, which stalls the input's whole upstream
+/// chain, measured as program audio that stopped for good after the first cut
+/// to a paused player.
+///
 /// A leaky queue behind a selector's source pad, which a block with two
 /// buses or several strip sets needs.
 ///
@@ -329,7 +354,7 @@ impl BlockBuilder for StripSwitcherBuilder {
         for bus_id in bus_ids.iter().take(settings.buses) {
             let selector_id = id(bus_id);
             let selector = make("input-selector", &selector_id)?;
-            selector.set_property("sync-streams", true);
+            selector.set_property("sync-streams", !settings.decoupled());
             selector.set_property("cache-buffers", false);
             keep_program_stream_continuous(&selector);
             bus_selectors.push((
@@ -495,8 +520,10 @@ impl BlockBuilder for StripSwitcherBuilder {
         for (bus, (_, selector, pads)) in bus_selectors.iter().enumerate() {
             if let Some(pad) = pads.get(bus_active[bus]) {
                 selector.set_property("active-pad", pad);
+                remember(selector, bus_active[bus]);
             }
         }
+        remember(&strip_mixer, settings.strip_set);
         for (_, sel, pads) in &tile_selectors {
             if let Some(pad) = pads.get(settings.strip_set) {
                 sel.set_property("active-pad", pad);
@@ -603,7 +630,7 @@ fn build_audio(
     for bus_id in ids.iter().take(buses) {
         let selector_id = id(bus_id);
         let selector = make("input-selector", &selector_id)?;
-        selector.set_property("sync-streams", true);
+        selector.set_property("sync-streams", !settings.decoupled());
         selector.set_property("cache-buffers", false);
         keep_program_stream_continuous(&selector);
         selectors.push((
@@ -746,6 +773,7 @@ pub fn set_program(
     Some(match pad {
         Some(pad) => {
             element.set_property("active-pad", &pad);
+            remember(element, input);
             // The audio follows the video cut.
             if let Some(audio) = audio_selector_of(element) {
                 if let Some(pad) = audio.static_pad(&format!("sink_{}", input)) {
@@ -799,6 +827,7 @@ fn set_strip_set(strip_mixer: &gst::Element, value: &PropertyValue) -> Result<()
             selector.set_property("active-pad", &pad);
         }
     }
+    remember(strip_mixer, set);
     Ok(())
 }
 
@@ -820,6 +849,9 @@ fn audio_selector_of(element: &gst::Element) -> Option<gst::Element> {
 pub fn program_of(element: &gst::Element, property_name: &str) -> Option<PropertyValue> {
     let factory = element.factory().map(|f| f.name())?;
     if property_name == STRIP_SET_PROPERTY && factory == "compositor" {
+        if let Some(set) = recall(element) {
+            return Some(PropertyValue::UInt(set as u64));
+        }
         let selectors = tile_selectors_of(element);
         let Some(first) = selectors.first() else {
             return Some(PropertyValue::UInt(0));
@@ -830,6 +862,9 @@ pub fn program_of(element: &gst::Element, property_name: &str) -> Option<Propert
     }
     if property_name != ACTIVE_INPUT_PROPERTY || factory != "input-selector" {
         return None;
+    }
+    if let Some(input) = recall(element) {
+        return Some(PropertyValue::UInt(input as u64));
     }
     let pad = element.property::<Option<gst::Pad>>("active-pad")?;
     let n = pad.name().strip_prefix("sink_")?.parse::<u64>().ok()?;
@@ -1423,6 +1458,14 @@ mod tests {
         assert!(set_program(mixer, STRIP_SET_PROPERTY, &u(1))
             .unwrap()
             .is_ok());
+        assert!(matches!(
+            program_of(mixer, STRIP_SET_PROPERTY),
+            Some(PropertyValue::UInt(1))
+        ));
+        assert!(matches!(
+            program_of(prv, ACTIVE_INPUT_PROPERTY),
+            Some(PropertyValue::UInt(5))
+        ));
         assert!(set_program(mixer, STRIP_SET_PROPERTY, &u(2))
             .unwrap()
             .is_err());
