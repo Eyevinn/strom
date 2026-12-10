@@ -191,15 +191,6 @@ fn make(factory: &str, name: &str) -> Result<gst::Element, BlockBuildError> {
         .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", name, e)))
 }
 
-/// With `decoupled`, the selectors also run with `sync-streams` off: an
-/// inactive pad's buffers are dropped at once instead of the pad's thread
-/// waiting for the active pad's running time. With sync on and an active input
-/// that has no data (a paused or empty player), the waiting pad's queue never
-/// drains, and a serialized query (the allocation query) sent through the
-/// input's tee waits for that queue, which stalls the input's whole upstream
-/// chain, measured as program audio that stopped for good after the first cut
-/// to a paused player.
-///
 /// A leaky queue behind a selector's source pad, which a block with two
 /// buses or several strip sets needs.
 ///
@@ -212,6 +203,15 @@ fn make(factory: &str, name: &str) -> Result<gst::Element, BlockBuildError> {
 /// Measured on 2026-12-10 (see docs/UPSTREAM_NOTES.md). A queue that never
 /// blocks the push (it drops the oldest buffer when full) cannot be part of
 /// that cycle.
+///
+/// A block that needs this also runs its selectors with `sync-streams` off: an
+/// inactive pad's buffers are dropped at once instead of the pad's thread
+/// waiting for the active pad's running time. With sync on and an active input
+/// that has no data (a paused or empty player), the waiting pad's queue never
+/// drains, and a serialized query (the allocation query) sent through the
+/// input's tee waits for that queue, which stalls the input's whole upstream
+/// chain; measured as program audio that stopped for good after the first cut
+/// to a paused player.
 fn decoupling_queue(name: &str) -> Result<gst::Element, BlockBuildError> {
     let queue = make("queue", name)?;
     queue.set_property_from_str("leaky", "downstream");

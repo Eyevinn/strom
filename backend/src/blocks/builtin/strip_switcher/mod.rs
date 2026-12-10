@@ -35,7 +35,10 @@
 //! oldest frames when not read. A design with switchers in series (selectors
 //! cascaded) deadlocked in GStreamer's input-selector: a selector committing
 //! its pad pushes an event upstream, into the selector in front of it, while
-//! another thread waits for a lock the first holds.
+//! another thread waits for a lock the first holds. With two buses or several
+//! strip sets each selector has a leaky queue behind its source pad and runs
+//! with `sync-streams` off, because input-selector holds a lock across its push
+//! (see docs/UPSTREAM_NOTES.md, Switching). One bus and one set is built as it was.
 //!
 //! The block exists so a monitor of many sources costs one encode, not one per
 //! source, and so the program and the strip are cut from the same frames.

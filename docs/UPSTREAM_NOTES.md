@@ -602,3 +602,44 @@ workaround can go once we move past that version.
 - **Tests:** `tams_output_test::close_at_boundary::mp4_segments_are_complete_files`.
 - **Upstream:** not searched.
 - **Found in:** TAMS Output segmenter.
+
+## Switching
+
+### `input-selector`: a cut deadlocks when an upstream event meets a push held under the reader lock
+- **Seen on:** GStreamer 1.28.9 (Homebrew, macOS, Apple M5). Linux not tried.
+- **Symptom:** `PATCH` of a Strip Switcher's `program`/`preview` and every later read of the
+  block's properties never returned; the flow's video and audio stopped. Measured with two
+  selectors over the same seven inputs, `mpegtsmux` behind the second, about a minute into
+  Takes every 3 s (the first run hung, thread sample taken). The same shape stopped a
+  four-switcher topology on its second Take.
+- **Repro:** not reduced. Untested as `gst-launch`: two `input-selector`s fed from one `tee`,
+  one feeding a `mpegtsmux`, cuts of the second selector while the muxer asks upstream for a
+  keyframe.
+- **Hint:** from the thread sample. `gst_selector_pad_chain` holds the selector's reader lock
+  across its downstream push. A cut makes the next buffer's thread wait for the writer lock
+  (`gst_input_selector_maybe_commit_active_pad`), and the pthread rwlock then holds back new
+  readers. The muxer's aggregate thread was pushing an upstream event (a keyframe request)
+  that reaches `gst_input_selector_event` and wants the reader lock. The push that holds the
+  reader lock sits in the muxer pad, waiting for that same aggregate thread. Guess: any
+  aggregator behind a selector can close this cycle.
+- **Tests:** none for the cycle (it needs a muxer and a cut at the wrong moment). The Strip
+  Switcher builder tests cover the topology that avoids it.
+- **Upstream:** not searched.
+- **Found in:** Strip Switcher with two buses and strip sets. Workaround: a leaky `queue`
+  behind each selector's source pad, so the push under the lock never waits (only when the
+  block has two buses or several strip sets).
+
+### `input-selector` with `sync-streams=true`: an input with no data stalls the other pads' upstream
+- **Seen on:** GStreamer 1.28.9 (Homebrew, macOS, Apple M5).
+- **Symptom:** with the active pad receiving nothing (a paused player), the other pads wait in
+  the chain for the active pad's running time. Their queues stop draining, a serialized query
+  (the allocation query) sent through the input's `tee` waits for such a queue, and the whole
+  upstream chain of that input stalls. Measured: program audio of a Strip Switcher with two
+  buses stopped for good after the first cut to a paused player (0 AAC packets in 8 s).
+- **Repro:** untested as `gst-launch`: audio source, `tee`, `queue`, `input-selector
+  sync-streams=true` with a second pad that never gets data.
+- **Hint:** not read. `gst_queue_handle_sink_query` waits for a serialized query to drain.
+- **Tests:** none.
+- **Upstream:** not searched.
+- **Found in:** Strip Switcher with two buses. Workaround: `sync-streams` off on the
+  selectors of such a block.
