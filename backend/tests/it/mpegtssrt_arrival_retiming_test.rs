@@ -669,3 +669,147 @@ fn a_new_caller_with_another_resolution_gets_through() {
         video.corrupted, video.buffers
     );
 }
+
+/// A demuxer pad that waits unlinked (a second audio stream with one audio
+/// output) is retimed too. When it is linked between an offset change and its
+/// next buffer, the new peer must still get stream-start and caps: the pad
+/// re-sends them for the link, with the sequence numbers of the re-sends the
+/// offset change dropped.
+#[test]
+fn a_pad_linked_right_after_an_offset_change_gets_its_caps() {
+    gst::init().unwrap();
+    common::init_static_plugins();
+    if !common::plugins_available(REQUIRED) {
+        return;
+    }
+    let port = srt_port();
+    let mut props: HashMap<String, PropertyValue> = HashMap::new();
+    props.insert(
+        "srt_uri".to_string(),
+        PropertyValue::String(format!("srt://:{}?mode=listener", port)),
+    );
+    props.insert("num_video_tracks".to_string(), PropertyValue::UInt(0));
+    props.insert("num_audio_tracks".to_string(), PropertyValue::UInt(1));
+    props.insert("decode".to_string(), PropertyValue::Bool(false));
+    let ctx = common::block::context();
+    let built = MpegTsSrtInputBuilder
+        .build(INSTANCE_ID, &props, &ctx)
+        .expect("MPEG-TS/SRT Input block builds");
+    let pipeline = gst::Pipeline::new();
+    let by_id = common::block::install(&pipeline, &built);
+    common::block::run_setups(&ctx);
+    let out = gst::ElementFactory::make("fakesink")
+        .property("sync", false)
+        .property("async", false)
+        .build()
+        .unwrap();
+    pipeline.add(&out).unwrap();
+    by_id[&format!("{}:audio_output_0", INSTANCE_ID)]
+        .link(&out)
+        .unwrap();
+
+    // The late peer: records events and buffers in order.
+    let late = gst::ElementFactory::make("fakesink")
+        .property("sync", false)
+        .property("async", false)
+        .build()
+        .unwrap();
+    pipeline.add(&late).unwrap();
+    let late_pad = late.static_pad("sink").unwrap();
+    let seen: Arc<Mutex<Vec<String>>> = Default::default();
+    let s = seen.clone();
+    late_pad.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+        move |_, info| {
+            let entry = match (info.buffer(), info.event()) {
+                (Some(_), _) => "buffer".to_string(),
+                (_, Some(e)) => format!("{:?}", e.type_()),
+                _ => return gst::PadProbeReturn::Ok,
+            };
+            s.lock().unwrap().push(entry);
+            gst::PadProbeReturn::Ok
+        },
+    );
+
+    // Link the waiting pad from its buffer probe, after the block's own
+    // probe, on a buffer whose offset changed.
+    let linked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let l = linked.clone();
+    by_id[&format!("{}:tsdemux", INSTANCE_ID)].connect_pad_added(move |_, pad| {
+        if !pad.name().starts_with("audio") {
+            return;
+        }
+        let prev = std::sync::atomic::AtomicI64::new(i64::MIN);
+        let start = std::time::Instant::now();
+        let (l, late_pad) = (l.clone(), late_pad.clone());
+        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
+            let offset = pad.offset();
+            let changed = prev.swap(offset, std::sync::atomic::Ordering::Relaxed) != offset;
+            if changed
+                && pad.peer().is_none()
+                && start.elapsed() > Duration::from_secs(3)
+                && !l.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                pad.link(&late_pad).expect("link the waiting pad");
+            }
+            gst::PadProbeReturn::Ok
+        });
+    });
+    play(&Receiver {
+        pipeline: pipeline.clone(),
+        srtsrc: by_id[&format!("{}:srtsrc", INSTANCE_ID)].clone(),
+        samples: Default::default(),
+        video: Default::default(),
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let caller = gst::parse::launch(&format!(
+        "mpegtsmux name=mux alignment=7 \
+         ! queue max-size-time=0 max-size-bytes=0 max-size-buffers=0 \
+         ! srtsink name=caller uri=srt://127.0.0.1:{port}?mode=caller latency=125 \
+         audiotestsrc is-live=true ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! mux. \
+         audiotestsrc is-live=true ! audio/x-raw,rate=48000,channels=1 ! avenc_aac ! aacparse ! mux."
+    ))
+    .expect("caller pipeline")
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let sink = caller
+        .by_name("caller")
+        .unwrap()
+        .static_pad("sink")
+        .unwrap();
+    let next_stall = Mutex::new(std::time::Instant::now() + STALL_EVERY);
+    sink.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+        move |_, _| {
+            let mut next = next_stall.lock().unwrap();
+            if std::time::Instant::now() >= *next {
+                std::thread::sleep(STALL);
+                *next = std::time::Instant::now() + STALL_EVERY;
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
+    caller.set_state(gst::State::Playing).expect("caller plays");
+    std::thread::sleep(Duration::from_secs(9));
+    stop(&caller, caller.by_name("caller"));
+    std::thread::sleep(Duration::from_millis(500));
+    stop(
+        &pipeline,
+        by_id.get(&format!("{}:srtsrc", INSTANCE_ID)).cloned(),
+    );
+
+    assert!(
+        linked.load(std::sync::atomic::Ordering::Relaxed),
+        "the waiting pad's offset never changed after 3 s: the scenario did not arise"
+    );
+    let seen = seen.lock().unwrap().clone();
+    let first_buffer = seen
+        .iter()
+        .position(|e| e == "buffer")
+        .unwrap_or_else(|| panic!("the linked peer got no buffer: {seen:?}"));
+    let before = &seen[..first_buffer];
+    assert!(
+        before.iter().any(|e| e == "StreamStart") && before.iter().any(|e| e == "Caps"),
+        "the linked peer got no stream-start or caps before its first buffer: {before:?}"
+    );
+}

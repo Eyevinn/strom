@@ -492,9 +492,9 @@ const RESENT_KINDS: [gst::EventType; 3] = [
 /// carries the new offset and must go; stream-start, caps and tags are the
 /// same events as before, with the same sequence number.
 ///
-/// Repeats are dropped only between an offset change and the next buffer. A
-/// relink also re-sends the sticky events with their old sequence numbers,
-/// and the new peer needs them. An event with a new sequence number (a new
+/// Repeats are dropped only between an offset change and the next buffer or
+/// link. A link also re-sends the sticky events with their old sequence
+/// numbers, and the new peer needs them. An event with a new sequence number (a new
 /// caller, a new resolution) always passes.
 #[derive(Default)]
 pub struct ResentStickyFilter {
@@ -511,6 +511,12 @@ impl ResentStickyFilter {
         if self.offset_moved.load(Ordering::Relaxed) {
             self.offset_moved.store(false, Ordering::Relaxed);
         }
+    }
+
+    /// The pad was linked to a new peer, which needs every sticky event. The
+    /// pad sends them at its next push, before that buffer's probe runs.
+    pub fn on_linked(&self) {
+        self.offset_moved.store(false, Ordering::Relaxed);
     }
 
     /// The pad's offset is about to change.
@@ -579,6 +585,8 @@ pub fn retime_demuxer(tsdemux: &gst::Element, clock: &Arc<ArrivalClock>, label: 
         debug!("{}: retiming {} from arrival", label_added, pad.name());
 
         let resent = Arc::new(ResentStickyFilter::default());
+        let resent_linked = resent.clone();
+        pad.connect_linked(move |_, _| resent_linked.on_linked());
         let resent_events = resent.clone();
         let label_resent = label_added.clone();
         pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |pad, info| {
@@ -1088,6 +1096,15 @@ mod tests {
         f.on_buffer();
         assert!(!f.is_resent(StreamStart, 5));
         assert!(!f.is_resent(Caps, 6));
+        // A link between an offset change and the next buffer: the new peer
+        // gets its events at the next push, before that buffer's probe.
+        f.on_offset_change();
+        f.on_linked();
+        assert!(
+            !f.is_resent(StreamStart, 5),
+            "a linked peer gets stream-start"
+        );
+        assert!(!f.is_resent(Caps, 6), "a linked peer gets caps");
     }
 
     #[test]
