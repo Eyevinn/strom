@@ -101,6 +101,20 @@ struct Receiver {
     pipeline: gst::Pipeline,
     srtsrc: gst::Element,
     samples: Arc<Mutex<Vec<Sample>>>,
+    video: Arc<Mutex<VideoOut>>,
+}
+
+/// What the block's video output carried besides timing.
+#[derive(Default, Clone, Debug)]
+struct VideoOut {
+    /// Stream-start events, by the number of video buffers before each.
+    stream_starts: Vec<usize>,
+    buffers: usize,
+    /// Buffers the decoder flagged corrupted: decoded without a reference
+    /// (avdec sets the flag; vtdec does not).
+    corrupted: usize,
+    /// Width in each caps event, by the number of video buffers before it.
+    widths: Vec<(usize, i32)>,
 }
 
 fn running_time(pad: &gst::Pad, pts: gst::ClockTime) -> Option<i64> {
@@ -153,6 +167,39 @@ fn build_receiver(port: u16, decode: bool, retiming: bool) -> Receiver {
 
     let srtsrc = by_id[&format!("{}:srtsrc", INSTANCE_ID)].clone();
 
+    let video: Arc<Mutex<VideoOut>> = Default::default();
+    let video_pad = by_id[&format!("{}:video_output", INSTANCE_ID)]
+        .static_pad("src")
+        .unwrap();
+    let v = video.clone();
+    video_pad.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+        move |_, info| {
+            let mut v = v.lock().unwrap();
+            if let Some(buffer) = info.buffer() {
+                v.buffers += 1;
+                if buffer.flags().contains(gst::BufferFlags::CORRUPTED) {
+                    v.corrupted += 1;
+                }
+            } else if let Some(event) = info.event() {
+                let at = v.buffers;
+                match event.view() {
+                    gst::EventView::StreamStart(_) => v.stream_starts.push(at),
+                    gst::EventView::Caps(c) => {
+                        let width = c
+                            .caps()
+                            .structure(0)
+                            .and_then(|s| s.get::<i32>("width").ok())
+                            .unwrap_or(0);
+                        v.widths.push((at, width));
+                    }
+                    _ => {}
+                }
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
+
     let samples: Arc<Mutex<Vec<Sample>>> = Default::default();
     let first_at = Arc::new(std::sync::atomic::AtomicI64::new(-1));
     for (media, id) in [
@@ -202,6 +249,7 @@ fn build_receiver(port: u16, decode: bool, retiming: bool) -> Receiver {
         pipeline,
         srtsrc,
         samples,
+        video,
     }
 }
 
@@ -459,5 +507,165 @@ fn b_frames_get_the_offset_of_every_other_stream() {
         off.len(),
         video.len(),
         &off[..off.len().min(30)]
+    );
+}
+
+/// A caller whose output stalls for `STALL` every `STALL_EVERY`, then sends
+/// the backlog at once, as a sender on a congested link does. Each stall is
+/// late data the retiming re-anchors on, so the block's pad offsets change
+/// mid-stream. Long GOPs make a decoder that loses its references show it
+/// for seconds.
+const STALL: Duration = Duration::from_millis(400);
+const STALL_EVERY: Duration = Duration::from_millis(1500);
+
+fn start_stalling_caller(port: u16, x264: &str, (width, height): (u32, u32)) -> gst::Pipeline {
+    let caller = gst::parse::launch(&format!(
+        "videotestsrc is-live=true ! video/x-raw,width={width},height={height},framerate=30/1 \
+         ! x264enc {x264} key-int-max=150 ! h264parse ! mux. \
+         audiotestsrc is-live=true ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! mux. \
+         mpegtsmux name=mux alignment=7 \
+         ! queue max-size-time=0 max-size-bytes=0 max-size-buffers=0 \
+         ! srtsink name=caller uri=srt://127.0.0.1:{port}?mode=caller latency=125"
+    ))
+    .expect("caller pipeline")
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let sink = caller
+        .by_name("caller")
+        .unwrap()
+        .static_pad("sink")
+        .unwrap();
+    let next_stall = Mutex::new(std::time::Instant::now() + STALL_EVERY);
+    sink.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+        move |_, _| {
+            let mut next = next_stall.lock().unwrap();
+            if std::time::Instant::now() >= *next {
+                std::thread::sleep(STALL);
+                *next = std::time::Instant::now() + STALL_EVERY;
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
+    caller.set_state(gst::State::Playing).expect("caller plays");
+    caller
+}
+
+/// Pad offset changes on the video output: when (ms after its first buffer)
+/// and by how much (ms).
+fn video_offset_changes(samples: &[Sample]) -> Vec<(i64, i64)> {
+    let video: Vec<_> = samples.iter().filter(|s| s.media == "video").collect();
+    video
+        .windows(2)
+        .filter(|w| (w[1].shift_ms - w[0].shift_ms).abs() > 2)
+        .map(|w| (w[1].at_ms, w[1].shift_ms - w[0].shift_ms))
+        .collect()
+}
+
+/// Every pad offset change makes the demuxer's pad send its sticky events
+/// again. A video decoder takes a repeated stream-start as a new stream,
+/// drains, and decodes every frame up to the next keyframe without its
+/// references: gray (#1325). One caller must reach the output as one stream.
+fn offset_changes_do_not_restart_the_stream(decode: bool, x264: &str) {
+    gst::init().unwrap();
+    if !common::plugins_available(REQUIRED) {
+        return;
+    }
+    let port = srt_port();
+    let r = build_receiver(port, decode, true);
+    play(&r);
+    std::thread::sleep(Duration::from_millis(500));
+    let caller = start_stalling_caller(port, x264, (320, 180));
+    std::thread::sleep(Duration::from_secs(10));
+    stop_caller_then_receiver(&caller, &r);
+
+    let samples = r.samples.lock().unwrap().clone();
+    let video = r.video.lock().unwrap().clone();
+    let changes = video_offset_changes(&samples);
+    eprintln!(
+        "decode={decode} x264={x264:?}: {video:?}, offset changes (at ms, by ms): {changes:?}"
+    );
+    // The first second holds the start-up anchoring; the stalls come after.
+    assert!(
+        changes.iter().filter(|(at, _)| *at >= 1000).count() >= 3,
+        "the test needs the pad offset to change mid-stream: {changes:?}"
+    );
+    assert_eq!(
+        video.stream_starts.len(),
+        1,
+        "the output started a new stream {} times for one caller (at video buffer: {:?}); \
+         offset changes {changes:?}",
+        video.stream_starts.len(),
+        video.stream_starts
+    );
+    assert_eq!(
+        video.corrupted, 0,
+        "{} of {} decoded frames had no reference",
+        video.corrupted, video.buffers
+    );
+}
+
+#[test]
+fn offset_changes_do_not_restart_the_decoder() {
+    offset_changes_do_not_restart_the_stream(true, NO_B_FRAMES);
+}
+
+#[test]
+fn offset_changes_do_not_restart_the_decoder_with_b_frames() {
+    offset_changes_do_not_restart_the_stream(true, B_FRAMES);
+}
+
+#[test]
+fn offset_changes_do_not_restart_the_stream_passthrough() {
+    offset_changes_do_not_restart_the_stream(false, B_FRAMES);
+}
+
+/// A new caller with another resolution after the first one leaves: its
+/// stream-start and caps are new events and must reach the output, while the
+/// re-sends of its offset changes do not.
+#[test]
+fn a_new_caller_with_another_resolution_gets_through() {
+    gst::init().unwrap();
+    if !common::plugins_available(REQUIRED) {
+        return;
+    }
+    let port = srt_port();
+    let r = build_receiver(port, true, true);
+    play(&r);
+    std::thread::sleep(Duration::from_millis(500));
+    let first = start_stalling_caller(port, B_FRAMES, (320, 180));
+    std::thread::sleep(Duration::from_secs(5));
+    stop(&first, first.by_name("caller"));
+    let switch_at = r.video.lock().unwrap().buffers;
+    std::thread::sleep(Duration::from_millis(500));
+    let second = start_stalling_caller(port, B_FRAMES, (640, 360));
+    std::thread::sleep(Duration::from_secs(6));
+    stop_caller_then_receiver(&second, &r);
+
+    let samples = r.samples.lock().unwrap().clone();
+    let video = r.video.lock().unwrap().clone();
+    let changes = video_offset_changes(&samples);
+    eprintln!("reconnect at video buffer {switch_at}: {video:?}, offset changes {changes:?}");
+    assert!(
+        video.buffers > switch_at + 60,
+        "the second caller delivered {} frames",
+        video.buffers - switch_at
+    );
+    assert_eq!(
+        video.widths.last().map(|w| w.1),
+        Some(640),
+        "the second caller's caps did not reach the output: {:?}",
+        video.widths
+    );
+    assert!(
+        video.stream_starts.len() <= 2,
+        "two callers started {} streams (at video buffer: {:?})",
+        video.stream_starts.len(),
+        video.stream_starts
+    );
+    assert_eq!(
+        video.corrupted, 0,
+        "{} of {} decoded frames had no reference",
+        video.corrupted, video.buffers
     );
 }
