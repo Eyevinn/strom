@@ -69,9 +69,18 @@ const LONG_POLL_DEFAULT_MS: u32 = 3000;
 /// The least time between the starts of two live polls when they are held:
 /// a gateway that ignores the parameters answers at once.
 const LONG_POLL_FLOOR: Duration = Duration::from_millis(100);
-/// A held poll that comes back sooner than this without news was not held:
-/// the gateway does not know the long-poll parameters.
-const LONG_POLL_IMMEDIATE: Duration = Duration::from_millis(50);
+/// A held poll that comes back without news in less than this share of the
+/// wait asked for (a quarter) was not held: the gateway does not know the
+/// long-poll parameters. A share, not a fixed time, because a plain listing
+/// takes 60-120 ms on a real gateway.
+const LONG_POLL_IMMEDIATE_SHARE: u32 = 4;
+/// A poll with no news that comes back before this share of the wait (nine
+/// tenths) is "early"; this many early answers in a row also mean a gateway
+/// that does not hold (it may cap the hold below what we ask, or answer a
+/// bit slower than the share above).
+const LONG_POLL_EARLY_NUM: u32 = 9;
+const LONG_POLL_EARLY_DEN: u32 = 10;
+const LONG_POLL_EARLY_STREAK: u32 = 3;
 /// After that, how long the live poll keeps to segment cadence before it
 /// tries the long form again (the gateway may have been upgraded).
 const LONG_POLL_RETRY: Duration = Duration::from_secs(300);
@@ -90,6 +99,8 @@ struct LongPoll {
     wait_ms: u32,
     /// Poll plainly (at segment cadence) until then.
     plain_until: Option<Instant>,
+    /// Answers in a row with nothing new that came back before the wait.
+    early: u32,
 }
 
 impl LongPoll {
@@ -97,6 +108,7 @@ impl LongPoll {
         Self {
             wait_ms,
             plain_until: None,
+            early: 0,
         }
     }
 
@@ -112,11 +124,23 @@ impl LongPoll {
     /// without a segment past the edge. True when that shows a gateway that
     /// does not hold: the polls stay plain for a while.
     fn answered(&mut self, asked_ms: u32, took: Duration, news: bool, now: Instant) -> bool {
-        if asked_ms == 0 || news || took >= LONG_POLL_IMMEDIATE {
+        if asked_ms == 0 || news {
+            self.early = 0;
             return false;
         }
-        self.plain_until = Some(now + LONG_POLL_RETRY);
-        true
+        let asked = Duration::from_millis(u64::from(asked_ms));
+        if took >= asked * LONG_POLL_EARLY_NUM / LONG_POLL_EARLY_DEN {
+            // Held for (nearly) the whole wait: the gateway holds.
+            self.early = 0;
+            return false;
+        }
+        self.early += 1;
+        if took < asked / LONG_POLL_IMMEDIATE_SHARE || self.early >= LONG_POLL_EARLY_STREAK {
+            self.early = 0;
+            self.plain_until = Some(now + LONG_POLL_RETRY);
+            return true;
+        }
+        false
     }
 }
 
@@ -2262,8 +2286,9 @@ mod tests {
         let now = Instant::now();
         let mut lp = LongPoll::new(3000);
         assert_eq!(lp.wait_ms(now), 3000);
-        // Held for a while, or news: fine.
-        assert!(!lp.answered(3000, Duration::from_secs(2), false, now));
+        // Held for the wait, or news: fine.
+        assert!(!lp.answered(3000, Duration::from_millis(3000), false, now));
+        assert!(!lp.answered(3000, Duration::from_millis(2800), false, now));
         assert!(!lp.answered(3000, Duration::from_millis(5), true, now));
         assert!(!lp.answered(0, Duration::from_millis(5), false, now));
         assert_eq!(lp.wait_ms(now), 3000);
@@ -2272,6 +2297,51 @@ mod tests {
         assert_eq!(lp.wait_ms(now), 0);
         assert_eq!(lp.wait_ms(now + LONG_POLL_RETRY), 3000);
         assert_eq!(LongPoll::new(0).wait_ms(now), 0);
+    }
+
+    #[test]
+    fn long_poll_detects_a_plain_listing_that_takes_60_to_120_ms() {
+        let now = Instant::now();
+        // The measured case: a gateway that ignores wait_ms answers in
+        // 60-120 ms, which the old fixed 50 ms never caught.
+        for ms in [60, 90, 120, 700] {
+            let mut lp = LongPoll::new(3000);
+            assert!(
+                lp.answered(3000, Duration::from_millis(ms), false, now),
+                "{}",
+                ms
+            );
+            assert_eq!(lp.wait_ms(now), 0);
+        }
+        // The share scales with the wait: 25 % of 400 ms is 100 ms.
+        let mut lp = LongPoll::new(400);
+        assert!(lp.answered(400, Duration::from_millis(90), false, now));
+        // A held poll that answers 1 s into 3 s: early, but alone it is fine.
+        let mut lp = LongPoll::new(3000);
+        assert!(!lp.answered(3000, Duration::from_millis(1000), false, now));
+        assert_eq!(lp.wait_ms(now), 3000);
+    }
+
+    #[test]
+    fn long_poll_falls_back_after_repeated_early_empty_answers() {
+        let now = Instant::now();
+        let mut lp = LongPoll::new(3000);
+        // A gateway that caps its hold at 1.5 s: early each time, no news.
+        let early = Duration::from_millis(1500);
+        assert!(!lp.answered(3000, early, false, now));
+        assert!(!lp.answered(3000, early, false, now));
+        assert!(lp.answered(3000, early, false, now));
+        assert_eq!(lp.wait_ms(now), 0);
+        // News, or a poll held the whole wait, resets the count.
+        let mut lp = LongPoll::new(3000);
+        assert!(!lp.answered(3000, early, false, now));
+        assert!(!lp.answered(3000, early, false, now));
+        assert!(!lp.answered(3000, early, true, now));
+        assert!(!lp.answered(3000, early, false, now));
+        assert!(!lp.answered(3000, early, false, now));
+        assert!(!lp.answered(3000, Duration::from_millis(3000), false, now));
+        assert!(!lp.answered(3000, early, false, now));
+        assert_eq!(lp.wait_ms(now), 3000);
     }
 
     #[test]
