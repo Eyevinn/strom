@@ -161,11 +161,27 @@ impl Settings {
         if self.strip_sets == 0 {
             return Err("strip_sets: must be at least 1".to_string());
         }
-        let needed = self.strip_sets * self.strip.strip_inputs;
+        if self.strip_sets > MAX_INPUTS {
+            return Err(format!(
+                "strip_sets: {} is above the limit of {} (every set needs at least one input)",
+                self.strip_sets, MAX_INPUTS
+            ));
+        }
+        let needed = self
+            .strip_sets
+            .checked_mul(self.strip.strip_inputs)
+            .unwrap_or(usize::MAX);
         if needed > self.num_inputs {
             return Err(format!(
                 "strip_sets: {} sets of {} tiles need {} inputs; the block has {} (set strip_inputs, which is 0 = all inputs, to the tiles of one set)",
-                self.strip_sets, self.strip.strip_inputs, needed, self.num_inputs
+                self.strip_sets,
+                self.strip.strip_inputs,
+                if needed == usize::MAX {
+                    "more than usize::MAX".to_string()
+                } else {
+                    needed.to_string()
+                },
+                self.num_inputs
             ));
         }
         if self.strip_set >= self.strip_sets {
@@ -1402,6 +1418,56 @@ mod tests {
             10
         );
         assert_eq!(ids.iter().filter(|i| i.starts_with("t:tee_")).count(), 40);
+    }
+
+    fn settings_of(pairs: &[(&str, PropertyValue)]) -> Settings {
+        let props: HashMap<String, PropertyValue> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        Settings::parse(&props)
+    }
+
+    #[test]
+    fn validate_refuses_huge_and_boundary_values_without_wrapping() {
+        // strip_sets: 0, the limit, one above, and values that would wrap
+        // `strip_sets * strip_inputs` in usize.
+        let v = |sets: u64| settings_of(&[("strip_sets", u(sets))]).validate(0);
+        assert!(v(0).unwrap_err().contains("strip_sets"));
+        for huge in [MAX_INPUTS as u64 + 1, 1 << 32, 1 << 63, u64::MAX] {
+            let e = v(huge).unwrap_err();
+            assert!(e.contains("above the limit"), "{}: {}", huge, e);
+        }
+        // Boundary: 40 sets of 1 tile in 40 inputs is fine, 40 of 2 is not.
+        let ok = settings_of(&[
+            ("num_inputs", u(40)),
+            ("strip_inputs", u(1)),
+            ("strip_sets", u(40)),
+        ]);
+        assert_eq!(ok.validate(40), Ok(()));
+        let e = settings_of(&[
+            ("num_inputs", u(40)),
+            ("strip_inputs", u(2)),
+            ("strip_sets", u(40)),
+        ])
+        .validate(40)
+        .unwrap_err();
+        assert!(e.contains("need 80 inputs"), "{}", e);
+        // A hand-built Settings whose product wraps.
+        let mut wrap = ok;
+        wrap.strip_sets = MAX_INPUTS;
+        wrap.strip.strip_inputs = usize::MAX / 2 + 1;
+        assert!(wrap.validate(40).unwrap_err().contains("need"));
+        // strip_inputs huge is clamped to num_inputs by parse.
+        let s = settings_of(&[("strip_inputs", u(u64::MAX)), ("num_inputs", u(6))]);
+        assert_eq!(s.strip.strip_inputs, 6);
+        assert_eq!(s.validate(6), Ok(()));
+        // num_inputs huge is refused with the limit.
+        for huge in [41u64, u64::MAX] {
+            let s = settings_of(&[("num_inputs", u(huge))]);
+            assert_eq!(s.num_inputs, MAX_INPUTS);
+            assert!(s.validate(huge).unwrap_err().contains("40"));
+        }
     }
 
     #[test]
