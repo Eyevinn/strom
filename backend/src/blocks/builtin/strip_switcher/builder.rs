@@ -167,10 +167,7 @@ impl Settings {
                 self.strip_sets, MAX_INPUTS
             ));
         }
-        let needed = self
-            .strip_sets
-            .checked_mul(self.strip.strip_inputs)
-            .unwrap_or(usize::MAX);
+        let needed = self.strip_sets.saturating_mul(self.strip.strip_inputs);
         if needed > self.num_inputs {
             return Err(format!(
                 "strip_sets: {} sets of {} tiles need {} inputs; the block has {} (set strip_inputs, which is 0 = all inputs, to the tiles of one set)",
