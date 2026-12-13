@@ -38,8 +38,8 @@ Four calls do all the work:
 
 `POST .../transition` accepts `from_input` and `to_input`, but a vision mixer ignores them
 and swaps whatever is currently on PGM and PVW. The block's own bus state is authoritative,
-because an index you computed before the call can be stale by the time it arrives. Leave both
-out, or send any value. What matters is `transition_type` and `duration_ms`. The same endpoint
+because an index you computed before the call can be stale by the time it arrives, so leave
+both out. What matters is `transition_type` and `duration_ms`. The same endpoint
 on a plain compositor block (deprecated), which has no PGM/PVW state, requires the two indices.
 
 ```bash
