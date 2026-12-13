@@ -1704,6 +1704,20 @@ mod event_accessor_tests {
     }
 
     #[test]
+    fn an_event_with_a_cause_kind_this_build_does_not_know_still_reads() {
+        let event = r#"{"type":"BlockHealthChanged","data":{
+            "flow_id":"00000000-0000-0000-0000-000000000000",
+            "block_id":"whip","status":"failed","detail":null,
+            "causes":[{"kind":"a_later_kind","slot":0}]}}"#;
+        match serde_json::from_str::<StromEvent>(event).expect("event should read") {
+            StromEvent::BlockHealthChanged { causes, .. } => {
+                assert_eq!(causes, vec![BlockHealthCause::Unknown]);
+            }
+            other => panic!("read as {}", other.event_type()),
+        }
+    }
+
+    #[test]
     fn every_variant_event_type_matches_its_serde_wire_tag() {
         let events = one_of_each_variant();
 

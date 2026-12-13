@@ -559,6 +559,24 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** [#1290](https://github.com/Eyevinn/strom/pull/1290)
 
+## Data flow
+
+### `GstAggregator` stops on a non-fatal flow error without posting to the bus
+- **Seen on:** GStreamer 1.28.8 (macOS, Homebrew).
+- **Symptom:** after a downstream `not-negotiated`, the aggregator pauses its source pad
+  task. No error reaches the bus and no element changes state, so the pipeline reports
+  `PLAYING` while that branch carries nothing.
+- **Repro:** not one `gst-launch` line, the caps have to change while running:
+  `videotestsrc is-live=true ! compositor ! capsfilter ! fakesink`, then set the
+  `capsfilter` to `video/x-bayer`.
+- **Hint:** `gstaggregator.c`: on a flow return other than OK or EOS, `gst_aggregator_loop`
+  marks the sink pads flushing and `gst_aggregator_aggregate_func` pauses the task. It
+  pushes EOS for `GST_FLOW_ERROR` only, and posts nothing for `not-negotiated` (read in
+  the 1.29.2.1 development source, not the 1.28.8 build).
+- **Tests:** `aggregator_stall_is_silent_and_leaves_pipeline_playing`.
+- **Upstream:** not searched.
+- **Found in:** [#786](https://github.com/Eyevinn/strom/pull/786).
+
 ## Muxing
 
 ### `splitmuxsink`: a fragment is closed one GOP after its last frame

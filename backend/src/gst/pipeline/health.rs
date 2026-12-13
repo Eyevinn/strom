@@ -185,6 +185,33 @@ const HEALTH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 /// block failed. Costs one extra poll interval of detection latency.
 const CONFIRMATIONS_BEFORE_FAILED: u32 = 2;
 
+/// The scan's timer. A tick that comes late, because the runtime was stalled,
+/// delays the ones after it instead of firing them back to back, so two scans
+/// that confirm a failure are always an interval apart.
+fn health_interval() -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(HEALTH_POLL_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
+}
+
+/// Report a block as failed only once it has looked stalled on
+/// [`CONFIRMATIONS_BEFORE_FAILED`] scans in a row, counted in `strikes`.
+fn confirm_failures(snapshot: &mut [BlockHealth], strikes: &mut HashMap<String, u32>) {
+    for health in snapshot {
+        if health.status.is_failed() {
+            let count = strikes.entry(health.block_id.clone()).or_insert(0);
+            *count += 1;
+            if *count < CONFIRMATIONS_BEFORE_FAILED {
+                health.status = BlockHealthStatus::Ok;
+                health.detail = None;
+                health.causes.clear();
+            }
+        } else {
+            strikes.remove(&health.block_id);
+        }
+    }
+}
+
 impl super::PipelineManager {
     /// Current per-block health. Empty until the health task has run once.
     pub fn get_block_health(&self) -> Vec<BlockHealth> {
@@ -210,7 +237,7 @@ impl super::PipelineManager {
         let flow_name = self.flow_name.clone();
 
         let task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(HEALTH_POLL_INTERVAL);
+            let mut interval = health_interval();
             // Blocks announced as failed, with the causes they were announced
             // with.
             let mut failed: HashMap<String, Vec<BlockHealthCause>> = HashMap::new();
@@ -238,22 +265,9 @@ impl super::PipelineManager {
 
                 let mut snapshot = scan_block_health(&elements);
 
-                // A block is only reported once it has looked stalled on
-                // CONFIRMATIONS_BEFORE_FAILED scans in a row. Downgrade the
-                // unconfirmed ones before anything observes the snapshot.
-                for health in &mut snapshot {
-                    if health.status.is_failed() {
-                        let count = strikes.entry(health.block_id.clone()).or_insert(0);
-                        *count += 1;
-                        if *count < CONFIRMATIONS_BEFORE_FAILED {
-                            health.status = BlockHealthStatus::Ok;
-                            health.detail = None;
-                            health.causes.clear();
-                        }
-                    } else {
-                        strikes.remove(&health.block_id);
-                    }
-                }
+                // Downgrade unconfirmed failures before anything observes the
+                // snapshot.
+                confirm_failures(&mut snapshot, &mut strikes);
 
                 // Blocks whose elements have gone away drop out of the scan
                 // entirely; forget them rather than leaving a stale entry that
@@ -393,6 +407,44 @@ mod tests {
                 Some(&one_seat)
             ),
             Some(Transition::Recovered)
+        );
+    }
+
+    #[test]
+    fn a_block_is_reported_only_after_two_stalled_scans_in_a_row() {
+        let mut strikes = HashMap::new();
+        let mut scan = |status| {
+            let mut snapshot = [BlockHealth {
+                block_id: "enc".to_string(),
+                status,
+                detail: None,
+                causes: Vec::new(),
+            }];
+            confirm_failures(&mut snapshot, &mut strikes);
+            snapshot[0].status
+        };
+        use BlockHealthStatus::{Failed, Ok};
+
+        assert_eq!(scan(Failed), Ok, "one stalled scan is not enough");
+        assert_eq!(scan(Failed), Failed);
+        assert_eq!(scan(Ok), Ok);
+        assert_eq!(scan(Failed), Ok, "a healthy scan starts the count again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scans_stay_an_interval_apart_after_a_stall() {
+        let mut interval = health_interval();
+        interval.tick().await;
+        // Nothing polls the timer for three intervals.
+        tokio::time::advance(HEALTH_POLL_INTERVAL * 3).await;
+        interval.tick().await;
+
+        let late_scan = tokio::time::Instant::now();
+        interval.tick().await;
+        assert!(
+            late_scan.elapsed() >= HEALTH_POLL_INTERVAL,
+            "the scan after a late one came {:?} later",
+            late_scan.elapsed()
         );
     }
 
