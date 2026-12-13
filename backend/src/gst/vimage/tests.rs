@@ -547,10 +547,10 @@ fn a_chroma_copy_keeps_the_input_siting() {
     assert_eq!(ours.path.as_deref(), Some(PATH_FALLBACK));
 }
 
-/// `Plan::build` declines when vImage refuses to generate a conversion, and the
+/// `Plan::build` declines when a generate call returns an error, and the
 /// element then converts on the fallback without a word. So ask for every
-/// combination it claims: a wrong type constant or matrix that the generate
-/// call rejects fails here.
+/// combination it claims. This does not check the type constants: the generate
+/// calls accept values that name no layout.
 #[test]
 fn every_claimed_colour_conversion_is_generated() {
     use gst_video::{VideoColorMatrix, VideoColorRange, VideoColorimetry};
