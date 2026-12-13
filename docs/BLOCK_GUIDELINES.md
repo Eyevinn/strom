@@ -29,6 +29,7 @@ These are rules, not a description of the code. The code is the source of truth 
 
 ## Unconnected Outputs
 - **Every `tee` a block creates sets `allow-not-linked=true`.** A flow may leave any output unconnected. Without the property, a `tee` whose branches are all unconnected returns `not-linked` upstream: the element feeding it stops, and block health reports that block instead of the unconnected output (#786).
+- Checked in review for the `tee`s a block creates. `an_unwired_output_branch_is_not_reported_as_failed` guards only the `tee` Strom inserts itself when one output feeds several links.
 
 ## Files Written on Stop
 - **A block that writes files through a muxer finishes the open file when its flow stops.** Stopping a flow sets the pipeline to NULL without EOS, so the muxer drops what it has taken in but not yet written (mpegtsmux keeps the tail of the last frame to fill 7 TS packets). TAMS Output's last segment then held a frame less than its timerange claimed in 3 of 8 runs. Register a drain with `BlockBuildContext::register_stop_drain` that sends EOS into the muxer and waits, bounded, until it has passed (TAMS Output: `tams::segmenter::Segmenter::drain`). A sink of your own can do the same in its PLAYING->PAUSED transition (Live Recorder's fragment sink).
