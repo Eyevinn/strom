@@ -561,11 +561,13 @@ workaround can go once we move past that version.
 
 ## Data flow
 
-### `GstAggregator` stops on a non-fatal flow error without posting to the bus
+### `GstAggregator` stops on `not-negotiated` without posting to the bus
 - **Seen on:** GStreamer 1.28.8 (macOS, Homebrew).
 - **Symptom:** after a downstream `not-negotiated`, the aggregator pauses its source pad
-  task. No error reaches the bus and no element changes state, so the pipeline reports
-  `PLAYING` while that branch carries nothing.
+  task and posts nothing. No element changes state, so the pipeline reports `PLAYING`
+  while that branch carries nothing. Measured with a `videotestsrc` input: the source
+  posts `Internal data stream error` (not-negotiated) and names itself, so the only
+  error points at the wrong element.
 - **Repro:** not one `gst-launch` line, the caps have to change while running:
   `videotestsrc is-live=true ! compositor ! capsfilter ! fakesink`, then set the
   `capsfilter` to `video/x-bayer`.
@@ -573,7 +575,7 @@ workaround can go once we move past that version.
   marks the sink pads flushing and `gst_aggregator_aggregate_func` pauses the task. It
   pushes EOS for `GST_FLOW_ERROR` only, and posts nothing for `not-negotiated` (read in
   the 1.29.2.1 development source, not the 1.28.8 build).
-- **Tests:** `aggregator_stall_is_silent_and_leaves_pipeline_playing`.
+- **Tests:** `aggregator_stall_posts_nothing_itself_and_leaves_pipeline_playing`.
 - **Upstream:** not searched.
 - **Found in:** [#786](https://github.com/Eyevinn/strom/pull/786).
 

@@ -1,14 +1,13 @@
 //! A pipeline branch can stop dead while the pipeline still reports Playing.
 //!
 //! When a downstream push fails with `not-negotiated`, `GstAggregator` marks
-//! its sink pads flushing and pauses its source pad task. Nothing is posted to
-//! the bus and no element changes state, so the failure is invisible in
-//! `gst_state`. These tests pin both halves: that the stall is silent, and
-//! that the block health scan reports it.
+//! its sink pads flushing and pauses its source pad task. It posts nothing and
+//! no element changes state, so the failure is invisible in `gst_state`. The
+//! only bus error comes from the source feeding it, and names the source. This
+//! pins that premise; the scan is tested next to it in `gst::pipeline::health`.
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn init() {
@@ -33,9 +32,9 @@ fn wait_for(condition: impl Fn() -> bool, timeout: Duration) -> bool {
 /// cannot produce makes the next push fail negotiation.
 struct StallRig {
     pipeline: gst::Pipeline,
+    source: gst::Element,
     compositor: gst::Element,
     capsfilter: gst::Element,
-    bus_errors: Arc<Mutex<Vec<String>>>,
 }
 
 impl StallRig {
@@ -67,21 +66,11 @@ impl StallRig {
         src.link(&compositor).unwrap();
         gst::Element::link_many([&compositor, &capsfilter, &sink]).unwrap();
 
-        let bus_errors = Arc::new(Mutex::new(Vec::new()));
-        let collected = bus_errors.clone();
-        let bus = pipeline.bus().unwrap();
-        bus.add_signal_watch();
-        bus.connect_message(Some("error"), move |_, msg| {
-            if let gst::MessageView::Error(err) = msg.view() {
-                collected.lock().unwrap().push(err.error().to_string());
-            }
-        });
-
         Self {
             pipeline,
+            source: src,
             compositor,
             capsfilter,
-            bus_errors,
         }
     }
 
@@ -107,7 +96,7 @@ impl Drop for StallRig {
 }
 
 #[test]
-fn aggregator_stall_is_silent_and_leaves_pipeline_playing() {
+fn aggregator_stall_posts_nothing_itself_and_leaves_pipeline_playing() {
     init();
     let rig = StallRig::build();
     rig.pipeline.set_state(gst::State::Playing).unwrap();
@@ -130,17 +119,26 @@ fn aggregator_stall_is_silent_and_leaves_pipeline_playing() {
         "compositor task never stalled after negotiation was broken"
     );
 
-    // The whole point: the stall reports nothing where a caller would look.
+    // Read the bus directly: a signal watch delivers nothing unless some other
+    // test in this binary happens to run a GLib main loop.
+    let bus = rig.pipeline.bus().unwrap();
+    let mut error_sources = Vec::new();
+    while let Some(msg) =
+        bus.timed_pop_filtered(gst::ClockTime::from_seconds(3), &[gst::MessageType::Error])
+    {
+        error_sources.push(msg.src().cloned());
+    }
+    // The source is told `not-negotiated` and blames itself. The compositor,
+    // which is what stopped, says nothing.
+    assert_eq!(
+        error_sources,
+        [Some(rig.source.clone().upcast::<gst::Object>())]
+    );
+
     let (_, current, _) = rig.pipeline.state(gst::ClockTime::from_seconds(1));
     assert_eq!(
         current,
         gst::State::Playing,
         "pipeline should still report Playing while the branch is dead"
-    );
-    let errors = rig.bus_errors.lock().unwrap();
-    assert!(
-        errors.is_empty(),
-        "expected no bus error, got: {:?}",
-        errors
     );
 }
