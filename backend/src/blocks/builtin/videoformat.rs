@@ -311,8 +311,7 @@ fn videoformat_definition() -> BlockDefinition {
 
 // macOS only: thread counts are only raised there, and the converter under
 // the letterbox test is only stromvimageconvert there.
-#[cfg(target_os = "macos")]
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use crate::blocks::BlockBuildContext;
