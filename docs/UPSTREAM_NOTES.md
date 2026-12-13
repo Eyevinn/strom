@@ -167,9 +167,9 @@ workaround can go once we move past that version.
   load average 10 to 25.
 - **Symptom:** a flow with a 720p to 1080p size change in front of the encoder does not
   reach NULL within 30 s. 60 runs of the seven tests in `whep_output_level_change_test`, run
-  in parallel, had 11 failing runs: nine stuck at NULL or on a similar H.264/H.265 run where
-  WHEP Output's sink never got the 1080p caps. The rate was the same with `videoconvert` as
-  with Strom's vImage converter (6 and 5 of 30).
+  in parallel, had 11 failing runs: nine did not reach NULL, and in two (one H.264, one
+  H.265) WHEP Output's sink never got the 1080p caps. 6 of 30 failed with `videoconvert`
+  and 5 of 30 with Strom's vImage converter.
 - **Repro:** `cargo test --test it whep_output_level_change_test`, repeated. Untested as
   `gst-launch`.
 - **Hint:** stack samples show `vtenc` blocked in `VTCompressionSessionCompleteFrames` (from
