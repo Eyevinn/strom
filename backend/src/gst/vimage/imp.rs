@@ -7,7 +7,7 @@
 //! never has to ask which it is.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use gstreamer as gst;
 use gstreamer::glib;
@@ -21,8 +21,7 @@ use gstreamer_video::prelude::*;
 use gstreamer_video::subclass::prelude::*;
 use gstreamer_video::{VideoFormat, VideoFormatInfo, VideoFrameRef, VideoInfo};
 
-use super::accelerate as acc;
-use super::convert;
+use super::convert::{self, ConvertError};
 use super::plan::Plan;
 
 pub(super) static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
@@ -82,6 +81,10 @@ pub struct VImageConvert {
     /// its own internal thread pool and takes no such hint.
     n_threads: AtomicU32,
     state: Mutex<Option<Path>>,
+    /// A vImage error code the next conversions report, 0 for none. vImage
+    /// cannot be made to fail on demand.
+    #[cfg(test)]
+    pub(super) inject_error: std::sync::atomic::AtomicIsize,
 }
 
 #[glib::object_subclass]
@@ -94,6 +97,8 @@ impl ObjectSubclass for VImageConvert {
         Self {
             n_threads: AtomicU32::new(DEFAULT_N_THREADS),
             state: Mutex::new(None),
+            #[cfg(test)]
+            inject_error: Default::default(),
         }
     }
 }
@@ -141,13 +146,7 @@ impl ObjectImpl for VImageConvert {
     fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
         match pspec.name() {
             "n-threads" => self.n_threads.load(Ordering::Relaxed).to_value(),
-            "conversion-path" => self
-                .state
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map_or(PATH_UNNEGOTIATED, Path::name)
-                .to_value(),
+            "conversion-path" => self.path_name().to_value(),
             other => unimplemented!("no such property {}", other),
         }
     }
@@ -300,12 +299,48 @@ impl BaseTransformImpl for VImageConvert {
     }
 
     fn stop(&self) -> Result<(), gst::ErrorMessage> {
-        *self.state.lock().unwrap() = None;
+        *self.state() = None;
         Ok(())
     }
 }
 
 impl VImageConvert {
+    /// The negotiated path, ignoring poisoning. For callers that only read the
+    /// variant or replace it: a panic here would abort the process when the
+    /// caller is a property getter. Converting through a poisoned lock is
+    /// refused in `transform_frame`.
+    fn state(&self) -> MutexGuard<'_, Option<Path>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Posted, not only logged: a bare `FlowError::Error` reaches the operator
+    /// as "Internal data stream error" and nothing else.
+    fn post_conversion_error(
+        &self,
+        plan: &Plan,
+        from: VideoFormat,
+        to: VideoFormat,
+        err: ConvertError,
+    ) -> gst::FlowError {
+        gst::element_imp_error!(
+            self,
+            gst::StreamError::Failed,
+            (
+                "vImage {} from {} to {} failed: {}",
+                plan.describe(),
+                from.to_str(),
+                to.to_str(),
+                err
+            ),
+            ["set STROM_DISABLE_VIMAGE=1 to convert with videoconvert instead"]
+        );
+        gst::FlowError::Error
+    }
+
+    fn path_name(&self) -> &'static str {
+        self.state().as_ref().map_or(PATH_UNNEGOTIATED, Path::name)
+    }
+
     /// Pick the engine for a real conversion: vImage where [`Plan::build`]
     /// finds a path, `GstVideoConverter` otherwise.
     fn conversion_path(
@@ -383,7 +418,7 @@ impl VideoFilterImpl for VImageConvert {
             self.conversion_path(in_info, out_info)?
         };
 
-        *self.state.lock().unwrap() = Some(path);
+        *self.state() = Some(path);
         self.parent_set_info(incaps, in_info, outcaps, out_info)
     }
 
@@ -392,34 +427,32 @@ impl VideoFilterImpl for VImageConvert {
         inframe: &VideoFrameRef<&gst::BufferRef>,
         outframe: &mut VideoFrameRef<&mut gst::BufferRef>,
     ) -> Result<gst::FlowSuccess, gst::FlowError> {
-        let state = self.state.lock().unwrap();
+        // Poisoned means an earlier conversion panicked while it held the
+        // converter. Fail this flow instead of panicking again.
+        let Ok(state) = self.state.lock() else {
+            gst::element_imp_error!(
+                self,
+                gst::StreamError::Failed,
+                ("video converter is unusable after an earlier panic")
+            );
+            return Err(gst::FlowError::Error);
+        };
         let Some(path) = state.as_ref() else {
             return Err(gst::FlowError::NotNegotiated);
         };
 
         match path {
-            Path::VImage(plan) => convert::run(plan, inframe, outframe).map_err(|err| {
-                // Posted, not only logged: a bare FlowError::Error reaches the
-                // operator as "Internal data stream error" and nothing else.
-                let cause = if err == acc::K_PLANE_UNAVAILABLE {
-                    "a frame plane was not mapped".to_string()
-                } else {
-                    format!("vImage error {err}")
+            Path::VImage(plan) => {
+                let result = convert::run(plan, inframe, outframe);
+                #[cfg(test)]
+                let result = match self.inject_error.load(Ordering::Relaxed) {
+                    0 => result,
+                    code => Err(ConvertError::VImage(code)),
                 };
-                gst::element_imp_error!(
-                    self,
-                    gst::StreamError::Failed,
-                    (
-                        "vImage {} from {} to {} failed: {}",
-                        plan.describe(),
-                        inframe.format().to_str(),
-                        outframe.format().to_str(),
-                        cause
-                    ),
-                    ["set STROM_DISABLE_VIMAGE=1 to convert with videoconvert instead"]
-                );
-                gst::FlowError::Error
-            })?,
+                result.map_err(|err| {
+                    self.post_conversion_error(plan, inframe.format(), outframe.format(), err)
+                })?
+            }
             Path::Fallback(converter) => converter.frame_ref(inframe, outframe),
             Path::Passthrough => return Err(gst::FlowError::NotNegotiated),
         }
@@ -637,6 +670,34 @@ mod tests {
 
     fn init() {
         gst::init().expect("gst init");
+    }
+
+    /// A panic while converting poisons the lock. The property getter runs
+    /// outside GStreamer's panic guard, so it must not panic on that.
+    #[test]
+    fn a_poisoned_lock_still_answers_conversion_path() {
+        init();
+        assert!(crate::gst::vimage::register());
+        let element = gst::ElementFactory::make(super::super::ELEMENT_NAME)
+            .build()
+            .expect("element");
+        let element = element
+            .downcast::<super::super::VImageConvert>()
+            .expect("type");
+        let imp = element.imp();
+
+        std::thread::scope(|scope| {
+            let panicked = scope
+                .spawn(|| {
+                    let _guard = imp.state.lock().unwrap();
+                    panic!("poison the converter lock");
+                })
+                .join();
+            assert!(panicked.is_err());
+        });
+
+        assert!(imp.state.is_poisoned());
+        assert_eq!(imp.path_name(), PATH_UNNEGOTIATED);
     }
 
     /// The one case that must be exact: if the peer will take the input format

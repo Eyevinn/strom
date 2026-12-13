@@ -22,9 +22,10 @@ const OPAQUE_ALPHA: u8 = 255;
 fn src_plane(frame: &SrcFrame<'_>, plane: u32) -> Option<(*mut u8, i32)> {
     let stride = *frame.plane_stride().get(plane as usize)?;
     let data = frame.plane_data(plane).ok()?;
-    // Cast away const: every vImage_Buffer field is `void *`, and the source
-    // descriptors are only ever passed to parameters the headers declare
-    // `const vImage_Buffer *`.
+    // Cast away const: `vImage_Buffer.data` is `void *` whichever side the
+    // buffer is on. Source descriptors are only passed as the parameters that
+    // `Conversion.h` declares `const vImage_Buffer *src...` (or
+    // `srcPlanarBuffers`, `srcChannels`), so vImage reads through them.
     Some((data.as_ptr() as *mut u8, stride))
 }
 
@@ -94,18 +95,36 @@ fn yuv_planes(
     }
 }
 
+/// Why a frame was not converted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConvertError {
+    /// GStreamer would not hand out a plane the format should have.
+    PlaneUnavailable,
+    /// A vImage call returned this code.
+    VImage(acc::vImage_Error),
+}
+
+impl std::fmt::Display for ConvertError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConvertError::PlaneUnavailable => f.write_str("a frame plane was not mapped"),
+            ConvertError::VImage(code) => write!(f, "vImage error {code}"),
+        }
+    }
+}
+
 /// Run one frame through the planned vImage call.
 ///
-/// Returns the vImage error code on failure so the caller can post it once and
-/// push an error rather than silently emitting a garbage frame.
+/// Returns the failure so the caller can post it and push an error rather than
+/// silently emitting a garbage frame.
 pub(super) fn run(
     plan: &Plan,
     inframe: &SrcFrame<'_>,
     outframe: &mut DstFrame<'_>,
-) -> Result<(), acc::vImage_Error> {
+) -> Result<(), ConvertError> {
     let width = inframe.width();
     let height = inframe.height();
-    let missing = || -> acc::vImage_Error { acc::K_PLANE_UNAVAILABLE };
+    let missing = || ConvertError::PlaneUnavailable;
 
     match plan {
         Plan::RgbToYuv {
@@ -301,9 +320,9 @@ fn copy_luma(
     outframe: &mut DstFrame<'_>,
     width: u32,
     height: u32,
-) -> Result<(), acc::vImage_Error> {
-    let (src_ptr, src_stride) = src_plane(inframe, 0).ok_or(acc::K_PLANE_UNAVAILABLE)?;
-    let (dst_ptr, dst_stride) = dst_plane(outframe, 0).ok_or(acc::K_PLANE_UNAVAILABLE)?;
+) -> Result<(), ConvertError> {
+    let (src_ptr, src_stride) = src_plane(inframe, 0).ok_or(ConvertError::PlaneUnavailable)?;
+    let (dst_ptr, dst_stride) = dst_plane(outframe, 0).ok_or(ConvertError::PlaneUnavailable)?;
     let src = plane_buffer(src_ptr, width, height, src_stride);
     let dst = plane_buffer(dst_ptr, width, height, dst_stride);
     // SAFETY: both descriptors name the mapped luma plane of a frame of this
@@ -311,10 +330,10 @@ fn copy_luma(
     check(unsafe { acc::vImageCopyBuffer(&src, &dst, 1, acc::kvImageNoFlags) })
 }
 
-fn check(err: acc::vImage_Error) -> Result<(), acc::vImage_Error> {
+fn check(err: acc::vImage_Error) -> Result<(), ConvertError> {
     if err == acc::kvImageNoError {
         Ok(())
     } else {
-        Err(err)
+        Err(ConvertError::VImage(err))
     }
 }

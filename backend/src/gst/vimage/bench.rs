@@ -5,13 +5,14 @@
 //! to do with this code. It exists so the numbers in the pull request can be
 //! reproduced, and it is `#[ignore]`d so it never runs in CI.
 //!
-//! Run it through `.ab-bench/vimage-bench.sh`, which drives the chunking
-//! described below. A single experiment can also be run directly:
+//! Run one experiment, in a release build:
 //!
 //! ```text
-//! STROM_BENCH_PAIRS=10 cargo test --lib gst::vimage::bench::ab_vimage \
+//! STROM_BENCH_PAIRS=10 cargo test --release --lib gst::vimage::bench::ab_vimage \
 //!     -- --ignored --nocapture --test-threads=1
 //! ```
+//!
+//! Repeat it for more pairs, one process per chunk (see below).
 //!
 //! Method, which matters more than the numbers:
 //!

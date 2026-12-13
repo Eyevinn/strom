@@ -547,6 +547,156 @@ fn a_chroma_copy_keeps_the_input_siting() {
     assert_eq!(ours.path.as_deref(), Some(PATH_FALLBACK));
 }
 
+/// `Plan::build` declines when vImage refuses to generate a conversion, and the
+/// element then converts on the fallback without a word. So ask for every
+/// combination it claims: a wrong type constant or matrix that the generate
+/// call rejects fails here.
+#[test]
+fn every_claimed_colour_conversion_is_generated() {
+    use gst_video::{VideoColorMatrix, VideoColorRange, VideoColorimetry};
+
+    init();
+
+    for yuv in [
+        VideoFormat::Nv12,
+        VideoFormat::I420,
+        VideoFormat::Yv12,
+        VideoFormat::Uyvy,
+        VideoFormat::Yuy2,
+    ] {
+        for matrix in [VideoColorMatrix::Bt601, VideoColorMatrix::Bt709] {
+            for range in [VideoColorRange::Range16_235, VideoColorRange::Range0_255] {
+                let colorimetry = VideoColorimetry::new(
+                    range,
+                    matrix,
+                    gst_video::VideoTransferFunction::Bt709,
+                    gst_video::VideoColorPrimaries::Bt709,
+                );
+                let yuv_info = VideoInfo::builder(yuv, 128, 64)
+                    .colorimetry(&colorimetry)
+                    .chroma_site(gst_video::VideoChromaSite::JPEG)
+                    .build()
+                    .expect("yuv info");
+                let rgb_info = VideoInfo::builder(VideoFormat::Rgba, 128, 64)
+                    .build()
+                    .expect("rgb info");
+                assert!(
+                    Plan::build(&rgb_info, &yuv_info).is_some(),
+                    "RGBA -> {yuv:?} {matrix:?} {range:?} was not generated"
+                );
+                assert!(
+                    Plan::build(&yuv_info, &rgb_info).is_some(),
+                    "{yuv:?} {matrix:?} {range:?} -> RGBA was not generated"
+                );
+            }
+        }
+    }
+}
+
+/// vImage sizes a subsampled chroma plane as half the frame, so an odd width or
+/// height would leave a column or row unaccounted for. Such frames must take
+/// the fallback, in every direction, and convert as `videoconvert` does.
+#[test]
+fn odd_sized_subsampled_frames_take_the_fallback() {
+    init();
+
+    // 4:2:0 needs both dimensions even; packed 4:2:2 only the width.
+    let cases: &[(VideoFormat, VideoFormat, u32, u32)] = &[
+        (VideoFormat::Rgba, VideoFormat::Nv12, 127, 64),
+        (VideoFormat::Rgba, VideoFormat::Nv12, 128, 63),
+        (VideoFormat::Rgba, VideoFormat::I420, 127, 63),
+        (VideoFormat::Rgba, VideoFormat::Uyvy, 127, 64),
+        (VideoFormat::Nv12, VideoFormat::Rgba, 127, 64),
+        (VideoFormat::I420, VideoFormat::Rgba, 128, 63),
+        (VideoFormat::Yuy2, VideoFormat::Rgba, 127, 64),
+        (VideoFormat::I420, VideoFormat::Nv12, 127, 64),
+        (VideoFormat::Nv12, VideoFormat::I420, 128, 63),
+    ];
+
+    for &(src, dst, width, height) in cases {
+        let label = format!("{width}x{height} {src:?} -> {dst:?}");
+        let in_info = VideoInfo::builder(src, width, height)
+            .fps(gst::Fraction::new(30, 1))
+            .build()
+            .expect("input info");
+        let out_caps = gst::Caps::builder("video/x-raw")
+            .field("format", dst.to_str())
+            .build();
+        let in_caps = in_info.to_caps().expect("input caps");
+        let input = source_buffer(&in_info);
+
+        let ours = convert_one(super::ELEMENT_NAME, &in_caps, &out_caps, &input);
+        assert_eq!(ours.path.as_deref(), Some(PATH_FALLBACK), "{label}");
+
+        let exact_caps = ours.info.to_caps().expect("output caps");
+        let theirs = convert_one("videoconvert", &in_caps, &exact_caps, &input);
+        assert_frames_match(&label, &ours.info, &ours.buffer, &theirs.buffer, 0);
+    }
+}
+
+/// An odd height is no obstacle to packed 4:2:2, which only shares chroma
+/// horizontally.
+#[test]
+fn an_odd_height_is_fine_for_packed_422() {
+    init();
+
+    let rgba = VideoInfo::builder(VideoFormat::Rgba, 128, 63)
+        .build()
+        .expect("rgb info");
+    for yuv in [VideoFormat::Uyvy, VideoFormat::Yuy2] {
+        let yuv = VideoInfo::builder(yuv, 128, 63)
+            .chroma_site(gst_video::VideoChromaSite::JPEG)
+            .build()
+            .expect("yuv info");
+        let yuv = VideoInfo::from_caps(&yuv.to_caps().expect("caps")).expect("info");
+        assert!(Plan::build(&rgba, &yuv).is_some(), "{:?}", yuv.format());
+    }
+}
+
+/// A failed vImage call has to reach the bus with the conversion, the formats
+/// and the code, not as a bare flow error.
+#[test]
+fn a_vimage_failure_is_posted_on_the_bus() {
+    use gst::subclass::prelude::*;
+    use std::sync::atomic::Ordering;
+
+    init();
+
+    let pipeline = gst::parse::launch(&format!(
+        "videotestsrc num-buffers=1 ! video/x-raw,format=RGBA,width=128,height=64 \
+         ! {} name=convert ! video/x-raw,format=NV12 ! fakesink",
+        super::ELEMENT_NAME
+    ))
+    .expect("pipeline")
+    .downcast::<gst::Pipeline>()
+    .expect("a pipeline");
+    pipeline
+        .by_name("convert")
+        .expect("converter")
+        .downcast::<super::VImageConvert>()
+        .expect("our type")
+        .imp()
+        .inject_error
+        .store(-21773, Ordering::Relaxed);
+
+    pipeline.set_state(gst::State::Playing).expect("play");
+    let message = pipeline.bus().expect("bus").timed_pop_filtered(
+        gst::ClockTime::from_seconds(10),
+        &[gst::MessageType::Error, gst::MessageType::Eos],
+    );
+    pipeline.set_state(gst::State::Null).expect("null");
+
+    let message = message.expect("neither an error nor EOS");
+    let gst::MessageView::Error(error) = message.view() else {
+        panic!("the failure was swallowed: {message:?}");
+    };
+    // The streaming thread posts its own error after ours; ours comes first.
+    assert_eq!(
+        error.error().message(),
+        "vImage RGB to Y'CbCr from RGBA to NV12 failed: vImage error -21773"
+    );
+}
+
 /// `gpu::configure_video_convert` reaches the element only through
 /// `has_property("n-threads")`. Losing that property would silently drop the
 /// fallback back to single-threaded conversion.
