@@ -300,11 +300,12 @@ pub enum StromEvent {
         flow_id: FlowId,
         block_instance_id: String,
         /// Input the take left (0-based). On a vision mixer this is what was
-        /// on PGM, not the index in the request. `0` also stands in when PGM
-        /// held a PiP, so it is ambiguous; `VisionMixerStateChanged` is not.
+        /// on PGM, not the index in the request. A PiP has no input index, so
+        /// when PGM held or received one, both fields carry the request's
+        /// indices. A field the request left out is then the bus's input, or
+        /// `0` for the PiP. `VisionMixerStateChanged` names PiPs.
         from_input: usize,
-        /// Input the take landed on (0-based). `0` also stands in when the new
-        /// PGM is a PiP, with the same ambiguity as `from_input`.
+        /// Input the take landed on (0-based). Same PiP rule as `from_input`.
         to_input: usize,
         transition_type: String,
         duration_ms: u64,

@@ -2908,16 +2908,24 @@ impl AppState {
             }
         }
 
-        // Report the sources the take actually ran between, falling back to
-        // the request. The variant's fields are `usize`, so a PiP bus still
-        // has to report something: 0 stands in.
+        // Report the pair the take ran between. A PiP bus has no input index,
+        // and then the request's indices are reported: taking one field from
+        // the bus and the other from the request would name a pair that is
+        // neither. A field the request left out falls back to the bus, then 0.
+        let (from_input, to_input) = match (old_pgm, new_pgm) {
+            (Some(from), Some(to)) => (from, to),
+            _ => (
+                from_input.or(old_pgm).unwrap_or(0),
+                to_input.or(new_pgm).unwrap_or(0),
+            ),
+        };
         self.inner
             .events
             .broadcast(StromEvent::TransitionTriggered {
                 flow_id: *flow_id,
                 block_instance_id: block_instance_id.to_string(),
-                from_input: old_pgm.or(from_input).unwrap_or(0),
-                to_input: new_pgm.or(to_input).unwrap_or(0),
+                from_input,
+                to_input,
                 transition_type: transition_type.to_string(),
                 duration_ms,
             });
