@@ -26,6 +26,25 @@ workaround can go once we move past that version.
 
 ---
 
+## Clocks
+
+### `GstSystemClock` with `clock-type=tai` reads monotonic time on macOS
+- **Seen on:** GStreamer 1.28.6 (Homebrew, macOS). Linux not affected (it has CLOCK_TAI).
+- **Symptom:** a `GstSystemClock` set to `GST_CLOCK_TYPE_TAI` returns the same value as the
+  monotonic clock (seconds since boot, e.g. 393075 s), not TAI and not UTC. Measured in a unit
+  test: TAI clock 393075748386958 ns, monotonic 393075748392041 ns, realtime
+  1795522589320130000 ns. Nothing warns. Code that treats the reading as TAI writes timestamps
+  near 1970.
+- **Repro:** untested as `gst-launch`; in Rust, build a `gst::SystemClock` with
+  `.property("clock-type", gst::ClockType::Tai)` and compare `time()` with a `Realtime` one.
+- **Hint:** macOS has no `CLOCK_TAI`; `gstsystemclock.c` seems to fall back to the monotonic
+  clock id for unknown clock types instead of the realtime one. Not read in detail.
+- **Tests:** `tams::tai_mapping::tests::clock_domains` and
+  `host_clocks_without_tai_offset_fall_back_to_37s` cover Strom's check for it.
+- **Upstream:** not searched.
+- **Found in:** TAMS Output shared timeline work (#966). Strom treats a TAI reading that is not
+  1-100 s ahead of UTC as "no TAI" and uses UTC + 37 s.
+
 ## Video
 
 ### `videoscale`: borders are pink in YUV formats deeper than 8 bits
@@ -78,6 +97,30 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** the WHEP Output input bridge (`gst::video_input_bridge`).
 
+### `GstVideoEncoder`: `min-force-key-unit-interval` also delays scheduled keyframe requests
+- **Seen on:** GStreamer 1.28.6 (Homebrew, macOS), `x264enc`. Linux not checked.
+- **Symptom:** the base-class property is meant to keep a burst of requests (WebRTC PLIs) from
+  forcing back-to-back keyframes, but it holds back every upstream force-key-unit request that
+  comes within the interval of the last forced keyframe, also one that asks for a keyframe at a
+  given running time. Such a request is not dropped: it is honoured on the first frame after the
+  interval has run out. A recorder that asks for a keyframe on each point of a 1 s grid, behind
+  an encoder with the interval at 1 s, had segment boundaries 84–215 ms past the grid, with
+  nothing in the log at the default level.
+- **Repro:** untested as `gst-launch`. `x264enc min-force-key-unit-interval=1000000000` in front
+  of `splitmuxsink` with `split-at-running-time` every second, or any element that sends
+  `GstForceKeyUnit` with a running time once a second; compare keyframe times with the grid.
+- **Hint:** read in `gst_video_encoder_chain` (`gst-libs/gst/video/gstvideoencoder.c`, 1.28.6).
+  `throttled` is true while `last_force_key_unit_request` or `last_key_unit` plus the interval
+  is past the frame's running time, whether the queued request has a running time or not. A
+  throttled request stays in `priv->force_key_unit` and is matched on a later frame; the
+  "Not requesting a new key unit yet due to throttling" line is at DEBUG.
+- **Tests:** `videoenc::tests::block_holds_back_early_keyframe_requests` (the Strom floor that
+  replaces the property). The grid test lives with TAMS Output, which is not on main yet.
+- **Upstream:** not searched.
+- **Found in:** [#1284](https://github.com/Eyevinn/strom/pull/1284). The Video Encoder block
+  now sets the property to 0 and limits only requests without a running time, in an upstream
+  event probe (`backend/src/blocks/builtin/videoenc/keyframe_requests.rs`).
+
 ### `nvcodec` has no NVDEC 4:2:2 decode
 - **Seen on:** GStreamer 1.24, 1.26, 1.28 and main (sources read).
 - **Symptom:** H.264 4:2:2 10-bit falls back to CPU decode, even on Blackwell GPUs whose NVDEC
@@ -99,6 +142,25 @@ workaround can go once we move past that version.
 - **Hint:** `vtdec_hw` could probe whether a session can be created for the codec before
   accepting caps, so autoplugging moves on to the next decoder.
 - **Upstream:** not searched.
+
+### `vtdec_hw`: sometimes drops the last frame of a short stream at EOS
+- **Seen on:** GStreamer 1.28.6, macOS 27.2 (Apple silicon). Other versions not checked.
+- **Symptom:** the replay mode of the media player decodes 1 s MPEG-TS segments (50 frames,
+  1080p50 H.264, closed GOP, no B-frames) in one short pipeline each, up to 8 at a time in
+  one process. About 2 % of segment decodes with `vtdec_hw` gave 49 frames; the missing
+  frame was always the last one (15 of 15 logged cases). The same segment decodes to 50
+  frames on other runs. With `avdec_h264` in the same setup: 0 of about 740 decodes short.
+- **Repro:** not reproduced outside Strom: `filesrc ! tsdemux ! h264parse ! vtdec_hw !
+  videoconvert ! fakesink` gave 50 frames in 16 of 16 runs, and in 32 of 32 with 8
+  `gst-launch-1.0` processes in parallel. So it may need several VideoToolbox sessions in
+  one process.
+- **Hint:** a guess: the frame still in flight in VideoToolbox when EOS arrives is not
+  always output by the drain in `finish`/`drain` (`gst_vtdec_drain` /
+  `VTDecompressionSessionWaitForAsynchronousFrames`).
+- **Tests:** none; seen in the replay engine's warning "segment ... gave 49 frames".
+- **Upstream:** not searched.
+- **Found in:** [#1292](https://github.com/Eyevinn/strom/pull/1292), the replay engine (media
+  player timeline mode).
 
 ### `vtenc`: ABR rate control ignores the bitrate target
 - **Seen on:** GStreamer 1.28 on Apple Silicon (720p30, 5 Mbit/s target).
@@ -137,6 +199,40 @@ workaround can go once we move past that version.
   design of OS-thread sources). `mfvideosrc` on Windows does report a latency from its
   measured capture delay.
 - **Found in:** #1183.
+
+### `avfdeviceprovider` / `avfvideosrc`: a camera is bound by list position, and the list reorders
+- **Seen on:** GStreamer 1.28.9 (bundled in a macOS app), Apple Silicon MacBook Pro,
+  macOS 27.2.1, with the built-in camera and a USB camera (Logitech). The 1.28 branch source
+  reads the same. 1.22 not checked.
+- **Symptom:** a `GstDevice` from `avfdeviceprovider` opens a different camera than the
+  one it describes. In Strom, a Local Input bound to the USB camera streamed the built-in
+  camera, and the running element reported `device-name` "MacBook Pro Camera". Measured
+  by the reporter: the first start after Strom started always opened the right camera (8 of
+  8). Later starts in the same process opened the wrong one 7 of 9 times, but only when the
+  built-in camera was listed first at discovery. No device was added or removed in between.
+- **Repro:** untested sketch, on a Mac with two cameras: list `Video/Source` devices with a
+  `GstDeviceMonitor` and keep them; create an element from the second device, run it to
+  PLAYING and stop it; create an element from the same `GstDevice` again and read
+  `device-name` once it runs.
+- **Hint:** the provider has no start/stop, so it only probes. `gst_avf_device_provider_probe`
+  stores each camera's position in `[AVCaptureDevice devicesWithMediaType:]` as
+  `device-index`; `gst_avf_device_create_element` sets only that index. `avfvideosrc`
+  calls `devicesWithMediaType:` again when it opens the device and takes the device at that
+  index. On current macOS the order of that deprecated list is not stable during the
+  lifetime of a process (upstream #4318 and #1761 say so). That a capture session reorders
+  it is our guess from the counts above, not measured. The provider already puts the stable
+  id in the device properties as `avf.unique_id`, but the element cannot be opened by it.
+- **Tests:** none: CI runners have no cameras.
+- **Upstream:** fixed in 1.29.2 (so 1.30):
+  [gstreamer!11158](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/merge_requests/11158)
+  adds a `unique-id` property to `avfvideosrc`, makes the provider select by it and deprecates
+  `device-index`; it fixes
+  [gstreamer#1761](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/issues/1761)
+  (see also [gstreamer#4318](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/issues/4318)).
+  [gstreamer!11452](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/merge_requests/11452)
+  (1.29.3) makes the provider report devices added and removed. Not in the 1.28 branch as of
+  2026-11-27.
+- **Found in:** [#1278](https://github.com/Eyevinn/strom/issues/1278).
 
 ## HTTP
 
@@ -408,3 +504,101 @@ workaround can go once we move past that version.
   (`srt_uri_key_without_value_test`).
 - **Upstream:** not searched.
 - **Found in:** #1257 (capabilities review).
+
+### `whepserversink` (`whep_signaller`): a second ICE gathering `complete` aborts the process
+- **Seen on:** gst-plugin-webrtc 0.15.4. Seen in the field (Linux) and reproduced on macOS.
+- **Symptom:** when a viewer's webrtcbin reports `ice-gathering-state` `complete` a second time,
+  the signaller panics with "SDP answer Sender needs to be valid". The panic is in a GObject
+  signal callback, which cannot unwind, so the whole process aborts; other threads that wait for
+  the signaller's settings lock panic on `PoisonError`. Seen when viewers connect and drop within
+  a second.
+- **Repro:** untested as `gst-launch`. POST a WHEP offer to `whepserversink`, and after the
+  answer has gone out, emit `notify::ice-gathering-state` on that viewer's webrtcbin again.
+- **Hint:** read in `src/whep_signaller/server.rs` of the gst-plugin-webrtc 0.15.4 crate
+  (around line 112). The signaller connects a `notify::ice-gathering-state` handler to every
+  viewer's webrtcbin. Each time it reads `complete`, it takes the sender that carries the SDP
+  answer to the waiting POST out of `settings.sdp_response` with `.expect(...)`, while it holds
+  the settings lock. The sender is there once per session, and webrtcbin can go from `complete`
+  back to `gathering` and reach `complete` again. The WHIP server signaller
+  (`src/whip_signaller/imp.rs`, around line 681) has the same `.expect` on `sdp_answer`, under
+  the same lock, in the `notify::ice-gathering-state` handler it connects in `webrtcbin-ready`
+  (read, not run). WHIP Input (`whipserversrc`) has no guard for it.
+- **Tests:** `whep_output_repeated_ice_complete_test::second_ice_gathering_complete_does_not_abort`
+  (a test binary of its own, since the panic aborts the process). WHEP Output works around it:
+  it stops the emission on every `complete` after the first, in a handler connected in
+  `consumer-added`, before the signaller's own
+  (`backend/src/blocks/builtin/whep/output/ice_complete_guard.rs`).
+- **Upstream:** not searched.
+- **Found in:** #1283.
+
+### `whepserversink` (webrtcsink): a viewer that never connects keeps its session forever
+- **Seen on:** gst-plugin-webrtc 0.15.4, GStreamer 1.28.2 (Linux, Docker), GLib 2.88; leak
+  measured on macOS with GStreamer 1.28.
+- **Symptom:** a viewer that POSTs an offer, gets its answer and goes away without DELETE
+  before its connection comes up keeps its session (webrtcbin, ICE agent, two threads, about 20
+  file descriptors measured on macOS) for the life of the pipeline: 10 such viewers held 200 fds
+  after 60 s. In production, viewers that connected and dropped within a second piled these up
+  until the process hit its fd limit. The next viewer's webrtcbin thread then ended the process:
+  `trap int3 ... in libglib-2.0.so.0.8800.0` on a thread named `webrtcbin-<session id>`, three
+  times in 20 minutes. Resolved (Ubuntu 26.04 libglib 2.88.0, build id c26be71d...): the
+  offset is the `G_BREAKPOINT` in `_g_log_abort` (`gmessages.c:452`), a fatal `g_log`. That
+  the fatal message was `g_error ("Creating pipes for GWakeup: ...")` (EMFILE from
+  `g_main_context_new()`, the first call on webrtcbin's `:pc` and `:ice` threads) is a guess:
+  stderr was lost and the fd count at the time was not recorded.
+- **Repro:** POST a WHEP offer whose SDP has no candidates (browsers send one when they POST
+  before gathering) to `whepserversink` and never connect; count the process's open fds.
+- **Hint:** webrtcsink removes a session only on `session-ended` from the signaller (DELETE) or
+  on peer `connection-state` `failed` (`src/webrtcsink/imp.rs`, around line 3290). The server
+  never learned a candidate of the viewer, so its ICE agent has no pair to check and never
+  fails. There is no connect timeout.
+- **Tests:** `whep_output_unconnected_viewer_test::viewer_that_never_connects_is_ended`. Strom
+  works around it: WHEP Output ends every session whose peer connection has not come up 30 s
+  after its answer went out (60 s after the offer if no answer went out) by emitting
+  `session-ended` on the signaller, as DELETE does. Strom also raises its soft `RLIMIT_NOFILE`
+  towards the hard limit at startup.
+- **Upstream:** not searched.
+- **Found in:** [#1290](https://github.com/Eyevinn/strom/pull/1290)
+
+## Muxing
+
+### `splitmuxsink`: a fragment is closed one GOP after its last frame
+- **Seen on:** GStreamer 1.28.2 (Linux, Docker) and 1.28.6 (Homebrew, macOS); the code is
+  the same in both.
+- **Symptom:** with `split-at-running-time` scheduled and a keyframe forced at the split, the
+  file that ends at the split is finalized only when the keyframe *after* the next GOP has
+  arrived. With 500 ms segments and a 0.5 s GOP, `format-location-full` for the next fragment
+  (emitted after the previous file is finalized) came p50 510 ms after the end of the segment
+  (n = 564, four angles, macOS). Registration in TAMS followed at p50 541 ms. The data is
+  complete at the split; nothing more is written to the file in that GOP.
+- **Repro:** untested as `gst-launch`. A live H.264 source with `key-int-max=25` at 50 fps into
+  `splitmuxsink` with `split-at-running-time` on each 500 ms; log the wall time of
+  `format-location-full` against the running time of the first buffer.
+- **Hint:** read in `gst/multifile/gstsplitmuxsink.c` (1.28.2). The reference pad collects a
+  GOP until the next keyframe (`handle_mq_input`, `SPLITMUX_INPUT_STATE_COLLECTING_GOP_START`,
+  around line 3310). `check_completed_gop` (around line 2788) needs both the GOP and the start
+  of the one after it (`gop && next_gop`) before it calls `handle_gathered_gop` (line 2668).
+  Only there `need_new_fragment` (line 2521) compares `gop->start_time` with the requested
+  split time. So the GOP that *starts* at the split is judged when it is complete, one GOP
+  after the split, and only then `SPLITMUX_OUTPUT_COMMAND_FINISH_FRAGMENT` is queued and the
+  output side (`SPLITMUX_OUTPUT_STATE_ENDING_FILE`, around line 1363) sends EOS to the muxer.
+  `split-now` and `split-after` set flags that are also read only in `need_new_fragment`, so
+  they do not help. `max-size-time` is judged in the same place. `mpegtsmux` is not the cause:
+  `gst_base_ts_mux_aggregate_buffer` writes each buffer's packets at once and holds back at
+  most `alignment` packets (`gst_base_ts_mux_push_packets`, `gstbasetsmux.c`); `filesink` has
+  `sync=false`.
+- **Tests:** `tams_output_test::close_at_boundary::a_segment_is_registered_as_soon_as_it_ends`
+  (fails with `splitmuxsink`: median 510 ms).
+- **Upstream:** not searched.
+- **Found in:** TAMS Output now cuts segments itself (`backend/src/tams/segmenter.rs`).
+
+### `gst_element_link`: `appsrc` with H.264 caps links to `mp4mux`'s `audio_%u` pad
+- **Seen on:** GStreamer 1.28.6 (Homebrew, macOS).
+- **Symptom:** `appsrc` (caps `video/x-h264, stream-format=avc`) linked to `mp4mux` with
+  `gst_element_link` gets an `audio_0` pad. The caps event is then refused and the source
+  stops with `not-negotiated`.
+- **Repro:** untested as `gst-launch`; in Rust, `appsrc.link(&mp4mux)` with H.264 caps set on
+  the `appsrc`.
+- **Hint:** not read. Requesting the pad from the template whose caps intersect works.
+- **Tests:** `tams_output_test::close_at_boundary::mp4_segments_are_complete_files`.
+- **Upstream:** not searched.
+- **Found in:** TAMS Output segmenter.

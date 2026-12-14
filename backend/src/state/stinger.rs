@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use strom_types::mediaplayer::PlayerMode;
 use strom_types::stinger::{
     StingerClip, StingerClipSettings, StingerExamplesResponse, StingerSourceKind, StingerState,
     StingerTakeReport, StingerTakeResponse, STINGER_CLIPS_PROPERTY, STINGER_INPUT_PAD,
@@ -404,20 +405,28 @@ impl AppState {
                 html_input::BLOCK_ID => StingerSourceKind::Page,
                 _ => return Err(NOT_A_SOURCE.into()),
             };
-            if !matches!(
-                source_block.properties.get(STINGER_MODE_PROPERTY),
-                Some(PropertyValue::Bool(true))
-            ) {
-                return Err(match kind {
-                    StingerSourceKind::Clips => format!(
-                        "Media Player {} is not a stinger clip source (turn on Stinger Clip Source)",
-                        source
-                    ),
-                    StingerSourceKind::Page => format!(
-                        "HTML Input {} is not a stinger page (turn on Stinger Page)",
-                        source
-                    ),
-                });
+            match kind {
+                StingerSourceKind::Clips => {
+                    if PlayerMode::from_properties(&source_block.properties)
+                        != Ok(PlayerMode::Stinger)
+                    {
+                        return Err(format!(
+                            "Media Player {} is not a stinger clip source (set its Mode to Stinger clip source)",
+                            source
+                        ));
+                    }
+                }
+                StingerSourceKind::Page => {
+                    if !matches!(
+                        source_block.properties.get(STINGER_MODE_PROPERTY),
+                        Some(PropertyValue::Bool(true))
+                    ) {
+                        return Err(format!(
+                            "HTML Input {} is not a stinger page (turn on Stinger Page)",
+                            source
+                        ));
+                    }
+                }
             }
             let settings = match kind {
                 StingerSourceKind::Page => SourceSettings::Page(source_block.properties.clone()),
