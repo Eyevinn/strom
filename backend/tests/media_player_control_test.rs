@@ -4,10 +4,14 @@
 //! A burst of playlist jumps and pauses used to hang the player for good
 //! (issue #963): a call never returned, and stopping the flow then never
 //! returned either.
+//!
+//! The test ends the process when a deadlock outlasts its watchdog, which is
+//! why this file has a test binary of its own (see `backend/Cargo.toml`).
 
-use crate::common;
+pub mod common;
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::mpsc;
 use std::time::Duration;
 use strom::blocks::builtin::mediaplayer::{MediaPlayerKey, MEDIA_PLAYER_REGISTRY};
@@ -109,6 +113,25 @@ impl XorShift {
     }
 }
 
+/// Ends the process if the returned sender is still alive after `limit`. A
+/// deadlocked GStreamer thread can keep the process alive after the test
+/// fails, and teardown can block on it. Dropping the sender disarms it.
+fn arm_watchdog(limit: Duration) -> mpsc::Sender<()> {
+    let (disarm, armed) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if armed.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+            // Not eprintln!: the harness captures it, and exiting discards it.
+            let _ = writeln!(
+                std::io::stderr(),
+                "media player storm test still running after {} s, aborting",
+                limit.as_secs()
+            );
+            std::process::exit(101);
+        }
+    });
+    disarm
+}
+
 /// The repro from issue #963: playlist jumps and pauses from one thread, in
 /// random order, each issued as soon as the previous returns. This used to
 /// deadlock inside uridecodebin3, typically within a few hundred calls: a
@@ -117,18 +140,24 @@ impl XorShift {
 ///
 /// `STROM_STORM_CALLS` and `STROM_STORM_SEED` replay a longer or different
 /// sequence.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_storm_of_jumps_and_pauses_never_hangs_the_player() {
-    gstreamer::init().unwrap();
-    run_glib_main_loop();
+#[test]
+fn a_storm_of_jumps_and_pauses_never_hangs_the_player() {
+    // Declared before the runtime, so it is dropped after it: the watchdog
+    // stays armed while the runtime and the flow are torn down, also after a
+    // failed assertion.
+    let _watchdog = arm_watchdog(Duration::from_secs(300));
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(storm());
+}
 
-    // A deadlocked GStreamer thread can keep the process alive after the test
-    // fails, and teardown can block on it. Whatever happens, end the process.
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(300));
-        eprintln!("media player storm test still running after 300 s, aborting");
-        std::process::exit(101);
-    });
+async fn storm() {
+    gstreamer::init().unwrap();
+    common::init_static_plugins();
+    run_glib_main_loop();
 
     let dir = tempfile::tempdir().unwrap();
     let playlist = vec![

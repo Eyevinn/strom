@@ -43,3 +43,31 @@ fn every_test_file_is_built() {
          Add `pub mod <name>;` for each."
     );
 }
+
+/// A test that exits or aborts the shared `it` binary takes every unfinished
+/// test with it, and the output names none of them.
+#[test]
+fn no_shared_test_ends_the_process() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    // Split, so this file does not find itself.
+    let calls = [concat!("process::", "exit"), concat!("process::", "abort")];
+    let offenders: Vec<String> = ["it", "common", "vision_mixer_input_format"]
+        .into_iter()
+        .flat_map(|dir| {
+            let dir = tests.join(dir);
+            rs_stems(&dir)
+                .into_iter()
+                .map(move |stem| dir.join(format!("{stem}.rs")))
+        })
+        .filter(|path| {
+            let source = std::fs::read_to_string(path).expect("read test source");
+            calls.iter().any(|call| source.contains(call))
+        })
+        .map(|path| path.display().to_string())
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "these files can end the shared test process: {offenders:?}. Give the test its own \
+         [[test]] target in backend/Cargo.toml."
+    );
+}

@@ -231,6 +231,12 @@ path = "tests/ndi_input_native_video_test.rs"
 name = "ndi_output_input_memory_test"
 path = "tests/ndi_output_input_memory_test.rs"
 
+# Exits the process when its watchdog fires on a deadlocked player; in a shared
+# binary that ends every other test too, without naming this one.
+[[test]]
+name = "media_player_control_test"
+path = "tests/media_player_control_test.rs"
+
 # Its raw-video refusal never fires in the shared process (Windows 3/3, Linux
 # 2/4), though it passes on its own. The cause is not found: #1254.
 [[test]]

@@ -6,8 +6,9 @@
 //!
 //! A test that changes process-global state (registers a stand-in element
 //! under a real name, removes or re-ranks a factory, installs a log handler
-//! that counts every critical) cannot share a process with the rest. It gets
-//! its own `[[test]]` target in `backend/Cargo.toml`, which says why.
+//! that counts every critical) cannot share a process with the rest. Nor can
+//! one that can end the process. It gets its own `[[test]]` target in
+//! `backend/Cargo.toml`, which says why.
 
 #[path = "../common/mod.rs"]
 pub mod common;
@@ -57,7 +58,6 @@ pub mod local_output_test;
 pub mod macos_app_nap_test;
 pub mod mcp_endpoint_test;
 pub mod media_download_test;
-pub mod media_player_control_test;
 pub mod media_player_error_event_test;
 pub mod media_player_hls_test;
 pub mod media_upload_test;
