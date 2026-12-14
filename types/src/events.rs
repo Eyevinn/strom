@@ -302,8 +302,8 @@ pub enum StromEvent {
         /// Input the take left (0-based). On a vision mixer this is what was
         /// on PGM, not the index in the request. A PiP has no input index, so
         /// when PGM held or received one, both fields carry the request's
-        /// indices. A field the request left out is then the bus's input, or
-        /// `0` for the PiP. `VisionMixerStateChanged` names PiPs.
+        /// indices if it sent both, and otherwise the bus's inputs with `0`
+        /// for the PiP. `VisionMixerStateChanged` names PiPs.
         from_input: usize,
         /// Input the take landed on (0-based). Same PiP rule as `from_input`.
         to_input: usize,

@@ -15310,7 +15310,7 @@
                   },
                   "from_input": {
                     "type": "integer",
-                    "description": "Input the take left (0-based). On a vision mixer this is what was\non PGM, not the index in the request. A PiP has no input index, so\nwhen PGM held or received one, both fields carry the request's\nindices. A field the request left out is then the bus's input, or\n`0` for the PiP. `VisionMixerStateChanged` names PiPs.",
+                    "description": "Input the take left (0-based). On a vision mixer this is what was\non PGM, not the index in the request. A PiP has no input index, so\nwhen PGM held or received one, both fields carry the request's\nindices if it sent both, and otherwise the bus's inputs with `0`\nfor the PiP. `VisionMixerStateChanged` names PiPs.",
                     "minimum": 0
                   },
                   "to_input": {

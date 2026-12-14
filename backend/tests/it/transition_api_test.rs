@@ -194,8 +194,8 @@ async fn a_vision_mixer_reports_the_pair_it_took() {
 }
 
 /// A PiP bus has no input index. The response then names no pair, and the
-/// event carries the request's indices, never one of them mixed with a bus
-/// index. Without indices the input bus is still named and the PiP reads 0.
+/// event carries the request's indices if it sent both. Otherwise it carries
+/// the bus's, with 0 for the PiP: never one of each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_take_with_a_pip_bus_reports_the_requested_indices() {
     gst::init().unwrap();
@@ -210,11 +210,13 @@ async fn a_take_with_a_pip_bus_reports_the_requested_indices() {
     // input 0 on PVW, the second swaps them back.
     select_preview(&app, flow_id, json!({"pip": 0})).await;
     let both = json!({"from_input": 1, "to_input": 1, "transition_type": "cut"});
+    let one = json!({"to_input": 1, "transition_type": "cut"});
     let none = json!({"transition_type": "cut"});
     for (preview, request, reported) in [
         (None, &both, (1, 1)),
         (None, &both, (1, 1)),
-        (None, &none, (0, 0)),
+        // PGM is input 0 again. One index is not a pair.
+        (None, &one, (0, 0)),
         // PGM holds the PiP, PVW input 1.
         (Some(json!({"input": 1})), &none, (0, 1)),
     ] {

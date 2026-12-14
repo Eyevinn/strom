@@ -2909,15 +2909,15 @@ impl AppState {
         }
 
         // Report the pair the take ran between. A PiP bus has no input index,
-        // and then the request's indices are reported: taking one field from
-        // the bus and the other from the request would name a pair that is
-        // neither. A field the request left out falls back to the bus, then 0.
+        // and then the request's pair is reported if it sent both, else the
+        // bus's with 0 for the PiP. Filling one field from each would name a
+        // pair that is neither.
         let (from_input, to_input) = match (old_pgm, new_pgm) {
             (Some(from), Some(to)) => (from, to),
-            _ => (
-                from_input.or(old_pgm).unwrap_or(0),
-                to_input.or(new_pgm).unwrap_or(0),
-            ),
+            _ => match (from_input, to_input) {
+                (Some(from), Some(to)) => (from, to),
+                _ => (old_pgm.unwrap_or(0), new_pgm.unwrap_or(0)),
+            },
         };
         self.inner
             .events
