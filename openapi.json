@@ -7008,7 +7008,7 @@
               "string",
               "null"
             ],
-            "description": "Human-readable detail naming the element and pad whose task stopped.\n`None` when the block is healthy."
+            "description": "Human-readable detail of the failure: the element and pad whose task\nstopped, or what a block reported about itself.\n`None` when the block is healthy."
           },
           "status": {
             "$ref": "#/components/schemas/BlockHealthStatus",
@@ -15132,7 +15132,7 @@
                       "string",
                       "null"
                     ],
-                    "description": "Element and pad whose task stopped; None when the block recovered"
+                    "description": "The element and pad whose task stopped, or what a block reported\nabout itself; None when the block recovered"
                   },
                   "flow_id": {
                     "type": "string",

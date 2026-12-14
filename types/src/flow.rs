@@ -585,7 +585,8 @@ pub struct BlockHealth {
     pub block_id: String,
     /// Whether the block's element chain is running or has stopped.
     pub status: BlockHealthStatus,
-    /// Human-readable detail naming the element and pad whose task stopped.
+    /// Human-readable detail of the failure: the element and pad whose task
+    /// stopped, or what a block reported about itself.
     /// `None` when the block is healthy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,

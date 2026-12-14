@@ -244,7 +244,8 @@ pub enum StromEvent {
         block_id: String,
         /// Whether the block is passing data or has stopped
         status: BlockHealthStatus,
-        /// Element and pad whose task stopped; None when the block recovered
+        /// The element and pad whose task stopped, or what a block reported
+        /// about itself; None when the block recovered
         detail: Option<String>,
         /// Structured reasons for the failure; empty when the block recovered
         /// or the failure has none. See `BlockHealth::causes`.
