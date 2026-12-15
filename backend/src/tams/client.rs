@@ -854,6 +854,16 @@ pub struct SegmentQuery {
 /// How much longer than the gateway's hold a long-poll request may take.
 const LONG_POLL_SLACK: Duration = Duration::from_secs(10);
 
+/// The timeout of one page request: a held long-poll (the first page, with
+/// `newer_than` and `wait_ms`) outlasts the client's own timeout by the hold
+/// and a little more; any other request keeps the client's.
+fn poll_timeout(query: &SegmentQuery, next: Option<&NextPage>) -> Option<Duration> {
+    match (&query.newer_than, query.wait_ms, next) {
+        (Some(_), Some(w), None) => Some(Duration::from_millis(u64::from(w)) + LONG_POLL_SLACK),
+        _ => None,
+    }
+}
+
 impl SegmentQuery {
     /// Query parameters, with `page` set when following a paging key.
     fn params(&self, page: Option<&str>) -> Vec<(&'static str, String)> {
@@ -1003,11 +1013,7 @@ impl TamsClient {
             Some(NextPage::Key(k)) => with_query(&first, &query.params(Some(k)))?,
             Some(NextPage::Link(l)) => self.resolve(l)?,
         };
-        // A held request outlasts the client's own timeout.
-        let timeout = match (&query.newer_than, query.wait_ms, next) {
-            (Some(_), Some(w), None) => Some(Duration::from_millis(u64::from(w)) + LONG_POLL_SLACK),
-            _ => None,
-        };
+        let timeout = poll_timeout(query, next);
         let resp = self
             .send_authed_within(reqwest::Method::GET, url, None, &[], timeout)
             .await?;
@@ -1189,6 +1195,137 @@ mod tests {
             t0.elapsed()
         );
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A server on a local port: it closes the first `closed` connections after
+    /// reading the request, then answers each request with `answer`. Returns the
+    /// address, the number of connections accepted, and the request lines seen.
+    async fn flaky_server(
+        closed: u32,
+        answer: &'static [u8],
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicU32>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n, l) = (accepted.clone(), lines.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let seq = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let l = l.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let k = sock.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..k]).to_string();
+                    l.lock()
+                        .unwrap()
+                        .push(text.lines().next().unwrap_or("").to_string());
+                    if seq < closed {
+                        drop(sock);
+                        return;
+                    }
+                    let _ = sock.write_all(answer).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (addr, accepted, lines)
+    }
+
+    /// The GET of a segment listing goes through `send_authed_within`: a
+    /// connection closed before any answer is retried at once on a new one.
+    #[tokio::test]
+    async fn a_listing_on_a_closed_connection_is_sent_again() {
+        let (addr, accepted, _) = flaky_server(
+            1,
+            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n[]",
+        )
+        .await;
+        let client = TamsClient::new(format!("http://{}", addr), AuthMethod::None).unwrap();
+        let t0 = std::time::Instant::now();
+        let (page, _) = client
+            .list_segments_page("f", &SegmentQuery::default(), None)
+            .await
+            .unwrap();
+        assert!(page.is_empty());
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t0.elapsed()
+        );
+    }
+
+    /// Only a GET is sent again: a DELETE that finds its connection closed may
+    /// have been carried out, so the error is returned and nothing is repeated.
+    #[tokio::test]
+    async fn a_delete_on_a_closed_connection_is_not_sent_again() {
+        let (addr, accepted, lines) =
+            flaky_server(1, b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n").await;
+        let client = TamsClient::new(format!("http://{}", addr), AuthMethod::None).unwrap();
+        let r = client.delete_segments("f", "_").await;
+        assert!(r.is_err(), "{:?}", r.ok());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(lines.lock().unwrap().len(), 1);
+    }
+
+    /// A GET whose connection is closed more often than the retries allow gives
+    /// up with the error, not an endless loop.
+    #[tokio::test]
+    async fn a_listing_gives_up_after_the_stale_connection_retries() {
+        let (addr, accepted, _) = flaky_server(100, b"").await;
+        let client = TamsClient::new(format!("http://{}", addr), AuthMethod::None).unwrap();
+        let r = client
+            .list_segments_page("f", &SegmentQuery::default(), None)
+            .await;
+        assert!(r.is_err());
+        // The first send and the retries, no more.
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1 + STALE_CONNECTION_RETRIES
+        );
+    }
+
+    /// A held long-poll asks the gateway with `newer_than` and `wait_ms`, on the
+    /// first page only, and may take as long as the hold plus the slack.
+    #[tokio::test]
+    async fn a_long_poll_carries_its_hold_and_is_given_time_for_it() {
+        let q = SegmentQuery {
+            newer_than: Some("5:6".into()),
+            wait_ms: Some(3000),
+            ..Default::default()
+        };
+        assert_eq!(
+            poll_timeout(&q, None),
+            Some(Duration::from_millis(3000) + LONG_POLL_SLACK)
+        );
+        // A later page is not held, and a plain listing keeps the client's own.
+        assert_eq!(poll_timeout(&q, Some(&NextPage::Key("k".into()))), None);
+        assert_eq!(poll_timeout(&SegmentQuery::default(), None), None);
+        // On the wire: the parameters reach the gateway.
+        let (addr, _, lines) = flaky_server(
+            0,
+            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n[]",
+        )
+        .await;
+        let client = TamsClient::new(format!("http://{}", addr), AuthMethod::None).unwrap();
+        client.list_segments_page("f", &q, None).await.unwrap();
+        let line = lines.lock().unwrap()[0].clone();
+        assert!(
+            line.contains("newer_than=5%3A6") || line.contains("newer_than=5:6"),
+            "{}",
+            line
+        );
+        assert!(line.contains("wait_ms=3000"), "{}", line);
     }
 
     #[test]
