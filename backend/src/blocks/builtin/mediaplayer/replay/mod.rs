@@ -1541,6 +1541,195 @@ mod tests {
         Some(())
     }
 
+    /// A source whose picture size changes: segments 0 and 1 at 320x240,
+    /// segments 2 and 3 at 640x480 (a camera written scaled, then at its own
+    /// size).
+    fn write_two_size_segments(root: &std::path::Path, dir: &str) {
+        const BASE: i64 = 1_800_000_000_000_000_000;
+        let blob = |w: i32, h: i32| {
+            let p = gst::parse::launch(&format!(
+                "videotestsrc num-buffers=25 ! \
+                 video/x-raw,width={w},height={h},framerate=25/1 ! \
+                 x264enc bframes=0 key-int-max=25 ! h264parse ! mpegtsmux ! \
+                 appsink name=sink sync=false"
+            ))
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            let sink = p
+                .by_name("sink")
+                .unwrap()
+                .downcast::<gst_app::AppSink>()
+                .unwrap();
+            p.set_state(gst::State::Playing).unwrap();
+            let mut ts = Vec::new();
+            while let Ok(s) = sink.pull_sample() {
+                ts.extend_from_slice(&s.buffer().unwrap().map_readable().unwrap());
+            }
+            p.set_state(gst::State::Null).unwrap();
+            ts
+        };
+        let (small, big) = (blob(320, 240), blob(640, 480));
+        let dir = root.join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut segs = Vec::new();
+        for i in 0..4i64 {
+            let name = format!("seg_{}.ts", i);
+            std::fs::write(dir.join(&name), if i < 2 { &small } else { &big }).unwrap();
+            segs.push(serde_json::json!({
+                "object": name,
+                "start_ns": BASE + i * 1_000_000_000,
+                "end_ns": BASE + (i + 1) * 1_000_000_000,
+            }));
+        }
+        let index = serde_json::json!({
+            "container": "video/mp2t",
+            "codec": "video/h264",
+            "frame_rate": {"numerator": 25, "denominator": 1},
+            "absolute_time": true,
+            "segments": segs,
+        });
+        std::fs::write(dir.join("index.json"), index.to_string()).unwrap();
+    }
+
+    /// Play the two-size source at 1x across the change, into a software
+    /// encoder and a TS muxer. Returns the picture widths that came out
+    /// (in order, without repeats), the bytes of TS before and after the change,
+    /// and any pipeline error.
+    fn play_across_a_size_change(layout_changes: bool) -> (Vec<i32>, usize, usize, Option<String>) {
+        gst::init().unwrap();
+        const BASE: i64 = 1_800_000_000_000_000_000;
+        let root = tempfile::tempdir().unwrap();
+        write_two_size_segments(root.path(), "two");
+        let flow_id = Uuid::new_v4();
+        let id = format!("size_change_{}", layout_changes);
+        let props = props(&[
+            ("_media_path", st(root.path().to_str().unwrap())),
+            ("_flow_id", st(&flow_id.to_string())),
+            (SOURCE_PROPERTY, st("two")),
+            (GROUP_PROPERTY, st("g")),
+            (LAYOUT_CHANGES_PROPERTY, PropertyValue::Bool(layout_changes)),
+        ]);
+        let built = build(&id, &props, SessionThreadConfig::new()).unwrap();
+        let pipeline = gst::Pipeline::new();
+        let mut elements = HashMap::new();
+        for (eid, e) in &built.elements {
+            pipeline.add(e).unwrap();
+            elements.insert(eid.clone(), e.clone());
+        }
+        for (a, b) in &built.internal_links {
+            elements[&a.element_id]
+                .link_pads(
+                    a.pad_name.as_deref(),
+                    &elements[&b.element_id],
+                    b.pad_name.as_deref(),
+                )
+                .unwrap();
+        }
+        // Raw tap and an encoder chain, side by side.
+        let tail = gst::parse::bin_from_description(
+            "tee name=t \
+             t. ! queue ! appsink name=raw sync=false max-buffers=4 drop=true \
+             t. ! queue ! videoconvert ! x264enc tune=zerolatency ! h264parse ! \
+                  mpegtsmux ! appsink name=ts sync=false",
+            true,
+        )
+        .unwrap();
+        pipeline.add(&tail).unwrap();
+        elements[&format!("{}:video_out", id)].link(&tail).unwrap();
+        let raw = tail
+            .by_name("raw")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        let ts = tail
+            .by_name("ts")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        let bus = pipeline.bus().unwrap();
+        let _handler = (built.bus_message_handler.unwrap())(
+            &bus,
+            flow_id,
+            crate::events::EventBroadcaster::default(),
+        );
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let tl = timeline::get(flow_id, "g").unwrap();
+        let t0 = std::time::Instant::now();
+        while raw
+            .try_pull_sample(gst::ClockTime::from_seconds(5))
+            .is_none()
+        {
+            assert!(t0.elapsed().as_secs() < 20, "no picture");
+        }
+        let at = |ms: i64| (BASE + ms * 1_000_000).to_string();
+        tl.apply(
+            timeline::parse_command(
+                serde_json::json!({"cmd": "seek", "to": {"t": at(200)}, "speed": 1.0}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut widths: Vec<i32> = Vec::new();
+        let (mut ts_before, mut ts_after) = (0usize, 0usize);
+        let mut error = None;
+        let run = std::time::Instant::now();
+        while run.elapsed().as_millis() < 3600 {
+            if let Some(s) = raw.try_pull_sample(gst::ClockTime::from_mseconds(5)) {
+                let w = s
+                    .caps()
+                    .and_then(|c| c.structure(0).and_then(|s| s.get::<i32>("width").ok()))
+                    .unwrap_or(0);
+                if widths.last() != Some(&w) {
+                    widths.push(w);
+                }
+            }
+            while let Some(s) = ts.try_pull_sample(gst::ClockTime::from_mseconds(0)) {
+                let n = s.buffer().map_or(0, |b| b.size());
+                if widths.contains(&640) {
+                    ts_after += n;
+                } else {
+                    ts_before += n;
+                }
+            }
+            if let Some(m) = bus.pop_filtered(&[gst::MessageType::Error]) {
+                if let gst::MessageView::Error(e) = m.view() {
+                    error = Some(format!("{} ({:?})", e.error(), e.debug()));
+                }
+                break;
+            }
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        (widths, ts_before, ts_after, error)
+    }
+
+    /// Real media across a size change, into a software encoder and a TS muxer:
+    /// with `layout_changes` the output follows the frame shown (320 then 640
+    /// wide), the encoder and muxer carry on and keep producing TS; without it,
+    /// the segments in the other layout are refused and the output stays 320.
+    #[test]
+    fn layout_changes_carry_a_size_change_through_an_encoder_only_when_asked() {
+        gst::init().unwrap();
+        for e in ["x264enc", "mpegtsmux", "tee"] {
+            if gst::ElementFactory::find(e).is_none() {
+                eprintln!("no {}: skipped", e);
+                return;
+            }
+        }
+        let (widths, before, after, error) = play_across_a_size_change(true);
+        assert_eq!(error, None, "pipeline error with layout_changes");
+        assert_eq!(widths, vec![320, 640], "widths with layout_changes");
+        assert!(
+            before > 0 && after > 0,
+            "TS before {} after {}",
+            before,
+            after
+        );
+        let (widths, _, _, error) = play_across_a_size_change(false);
+        assert_eq!(error, None, "pipeline error without layout_changes");
+        assert_eq!(widths, vec![320], "widths without layout_changes");
+    }
+
     /// The audio of a player on a source with sound: nothing but silence
     /// unless it plays forward at 1x with the audio switch on, one buffer
     /// per tick without a hole, the tone itself without a click or a dip at
