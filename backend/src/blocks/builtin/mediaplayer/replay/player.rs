@@ -25,7 +25,17 @@
 //!   cursor, then shows the new source.
 
 use super::super::bridge::NetworkBuffer;
+use super::audio::{self, AudioClip, AudioOut, AudioStore, Want};
 use super::backoff::{worth_warning, Backoff};
+#[cfg(test)]
+use super::cache::Hold;
+use super::cache::{by_urgency, within_budget, Fetcher, SegmentStore};
+use super::decode::{
+    caps_frame_rate, choose_memory, decode_timeout, map_to_grid, origin_pts, pick_decoder,
+    DecodeError, FrameMemory, PipelineThreads, SegmentDecoder, AUDIO_PREROLL,
+};
+use super::source::{Segment, SourceIndex};
+
 /// How much of a looping cue's start stays decoded (source time).
 const LOOP_HEAD_NS: i64 = 2 * S;
 
@@ -38,16 +48,6 @@ fn pin_loop_head(wanted: &mut Vec<Arc<Segment>>, head: Vec<Arc<Segment>>) {
         }
     }
 }
-
-use super::audio::{self, AudioClip, AudioOut, AudioStore, Want};
-#[cfg(test)]
-use super::cache::Hold;
-use super::cache::{by_urgency, within_budget, Fetcher, SegmentStore};
-use super::decode::{
-    caps_frame_rate, choose_memory, decode_timeout, map_to_grid, origin_pts, pick_decoder,
-    DecodeError, FrameMemory, PipelineThreads, SegmentDecoder, AUDIO_PREROLL,
-};
-use super::source::{Segment, SourceIndex};
 use super::timeline::{
     tick_rt, Clip, DecodeRecord, OpenedSource, PlayerConfig, PlayerStats, ReplayTimeline,
     SourceControl, SourceIdent,
@@ -1403,14 +1403,14 @@ fn pick_decodes(
 /// A segment for a decode worker, and the lane it is from.
 type DecodeJob = (Arc<Lane>, Arc<Segment>);
 
-/// Whether frames in caps `b` can go out under caps `a`: same memory,
-/// format, size and interlacing (frame rate and colorimetry aside).
 /// Whether a segment decoded as `decoded` is refused because the output so far
 /// is `out`: only without `layout_changes`, and only for another layout.
 fn refuses_layout(layout_changes: bool, out: &gst::Caps, decoded: &gst::Caps) -> bool {
     !layout_changes && !same_layout(out, decoded)
 }
 
+/// Whether frames in caps `b` can go out under caps `a`: same memory,
+/// format, size and interlacing (frame rate and colorimetry aside).
 fn same_layout(a: &gst::Caps, b: &gst::Caps) -> bool {
     let memory = |c: &gst::Caps| {
         c.features(0)

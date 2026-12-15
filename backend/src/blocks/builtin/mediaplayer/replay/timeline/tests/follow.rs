@@ -241,6 +241,25 @@ fn a_follower_holds_where_it_was_when_the_leader_goes_away() {
     assert!(cams.following().is_none());
 }
 
+/// A client's offset is any i64: the extremes are refused, not overflowed.
+#[test]
+fn an_offset_outside_the_limit_is_refused_including_i64_min() {
+    let (_clip, cams, _keep) = groups();
+    for bad in [i64::MIN, i64::MIN + 1, i64::MAX, 90_000_000, -90_000_000] {
+        assert!(
+            matches!(
+                cams.apply_at(follow("clip", Some(bad)), 0),
+                Err(CommandError::Invalid(_))
+            ),
+            "offset_ms {} must be refused",
+            bad
+        );
+        assert!(cams.following().is_none());
+    }
+    cams.apply_at(follow("clip", Some(1000)), 0).unwrap();
+    assert!(cams.following().is_some());
+}
+
 /// A flow restart (its players go and new ones register) starts the group
 /// afresh: it does not come back still following a leader, refusing every
 /// command until an `unfollow`.

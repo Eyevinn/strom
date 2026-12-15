@@ -1064,7 +1064,7 @@ mod tests {
             .unwrap();
         // The selector commits `active-pad` when the next buffer or stream
         // start reaches it, so the readback is only meaningful once the flow
-        // runs (see the integration test).
+        // runs (a unit test cannot see it; it needs a running flow).
         assert!(program_of(selector, "other").is_none());
         assert!(
             set_program(selector, ACTIVE_INPUT_PROPERTY, &PropertyValue::UInt(3))

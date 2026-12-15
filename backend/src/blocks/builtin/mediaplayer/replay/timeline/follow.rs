@@ -125,7 +125,7 @@ impl ReplayTimeline {
         client_ref: Option<String>,
         now: i64,
     ) -> Result<Applied, CommandError> {
-        if offset_ms.abs() > MAX_SOURCE_OFFSET_MS {
+        if !(-MAX_SOURCE_OFFSET_MS..=MAX_SOURCE_OFFSET_MS).contains(&offset_ms) {
             return Err(CommandError::Invalid(format!(
                 "follow: offset_ms is outside -{} .. {}",
                 MAX_SOURCE_OFFSET_MS, MAX_SOURCE_OFFSET_MS
