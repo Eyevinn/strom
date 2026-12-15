@@ -126,8 +126,18 @@ impl Settings {
             strip: StripParams {
                 strip_inputs,
                 columns: uint(properties, "columns", DEFAULT_COLUMNS as u64) as usize,
-                tile_width: uint(properties, "tile_width", DEFAULT_TILE_WIDTH as u64) as u32,
-                tile_height: uint(properties, "tile_height", DEFAULT_TILE_HEIGHT as u64) as u32,
+                tile_width: u32::try_from(uint(
+                    properties,
+                    "tile_width",
+                    DEFAULT_TILE_WIDTH as u64,
+                ))
+                .unwrap_or(u32::MAX),
+                tile_height: u32::try_from(uint(
+                    properties,
+                    "tile_height",
+                    DEFAULT_TILE_HEIGHT as u64,
+                ))
+                .unwrap_or(u32::MAX),
             },
             program: (uint(properties, "program", 0) as usize).min(num_inputs - 1),
             buses: uint(properties, "buses", 1) as usize,
