@@ -241,6 +241,26 @@ fn a_follower_holds_where_it_was_when_the_leader_goes_away() {
     assert!(cams.following().is_none());
 }
 
+/// A flow restart (its players go and new ones register) starts the group
+/// afresh: it does not come back still following a leader, refusing every
+/// command until an `unfollow`.
+#[test]
+fn a_follow_does_not_survive_a_restart_of_the_flow() {
+    let (_clip, cams, keep) = groups();
+    cams.apply_at(follow("clip", None), 0).unwrap();
+    assert!(cams.following().is_some());
+    // The flow stops: its player goes. Then it starts again.
+    cams.unregister_player(&keep[1]);
+    let fresh = player("p-restart", BASE, BASE + 60 * S, Some((50, 1)));
+    cams.register_player(&fresh);
+    assert!(
+        cams.following().is_none(),
+        "still following after a restart"
+    );
+    assert!(cams.state().following.is_none());
+    cams.apply_at(Command::FollowLive { on: false }, 0).unwrap();
+}
+
 #[test]
 fn a_leader_held_on_its_cue_shows_live_when_asked_and_is_followed_once_it_plays() {
     let (clip, cams, _keep) = groups();

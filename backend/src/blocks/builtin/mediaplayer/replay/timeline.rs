@@ -727,6 +727,9 @@ impl ReplayTimeline {
             self.margin_set_ns.store(UNKNOWN, Ordering::Relaxed);
             self.wall_k.store(UNKNOWN, Ordering::Relaxed);
             *lock(&self.follow_live_set) = None;
+            // A new run does not follow: the link was to a leader of the last
+            // one, and a group that follows refuses every other command.
+            *lock(&self.follow) = None;
             self.audio_on.store(true, Ordering::Relaxed);
             self.commanded.store(false, Ordering::Relaxed);
             self.start_live.store(false, Ordering::Relaxed);
