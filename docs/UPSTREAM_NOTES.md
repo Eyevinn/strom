@@ -626,8 +626,10 @@ workaround can go once we move past that version.
   Switcher builder tests cover the topology that avoids it.
 - **Upstream:** not searched.
 - **Found in:** Strip Switcher with two buses and strip sets. Workaround: a leaky `queue`
-  behind each selector's source pad, so the push under the lock never waits (only when the
-  block has two buses or several strip sets).
+  behind each selector's source pad, so the push under the lock never waits. Built for every
+  selector of the block, with one bus as with two: the cycle was only seen with two buses, but
+  its mechanism (one selector, an aggregator behind it that sends events upstream, and a cut)
+  does not need a second one, and a block with one bus has not been shown safe without it.
 
 ### `input-selector` with `sync-streams=true`: an input with no data stalls the other pads' upstream
 - **Seen on:** GStreamer 1.28.9 (Homebrew, macOS, Apple M5).

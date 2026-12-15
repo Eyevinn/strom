@@ -620,34 +620,46 @@ impl ReplayPlayer {
                 None => *caps = Some(decoded.caps.clone()),
             }
         }
-        // The audio of the same segment, after the picture: audio that
-        // cannot be decoded leaves the segment without sound, never without
-        // its picture.
-        let audio_clip = match (audio_bytes, origin) {
-            (Some(b), Some(o)) => self.decode_audio_clip(lane, seg, b, container.as_deref(), o),
-            _ => None,
-        };
+        // The picture first: it is stored and announced before any audio is
+        // decoded, so audio that is slow or hangs (each of its steps may take
+        // up to the decode timeout) delays no picture.
+        let mut picture_bytes = 0u64;
         if let (Some(lo), Some(hi)) = (frames.first().map(|f| f.0), frames.last().map(|f| f.0)) {
-            let bytes: u64 = frames.iter().map(|(_, b)| b.size() as u64).sum::<u64>()
-                + audio_clip.as_ref().map_or(0, AudioClip::bytes);
+            picture_bytes = frames.iter().map(|(_, b)| b.size() as u64).sum::<u64>();
             let mut store = lock(&lane.decoded);
-            if let Some(c) = audio_clip {
-                store.audio.insert(c);
-            }
             if seg.duration_ns() > 0 {
-                store.bytes_per_s = bytes as f64 * 1e9 / seg.duration_ns() as f64;
+                store.bytes_per_s = picture_bytes as f64 * 1e9 / seg.duration_ns() as f64;
             }
             store.segments.insert(
                 seg.start_ns,
                 DecodedSegment {
                     first: lo,
                     last: hi,
-                    bytes,
+                    bytes: picture_bytes,
                 },
             );
             store.layouts.insert(seg.start_ns, decoded.caps.clone());
             store.frames.extend(frames);
             lane.frame_ready.notify_all();
+        }
+        // The audio of the same segment, after the picture: audio that cannot
+        // be decoded leaves the segment without sound, never without its
+        // picture. It joins the segment's bytes, and is dropped if the segment
+        // was evicted meanwhile.
+        if picture_bytes > 0 {
+            if let (Some(b), Some(o)) = (audio_bytes, origin) {
+                if let Some(c) = self.decode_audio_clip(lane, seg, b, container.as_deref(), o) {
+                    let mut store = lock(&lane.decoded);
+                    if let Some(d) = store.segments.get_mut(&seg.start_ns) {
+                        d.bytes += c.bytes();
+                        let total = d.bytes;
+                        store.audio.insert(c);
+                        if seg.duration_ns() > 0 {
+                            store.bytes_per_s = total as f64 * 1e9 / seg.duration_ns() as f64;
+                        }
+                    }
+                }
+            }
         }
         stats.note_decode(DecodeRecord {
             start_ns: seg.start_ns,

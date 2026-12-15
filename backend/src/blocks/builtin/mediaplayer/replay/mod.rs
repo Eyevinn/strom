@@ -1724,7 +1724,7 @@ mod tests {
         gst::init().unwrap();
         for e in ["x264enc", "mpegtsmux", "tee"] {
             if gst::ElementFactory::find(e).is_none() {
-                eprintln!("no {}: skipped", e);
+                skip_for_missing_elements(e);
                 return;
             }
         }

@@ -168,13 +168,6 @@ impl Settings {
         }
     }
 
-    /// Whether the selectors get a queue behind them (see `decoupling_queue`):
-    /// with a second bus or strip sets. With one bus and one set they have none
-    /// (the queues in front of the selector sink pads are there either way).
-    pub fn decoupled(&self) -> bool {
-        self.buses == 2 || self.strip_sets > 1
-    }
-
     /// Refuse settings that cannot be built: a bus count outside
     /// 1 ..= [`MAX_BUSES`], no strip sets, or strip sets that need more inputs
     /// than the block has.
@@ -253,8 +246,7 @@ fn make(factory: &str, name: &str) -> Result<gst::Element, BlockBuildError> {
         .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", name, e)))
 }
 
-/// A leaky queue behind a selector's source pad, which a block with two
-/// buses or several strip sets needs. This is the exception `CLAUDE.md` allows
+/// A leaky queue behind a selector's source pad. This is the exception `CLAUDE.md` allows
 /// to its rule on queue defaults: it breaks a lock cycle, it is not a latency
 /// setting (docs/UPSTREAM_NOTES.md, Switching).
 ///
@@ -268,7 +260,7 @@ fn make(factory: &str, name: &str) -> Result<gst::Element, BlockBuildError> {
 /// blocks the push (it drops the oldest buffer when full) cannot be part of
 /// that cycle.
 ///
-/// A block that needs this also runs its selectors with `sync-streams` off: an
+/// The selectors also run with `sync-streams` off: an
 /// inactive pad's buffers are dropped at once instead of the pad's thread
 /// waiting for the active pad's running time. With sync on and an active input
 /// that has no data (a paused or empty player), the waiting pad's queue never
@@ -421,7 +413,8 @@ impl BlockBuilder for StripSwitcherBuilder {
         for bus_id in bus_ids.iter().take(settings.buses) {
             let selector_id = id(bus_id);
             let selector = make("input-selector", &selector_id)?;
-            selector.set_property("sync-streams", !settings.decoupled());
+            // Always off (see `decoupling_queue`).
+            selector.set_property("sync-streams", false);
             selector.set_property("cache-buffers", false);
             keep_program_stream_continuous(&selector);
             bus_selectors.push((
@@ -437,10 +430,6 @@ impl BlockBuilder for StripSwitcherBuilder {
         // to the pad.
         let strip_inputs = layout.tiles.len();
         let sets = settings.strip_sets;
-        // Selectors with a second bus or strip sets are decoupled from what
-        // is behind them (see `decoupling_queue`). A block with one bus and one
-        // set is built as it always was.
-        let decouple = settings.decoupled();
         let mut tile_pads: Vec<ElementPadRef> = Vec::with_capacity(strip_inputs);
         let mut tile_selectors: Vec<(String, gst::Element, Vec<gst::Pad>)> = Vec::new();
         for (t, tile) in layout.tiles.iter().enumerate() {
@@ -626,10 +615,10 @@ impl BlockBuilder for StripSwitcherBuilder {
                 .map_err(|e| BlockBuildError::ElementCreation(format!("{}_caps: {}", prefix, e)))?;
             let mut chain = vec![&selector_id, &convert_id, &scale_id, &rate_id, &caps_id];
             let q_id = id(&format!("{}_q", bus_ids[bus]));
-            if decouple {
-                chain.insert(1, &q_id);
-                elements.push((q_id.clone(), decoupling_queue(&q_id)?));
-            }
+            // A queue behind every selector, whatever the buses and sets (see
+            // `decoupling_queue`).
+            chain.insert(1, &q_id);
+            elements.push((q_id.clone(), decoupling_queue(&q_id)?));
             for w in chain.windows(2) {
                 links.push((
                     ElementPadRef::pad(w[0], "src"),
@@ -1448,6 +1437,16 @@ mod tests {
     fn one_bus_and_one_set_is_the_block_it_was() {
         let r = built(&[("num_inputs", u(6)), ("strip_inputs", u(4))]).unwrap();
         let ids = ids_of(&r);
+        // The selector has a queue behind it and syncs no streams, as with two
+        // buses (the deadlock mechanism does not need a second selector).
+        assert!(ids.contains(&"t:selector_q".to_string()));
+        let sel = r
+            .elements
+            .iter()
+            .find(|(i, _)| i == "t:selector")
+            .map(|(_, e)| e.clone())
+            .unwrap();
+        assert!(!sel.property::<bool>("sync-streams"));
         assert!(ids
             .iter()
             .all(|i| !i.contains("prv") && !i.contains("strip_sel")));
