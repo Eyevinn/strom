@@ -197,6 +197,10 @@ pub struct Output {
     /// The `source` property as given, and how to open another source; a
     /// player without it cannot switch source.
     pub switching: Option<(String, Arc<OpenSource>)>,
+    /// The source may change layout over time (`layout_changes`): the output
+    /// follows the frame shown. Off: a segment in another layout than the
+    /// output's is refused.
+    pub layout_changes: bool,
 }
 
 pub struct ReplayPlayer {
@@ -206,6 +210,8 @@ pub struct ReplayPlayer {
     /// Lock order: `lanes` before any lock of a lane.
     lanes: Mutex<Lanes>,
     switching: Option<Arc<OpenSource>>,
+    /// See `Output::layout_changes`.
+    layout_changes: bool,
     /// Seconds of coded bytes a fetcher reads ahead.
     prefetch_s: u64,
     appsrc: gst::glib::WeakRef<gst_app::AppSrc>,
@@ -257,6 +263,7 @@ impl ReplayPlayer {
             clip,
             config,
             switching,
+            layout_changes,
         } = output;
         let ident = SourceIdent {
             source: config.source.clone(),
@@ -296,6 +303,7 @@ impl ReplayPlayer {
                 pending: None,
             }),
             switching,
+            layout_changes,
             prefetch_s,
             timeline,
             stats,
@@ -398,6 +406,10 @@ impl ReplayPlayer {
     fn lanes(&self) -> (Arc<Lane>, Option<Arc<Lane>>) {
         let l = lock(&self.lanes);
         (Arc::clone(&l.current), l.pending.clone())
+    }
+
+    fn is_current(&self, lane: &Arc<Lane>) -> bool {
+        Arc::ptr_eq(&lock(&self.lanes).current, lane)
     }
 
     /// Stop the player for good (its flow stopped or was torn down): every
@@ -585,8 +597,27 @@ impl ReplayPlayer {
             }
             // The output starts in the first layout decoded.
             let mut caps = lock(&self.caps);
-            if caps.is_none() {
-                *caps = Some(decoded.caps.clone());
+            match caps.as_ref() {
+                // Without `layout_changes` the output caps are those of the
+                // first decoded segment, and a segment in another layout would
+                // go out under the wrong caps.
+                Some(out) if !self.layout_changes && !same_layout(out, &decoded.caps) => {
+                    let e = format!(
+                        "decoded as {}, the output is {}; not shown",
+                        decoded.caps, out
+                    );
+                    // A source switched to that cannot go out: the switch
+                    // gives up, instead of holding the last picture until
+                    // it times out.
+                    drop(caps);
+                    drop(lane_caps);
+                    if !self.is_current(lane) {
+                        *lock(&lane.error) = Some(e.clone());
+                    }
+                    return Err(e);
+                }
+                Some(_) => {}
+                None => *caps = Some(decoded.caps.clone()),
             }
         }
         // The audio of the same segment, after the picture: audio that

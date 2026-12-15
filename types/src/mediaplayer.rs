@@ -137,6 +137,11 @@ pub const START_MODE_PROPERTY: &str = "start_mode";
 /// Timeline mode, real-time: the player also decodes the source's audio and
 /// has an `audio_out` pad (default off: video only).
 pub const AUDIO_PROPERTY: &str = "audio";
+/// Timeline mode: a source may change picture size over time (default off:
+/// a segment decoded in another layout than the output's is refused, as in
+/// a Media Player that has no such property). On: the output follows the
+/// frame shown and sends new caps downstream when the layout changes.
+pub const LAYOUT_CHANGES_PROPERTY: &str = "layout_changes";
 /// Timeline mode: trim, ms; the angle's media moves this much on the group's
 /// axis, positive later.
 pub const OFFSET_MS_PROPERTY: &str = "offset_ms";

@@ -54,9 +54,9 @@ use strom_types::element::ElementPadRef;
 use strom_types::mediaplayer::{
     timeline_group, AUDIO_PROPERTY, CLIP_IN_PROPERTY, CLIP_OUT_PROPERTY, CLIP_SPEED_PROPERTY,
     DECODED_AHEAD_PROPERTY, DEFAULT_DECODED_AHEAD_S, FOLLOW_LIVE_PROPERTY, GROUP_PROPERTY,
-    JOG_GRID_PROPERTY, LIVE_MARGIN_PROPERTY, OFFSET_MS_PROPERTY, OUTPUT_FRAMERATE_PROPERTY,
-    PACING_OFFLINE, PACING_PROPERTY, PACING_REALTIME, PRIVATE_GROUP_PREFIX, READ_AHEAD_PROPERTY,
-    SOURCE_PROPERTY, START_MODE_PROPERTY,
+    JOG_GRID_PROPERTY, LAYOUT_CHANGES_PROPERTY, LIVE_MARGIN_PROPERTY, OFFSET_MS_PROPERTY,
+    OUTPUT_FRAMERATE_PROPERTY, PACING_OFFLINE, PACING_PROPERTY, PACING_REALTIME,
+    PRIVATE_GROUP_PREFIX, READ_AHEAD_PROPERTY, SOURCE_PROPERTY, START_MODE_PROPERTY,
 };
 use strom_types::replay::{ReplayJogGrid, ReplayTarget};
 use strom_types::{FlowId, PropertyValue};
@@ -495,6 +495,11 @@ pub fn build(
             rate: output_rate,
             clip,
             config,
+            layout_changes: matches!(
+                properties.get(LAYOUT_CHANGES_PROPERTY),
+                Some(PropertyValue::Bool(true))
+            ) || prop_str(properties, LAYOUT_CHANGES_PROPERTY).as_deref()
+                == Some("true"),
             switching: Some((
                 source.clone(),
                 source_opener(properties, &media_path, flow_id, spec),

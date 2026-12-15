@@ -359,7 +359,10 @@ impl BlockBuilder for StripSwitcherBuilder {
             .map_err(|e| BlockBuildError::ElementCreation(format!("compositor: {}", e)))?;
         strip_mixer.set_property_from_str("background", "black");
         if strip_mixer.has_property("latency") {
-            strip_mixer.set_property_from_str("latency", &(latency_ms * 1_000_000).to_string());
+            strip_mixer.set_property_from_str(
+                "latency",
+                &latency_ms.saturating_mul(1_000_000).to_string(),
+            );
         }
         if strip_mixer.has_property("ignore-inactive-pads") {
             strip_mixer.set_property("ignore-inactive-pads", true);
@@ -496,8 +499,9 @@ impl BlockBuilder for StripSwitcherBuilder {
             // A deselected input must never hold back the strip or the other
             // bus: each bus branch drops the oldest frames when it is not read.
             // The CLAUDE.md exception for a leaky queue in front of a selector
-            // sink pad; the cycle it also helps with is in docs/UPSTREAM_NOTES.md,
-            // Switching.
+            // sink pad (and for its three-buffer size: it is only here to be
+            // dropped from, so it is short); the cycle it also helps with is
+            // in docs/UPSTREAM_NOTES.md, Switching.
             for (bus, (selector_id, selector, pads)) in bus_selectors.iter_mut().enumerate() {
                 let bus_queue_id = id(&format!("{}_queue_{}", bus_prefixes[bus], i));
                 let bus_queue = gst::ElementFactory::make("queue")

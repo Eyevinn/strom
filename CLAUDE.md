@@ -50,7 +50,7 @@
 
 ## GStreamer Queues
 - Leave `queue`, `queue2`, and `multiqueue` elements with default property values unless there is a documented latency requirement that justifies overriding them.
-- Exceptions, each said and linked where the queue is created: a leaky queue (`leaky=downstream`) behind an `input-selector` source pad, to keep the selector's push lock out of a deadlock cycle (`docs/UPSTREAM_NOTES.md`, Switching); a leaky queue in front of a selector sink pad, so an input that is not selected, and so not read, cannot hold back the tee that feeds the other branches; and `flush-on-eos` on an input queue, as the `compositor` block does. None is a latency tool: do not use one to hide a slow consumer.
+- Exceptions, each said and linked where the queue is created: a leaky queue (`leaky=downstream`) behind an `input-selector` source pad, to keep the selector's push lock out of a deadlock cycle (`docs/UPSTREAM_NOTES.md`, Switching); a leaky queue in front of a selector sink pad, so an input that is not selected, and so not read, cannot hold back the tee that feeds the other branches (it is short, three buffers, because it is only there to be dropped from); and `flush-on-eos` on an input queue, as the `compositor` block does. None is a latency tool: do not use one to hide a slow consumer.
 
 ## Block Guidelines
 @docs/BLOCK_GUIDELINES.md

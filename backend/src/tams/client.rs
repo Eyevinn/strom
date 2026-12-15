@@ -1120,9 +1120,6 @@ impl TamsClient {
 mod tests {
     use super::*;
 
-    /// A server that closes the first connection without an answer (the
-    /// store dropped an idle keep-alive connection the client then reused)
-    /// and serves the next: the object arrives within one fetch, no backoff.
     /// Only the replay reader shortens the pool's idle timeout; every other user
     /// of the client keeps the HTTP client's default.
     #[test]
@@ -1148,6 +1145,9 @@ mod tests {
         );
     }
 
+    /// A server that closes the first connection without an answer (the
+    /// store dropped an idle keep-alive connection the client then reused)
+    /// and serves the next: the object arrives within one fetch, no backoff.
     #[tokio::test]
     async fn a_closed_connection_is_retried_at_once_on_a_new_one() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

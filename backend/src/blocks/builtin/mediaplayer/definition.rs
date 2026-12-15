@@ -8,8 +8,8 @@ use strom_types::mediaplayer::{
     PACING_OFFLINE, PACING_PROPERTY, PACING_REALTIME, READ_AHEAD_PROPERTY, SOURCE_PROPERTY,
 };
 use strom_types::mediaplayer::{
-    AUDIO_PROPERTY, FOLLOW_LIVE_PROPERTY, JOG_GRID_PROPERTY, LIVE_MARGIN_PROPERTY,
-    OFFSET_MS_PROPERTY, START_MODE_PROPERTY,
+    AUDIO_PROPERTY, FOLLOW_LIVE_PROPERTY, JOG_GRID_PROPERTY, LAYOUT_CHANGES_PROPERTY,
+    LIVE_MARGIN_PROPERTY, OFFSET_MS_PROPERTY, START_MODE_PROPERTY,
 };
 use strom_types::{MediaType, PropertyValue};
 
@@ -235,6 +235,18 @@ pub fn media_player_definition() -> BlockDefinition {
                 property_type: PropertyType::Bool,
                 default_value: Some(PropertyValue::Bool(false)),
                 mapping: block_mapping(AUDIO_PROPERTY),
+                live: false,
+                persist: None,
+                visible_when: in_modes(&[PlayerMode::Timeline]),
+            },
+            ExposedProperty {
+                name: LAYOUT_CHANGES_PROPERTY.to_string(),
+                label: "Layout Changes".to_string(),
+                description: "Allow the source to change picture size over time: the output follows the frame shown and sends new caps. Off: such a segment is refused."
+                    .to_string(),
+                property_type: PropertyType::Bool,
+                default_value: Some(PropertyValue::Bool(false)),
+                mapping: block_mapping(LAYOUT_CHANGES_PROPERTY),
                 live: false,
                 persist: None,
                 visible_when: in_modes(&[PlayerMode::Timeline]),
@@ -563,6 +575,7 @@ mod tests {
                 "live_margin_ms",
                 "follow_live",
                 "audio",
+                "layout_changes",
                 "jog_grid",
                 "start_mode",
                 "offset_ms",

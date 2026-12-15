@@ -85,6 +85,10 @@ const LONG_POLL_EARLY_STREAK: u32 = 3;
 /// tries the long form again (the gateway may have been upgraded).
 const LONG_POLL_RETRY: Duration = Duration::from_secs(300);
 
+/// Failures in a row of a poll that asked to wait, after which the polls stay
+/// plain (a gateway that answers the extra query parameters with an error).
+const LONG_POLL_FAILURE_STREAK: u32 = 3;
+
 /// `wait_ms` of the live poll from the environment.
 fn long_poll_ms() -> u32 {
     strom_types::env::var_opt("STROM_REPLAY_LONG_POLL_MS")
@@ -118,6 +122,19 @@ impl LongPoll {
             Some(t) if now < t => 0,
             _ => self.wait_ms,
         }
+    }
+
+    /// A poll that asked to wait failed `failures` times in a row: a gateway
+    /// that refuses the extra query parameters never answers early, so the
+    /// early-answer check cannot see it. Poll plainly for a while. True when it
+    /// switched.
+    fn failed(&mut self, asked_ms: u32, failures: u32, now: Instant) -> bool {
+        if asked_ms == 0 || failures < LONG_POLL_FAILURE_STREAK {
+            return false;
+        }
+        self.early = 0;
+        self.plain_until = Some(now + LONG_POLL_RETRY);
+        true
     }
 
     /// A poll asked to wait `asked_ms` and answered after `took`, with or
@@ -978,6 +995,13 @@ impl Fetcher {
                             debug!(
                                 "Replay {}: live poll failed (attempt {}): {:#}",
                                 self.block_id, poll_failures, e
+                            );
+                        }
+                        if long_poll.failed(poll_wait, poll_failures, Instant::now()) {
+                            info!(
+                                "Replay {}: live polls that ask the gateway to hold fail: polling plainly for {} s",
+                                self.block_id,
+                                LONG_POLL_RETRY.as_secs()
                             );
                         }
                         next_poll = Instant::now() + live_poll_retry(seg_ns, poll_failures);
@@ -2279,6 +2303,21 @@ mod tests {
         let polls = lock(&mock.live_polls).clone();
         assert!(!polls.is_empty());
         assert!(polls.iter().all(|(_, w, _)| *w == 0));
+    }
+
+    #[test]
+    fn long_poll_falls_back_when_the_gateway_refuses_the_long_form() {
+        let now = Instant::now();
+        let mut lp = LongPoll::new(3000);
+        assert!(!lp.failed(3000, 1, now));
+        assert!(!lp.failed(3000, 2, now));
+        assert_eq!(lp.wait_ms(now), 3000);
+        assert!(lp.failed(3000, 3, now));
+        assert_eq!(lp.wait_ms(now), 0);
+        // A plain poll that fails says nothing about the long form.
+        let mut plain = LongPoll::new(3000);
+        assert!(!plain.failed(0, 9, now));
+        assert_eq!(plain.wait_ms(now), 3000);
     }
 
     #[test]
