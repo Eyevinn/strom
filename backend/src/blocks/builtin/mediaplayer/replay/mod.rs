@@ -58,7 +58,7 @@ use strom_types::mediaplayer::{
     OUTPUT_FRAMERATE_PROPERTY, PACING_OFFLINE, PACING_PROPERTY, PACING_REALTIME,
     PRIVATE_GROUP_PREFIX, READ_AHEAD_PROPERTY, SOURCE_PROPERTY, START_MODE_PROPERTY,
 };
-use strom_types::replay::{ReplayJogGrid, ReplayTarget};
+use strom_types::replay::{ReplayJogGrid, ReplayTarget, MAX_LIVE_MARGIN_SET_MS};
 use strom_types::{FlowId, PropertyValue};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -109,13 +109,13 @@ pub fn parse_time_ref(s: &str) -> Result<ReplayTarget, String> {
 const MAX_OFFSET_MS: i64 = strom_types::replay::MAX_SOURCE_OFFSET_MS;
 
 /// A player's replay properties and identity.
-fn player_config(
+/// The `live_margin_ms` property: milliseconds, or empty for the computed
+/// margin. Over [`MAX_LIVE_MARGIN_SET_MS`] it is refused, as the `live` command
+/// refuses it.
+fn live_margin_property(
     properties: &HashMap<String, PropertyValue>,
-    source: &str,
-    spec: &source::SourceSpec,
-) -> Result<timeline::PlayerConfig, String> {
-    let flow_id = prop_str(properties, "_flow_id").and_then(|s| Uuid::parse_str(&s).ok());
-    let live_margin_ms = match prop_str(properties, LIVE_MARGIN_PROPERTY) {
+) -> Result<Option<u64>, String> {
+    let ms = match prop_str(properties, LIVE_MARGIN_PROPERTY) {
         None => match properties.get(LIVE_MARGIN_PROPERTY) {
             Some(PropertyValue::UInt(u)) => Some(*u),
             Some(PropertyValue::Int(i)) if *i >= 0 => Some(*i as u64),
@@ -126,6 +126,22 @@ fn player_config(
                 .map_err(|_| format!("bad {} '{}', want ms or empty", LIVE_MARGIN_PROPERTY, s))?,
         ),
     };
+    match ms {
+        Some(ms) if ms > MAX_LIVE_MARGIN_SET_MS => Err(format!(
+            "{} {} is over {} ms",
+            LIVE_MARGIN_PROPERTY, ms, MAX_LIVE_MARGIN_SET_MS
+        )),
+        other => Ok(other),
+    }
+}
+
+fn player_config(
+    properties: &HashMap<String, PropertyValue>,
+    source: &str,
+    spec: &source::SourceSpec,
+) -> Result<timeline::PlayerConfig, String> {
+    let flow_id = prop_str(properties, "_flow_id").and_then(|s| Uuid::parse_str(&s).ok());
+    let live_margin_ms = live_margin_property(properties)?;
     let follow_live = match properties.get(FOLLOW_LIVE_PROPERTY) {
         None => true,
         Some(PropertyValue::Bool(b)) => *b,
@@ -569,6 +585,31 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_margin_ms_is_refused_over_the_limit_of_the_live_command() {
+        let props = |v: PropertyValue| -> HashMap<String, PropertyValue> {
+            [(LIVE_MARGIN_PROPERTY.to_string(), v)]
+                .into_iter()
+                .collect()
+        };
+        assert_eq!(live_margin_property(&HashMap::new()), Ok(None));
+        assert_eq!(
+            live_margin_property(&props(PropertyValue::UInt(1500))),
+            Ok(Some(1500))
+        );
+        assert_eq!(
+            live_margin_property(&props(PropertyValue::UInt(MAX_LIVE_MARGIN_SET_MS))),
+            Ok(Some(MAX_LIVE_MARGIN_SET_MS))
+        );
+        for over in [MAX_LIVE_MARGIN_SET_MS + 1, u64::MAX] {
+            let e = live_margin_property(&props(PropertyValue::UInt(over))).unwrap_err();
+            assert!(e.contains("is over"), "{}", e);
+        }
+        let e = live_margin_property(&props(PropertyValue::String("99999999".into()))).unwrap_err();
+        assert!(e.contains("is over"), "{}", e);
+        assert!(live_margin_property(&props(PropertyValue::String("x".into()))).is_err());
+    }
 
     #[test]
     fn layout_changes_is_off_unless_asked_for() {
