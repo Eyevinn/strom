@@ -54,10 +54,11 @@ impl BlockBuilder for MediaPlayerBuilder {
         &self,
         properties: &HashMap<String, PropertyValue>,
     ) -> Option<ExternalPads> {
-        // A timeline player has one video output and no audio (yet). An
-        // invalid mode fails the build; until then show the playlist pads.
+        // A timeline player has one video output, and an audio output when
+        // its `audio` property is on. An invalid mode fails the build; until
+        // then show the playlist pads.
         let (num_video, num_audio) = match PlayerMode::from_properties(properties) {
-            Ok(PlayerMode::Timeline) => (1, 0),
+            Ok(PlayerMode::Timeline) => (1, usize::from(super::replay::audio_wanted(properties))),
             _ => track_counts(properties),
         };
         let mut outputs = Vec::new();
@@ -1104,6 +1105,17 @@ mod tests {
             ("num_audio_tracks", PropertyValue::UInt(2)),
         ]);
         assert_eq!(names(&timeline), ["video_out"]);
+        // `audio` adds the audio output; an export has none.
+        let with_audio = |extra: &[(&str, PropertyValue)]| {
+            let mut v = vec![mode("timeline"), ("audio", PropertyValue::Bool(true))];
+            v.extend(extra.iter().cloned());
+            names(&props_of(&v))
+        };
+        assert_eq!(with_audio(&[]), ["video_out", "audio_out"]);
+        assert_eq!(
+            with_audio(&[("pacing", PropertyValue::String("offline".to_string()))]),
+            ["video_out"]
+        );
         // So does a player that only the legacy properties put in timeline mode.
         let legacy = props_of(&[("replay_group", PropertyValue::String("g".to_string()))]);
         assert_eq!(names(&legacy), ["video_out"]);

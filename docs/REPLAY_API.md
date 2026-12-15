@@ -34,7 +34,7 @@ The schema is in the OpenAPI spec under the `replay` tag. Every WebSocket messag
 ```json
 {
   "api_version": 2,
-  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets"],
+  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels"],
   "groups": [
     {
       "flow_id": "...", "group": "r1", "time_domain": "tai", "ready": "ready",
@@ -125,9 +125,12 @@ Every command may carry `client_ref` (a string of at most 64 characters). It is 
 | `end` | | Go to the last frame every angle has, pause, drop the cue. |
 | `mark` | `label?` (≤ 256 characters), `at?` | Stamp the picture going out now, or the point `at`. Changes nothing. |
 | `follow_live` | `on` | Whether the group goes live by itself (`false`: review mode). |
+| `audio` | `on` | The audio switch, default `true` (state field `audio`). Audio is heard only when it is on and the group plays forward at exactly 1x; at any other speed, in reverse or paused the audio outputs are silent. The motion does not change. |
 | `source` | `source`, `block?` | Switch angle `block` to another source. The motion does not change. |
 | `cue_next` | `in`, `out`, `speed?` (0–8, not 0; default 1), `end_action?`, `source?`, `block?`, `replace?` | Queue a clip to play when the clip playing reaches its out point (see below). The motion does not change. |
 | `clear_queue` | | Empty the queue. The clip playing goes on to its out point and its end action. |
+| `follow` | `group`, `offset_ms?` | Take this group's cursor and speed from another group of the same flow, `offset_ms` later (default 0). The group's own motion and queue are replaced. Every other command is refused (409) until `unfollow`, except `audio` (not motion: the group takes it and answers with the leader's cursor). |
+| `unfollow` | | Stop following. The cursor and speed go on from where the group is, with no cue, not live. |
 
 `end_action` is `freeze` (default), `loop` or `live`.
 
@@ -172,6 +175,10 @@ Every command may carry `client_ref` (a string of at most 64 characters). It is 
 - The switch gives up, and the old source stays, when the new source is not on real TAI, cannot be decoded, decodes into another layout (size, format) than the output, or gives no picture within 10 s. It sends `source_failed` with the reason. A later switch replaces one still pending (`source_failed`, "replaced").
 - Both events carry the `client_ref` of the command that asked for the switch. After the switch the group's range follows the new source (`range_changed`), and discovery shows the new `source`.
 - The angle takes the new source's offset (see [Source offsets](#source-offsets)), else its own `offset_ms`.
+
+### Follow
+
+A group that follows has the leader's cursor and speed at the same running time, plus `offset_ms`: the group's players show that instant. The state has `following: {group, offset_ms}` (null otherwise), and its motion is the leader's with `live` false and no cue. `follow` is refused (409) for a group the flow does not have, for the group itself and for a cycle. If the leader goes away the group stops following and holds where it was. The leader does not know it is followed. A use: a wall of angles that follows the player that plays a clip. `live_while_held: true` shows the live picture while the leader is only cued, held on the first frame of its cue; from the moment it plays or is moved (held mid-clip too) the group is at its moment.
 
 ### The clip queue
 
@@ -252,7 +259,8 @@ The result is the group's motion after the command, the command's `client_ref`, 
 | `ready` | `indexing` (an index is not read), `warming` (read, but frames are not decoded in time yet), `ready`. The group is ready when every angle is; an angle is ready for the run once ten ticks in a row found their frame. |
 | `grid` | `output` and `source`, each `{fps, frame_ns}` or `null`. |
 | `jog_grid`, `follow_live` | As the properties and commands set them. |
-| `live_margin` | `{ms, source}`: `computed` (the edge's step + 400 ms, clamped to 800–3000 ms) or `set` (a property, or `live {margin_ms}`). |
+| `audio_levels` | Per player with `audio` on, keyed by block id (`{}` when none has): `{"peak": [L, R], "rms": [L, R]}` in dBFS, floor -120, mono repeated. Of the audio actually pushed, so -120 whenever it is silent. `peak` is the loudest sample of the last tick, falling about 20 dB in 300 ms; `rms` is of the last tick. |
+| `live_margin` | `{ms, source}`: `computed` (the edge's step + 400 ms, clamped to 800–3000 ms) or `set` (a property, or `live {margin_ms}`). The margin is how far behind the live edge the cursor sits. Where the group's times are real TAI (`time_domain` `tai`), the live edge is taken from the host's wall clock: the wall clock less the least lag any group of the same store has seen of its index behind it, less one segment. It is the same instant for every group of the store, so two flows (a program and a preview) that play live have the same cursor to within about 40 ms, however their index polls fall. The cursor follows that line smoothly: a change of the line (the shared lag moves at most 5 ms per second) or a drift of the clocks is closed at most 20 ms per second and not at all inside 20 ms, and a late poll holds the cursor at the end of the media the index has, then it goes on from there. It does not assume the recorder's clock equals this host's: a skew only changes the lag. Keep the margin at least one segment, so every group has the media at the cursor; with less, or while the index has nothing newer (the store is down), the cursor stays on the media the index has. Without real TAI the edge is the one the index knows. |
 | `motion` | `cursor` (`at`, `frame`), `speed`, `live`, `cue`, `ramp` (`from`, `to`, `duration_ms`, `remaining_ms`). `null` until there is media. |
 | `on_air` | The picture going out: `at`, `frame`, `behind_live_ms` (against `live_edge`, a sawtooth), `behind_live_estimate_ms` (against the estimate, smooth: the one to show), `age_ms` (only `tai`). `null` until a picture went out. |
 | `range` | `start` (the earliest angle's start), `live_edge` (the end of what every angle has), `end` (the last any angle has; the cursor is clamped to `end − 1`), `live_edge_estimate` (the edge between the index's steps: smooth, updated every tick, never steps back, not even when `live_edge` does, e.g. an angle with less media comes; it then holds until the edge passes it), `growing`. Instants, not floored to frames. |
