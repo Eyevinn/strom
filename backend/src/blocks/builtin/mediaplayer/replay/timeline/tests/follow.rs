@@ -241,6 +241,22 @@ fn a_follower_holds_where_it_was_when_the_leader_goes_away() {
     assert!(cams.following().is_none());
 }
 
+/// An end of a follow names the leader it looked at: a follow of another
+/// group that came in since is not ended by it (the `leader()` and `unfollow`
+/// paths use this).
+#[test]
+fn ending_a_follow_ends_only_the_follow_that_was_looked_at() {
+    let (clip, cams, _keep) = groups();
+    cams.apply_at(follow("clip", None), 0).unwrap();
+    // Another leader than the one followed: nothing ends.
+    assert!(!cams.clear_follow_of(Arc::as_ptr(&cams)));
+    assert!(cams.following().is_some());
+    // The one followed: it ends, once.
+    assert!(cams.clear_follow_of(Arc::as_ptr(&clip)));
+    assert!(cams.following().is_none());
+    assert!(!cams.clear_follow_of(Arc::as_ptr(&clip)));
+}
+
 /// A client's offset is any i64: the extremes are refused, not overflowed.
 #[test]
 fn an_offset_outside_the_limit_is_refused_including_i64_min() {

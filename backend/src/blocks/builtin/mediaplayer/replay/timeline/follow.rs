@@ -68,7 +68,11 @@ impl ReplayTimeline {
         if let Some(leader) = weak.upgrade() {
             return Some((leader, offset));
         }
-        *lock(&self.follow) = None;
+        // The leader is gone. End this link, and only this one: a `follow`
+        // applied since the look above has its own leader and stays.
+        if !self.clear_follow_of(weak.as_ptr()) {
+            return None;
+        }
         *lock(&self.anchor) = Anchor {
             rt,
             tai: last,
@@ -76,6 +80,21 @@ impl ReplayTimeline {
             ..super::START_ANCHOR
         };
         None
+    }
+
+    /// End the follow whose leader is at `leader`, and no other: false when the
+    /// group follows nothing or another leader by now (a `follow` came in
+    /// between the caller's look and this).
+    pub(super) fn clear_follow_of(&self, leader: *const ReplayTimeline) -> bool {
+        let mut f = lock(&self.follow);
+        if f.as_ref()
+            .is_some_and(|l| std::ptr::eq(l.leader.as_ptr(), leader))
+        {
+            *f = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether this group shows the live picture while the leader is held on
@@ -184,7 +203,11 @@ impl ReplayTimeline {
             .cursor_tai(now)
             .ok_or_else(|| conflict("unfollow: the leader has no media"))?;
         let tai = tai.saturating_add(offset).clamp(b.start, b.end - 1);
-        *lock(&self.follow) = None;
+        // Only the follow looked at above: a `follow` of another group that came
+        // in meanwhile is not ended, and the caller is told.
+        if !self.clear_follow_of(Arc::as_ptr(&leader)) {
+            return Err(conflict("unfollow: the group's follow changed meanwhile"));
+        }
         *lock(&self.anchor) = Anchor {
             rt: now,
             tai: Some(tai),
