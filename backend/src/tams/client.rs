@@ -351,12 +351,18 @@ pub struct TamsClient {
     api: reqwest::Client,
     /// Presigned object URLs (no credentials): any host, normal redirects.
     objects: reqwest::Client,
+    /// How long an idle pooled connection is kept; `None`: the HTTP client's
+    /// default.
+    pool_idle_timeout: Option<Duration>,
 }
 
-/// Idle connections are dropped from the pool after this: shorter than the
+/// For a client that polls a gateway for a long time (the replay reader):
+/// idle connections are dropped from the pool after this, shorter than the
 /// keep-alive of a typical object store or proxy, so a connection the server
-/// has already closed is rarely picked for the next request.
-const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// has already closed is rarely picked for the next request. Not the default of
+/// [`TamsClient::new`]: the other users of the client (the TAMS output, the
+/// uploader, retention) keep the HTTP client's own pool timeout.
+pub(crate) const READER_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Tries of an idempotent GET that finds its (pooled) connection closed by
 /// the other end before an answer: the retries are at once, on a new
@@ -412,21 +418,46 @@ impl TamsClient {
     /// http(s), and for OSC auth whose SAT may not go to this gateway (see
     /// [`osc_service_id`]).
     pub fn new(base_url: impl Into<String>, auth: AuthMethod) -> Result<Self> {
+        Self::build(base_url, auth, None)
+    }
+
+    /// As [`TamsClient::new`], and idle pooled connections are dropped after
+    /// `idle`. For a client that polls a gateway for a long time.
+    pub fn with_pool_idle_timeout(
+        base_url: impl Into<String>,
+        auth: AuthMethod,
+        idle: Duration,
+    ) -> Result<Self> {
+        Self::build(base_url, auth, Some(idle))
+    }
+
+    /// How long an idle pooled connection is kept; `None`: the HTTP client's
+    /// default.
+    pub fn pool_idle_timeout(&self) -> Option<Duration> {
+        self.pool_idle_timeout
+    }
+
+    fn build(
+        base_url: impl Into<String>,
+        auth: AuthMethod,
+        pool_idle_timeout: Option<Duration>,
+    ) -> Result<Self> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let base = check_gateway_url(&base_url)?;
         if let AuthMethod::Osc { service_id, .. } = &auth {
             check_osc_gateway(&base_url, service_id, gateway_is_allow_listed(&base_url))
                 .map_err(|e| anyhow!(e))?;
         }
-        let api = reqwest::Client::builder()
+        let mut api = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
-            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-            .redirect(same_origin_redirects())
-            .build()
-            .context("building TAMS HTTP client")?;
-        let objects = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .redirect(same_origin_redirects());
+        let mut objects = reqwest::Client::builder().timeout(Duration::from_secs(30));
+        if let Some(idle) = pool_idle_timeout {
+            api = api.pool_idle_timeout(idle);
+            objects = objects.pool_idle_timeout(idle);
+        }
+        let api = api.build().context("building TAMS HTTP client")?;
+        let objects = objects
             .build()
             .context("building TAMS object HTTP client")?;
         Ok(Self {
@@ -435,6 +466,7 @@ impl TamsClient {
             auth,
             api,
             objects,
+            pool_idle_timeout,
         })
     }
 
@@ -1091,6 +1123,31 @@ mod tests {
     /// A server that closes the first connection without an answer (the
     /// store dropped an idle keep-alive connection the client then reused)
     /// and serves the next: the object arrives within one fetch, no backoff.
+    /// Only the replay reader shortens the pool's idle timeout; every other user
+    /// of the client keeps the HTTP client's default.
+    #[test]
+    fn the_pool_idle_timeout_is_set_only_when_asked_for() {
+        let plain = TamsClient::new("http://gw.example", AuthMethod::None).unwrap();
+        assert_eq!(plain.pool_idle_timeout(), None);
+        let reader = TamsClient::with_pool_idle_timeout(
+            "http://gw.example",
+            AuthMethod::None,
+            READER_POOL_IDLE_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(reader.pool_idle_timeout(), Some(READER_POOL_IDLE_TIMEOUT));
+        let index = crate::blocks::builtin::mediaplayer::replay::source::tams::TamsIndex::new(
+            "http://gw.example",
+            "flow",
+            AuthMethod::None,
+        )
+        .unwrap();
+        assert_eq!(
+            index.pool_idle_timeout_for_test(),
+            Some(READER_POOL_IDLE_TIMEOUT)
+        );
+    }
+
     #[tokio::test]
     async fn a_closed_connection_is_retried_at_once_on_a_new_one() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

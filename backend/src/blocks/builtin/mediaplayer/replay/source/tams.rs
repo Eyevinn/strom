@@ -21,9 +21,18 @@ pub struct TamsIndex {
 impl TamsIndex {
     pub fn new(gateway: &str, flow_id: &str, auth: AuthMethod) -> Result<Self> {
         Ok(Self {
-            client: TamsClient::new(gateway, auth)?,
+            client: TamsClient::with_pool_idle_timeout(
+                gateway,
+                auth,
+                crate::tams::client::READER_POOL_IDLE_TIMEOUT,
+            )?,
             flow_id: flow_id.to_string(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pool_idle_timeout_for_test(&self) -> Option<std::time::Duration> {
+        self.client.pool_idle_timeout()
     }
 
     /// The segments of the first `max_pages` pages of a listing, and whether
