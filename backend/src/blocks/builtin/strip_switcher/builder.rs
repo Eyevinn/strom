@@ -1221,13 +1221,13 @@ mod tests {
                 let s = sink
                     .try_pull_sample(gst::ClockTime::from_seconds(5))
                     .expect("no program audio");
-                let caps = s.caps().unwrap().structure(0).unwrap().clone();
+                let caps = s.caps().unwrap().structure(0).unwrap();
                 assert_eq!(caps.get::<i32>("rate").unwrap(), 48000);
                 assert_eq!(caps.get::<i32>("channels").unwrap(), 2);
                 assert_eq!(caps.get::<&str>("format").unwrap(), "F32LE");
                 let m = s.buffer().unwrap().map_readable().unwrap();
-                for c in m.chunks_exact(4) {
-                    peak = peak.max(f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs());
+                for c in m.as_slice().as_chunks::<4>().0 {
+                    peak = peak.max(f32::from_le_bytes(*c).abs());
                 }
             }
             peak

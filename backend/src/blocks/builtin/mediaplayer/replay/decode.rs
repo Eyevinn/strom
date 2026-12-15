@@ -1333,8 +1333,11 @@ pub fn decode_audio(
                 continue;
             };
             let samples: Vec<f32> = map
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_slice()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
                 .collect();
             let at = first.pts as i64 + rel as i64 - preroll_ns as i64;
             pieces.push((at, samples));

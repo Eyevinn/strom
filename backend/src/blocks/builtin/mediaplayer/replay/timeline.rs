@@ -1094,8 +1094,8 @@ impl ReplayTimeline {
             .unwrap_or(DEFAULT_EDGE_STEP_NS)
     }
 
-    /// The live edge at running time `rt`, from the wall clock: `wall - lag
-    /// - step`, where the lag is the least by which any group of this store
+    /// The live edge at running time `rt`, from the wall clock: `wall - lag - step`,
+    /// where the lag is the least by which any group of this store
     /// has seen the index behind the wall clock (see [`edge::shared_lag`]).
     /// A group sees an edge at some point of its poll, then holds it for up
     /// to a step; the step takes that off, so every group has the media the
@@ -1104,8 +1104,8 @@ impl ReplayTimeline {
     /// own polls, so two flows that play live agree on the cursor. It does
     /// not assume the recorder's clock is this host's: a skew moves the
     /// edge (and so the cursor) equally in every group, and shows as a
-    /// different lag. `None` where the wall clock says nothing: a counter,
-    /// test material, no sample yet.
+    /// different lag. `None` where the wall clock says nothing (a counter, test
+    /// material, no sample yet).
     fn wall_edge(&self, rt: i64) -> Option<i64> {
         if !self.wall_clock_domain() {
             return None;

@@ -400,10 +400,6 @@ impl ReplayPlayer {
         (Arc::clone(&l.current), l.pending.clone())
     }
 
-    fn is_current(&self, lane: &Arc<Lane>) -> bool {
-        Arc::ptr_eq(&lock(&self.lanes).current, lane)
-    }
-
     /// Stop the player for good (its flow stopped or was torn down): every
     /// thread winds down on its own (a decode within its timeout, the fetcher
     /// at once, the others within one loop), and the player leaves its
