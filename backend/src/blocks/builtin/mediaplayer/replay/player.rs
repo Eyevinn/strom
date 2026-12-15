@@ -711,7 +711,7 @@ impl ReplayPlayer {
         let base = seg.first_sample_tai();
         let pieces: Vec<(i64, Vec<f32>)> = pieces
             .into_iter()
-            .map(|(pts, d)| (base + (pts - origin as i64), d))
+            .map(|(pts, d)| (base.saturating_add(pts.saturating_sub(origin as i64)), d))
             .collect();
         // A little beyond the segment: its last AAC frame may end after it.
         const BEYOND: i64 = 25_000_000;

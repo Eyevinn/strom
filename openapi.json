@@ -2842,7 +2842,14 @@
             }
           },
           "400": {
-            "description": "The block's settings do not make a valid strip"
+            "description": "The block's settings do not make a valid strip",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "404": {
             "description": "Flow not found, or the block is not a Strip Switcher"

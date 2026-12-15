@@ -1339,7 +1339,9 @@ pub fn decode_audio(
                 .iter()
                 .map(|c| f32::from_le_bytes(*c))
                 .collect();
-            let at = first.pts as i64 + rel as i64 - preroll_ns as i64;
+            let at = (first.pts as i64)
+                .saturating_add(rel as i64)
+                .saturating_sub(preroll_ns as i64);
             pieces.push((at, samples));
         }
         Ok(pieces)

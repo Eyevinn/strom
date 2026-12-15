@@ -212,6 +212,14 @@ impl Settings {
     pub fn layout(&self) -> Result<StripLayout, String> {
         layout::compute(&self.strip)
     }
+
+    /// The strip layout of a block's properties, only if the block would be
+    /// built with them: the settings are validated as `build` does.
+    pub fn layout_of(properties: &HashMap<String, PropertyValue>) -> Result<StripLayout, String> {
+        let settings = Self::parse(properties);
+        settings.validate(uint(properties, "num_inputs", DEFAULT_INPUTS as u64))?;
+        settings.layout()
+    }
 }
 
 fn make(factory: &str, name: &str) -> Result<gst::Element, BlockBuildError> {
@@ -653,8 +661,10 @@ impl BlockBuilder for StripSwitcherBuilder {
 /// `audio_pgm_out` and, with two buses, `audio_prv_out`. With two buses the
 /// converted audio of an input is split by a tee into one queue per bus, so
 /// both selectors are fed directly from the input and neither selector is in
-/// front of the other. An input whose audio is not connected is silent when
-/// it is on a bus.
+/// front of the other. An input whose audio is not connected sends no audio:
+/// while it is on a bus, that bus's audio output has a gap (an
+/// `input-selector` emits nothing when its active pad has no data), so connect
+/// every input's audio, or leave `audio` off.
 fn build_audio(
     instance_id: &str,
     settings: &Settings,
@@ -1453,6 +1463,30 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect();
         Settings::parse(&props)
+    }
+
+    /// The strip-layout API offers a layout only for settings the block builds
+    /// with: the same validation as `build`.
+    #[test]
+    fn layout_of_refuses_settings_the_block_will_not_build() {
+        let props = |pairs: &[(&str, PropertyValue)]| -> HashMap<String, PropertyValue> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect()
+        };
+        assert!(Settings::layout_of(&props(&[])).is_ok());
+        // Four sets of ten tiles need 40 inputs; the block has 8.
+        let e = Settings::layout_of(&props(&[
+            ("num_inputs", u(8)),
+            ("strip_inputs", u(10)),
+            ("strip_sets", u(4)),
+        ]))
+        .unwrap_err();
+        assert!(!e.is_empty(), "{}", e);
+        assert!(Settings::layout_of(&props(&[("num_inputs", u(41))]))
+            .unwrap_err()
+            .contains("above the limit"));
     }
 
     #[test]

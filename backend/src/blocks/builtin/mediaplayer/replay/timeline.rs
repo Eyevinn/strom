@@ -1245,7 +1245,7 @@ impl ReplayTimeline {
             if cur >= b.live_end - 1 {
                 to = b.live_end - 1;
             } else {
-                let err = cur - line;
+                let err = cur.saturating_sub(line);
                 let slewing = self.slewing.load(Ordering::Relaxed);
                 let band = if slewing {
                     LIVE_SETTLED_NS
