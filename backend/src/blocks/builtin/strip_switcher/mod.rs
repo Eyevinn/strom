@@ -38,12 +38,11 @@
 //! program audio loses audio, instead of holding the cut back). A design with switchers in series (selectors
 //! cascaded) deadlocked in GStreamer's input-selector: a selector committing
 //! its pad pushes an event upstream, into the selector in front of it, while
-//! another thread waits for a lock the first holds. With two buses or several
-//! strip sets each selector has a leaky queue behind its source pad and runs
+//! another thread waits for a lock the first holds. Every selector, with one
+//! bus and one set as with more, has a leaky queue behind its source pad and runs
 //! with `sync-streams` off, because input-selector holds a lock across its push
-//! (see docs/UPSTREAM_NOTES.md, Switching). With one bus and one set the selectors
-//! have no such queue and keep `sync-streams` on; the queues in front of their
-//! sink pads are there either way.
+//! (see docs/UPSTREAM_NOTES.md, Switching). The queues in front of the sink
+//! pads are there as well.
 //!
 //! The block exists so a monitor of many sources costs one encode, not one per
 //! source, and so the program and the strip are cut from the same frames.
