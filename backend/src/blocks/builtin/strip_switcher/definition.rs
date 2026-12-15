@@ -26,6 +26,11 @@ pub const DEFAULT_FRAMERATE: &str = "25/1";
 pub const DEFAULT_LATENCY_MS: u64 = 200;
 /// Property that gives the block audio pads.
 pub const AUDIO_PROPERTY: &str = "audio";
+/// Property that sets the sample rate of the audio pads.
+pub const AUDIO_RATE_PROPERTY: &str = "audio_rate";
+pub const DEFAULT_AUDIO_RATE: u32 = 48_000;
+/// The rates the block accepts for its audio.
+pub const AUDIO_RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
 
 pub fn get_blocks() -> Vec<BlockDefinition> {
     vec![definition()]
@@ -132,6 +137,13 @@ fn definition() -> BlockDefinition {
             "Adds audio_in_<n> pads, one per input, and audio_pgm_out: the program input's audio, cut with the video. Off = video only.",
             PropertyType::Bool,
             PropertyValue::Bool(false),
+        ),
+        block_property(
+            AUDIO_RATE_PROPERTY,
+            "Audio sample rate (Hz)",
+            "With audio on: sample rate of the audio pads in Hz (8000 to 192000).",
+            PropertyType::UInt,
+            PropertyValue::UInt(DEFAULT_AUDIO_RATE as u64),
         ),
         block_property(
             "buses",

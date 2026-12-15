@@ -1,8 +1,9 @@
 //! Pipeline construction for the Strip Switcher block (CPU backend).
 
 use super::definition::{
-    AUDIO_PROPERTY, DEFAULT_COLUMNS, DEFAULT_FRAMERATE, DEFAULT_INPUTS, DEFAULT_LATENCY_MS,
-    DEFAULT_PGM_RESOLUTION, DEFAULT_TILE_HEIGHT, DEFAULT_TILE_WIDTH, MAX_BUSES, MAX_INPUTS,
+    AUDIO_PROPERTY, AUDIO_RATES, AUDIO_RATE_PROPERTY, DEFAULT_AUDIO_RATE, DEFAULT_COLUMNS,
+    DEFAULT_FRAMERATE, DEFAULT_INPUTS, DEFAULT_LATENCY_MS, DEFAULT_PGM_RESOLUTION,
+    DEFAULT_TILE_HEIGHT, DEFAULT_TILE_WIDTH, MAX_BUSES, MAX_INPUTS,
 };
 use super::layout::{self, StripLayout, StripParams};
 use crate::blocks::builtin::vision_mixer::properties::{parse_framerate, parse_resolution};
@@ -76,8 +77,15 @@ pub fn order_patch<V>(properties: &mut [(String, V)]) {
 }
 
 /// Audio of the inputs is converted to this before the selector, so program
-/// audio is one continuous stream however the program is cut.
-const AUDIO_CAPS: &str = "audio/x-raw,format=F32LE,rate=48000,channels=2,layout=interleaved";
+/// audio is one continuous stream however the program is cut. The rate is the
+/// `audio_rate` property (BLOCK_GUIDELINES: a rate is a property); the format
+/// and the two channels are fixed, as the block selects and does not mix.
+fn audio_caps(rate: u32) -> String {
+    format!(
+        "audio/x-raw,format=F32LE,rate={},channels=2,layout=interleaved",
+        rate
+    )
+}
 
 /// The name `program` has on the selector: not a GStreamer property (the
 /// selector takes a pad), so the pipeline's live-property path hands it to
@@ -111,6 +119,8 @@ pub struct Settings {
     /// The block has audio pads: `audio_in_<i>` for each input and
     /// `audio_pgm_out` (and `audio_prv_out` with two buses).
     pub audio: bool,
+    /// The sample rate of the audio, Hz (checked by [`Settings::validate`]).
+    pub audio_rate: u32,
 }
 
 impl Settings {
@@ -149,6 +159,12 @@ impl Settings {
                 Some(PropertyValue::String(s)) => s.trim() == "true",
                 _ => false,
             },
+            audio_rate: u32::try_from(uint(
+                properties,
+                AUDIO_RATE_PROPERTY,
+                DEFAULT_AUDIO_RATE as u64,
+            ))
+            .unwrap_or(u32::MAX),
         }
     }
 
@@ -173,6 +189,14 @@ impl Settings {
             return Err(format!(
                 "buses: {} is outside 1 .. {}",
                 self.buses, MAX_BUSES
+            ));
+        }
+        if self.audio && !AUDIO_RATES.contains(&self.audio_rate) {
+            return Err(format!(
+                "audio_rate: {} is outside {} .. {}",
+                self.audio_rate,
+                AUDIO_RATES.start(),
+                AUDIO_RATES.end()
             ));
         }
         if self.strip_sets == 0 {
@@ -656,7 +680,7 @@ impl BlockBuilder for StripSwitcherBuilder {
 }
 
 /// Bus audio: each input's audio (`audio_in_<i>`) is converted to
-/// 48 kHz stereo F32 and goes to an audio input-selector per bus, which
+/// `audio_rate` stereo F32 and goes to an audio input-selector per bus, which
 /// `program` (and `preview`) cut together with the video selectors. Outputs
 /// `audio_pgm_out` and, with two buses, `audio_prv_out`. With two buses the
 /// converted audio of an input is split by a tee into one queue per bus, so
@@ -697,7 +721,7 @@ fn build_audio(
         let caps_id = id(&format!("audio_caps_{}", i));
         let caps = gst::ElementFactory::make("capsfilter")
             .name(&caps_id)
-            .property("caps", caps_of(AUDIO_CAPS)?)
+            .property("caps", caps_of(&audio_caps(settings.audio_rate))?)
             .build()
             .map_err(|e| BlockBuildError::ElementCreation(format!("audio_caps_{}: {}", i, e)))?;
         for (from, to) in [
@@ -942,31 +966,61 @@ fn keep_program_stream_continuous(selector: &gst::Element) {
     let Some(src) = selector.static_pad("src") else {
         return;
     };
-    let stream_started = std::sync::atomic::AtomicBool::new(false);
-    let last_segment = std::sync::Mutex::new(None::<gst::FormattedSegment<gst::ClockTime>>);
-    src.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_pad, info| {
-        let Some(gst::PadProbeData::Event(event)) = &info.data else {
-            return gst::PadProbeReturn::Ok;
-        };
+    let state = std::sync::Mutex::new(Continuity::default());
+    // Flush events are not in `EVENT_DOWNSTREAM`: asked for on their own, so
+    // the memory of the last segment goes with a flush.
+    src.add_probe(
+        gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::EVENT_FLUSH,
+        move |_pad, info| {
+            let Some(gst::PadProbeData::Event(event)) = &info.data else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.drops(event) {
+                gst::PadProbeReturn::Drop
+            } else {
+                gst::PadProbeReturn::Ok
+            }
+        },
+    );
+}
+
+/// What the selector's source pad has passed on: whether a `stream-start`, and
+/// the last `segment`.
+#[derive(Default)]
+struct Continuity {
+    stream_started: bool,
+    last_segment: Option<gst::FormattedSegment<gst::ClockTime>>,
+}
+
+impl Continuity {
+    /// Whether `event` is a restart that says nothing new, and is dropped.
+    /// A flush clears what is remembered: the pad's segment is gone after it,
+    /// so the next `segment` must go through even when it is the same.
+    fn drops(&mut self, event: &gst::Event) -> bool {
         match event.view() {
-            gst::EventView::StreamStart(_) => {
-                if stream_started.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    return gst::PadProbeReturn::Drop;
-                }
-            }
+            gst::EventView::StreamStart(_) => std::mem::replace(&mut self.stream_started, true),
             gst::EventView::Segment(e) => {
-                if let Ok(segment) = e.segment().clone().downcast::<gst::ClockTime>() {
-                    let mut last = last_segment.lock().unwrap_or_else(|p| p.into_inner());
-                    if last.as_ref().is_some_and(|l| same_timeline(l, &segment)) {
-                        return gst::PadProbeReturn::Drop;
-                    }
-                    *last = Some(segment);
+                let Ok(segment) = e.segment().clone().downcast::<gst::ClockTime>() else {
+                    return false;
+                };
+                if self
+                    .last_segment
+                    .as_ref()
+                    .is_some_and(|l| same_timeline(l, &segment))
+                {
+                    return true;
                 }
+                self.last_segment = Some(segment);
+                false
             }
-            _ => {}
+            gst::EventView::FlushStop(_) => {
+                self.last_segment = None;
+                false
+            }
+            _ => false,
         }
-        gst::PadProbeReturn::Ok
-    });
+    }
 }
 
 /// Two segments map buffer timestamps to running time the same way.
@@ -1160,6 +1214,40 @@ mod tests {
         assert_eq!(segments.load(Ordering::SeqCst), 1, "one segment");
     }
 
+    /// After a flush the pad's segment is gone, so the segment that follows must
+    /// reach downstream even when it equals the one before; without a segment
+    /// the next buffer is a data-flow error.
+    #[test]
+    fn a_segment_after_a_flush_is_passed_on() {
+        gst::init().unwrap();
+        let segment_event = || {
+            let mut seg = gst::FormattedSegment::<gst::ClockTime>::new();
+            seg.set_start(gst::ClockTime::ZERO);
+            gst::event::Segment::new(&seg)
+        };
+        let mut c = Continuity::default();
+        assert!(!c.drops(&gst::event::StreamStart::new("s")));
+        assert!(!c.drops(&segment_event()), "the first segment goes through");
+        assert!(
+            c.drops(&segment_event()),
+            "the same segment again is dropped"
+        );
+        assert!(
+            c.drops(&gst::event::StreamStart::new("t")),
+            "a second stream-start is dropped"
+        );
+        assert!(!c.drops(&gst::event::FlushStart::new()));
+        assert!(!c.drops(&gst::event::FlushStop::new(true)));
+        assert!(
+            !c.drops(&segment_event()),
+            "the segment after the flush goes through"
+        );
+        assert!(
+            c.drops(&segment_event()),
+            "and the one after it is again the same"
+        );
+    }
+
     fn pad_names(pairs: &[(&str, PropertyValue)]) -> (Vec<String>, Vec<String>) {
         let pads = StripSwitcherBuilder
             .get_external_pads(&props(pairs))
@@ -1201,6 +1289,48 @@ mod tests {
         }
         let r = built(&[("num_inputs", PropertyValue::UInt(2))]).unwrap();
         assert!(r.elements.iter().all(|(i, _)| !i.contains("audio")));
+    }
+
+    /// The audio rate is a property: the default is 48 kHz, another value is
+    /// the caps' rate, and a rate outside the range is refused.
+    #[test]
+    fn the_audio_rate_is_a_property() {
+        let rate_of = |pairs: &[(&str, PropertyValue)]| {
+            let r = built(pairs).unwrap();
+            let (_, caps) = r
+                .elements
+                .iter()
+                .find(|(i, _)| i == "t:audio_caps_0")
+                .unwrap();
+            caps.property::<gst::Caps>("caps")
+                .structure(0)
+                .unwrap()
+                .get::<i32>("rate")
+                .unwrap()
+        };
+        let base = [
+            ("num_inputs", PropertyValue::UInt(2)),
+            ("audio", PropertyValue::Bool(true)),
+        ];
+        assert_eq!(rate_of(&base), 48000);
+        let mut with = base.to_vec();
+        with.push(("audio_rate", PropertyValue::UInt(44100)));
+        assert_eq!(rate_of(&with), 44100);
+        // With audio off the rate is not used, and not checked.
+        assert!(built(&[
+            ("num_inputs", PropertyValue::UInt(2)),
+            ("audio_rate", PropertyValue::UInt(0)),
+        ])
+        .is_ok());
+        for bad in [0u64, 7999, 192_001, u64::MAX] {
+            let mut with = base.to_vec();
+            with.push(("audio_rate", PropertyValue::UInt(bad)));
+            assert!(
+                matches!(built(&with), Err(BlockBuildError::InvalidConfiguration(_))),
+                "{}",
+                bad
+            );
+        }
     }
 
     /// The audio follows the video cut: two sine sources of different

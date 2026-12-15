@@ -59,7 +59,7 @@
 //! selector -> pgm_convert -> pgm_scale -> pgm_rate -> pgm_caps   => pgm_out
 //! selector_prv -> prv_convert -> prv_scale -> prv_rate -> prv_caps => prv_out
 //! strip_sel_t -> strip compositor (tile t)                       [strip_sets > 1]
-//! audio_queue_i -> convert -> resample -> 48 kHz stereo F32 -> audio_selector
+//! audio_queue_i -> convert -> resample -> audio_rate stereo F32 -> audio_selector
 //!   (buses = 2: -> audio_tee_i -> audio_{pgm,prv}_queue_i -> audio_selector[_prv])
 //! audio_selector => audio_pgm_out, audio_selector_prv => audio_prv_out [audio=true]
 //! strip compositor -> strip_caps                                 => strip_out
