@@ -50,6 +50,7 @@
 
 ## GStreamer Queues
 - Leave `queue`, `queue2`, and `multiqueue` elements with default property values unless there is a documented latency requirement that justifies overriding them.
+- Exception: a leaky queue (`leaky=downstream`) behind an `input-selector` source pad is allowed to keep the selector's push lock out of a deadlock cycle (`docs/UPSTREAM_NOTES.md`, Switching). It must say so where it is created and link that entry. It is not a latency tool: do not use it to hide a slow consumer.
 
 ## Block Guidelines
 @docs/BLOCK_GUIDELINES.md

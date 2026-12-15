@@ -211,7 +211,9 @@ fn make(factory: &str, name: &str) -> Result<gst::Element, BlockBuildError> {
 }
 
 /// A leaky queue behind a selector's source pad, which a block with two
-/// buses or several strip sets needs.
+/// buses or several strip sets needs. This is the exception `CLAUDE.md` allows
+/// to its rule on queue defaults: it breaks a lock cycle, it is not a latency
+/// setting (docs/UPSTREAM_NOTES.md, Switching).
 ///
 /// GStreamer's input-selector holds a reader lock across its downstream push
 /// (the whole chain call), and an upstream event (a keyframe request from the

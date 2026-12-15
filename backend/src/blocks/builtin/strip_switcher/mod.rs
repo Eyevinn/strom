@@ -34,7 +34,8 @@
 //!
 //! No selector feeds another: every selector (the buses, the audio buses, the
 //! tiles) is fed from its input's own tee, the buses through a queue that drops
-//! the oldest frames when not read. A design with switchers in series (selectors
+//! the oldest frames when not read (so a stalled consumer loses frames, and the
+//! program audio loses audio, instead of holding the cut back). A design with switchers in series (selectors
 //! cascaded) deadlocked in GStreamer's input-selector: a selector committing
 //! its pad pushes an event upstream, into the selector in front of it, while
 //! another thread waits for a lock the first holds. With two buses or several
