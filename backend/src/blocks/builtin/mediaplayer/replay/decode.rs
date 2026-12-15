@@ -1194,10 +1194,13 @@ pub fn demux_audio(
         if let Some(d) = pipeline.by_name("demux") {
             let seen = Arc::clone(&has_audio);
             d.connect_pad_added(move |_, pad| {
+                // By the caps when the demuxer has set them by now, else by
+                // the pad's name (`audio_%u` on both tsdemux and qtdemux): an
+                // audio pad exposed before its caps is still an audio pad.
                 let audio = pad
                     .current_caps()
                     .and_then(|c| c.structure(0).map(|s| s.name().starts_with("audio/")))
-                    .unwrap_or(false);
+                    .unwrap_or_else(|| pad.name().starts_with("audio"));
                 if audio {
                     seen.store(true, Ordering::SeqCst);
                 }
@@ -1217,11 +1220,14 @@ pub fn demux_audio(
                 if o.eos {
                     break std::mem::take(&mut *o);
                 }
-                if let Some(e) = errors.take() {
-                    return Err(e.into());
-                }
+                // Before the error check: an object with no audio leaves every
+                // pad of the demuxer unlinked, and the demuxer may report that
+                // as an error before or after it announces its last pad.
                 if no_more_pads.load(Ordering::SeqCst) && !has_audio.load(Ordering::SeqCst) {
                     break SinkOut::default();
+                }
+                if let Some(e) = errors.take() {
+                    return Err(e.into());
                 }
                 if Instant::now() >= deadline {
                     return Err("no end of audio stream in time".into());
@@ -2088,5 +2094,87 @@ pub(super) mod tests {
         assert_eq!(decode_timeout(10_000_000_000), Duration::from_secs(50));
         assert_eq!(decode_timeout(i64::MAX), Duration::from_secs(60));
         assert_eq!(decode_timeout(-1), Duration::from_secs(5));
+    }
+    /// One object of a second of video and, if `audio`, AAC sound, in the
+    /// container `mux` (`mpegtsmux` or `mp4mux`); `None` when this machine
+    /// lacks an element for it.
+    fn av_object(mux: &str, audio: bool) -> Option<Vec<u8>> {
+        gst::init().unwrap();
+        for e in ["x264enc", "h264parse", "avenc_aac", "aacparse"] {
+            gst::ElementFactory::find(e)?;
+        }
+        gst::ElementFactory::find(mux.split(' ').next()?)?;
+        let a = if audio {
+            "audiotestsrc num-buffers=47 samplesperbuffer=1024 ! \
+             audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! m. "
+        } else {
+            ""
+        };
+        let desc = format!(
+            "videotestsrc num-buffers=25 ! video/x-raw,width=320,height=240,framerate=25/1 ! \
+             x264enc tune=zerolatency key-int-max=25 ! h264parse ! {mux} name=m ! \
+             appsink name=sink sync=false {a}"
+        );
+        let p = gst::parse::launch(&desc)
+            .ok()?
+            .downcast::<gst::Pipeline>()
+            .ok()?;
+        let sink = p.by_name("sink")?.downcast::<gst_app::AppSink>().ok()?;
+        p.set_state(gst::State::Playing).ok()?;
+        let mut out = Vec::new();
+        while let Ok(s) = sink.pull_sample() {
+            out.extend_from_slice(&s.buffer()?.map_readable().ok()?);
+        }
+        let _ = p.set_state(gst::State::Null);
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// The audio of an object is found in both containers replay reads (MPEG-TS
+    /// by `tsdemux`, MP4 by `qtdemux`), however early the demuxer exposes the
+    /// audio pad; an object with no audio gives none, without waiting for a
+    /// timeout.
+    #[test]
+    fn the_audio_of_an_object_is_found_in_both_containers() {
+        for (mux, container) in [
+            ("mpegtsmux", "video/mp2t"),
+            ("mp4mux fragment-duration=500", "video/mp4"),
+        ] {
+            let (Some(with), Some(without)) = (av_object(mux, true), av_object(mux, false)) else {
+                eprintln!("no {} or AAC elements: skipped", mux);
+                continue;
+            };
+            for _ in 0..20 {
+                let t0 = Instant::now();
+                let frames = demux_audio(
+                    Arc::new(with.clone()),
+                    Some(container),
+                    Duration::from_secs(10),
+                    &PipelineThreads::Outside,
+                )
+                .unwrap_or_else(|e| panic!("{}: {:?}", mux, e));
+                assert!(frames.len() > 20, "{}: {} AAC frames", mux, frames.len());
+                assert!(frames.windows(2).all(|w| w[0].pts <= w[1].pts));
+                let _ = t0;
+            }
+            let t0 = Instant::now();
+            let none = demux_audio(
+                Arc::new(without),
+                Some(container),
+                Duration::from_secs(10),
+                &PipelineThreads::Outside,
+            )
+            .unwrap_or_else(|e| panic!("{} without audio: {:?}", mux, e));
+            assert!(
+                none.is_empty(),
+                "{}: audio found in a video-only object",
+                mux
+            );
+            assert!(
+                t0.elapsed() < Duration::from_secs(3),
+                "{}: {:?}",
+                mux,
+                t0.elapsed()
+            );
+        }
     }
 }
