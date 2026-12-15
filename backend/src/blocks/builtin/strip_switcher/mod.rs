@@ -4,7 +4,7 @@
 //! - `pgm_out`: the selected input, scaled to `pgm_resolution` at
 //!   `pgm_framerate`. Cut only: no transitions, preview bus, FX, keys or PiP.
 //! - `strip_out`: the first `strip_inputs` inputs as tiles in 1 or 2 rows, one
-//!   video. The other inputs are program-only (clip players, say).
+//!   video. The other inputs are bus-only (a media player cued to a clip, say).
 //!
 //! With `audio` on the block also has `audio_in_<i>` pads, one per input, and
 //! `audio_pgm_out`: the audio of the input on program, cut with the video by the
@@ -18,7 +18,8 @@
 //!   and caps as `pgm_out`; only the selected input is scaled) and, with
 //!   `audio`, `audio_prv_out`. The live property `preview` is the input on the
 //!   second bus, with the same bounds as `program`.
-//! - `strip_sets` (default 1) and the live property `strip_set`: the strip keeps
+//! - `strip_sets` (default 1) and the live property `strip_set`: for a strip that
+//!   pages through more sources than it has tiles. The strip keeps
 //!   `strip_inputs` tiles, and tile `i` shows input `strip_set * strip_inputs + i`.
 //!   With more than one set each tile has a small selector in front of it.
 //!   Switching the set is one live call. The strip-layout API is the same

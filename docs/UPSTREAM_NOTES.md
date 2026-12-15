@@ -610,8 +610,8 @@ workaround can go once we move past that version.
 - **Symptom:** `PATCH` of a Strip Switcher's `program`/`preview` and every later read of the
   block's properties never returned; the flow's video and audio stopped. Measured with two
   selectors over the same seven inputs, `mpegtsmux` behind the second, about a minute into
-  Takes every 3 s (the first run hung, thread sample taken). The same shape stopped a
-  four-switcher topology on its second Take.
+  cuts every 3 s (the first run hung, thread sample taken). The same shape stopped a
+  four-switcher topology on its second cut.
 - **Repro:** not reduced. Untested as `gst-launch`: two `input-selector`s fed from one `tee`,
   one feeding a `mpegtsmux`, cuts of the second selector while the muxer asks upstream for a
   keyframe.
