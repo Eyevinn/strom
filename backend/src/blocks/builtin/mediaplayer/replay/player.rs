@@ -601,7 +601,7 @@ impl ReplayPlayer {
                 // Without `layout_changes` the output caps are those of the
                 // first decoded segment, and a segment in another layout would
                 // go out under the wrong caps.
-                Some(out) if !self.layout_changes && !same_layout(out, &decoded.caps) => {
+                Some(out) if refuses_layout(self.layout_changes, out, &decoded.caps) => {
                     let e = format!(
                         "decoded as {}, the output is {}; not shown",
                         decoded.caps, out
@@ -1405,6 +1405,12 @@ type DecodeJob = (Arc<Lane>, Arc<Segment>);
 
 /// Whether frames in caps `b` can go out under caps `a`: same memory,
 /// format, size and interlacing (frame rate and colorimetry aside).
+/// Whether a segment decoded as `decoded` is refused because the output so far
+/// is `out`: only without `layout_changes`, and only for another layout.
+fn refuses_layout(layout_changes: bool, out: &gst::Caps, decoded: &gst::Caps) -> bool {
+    !layout_changes && !same_layout(out, decoded)
+}
+
 fn same_layout(a: &gst::Caps, b: &gst::Caps) -> bool {
     let memory = |c: &gst::Caps| {
         c.features(0)
@@ -1582,6 +1588,25 @@ mod tests {
             .set_features(0, Some(gst::CapsFeatures::new(["memory:CUDAMemory"])));
         assert!(!same_layout(&caps(1280, 50), &cuda));
         assert!(same_layout(&cuda, &cuda.clone()));
+    }
+
+    /// The gate: without `layout_changes` a segment in another layout is
+    /// refused, as on main; with it, it is not. The same layout is never.
+    #[test]
+    fn a_segment_in_another_layout_is_refused_only_without_layout_changes() {
+        gst::init().unwrap();
+        let caps = |w: i32| {
+            gst::Caps::builder("video/x-raw")
+                .field("format", "NV12")
+                .field("width", w)
+                .field("height", 720)
+                .field("framerate", gst::Fraction::new(50, 1))
+                .build()
+        };
+        assert!(refuses_layout(false, &caps(1280), &caps(1920)));
+        assert!(!refuses_layout(true, &caps(1280), &caps(1920)));
+        assert!(!refuses_layout(false, &caps(1280), &caps(1280)));
+        assert!(!refuses_layout(true, &caps(1280), &caps(1280)));
     }
 
     #[test]

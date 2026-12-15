@@ -1596,6 +1596,9 @@ mod tests {
         /// A gateway with the long-poll extension: `newest_live` holds the
         /// request while nothing is newer than `after`, up to `wait_ms`.
         holds: bool,
+        /// A live poll that asks for a hold fails (a gateway that answers
+        /// the extra query parameters with an error).
+        rejects_wait: bool,
         /// The live polls that came in: (`after_ns`, `wait_ms`, when).
         live_polls: Mutex<Vec<(i64, u32, Instant)>>,
     }
@@ -1631,6 +1634,7 @@ mod tests {
                 live: Mutex::new(Vec::new()),
                 gone_before: std::sync::atomic::AtomicI64::new(i64::MIN),
                 holds: false,
+                rejects_wait: false,
                 live_polls: Mutex::new(Vec::new()),
             }
         }
@@ -1731,6 +1735,9 @@ mod tests {
             wait_ms: u32,
         ) -> anyhow::Result<crate::blocks::builtin::mediaplayer::replay::source::Since> {
             lock(&self.live_polls).push((after, wait_ms, Instant::now()));
+            if self.rejects_wait && wait_ms > 0 {
+                anyhow::bail!("400 Bad Request: unknown query parameter wait_ms");
+            }
             if self.holds && wait_ms > 0 {
                 let t0 = Instant::now();
                 while self.all().last().is_some_and(|s| s.end_ns <= after)
@@ -2035,9 +2042,23 @@ mod tests {
         holds: bool,
         long_ms: u32,
     ) -> (Arc<Mock>, Arc<Fetcher>, Arc<AtomicBool>) {
+        live_fetcher_gateway(before, n, len_ms, holds, false, long_ms)
+    }
+
+    /// As [`live_fetcher_long`], on a gateway that may also reject a hold
+    /// request (`rejects_wait`).
+    fn live_fetcher_gateway(
+        before: i64,
+        n: i64,
+        len_ms: i64,
+        holds: bool,
+        rejects_wait: bool,
+        long_ms: u32,
+    ) -> (Arc<Mock>, Arc<Fetcher>, Arc<AtomicBool>) {
         let mock = Arc::new(Mock {
             grows: true,
             holds,
+            rejects_wait,
             ..Mock::build(0, 1, false, false)
         });
         mock.register(0, len_ms);
@@ -2292,6 +2313,29 @@ mod tests {
         assert_eq!(held, 1, "{:?}", polls);
         assert!(plain >= 2, "{:?}", polls);
         assert!(polls.len() <= 12, "{}", polls.len());
+    }
+
+    /// Through the real polling loop: a gateway that answers a poll with a hold
+    /// request with an error is asked three times, then polled plainly, and
+    /// the live edge still arrives.
+    #[test]
+    fn a_gateway_that_refuses_the_long_form_is_polled_plainly_after_three_errors() {
+        let (mock, f, stop) = live_fetcher_gateway(1, 1, 100, false, true, 3000);
+        assert_eq!(wait_indexed(&f, 1, 100).len(), 1);
+        let t0 = Instant::now();
+        while !lock(&mock.live_polls)
+            .iter()
+            .skip(3)
+            .any(|(_, w, _)| *w == 0)
+            && t0.elapsed() < Duration::from_secs(8)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let polls = lock(&mock.live_polls).clone();
+        let held = polls.iter().filter(|(_, w, _)| *w > 0).count();
+        assert_eq!(held, 3, "{:?}", polls);
+        assert!(polls.iter().any(|(_, w, _)| *w == 0), "{:?}", polls);
     }
 
     #[test]

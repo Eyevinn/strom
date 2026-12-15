@@ -358,6 +358,15 @@ pub fn audio_wanted(properties: &HashMap<String, PropertyValue>) -> bool {
     on && prop_str(properties, PACING_PROPERTY).as_deref() != Some(PACING_OFFLINE)
 }
 
+/// Whether `layout_changes` is on (default off).
+pub fn layout_changes_wanted(properties: &HashMap<String, PropertyValue>) -> bool {
+    match properties.get(LAYOUT_CHANGES_PROPERTY) {
+        Some(PropertyValue::Bool(b)) => *b,
+        Some(PropertyValue::String(s)) => s.trim() == "true",
+        _ => false,
+    }
+}
+
 /// Build a timeline player. `properties` are current names (migrated).
 /// `thread_config` is the flow's (`BlockBuildContext::session_thread_config`):
 /// the player's decode pipelines run with the flow's thread settings.
@@ -495,11 +504,7 @@ pub fn build(
             rate: output_rate,
             clip,
             config,
-            layout_changes: matches!(
-                properties.get(LAYOUT_CHANGES_PROPERTY),
-                Some(PropertyValue::Bool(true))
-            ) || prop_str(properties, LAYOUT_CHANGES_PROPERTY).as_deref()
-                == Some("true"),
+            layout_changes: layout_changes_wanted(properties),
             switching: Some((
                 source.clone(),
                 source_opener(properties, &media_path, flow_id, spec),
@@ -564,6 +569,28 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_changes_is_off_unless_asked_for() {
+        let props = |v: Option<PropertyValue>| -> HashMap<String, PropertyValue> {
+            v.map(|v| (LAYOUT_CHANGES_PROPERTY.to_string(), v))
+                .into_iter()
+                .collect()
+        };
+        assert!(!layout_changes_wanted(&props(None)));
+        assert!(!layout_changes_wanted(&props(Some(PropertyValue::Bool(
+            false
+        )))));
+        assert!(layout_changes_wanted(&props(Some(PropertyValue::Bool(
+            true
+        )))));
+        assert!(layout_changes_wanted(&props(Some(PropertyValue::String(
+            "true".into()
+        )))));
+        assert!(!layout_changes_wanted(&props(Some(PropertyValue::String(
+            "yes".into()
+        )))));
+    }
 
     #[test]
     fn frame_rates_parse() {
