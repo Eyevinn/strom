@@ -194,15 +194,36 @@ impl ReplayTimeline {
         &self,
         client_ref: Option<String>,
         now: i64,
-        b: &Bounds,
+        b: Option<&Bounds>,
     ) -> Result<Applied, CommandError> {
-        let (leader, offset) = self
-            .leader(now)
-            .ok_or_else(|| conflict("unfollow: the group does not follow"))?;
+        let was_following = self.following().is_some();
+        let Some((leader, offset)) = self.leader(now) else {
+            if !was_following {
+                return Err(conflict("unfollow: the group does not follow"));
+            }
+            // The leader is gone: `leader` has ended the link and parked the
+            // group where it last was. That is what an unfollow asks for.
+            let (tai, speed) = self
+                .cursor_tai(now)
+                .ok_or_else(|| conflict("unfollow: the group has no media"))?;
+            return Ok(Applied {
+                tai,
+                speed,
+                region: None,
+                live: false,
+                ramp: None,
+                mark: None,
+                client_ref,
+            });
+        };
         let (tai, speed) = leader
             .cursor_tai(now)
             .ok_or_else(|| conflict("unfollow: the leader has no media"))?;
-        let tai = tai.saturating_add(offset).clamp(b.start, b.end - 1);
+        let tai = tai.saturating_add(offset);
+        let tai = match b {
+            Some(b) => tai.clamp(b.start, b.end - 1),
+            None => tai,
+        };
         // Only the follow looked at above: a `follow` of another group that came
         // in meanwhile is not ended, and the caller is told.
         if !self.clear_follow_of(Arc::as_ptr(&leader)) {

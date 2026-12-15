@@ -705,7 +705,10 @@ fn build_audio(
     for bus_id in ids.iter().take(buses) {
         let selector_id = id(bus_id);
         let selector = make("input-selector", &selector_id)?;
-        selector.set_property("sync-streams", !settings.decoupled());
+        // Always off, as for the video selectors of a block with two buses: with
+        // it on, an active input that has no data holds the other pads' queues,
+        // and a query through the input's tee waits for them.
+        selector.set_property("sync-streams", false);
         selector.set_property("cache-buffers", false);
         keep_program_stream_continuous(&selector);
         selectors.push((
@@ -741,25 +744,25 @@ fn build_audio(
             })?;
             let to = ElementPadRef::pad(selector_id.as_str(), pad.name().as_str());
             pads.push(pad);
-            if buses == 1 {
-                targets.push(to);
-            } else {
-                // A deselected bus's audio is paced by its selector; the
-                // leaky queue keeps it from holding back the other bus (the
-                // CLAUDE.md exception for a leaky queue in front of a selector
-                // sink pad; docs/UPSTREAM_NOTES.md, Switching).
-                let bus_queue_id = id(&format!("audio_{}_queue_{}", prefixes[bus], i));
-                let bus_queue = gst::ElementFactory::make("queue")
-                    .name(&bus_queue_id)
-                    .build()
-                    .map_err(|e| {
-                        BlockBuildError::ElementCreation(format!("{}: {}", bus_queue_id, e))
-                    })?;
-                bus_queue.set_property_from_str("leaky", "downstream");
-                links.push((ElementPadRef::pad(&bus_queue_id, "src"), to));
-                targets.push(ElementPadRef::pad(&bus_queue_id, "sink"));
-                elements.push((bus_queue_id, bus_queue));
-            }
+            // An input's audio is paced by the selector: a deselected input's
+            // audio (or an input with none connected, while it is the active
+            // one) must not hold back the tee that feeds the other bus, or the
+            // input's other consumers. The leaky queue in front of the sink pad
+            // does that, with one bus as with two (the CLAUDE.md exception for a
+            // leaky queue in front of a selector sink pad;
+            // docs/UPSTREAM_NOTES.md, Switching). It keeps the queue's default
+            // size: audio dropped on the active path would be heard.
+            let bus_queue_id = id(&format!("audio_{}_queue_{}", prefixes[bus], i));
+            let bus_queue = gst::ElementFactory::make("queue")
+                .name(&bus_queue_id)
+                .build()
+                .map_err(|e| {
+                    BlockBuildError::ElementCreation(format!("{}: {}", bus_queue_id, e))
+                })?;
+            bus_queue.set_property_from_str("leaky", "downstream");
+            links.push((ElementPadRef::pad(&bus_queue_id, "src"), to));
+            targets.push(ElementPadRef::pad(&bus_queue_id, "sink"));
+            elements.push((bus_queue_id, bus_queue));
         }
         if buses == 1 {
             links.push((ElementPadRef::pad(&caps_id, "src"), targets.remove(0)));
@@ -789,7 +792,8 @@ fn build_audio(
             selector.set_property("active-pad", pad);
         }
         let out_id = id(outs[bus]);
-        if settings.decoupled() {
+        // A queue behind the selector, with one bus as with two.
+        {
             let q_id = id(&format!("{}_q", ids[bus]));
             links.push((
                 ElementPadRef::pad(&selector_id, "src"),
@@ -800,11 +804,6 @@ fn build_audio(
                 ElementPadRef::pad(&out_id, "sink"),
             ));
             elements.push((q_id.clone(), decoupling_queue(&q_id)?));
-        } else {
-            links.push((
-                ElementPadRef::pad(&selector_id, "src"),
-                ElementPadRef::pad(&out_id, "sink"),
-            ));
         }
         elements.push((selector_id, selector));
         elements.push((out_id.clone(), make("identity", &out_id)?));
@@ -1468,6 +1467,36 @@ mod tests {
             ["video_in_0", "video_in_1", "audio_in_0", "audio_in_1"]
         );
         assert_eq!(outs, ["pgm_out", "strip_out", "audio_pgm_out"]);
+    }
+
+    /// The audio of a block with one bus is built like that of two: a leaky
+    /// queue in front of each selector sink pad, a queue behind the selector,
+    /// and `sync-streams` off, so an input with no audio cannot stall the
+    /// upstream of the others.
+    #[test]
+    fn one_bus_audio_is_decoupled_too() {
+        let r = built(&[("num_inputs", u(2)), ("audio", PropertyValue::Bool(true))]).unwrap();
+        let ids = ids_of(&r);
+        for want in [
+            "t:audio_pgm_queue_0",
+            "t:audio_pgm_queue_1",
+            "t:audio_selector_q",
+        ] {
+            assert!(ids.contains(&want.to_string()), "{}", want);
+        }
+        let get = |name: &str| {
+            r.elements
+                .iter()
+                .find(|(i, _)| i == name)
+                .map(|(_, e)| e.clone())
+                .unwrap()
+        };
+        assert!(!get("t:audio_selector").property::<bool>("sync-streams"));
+        let leaky = get("t:audio_pgm_queue_0").property_value("leaky");
+        let (_, nick) = gst::glib::EnumValue::from_value(&leaky).unwrap();
+        assert_eq!(nick.nick(), "downstream");
+        // No tee: one bus, one consumer of each input's audio.
+        assert!(!ids.iter().any(|i| i.starts_with("t:audio_tee_")));
     }
 
     #[test]

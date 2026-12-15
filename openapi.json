@@ -14194,7 +14194,7 @@
           },
           "input": {
             "type": "integer",
-            "description": "Input number (`video_in_<input>`).",
+            "description": "Input number (`video_in_<input>`) of the tile in the first strip set. With `strip_sets` above 1, while set `s` is shown (the live property `strip_set`), tile `i` shows input `s * strip_inputs + i`.",
             "minimum": 0
           },
           "width": {

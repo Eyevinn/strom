@@ -213,15 +213,16 @@ impl ReplayTimeline {
             command: cmd,
             client_ref,
         } = req;
-        let b = self
-            .bounds()
-            .ok_or_else(|| conflict("the group has no media yet"))?;
+        let b = self.bounds();
         match &cmd {
             Command::Follow {
                 group,
                 offset_ms,
                 live_while_held,
             } => {
+                if b.is_none() {
+                    return Err(conflict("the group has no media yet"));
+                }
                 return self.apply_follow(
                     group,
                     offset_ms.unwrap_or(0),
@@ -230,7 +231,26 @@ impl ReplayTimeline {
                     now,
                 );
             }
-            Command::Unfollow {} => return self.apply_unfollow(client_ref, now, &b),
+            // Ending a follow needs no media of the group's own: a follower whose
+            // media is gone must still be able to leave.
+            Command::Unfollow {} => return self.apply_unfollow(client_ref, now, b.as_ref()),
+            // The audio switch is not motion: a follower takes it too (its
+            // players read it), and answers with its leader's cursor.
+            Command::Audio { on } if self.following().is_some() => {
+                self.audio_on.store(*on, Ordering::Relaxed);
+                let (tai, speed) = self
+                    .cursor_tai(now)
+                    .ok_or_else(|| conflict("the leader has no media"))?;
+                return Ok(Applied {
+                    tai,
+                    speed,
+                    region: None,
+                    live: false,
+                    ramp: None,
+                    mark: None,
+                    client_ref,
+                });
+            }
             _ => {
                 if let Some(f) = self.following() {
                     return Err(conflict(format!(
@@ -240,6 +260,7 @@ impl ReplayTimeline {
                 }
             }
         }
+        let b = b.ok_or_else(|| conflict("the group has no media yet"))?;
         let reference = self.reference();
         let domain = self.time_domain();
         if let Command::Mark { label, at } = cmd {

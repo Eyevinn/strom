@@ -1392,7 +1392,7 @@ pub type MultiviewEndpointResponse = WhepEndpointResponse;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct StripTile {
-    /// Input number (`video_in_<input>`).
+    /// Input number (`video_in_<input>`) of the tile in the first strip set. With `strip_sets` above 1, while set `s` is shown (the live property `strip_set`), tile `i` shows input `s * strip_inputs + i`.
     pub input: usize,
     pub x: u32,
     pub y: u32,

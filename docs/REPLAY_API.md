@@ -129,7 +129,7 @@ Every command may carry `client_ref` (a string of at most 64 characters). It is 
 | `source` | `source`, `block?` | Switch angle `block` to another source. The motion does not change. |
 | `cue_next` | `in`, `out`, `speed?` (0–8, not 0; default 1), `end_action?`, `source?`, `block?`, `replace?` | Queue a clip to play when the clip playing reaches its out point (see below). The motion does not change. |
 | `clear_queue` | | Empty the queue. The clip playing goes on to its out point and its end action. |
-| `follow` | `group`, `offset_ms?` | Take this group's cursor and speed from another group of the same flow, `offset_ms` later (default 0). The group's own motion and queue are replaced. Every other command is refused (409) until `unfollow`. |
+| `follow` | `group`, `offset_ms?` | Take this group's cursor and speed from another group of the same flow, `offset_ms` later (default 0). The group's own motion and queue are replaced. Every other command is refused (409) until `unfollow`, except `audio` (not motion: the group takes it and answers with the leader's cursor). |
 | `unfollow` | | Stop following. The cursor and speed go on from where the group is, with no cue, not live. |
 
 `end_action` is `freeze` (default), `loop` or `live`.

@@ -125,6 +125,53 @@ fn other_commands_are_refused_while_following() {
     assert_eq!(cams.following().unwrap().group, "clip");
 }
 
+/// The audio switch is not motion: a follower takes it, and its players read
+/// it. It answers with the leader's cursor, and keeps following.
+#[test]
+fn a_follower_takes_the_audio_switch() {
+    let (clip, cams, _keep) = groups();
+    cams.apply_at(follow("clip", None), 0).unwrap();
+    assert!(cams.audio_on());
+    let applied = cams.apply_at(Command::Audio { on: false }, TICK).unwrap();
+    assert!(!cams.audio_on());
+    assert_eq!(Some((applied.tai, applied.speed)), clip.cursor_tai(TICK));
+    assert_eq!(cams.following().unwrap().group, "clip");
+    cams.apply_at(Command::Audio { on: true }, 2 * TICK)
+        .unwrap();
+    assert!(cams.audio_on());
+}
+
+/// The leader's timeline is gone (its flow restarted): the group has already
+/// been parked where it was, and `unfollow` still succeeds instead of saying
+/// the group does not follow.
+#[test]
+fn unfollow_after_the_leader_has_gone_succeeds() {
+    let flow = FlowId::new_v4();
+    let cams = get_or_create(flow, "cams");
+    let keep = player("p1", BASE, BASE + 60 * S, Some((50, 1)));
+    cams.register_player(&keep);
+    cams.apply_at(Command::FollowLive { on: false }, 0).unwrap();
+    {
+        let clip = get_or_create(flow, "clip");
+        let p0 = player("p0", BASE, BASE + 60 * S, Some((50, 1)));
+        clip.register_player(&p0);
+        clip.apply_at(Command::FollowLive { on: false }, 0).unwrap();
+        clip.apply_at(cue(BASE + 10 * S, BASE + 20 * S), 0).unwrap();
+        cams.apply_at(follow("clip", None), 0).unwrap();
+        clip.unregister_player(&p0);
+    }
+    TIMELINES
+        .lock()
+        .unwrap()
+        .retain(|(f, g), _| !(*f == flow && g == "clip"));
+    let applied = cams.apply_at(Command::Unfollow {}, TICK).unwrap();
+    assert_eq!(applied.speed, 0.0);
+    assert!(cams.following().is_none());
+    // A second one has nothing to end.
+    let err = cams.apply_at(Command::Unfollow {}, 2 * TICK).unwrap_err();
+    assert_eq!(err.code(), ReplayErrorCode::Conflict);
+}
+
 #[test]
 fn unfollow_goes_on_from_where_the_group_was() {
     let (clip, cams, _keep) = groups();

@@ -582,6 +582,18 @@ pub fn build(
     })
 }
 
+/// A test that needs GStreamer elements this machine lacks skips with a note.
+/// On CI (the `CI` variable is set) it fails instead: a test that skips passes
+/// green and guards nothing (CLAUDE.md, Tests). Not on Windows, where the
+/// runner's plugin set has not been checked.
+#[cfg(test)]
+pub(crate) fn skip_for_missing_elements(what: &str) {
+    if std::env::var_os("CI").is_some() && !cfg!(windows) {
+        panic!("CI is set and {} are missing: the test would skip", what);
+    }
+    eprintln!("no {}: skipped", what);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1740,7 +1752,7 @@ mod tests {
         const BASE: i64 = 1_800_000_000_000_000_000;
         let root = tempfile::tempdir().unwrap();
         if write_av_segments(root.path(), "av").is_none() {
-            eprintln!("no AAC elements: skipped");
+            skip_for_missing_elements("the AAC elements");
             return;
         }
         // The same picture without sound beside it.

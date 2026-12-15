@@ -2140,7 +2140,10 @@ pub(super) mod tests {
             ("mp4mux fragment-duration=500", "video/mp4"),
         ] {
             let (Some(with), Some(without)) = (av_object(mux, true), av_object(mux, false)) else {
-                eprintln!("no {} or AAC elements: skipped", mux);
+                crate::blocks::builtin::mediaplayer::replay::skip_for_missing_elements(&format!(
+                    "{} or the AAC elements",
+                    mux
+                ));
                 continue;
             };
             for _ in 0..20 {
