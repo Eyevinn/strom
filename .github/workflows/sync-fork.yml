@@ -17,7 +17,7 @@ jobs:
   sync-fork:
     name: Sync fork (${{ inputs.environment }})
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Install OSC CLI
         run: npm install -g @osaas/cli@4.35.0
