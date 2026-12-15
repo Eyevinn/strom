@@ -162,6 +162,33 @@ fn follow_is_refused_for_a_missing_group_itself_and_a_cycle() {
     assert_eq!(err.code(), ReplayErrorCode::Invalid);
 }
 
+/// Two groups told to follow each other at the same moment: one of them wins
+/// and the other is refused, never both, and the cursor still answers. Without
+/// the lock round the check and the link both can pass the check.
+#[test]
+fn two_groups_that_follow_each_other_at_once_make_no_cycle() {
+    let (clip, cams, _keep) = groups();
+    for round in 0..200 {
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(|| cams.apply_at(follow("clip", None), TICK));
+            let b = s.spawn(|| clip.apply_at(follow("cams", None), TICK));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert!(
+            a.is_ok() != b.is_ok(),
+            "round {}: exactly one follow must win (a: {:?}, b: {:?})",
+            round,
+            a.is_ok(),
+            b.is_ok()
+        );
+        // A cycle would overflow the stack here.
+        assert!(clip.cursor_tai(2 * TICK).is_some());
+        assert!(cams.cursor_tai(2 * TICK).is_some());
+        let winner = if a.is_ok() { &cams } else { &clip };
+        winner.apply_at(Command::Unfollow {}, 3 * TICK).unwrap();
+    }
+}
+
 #[test]
 fn the_state_says_who_is_followed_and_has_no_cue_of_its_own() {
     let (_clip, cams, _keep) = groups();

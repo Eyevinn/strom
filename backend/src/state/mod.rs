@@ -2236,12 +2236,7 @@ impl AppState {
         // the result does not depend on the order of the JSON object.
         let mut properties: Vec<(String, PropertyValue)> = properties.into_iter().collect();
         if definition_id == crate::blocks::builtin::strip_switcher::BLOCK_ID {
-            properties.sort_by_key(|(name, _)| {
-                (
-                    crate::blocks::builtin::strip_switcher::apply_rank(name),
-                    name.clone(),
-                )
-            });
+            crate::blocks::builtin::strip_switcher::order_patch(&mut properties);
         }
 
         for (name, value) in properties {

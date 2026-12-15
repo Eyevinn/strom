@@ -9,9 +9,16 @@
 
 use super::command::CommandError;
 use super::{lock, Anchor, Applied, Bounds, ReplayTimeline, TIMELINES};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use strom_types::replay::{ReplayFollowing, MAX_SOURCE_OFFSET_MS};
 use strom_types::FlowId;
+
+/// Held from the cycle check of a `follow` until its link is set. Two groups
+/// that are told to follow each other at the same moment would otherwise both
+/// pass the check, and the cycle they make would send `cursor_tai` round it
+/// without end. A process-wide lock: following is rare, and nothing else is
+/// taken while it is held except the timelines' own locks.
+static LINKING: Mutex<()> = Mutex::new(());
 
 /// Longest chain of followers checked for a cycle.
 const MAX_CHAIN: usize = 16;
@@ -129,6 +136,7 @@ impl ReplayTimeline {
             .ok_or_else(|| conflict("follow: the group is not in a running flow"))?;
         let leader = super::get(flow, group)
             .ok_or_else(|| conflict(format!("follow: the flow has no group '{}'", group)))?;
+        let _linking = lock(&LINKING);
         if leader.leads_to(self, MAX_CHAIN) {
             return Err(conflict(format!(
                 "follow: '{}' is this group or already follows it",

@@ -2,7 +2,8 @@
 //!
 //! N video inputs in, two videos out (and, with `audio`, the program's audio):
 //! - `pgm_out`: the selected input, scaled to `pgm_resolution` at
-//!   `pgm_framerate`. Cut only: no transitions, preview bus, FX, keys or PiP.
+//!   `pgm_framerate`. Cut only: no transitions, FX, keys or PiP (a second bus is
+//!   optional, see Buses below).
 //! - `strip_out`: the first `strip_inputs` inputs as tiles in 1 or 2 rows, one
 //!   video. The other inputs are bus-only (a media player cued to a clip, say).
 //!
@@ -32,8 +33,8 @@
 //!   A value that is out of bounds is listed in `rejected`; the others still apply.
 //!
 //! No selector feeds another: every selector (the buses, the audio buses, the
-//! tiles) is fed from its input's own tee, through a queue that drops the
-//! oldest frames when not read. A design with switchers in series (selectors
+//! tiles) is fed from its input's own tee, the buses through a queue that drops
+//! the oldest frames when not read. A design with switchers in series (selectors
 //! cascaded) deadlocked in GStreamer's input-selector: a selector committing
 //! its pad pushes an event upstream, into the selector in front of it, while
 //! another thread waits for a lock the first holds. With two buses or several
@@ -68,9 +69,9 @@ mod definition;
 pub mod layout;
 
 pub use builder::{
-    apply_rank, program_of, set_program, Settings, StripSwitcherBuilder, ACTIVE_INPUT_PROPERTY,
-    AUDIO_PREVIEW_SELECTOR_ID, AUDIO_SELECTOR_ID, PREVIEW_SELECTOR_ID, SELECTOR_ID, STRIP_MIXER_ID,
-    STRIP_SET_PROPERTY,
+    apply_rank, order_patch, program_of, set_program, Settings, StripSwitcherBuilder,
+    ACTIVE_INPUT_PROPERTY, AUDIO_PREVIEW_SELECTOR_ID, AUDIO_SELECTOR_ID, PREVIEW_SELECTOR_ID,
+    SELECTOR_ID, STRIP_MIXER_ID, STRIP_SET_PROPERTY,
 };
 pub use definition::get_blocks;
 

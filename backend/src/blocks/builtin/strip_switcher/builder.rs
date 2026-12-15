@@ -69,6 +69,12 @@ pub fn apply_rank(property: &str) -> u8 {
     }
 }
 
+/// Put the properties of one PATCH in the order they are applied (see
+/// [`apply_rank`]); equal ranks keep a stable order by name.
+pub fn order_patch<V>(properties: &mut [(String, V)]) {
+    properties.sort_by(|a, b| (apply_rank(&a.0), &a.0).cmp(&(apply_rank(&b.0), &b.0)));
+}
+
 /// Audio of the inputs is converted to this before the selector, so program
 /// audio is one continuous stream however the program is cut.
 const AUDIO_CAPS: &str = "audio/x-raw,format=F32LE,rate=48000,channels=2,layout=interleaved";
@@ -1564,8 +1570,15 @@ mod tests {
     /// order whatever the order of the request's keys.
     #[test]
     fn a_patch_applies_program_then_preview_then_strip_set() {
-        let mut names = vec!["strip_set", "other", "preview", "program"];
-        names.sort_by_key(|n| apply_rank(n));
+        // The function the state's PATCH path calls; a demonstration of the
+        // order, not of that call site (see the PR).
+        let mut patch: Vec<(String, u8)> = ["strip_set", "other", "preview", "program"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.to_string(), i as u8))
+            .collect();
+        order_patch(&mut patch);
+        let names: Vec<&str> = patch.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["program", "preview", "strip_set", "other"]);
     }
 }
