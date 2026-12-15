@@ -166,7 +166,7 @@ fn definition() -> BlockDefinition {
         ExposedProperty {
             name: "preview".to_string(),
             label: "Preview Input".to_string(),
-            description: "The input on the second bus (prv_out), with buses = 2. Cut only. Same bounds as program. A PATCH of the block's properties that carries program, preview and strip_set applies them in one call, in that order.".to_string(),
+            description: "Input on the second bus (prv_out), with buses = 2. Cut only. Same bounds as program.".to_string(),
             property_type: PropertyType::UInt,
             default_value: Some(PropertyValue::UInt(0)),
             mapping: PropertyMapping {

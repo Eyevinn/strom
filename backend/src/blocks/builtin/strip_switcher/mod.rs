@@ -41,7 +41,9 @@
 //! another thread waits for a lock the first holds. With two buses or several
 //! strip sets each selector has a leaky queue behind its source pad and runs
 //! with `sync-streams` off, because input-selector holds a lock across its push
-//! (see docs/UPSTREAM_NOTES.md, Switching). One bus and one set is built as it was.
+//! (see docs/UPSTREAM_NOTES.md, Switching). With one bus and one set the selectors
+//! have no such queue and keep `sync-streams` on; the queues in front of their
+//! sink pads are there either way.
 //!
 //! The block exists so a monitor of many sources costs one encode, not one per
 //! source, and so the program and the strip are cut from the same frames.

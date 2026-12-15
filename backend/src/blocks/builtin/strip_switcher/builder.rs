@@ -143,7 +143,8 @@ impl Settings {
     }
 
     /// Whether the selectors get a queue behind them (see `decoupling_queue`):
-    /// with a second bus or strip sets. One bus and one set is as it was.
+    /// with a second bus or strip sets. With one bus and one set they have none
+    /// (the queues in front of the selector sink pads are there either way).
     pub fn decoupled(&self) -> bool {
         self.buses == 2 || self.strip_sets > 1
     }
@@ -439,6 +440,8 @@ impl BlockBuilder for StripSwitcherBuilder {
             let input_id = id(&format!("input_{}", i));
             let convert_id = id(&format!("videoconvert_{}", i));
 
+            // `flush-on-eos`: the CLAUDE.md exception for an input queue, as in
+            // the compositor block.
             let queue = gst::ElementFactory::make("queue")
                 .name(&queue_id)
                 .property("flush-on-eos", true)
@@ -492,6 +495,9 @@ impl BlockBuilder for StripSwitcherBuilder {
             }
             // A deselected input must never hold back the strip or the other
             // bus: each bus branch drops the oldest frames when it is not read.
+            // The CLAUDE.md exception for a leaky queue in front of a selector
+            // sink pad; the cycle it also helps with is in docs/UPSTREAM_NOTES.md,
+            // Switching.
             for (bus, (selector_id, selector, pads)) in bus_selectors.iter_mut().enumerate() {
                 let bus_queue_id = id(&format!("{}_queue_{}", bus_prefixes[bus], i));
                 let bus_queue = gst::ElementFactory::make("queue")
@@ -691,7 +697,9 @@ fn build_audio(
                 targets.push(to);
             } else {
                 // A deselected bus's audio is paced by its selector; the
-                // leaky queue keeps it from holding back the other bus.
+                // leaky queue keeps it from holding back the other bus (the
+                // CLAUDE.md exception for a leaky queue in front of a selector
+                // sink pad; docs/UPSTREAM_NOTES.md, Switching).
                 let bus_queue_id = id(&format!("audio_{}_queue_{}", prefixes[bus], i));
                 let bus_queue = gst::ElementFactory::make("queue")
                     .name(&bus_queue_id)
