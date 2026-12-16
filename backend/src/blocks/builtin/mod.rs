@@ -36,6 +36,7 @@ pub mod rtmp;
 pub mod spectrum;
 pub(crate) mod srt_sink;
 pub(crate) mod srt_uri_check;
+pub mod strip_switcher;
 pub mod tams_output;
 pub mod thumbnail;
 pub mod time_offset;
@@ -93,6 +94,7 @@ pub fn get_all_builtin_blocks() -> Vec<BlockDefinition> {
 
     // Add Compositor blocks (unified CPU/GPU)
     blocks.extend(compositor::get_blocks());
+    blocks.extend(strip_switcher::get_blocks());
 
     // Add DeckLink blocks
     blocks.extend(decklink::get_blocks());
@@ -202,6 +204,7 @@ pub fn get_builder(block_definition_id: &str) -> Option<Arc<dyn BlockBuilder>> {
         "builtin.audiorouter" => Some(Arc::new(audiorouter::AudioRouterBuilder)),
         "builtin.liveaudiorouter" => Some(Arc::new(liveaudiorouter::LiveAudioRouterBuilder)),
         "builtin.compositor" => Some(Arc::new(compositor::CompositorBuilder)),
+        "builtin.strip_switcher" => Some(Arc::new(strip_switcher::StripSwitcherBuilder)),
         "builtin.decklink_input" => Some(Arc::new(decklink::DeckLinkInputBuilder)),
         "builtin.decklink_output" => Some(Arc::new(decklink::DeckLinkOutputBuilder)),
         "builtin.local_input" => Some(Arc::new(devicesrc::LocalInputBuilder)),
