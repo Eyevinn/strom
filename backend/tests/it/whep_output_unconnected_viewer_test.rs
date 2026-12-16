@@ -199,7 +199,11 @@ fn leak_report_names_refcount_parent_and_state() {
     // The test's two strong refs and the parent's make at least three. The
     // helper's own upgrade must not be counted: expect what the test sees.
     let expected = held.ref_count();
-    assert!(expected >= 3, "test setup holds the webrtcbin: {}", expected);
+    assert!(
+        expected >= 3,
+        "test setup holds the webrtcbin: {}",
+        expected
+    );
     let lines = describe_alive_webrtcbins(std::slice::from_ref(&weak));
     assert_eq!(lines.len(), 1, "one alive webrtcbin: {:?}", lines);
     let line = &lines[0];
@@ -218,8 +222,16 @@ fn leak_report_names_refcount_parent_and_state() {
 
     let peer = ["peer-1".to_string()];
     let message = leak_report(&lines, Some(&peer[..]), &peer);
-    assert!(message.contains("consumer-removed: [\"peer-1\"]"), "{}", message);
-    assert!(message.contains("still lists sessions: [\"peer-1\"]"), "{}", message);
+    assert!(
+        message.contains("consumer-removed: [\"peer-1\"]"),
+        "{}",
+        message
+    );
+    assert!(
+        message.contains("still lists sessions: [\"peer-1\"]"),
+        "{}",
+        message
+    );
     assert!(message.contains("refcount"), "{}", message);
     assert!(
         leak_report(&lines, None, &[]).contains("unavailable"),
