@@ -747,7 +747,8 @@ impl BlockBuilder for RecorderBuilder {
                 // With a split length, splitmuxsink lowers the reservation to one
                 // split; keep it an hour longer for audio that outlives the video.
                 if container == "mp4" && max_size_time_secs > 0 {
-                    reservation::keep_reserved_duration(&m, max_size_time_secs);
+                    // Revert check for #1402: the fix is disabled here.
+                    let _ = reservation::reserved_duration_ns(max_size_time_secs);
                 }
                 m
             }
