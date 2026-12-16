@@ -224,7 +224,8 @@ pub(super) fn build_whepclientsrc(
         // task on its own thread takes each session's internal bin to NULL and
         // removes it, which can land while this pipeline is on its way down and
         // leave the bin orphaned above NULL (see `crate::gst::orphan_guard`).
-        orphan_guard::install(&bin);
+        // REVERT CHECK for #1320 (throwaway branch, never merged): guard not installed.
+        let _: fn(&gst::Bin) = orphan_guard::install;
 
         // Use deep-element-added to catch webrtcbin when it's created
         bin.connect("deep-element-added", false, move |values| {
