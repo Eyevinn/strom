@@ -32,7 +32,6 @@
 //!
 //! Output files are written to: {media_path}/{output_dir}/{filename_prefix}_%05d.{ext}
 
-use super::branch_guard::branch_guard_input;
 use super::inputs::input_is_connected;
 use super::refusal::{audio_refusal, refuse_input, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
@@ -809,7 +808,7 @@ impl BlockBuilder for RecorderBuilder {
         // --- Create video input chains ---
         for vi in 0..num_video_tracks {
             let video_input_id = format!("{}:video_input_{}", instance_id, vi);
-            let video_input = branch_guard_input(&video_input_id)?;
+            let video_input = gst::ElementFactory::make("identity").name(&video_input_id).build().map_err(|e| BlockBuildError::ElementCreation(format!("identity: {}", e)))?;
 
             let parser_inserted = Arc::new(AtomicBool::new(false));
             let splitmuxsink_weak = splitmuxsink.downgrade();
@@ -1041,7 +1040,7 @@ impl BlockBuilder for RecorderBuilder {
         // --- Create audio input chains ---
         for i in 0..num_audio_tracks {
             let audio_input_id = format!("{}:audio_input_{}", instance_id, i);
-            let audio_input = branch_guard_input(&audio_input_id)?;
+            let audio_input = gst::ElementFactory::make("identity").name(&audio_input_id).build().map_err(|e| BlockBuildError::ElementCreation(format!("identity: {}", e)))?;
 
             let parser_inserted = Arc::new(AtomicBool::new(false));
             let splitmuxsink_weak = splitmuxsink.downgrade();
@@ -1457,7 +1456,7 @@ pub(crate) fn build_ts_passthrough(
     let input_id = format!("{}:ts_input", instance_id);
     let sink_id = format!("{}:multifilesink", instance_id);
 
-    let ts_input = branch_guard_input(&input_id)?;
+    let ts_input = gst::ElementFactory::make("identity").name(&input_id).build().map_err(|e| BlockBuildError::ElementCreation(format!("identity: {}", e)))?;
 
     let multifilesink = gst::ElementFactory::make("multifilesink")
         .name(&sink_id)
