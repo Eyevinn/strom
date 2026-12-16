@@ -13,8 +13,8 @@
 //!
 //! Pipeline structure:
 //! ```text
-//! video_in (identity) --[pad probe]--> [parser] --> splitmuxsink:video_0
-//! audio_in_N (identity) --[pad probe]--> [parser chain] --> splitmuxsink:audio_0..N
+//! video_in (branch guard) --[pad probe]--> [parser] --> splitmuxsink:video_0
+//! audio_in_N (branch guard) --[pad probe]--> [parser chain] --> splitmuxsink:audio_0..N
 //! ```
 //!
 //! splitmuxsink stalls forever on a pad that is never fed, so sink pads are requested at
@@ -179,7 +179,7 @@ struct WatchedTrack {
 /// Without it the branch answers upstream with a flow error, and a WHIP seat's
 /// encoder — which feeds the vision mixer through the same tee — stops with it.
 ///
-/// It has to be the identity's **sink** pad. `end_stalled_track` retires a track by
+/// It has to be the branch guard's **sink** pad. `end_stalled_track` retires a track by
 /// pushing EOS out of the src pad, and `gst_pad_push` answers `GST_FLOW_EOS` from
 /// that sticky flag before it dispatches any probe — so a drop probe on the src pad
 /// stops running at the one moment it is needed.
@@ -281,7 +281,7 @@ fn add_muxer_intake_probe(pad: &gst::Pad, activity: &Arc<TrackActivity>, epoch: 
 /// The EOS is pushed from the watchdog thread rather than from an IDLE probe. By
 /// the time a track has stalled, the thread that fed it is usually parked inside
 /// `gst_pad_push` on this very pad, so the pad never goes idle and an IDLE probe
-/// would never run. An identity src pad has no task of its own, so its stream lock
+/// would never run. A branch guard src pad has no task of its own, so its stream lock
 /// is free and the push goes straight through.
 fn end_stalled_track(input: &gst::Element, activity: &TrackActivity) {
     if activity.retired.swap(true, Ordering::SeqCst) {
@@ -819,12 +819,12 @@ impl BlockBuilder for RecorderBuilder {
             video_pad_cells.push(Arc::clone(&pad_name_cell));
             video_input_weaks.push(video_input.downgrade());
 
-            // Use a pad probe on the identity src pad to detect caps and insert parser
+            // Use a pad probe on the branch guard src pad to detect caps and insert parser
             let src_pad = video_input.static_pad("src").ok_or_else(|| {
-                BlockBuildError::ElementCreation("video identity has no src pad".to_string())
+                BlockBuildError::ElementCreation("video branch guard has no src pad".to_string())
             })?;
             let sink_pad_for_drops = video_input.static_pad("sink").ok_or_else(|| {
-                BlockBuildError::ElementCreation("video identity has no sink pad".to_string())
+                BlockBuildError::ElementCreation("video branch guard has no sink pad".to_string())
             })?;
 
             let activity = Arc::new(TrackActivity {
@@ -1013,7 +1013,7 @@ impl BlockBuilder for RecorderBuilder {
                     };
 
                     if let Err(e) = pad.link(&parser_sink) {
-                        error!("Recorder {}: failed to link identity to parser: {:?}", instance_id_clone, e);
+                        error!("Recorder {}: failed to link branch guard to parser: {:?}", instance_id_clone, e);
                         give_pad_back();
                         return gst::PadProbeReturn::Ok;
                     }
@@ -1030,7 +1030,7 @@ impl BlockBuilder for RecorderBuilder {
                         return gst::PadProbeReturn::Ok;
                     }
 
-                    info!("Recorder {}: video chain linked: identity -> {} -> queue -> splitmuxsink", instance_id_clone, parser_factory);
+                    info!("Recorder {}: video chain linked: branch guard -> {} -> queue -> splitmuxsink", instance_id_clone, parser_factory);
                     gst::PadProbeReturn::Ok
                 },
             );
@@ -1052,10 +1052,10 @@ impl BlockBuilder for RecorderBuilder {
             audio_input_weaks.push(audio_input.downgrade());
 
             let src_pad = audio_input.static_pad("src").ok_or_else(|| {
-                BlockBuildError::ElementCreation(format!("audio_{} identity has no src pad", i))
+                BlockBuildError::ElementCreation(format!("audio_{} branch guard has no src pad", i))
             })?;
             let sink_pad_for_drops = audio_input.static_pad("sink").ok_or_else(|| {
-                BlockBuildError::ElementCreation(format!("audio_{} identity has no sink pad", i))
+                BlockBuildError::ElementCreation(format!("audio_{} branch guard has no sink pad", i))
             })?;
 
             let activity = Arc::new(TrackActivity {
@@ -1242,7 +1242,7 @@ impl BlockBuilder for RecorderBuilder {
                     };
 
                     if let Err(e) = pad.link(&parser_sink) {
-                        error!("Recorder {}: failed to link identity to audio parser: {:?}", instance_id_clone, e);
+                        error!("Recorder {}: failed to link branch guard to audio parser: {:?}", instance_id_clone, e);
                         give_pad_back();
                         return gst::PadProbeReturn::Ok;
                     }
@@ -1259,7 +1259,7 @@ impl BlockBuilder for RecorderBuilder {
                         return gst::PadProbeReturn::Ok;
                     }
 
-                    info!("Recorder {}: audio_{} chain linked: identity -> parser -> queue -> splitmuxsink", instance_id_clone, i);
+                    info!("Recorder {}: audio_{} chain linked: branch guard -> parser -> queue -> splitmuxsink", instance_id_clone, i);
 
                     gst::PadProbeReturn::Ok
                 },
@@ -1490,7 +1490,7 @@ pub(crate) fn build_ts_passthrough(
     // are pushed before caps and dropped by the inactive peer; GStreamer replays
     // sticky events only on link, so linking after activation is what delivers them.
     let src_pad = ts_input.static_pad("src").ok_or_else(|| {
-        BlockBuildError::ElementCreation("ts_input identity has no src pad".to_string())
+        BlockBuildError::ElementCreation("ts_input branch guard has no src pad".to_string())
     })?;
     let sink_weak = multifilesink.downgrade();
     let activated = AtomicBool::new(false);
