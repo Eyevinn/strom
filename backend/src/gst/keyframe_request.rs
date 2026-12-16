@@ -322,7 +322,7 @@ pub fn recover_while(
     let mut recovery = Recovery::new(policy);
     while !ended() {
         let at = now();
-        recovery.observe(at, damage.arrivals());
+        recovery.observe(at, 0);
         match recovery.poll(at, damage.is_damaged()) {
             RecoveryStep::Wait => {}
             other => step(other),
