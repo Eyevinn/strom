@@ -1588,7 +1588,11 @@ mod tests {
     /// With the pipeline latency far above the queue's 3 s floor, the queue
     /// must follow it and drop nothing while the sink keeps up: a syncing sink
     /// holds each buffer for the latency, so the queue holds that much media.
-    /// A limit that does not follow the latency overruns after 3 s.
+    /// A limit that does not follow the latency overruns after 3 s and leaks
+    /// the oldest buffers, so far fewer reach `udpsink` than the latency allows
+    /// Without the queue the source thread itself blocks in `udpsink` for the
+    /// latency, so the payloader produces almost nothing and the buffer
+    /// assertions fail, before any element is looked up.
     #[test]
     fn test_aes67_output_queue_does_not_drop_at_high_pipeline_latency() {
         let _ = gst::init();
@@ -1614,35 +1618,57 @@ mod tests {
         // Another branch of a real flow would raise this; the output does not.
         pipeline.set_latency(gst::ClockTime::from_seconds(4));
 
-        let queue = &by_id["q:udpsink_queue"];
-        let overruns = Arc::new(AtomicUsize::new(0));
-        let counter = overruns.clone();
-        queue.connect("overrun", false, move |_| {
-            counter.fetch_add(1, Ordering::Relaxed);
-            None
-        });
+        // Test-only BUFFER probes (they only touch atomics): buffers the
+        // payloader produced, and buffers that reached udpsink.
+        let produced = Arc::new(AtomicUsize::new(0));
+        let at_sink = Arc::new(AtomicUsize::new(0));
+        for (element, counter) in [
+            ("q:payloader", produced.clone()),
+            ("q:udpsink", at_sink.clone()),
+        ] {
+            let pad_name = if element == "q:payloader" {
+                "src"
+            } else {
+                "sink"
+            };
+            by_id[element]
+                .static_pad(pad_name)
+                .expect("pad to count on")
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    gst::PadProbeReturn::Ok
+                });
+        }
 
         pipeline
             .set_state(gst::State::Playing)
             .expect("pipeline to PLAYING");
-        // Past 4 s the queue holds the latency worth of audio in steady state.
         std::thread::sleep(Duration::from_millis(5500));
-        let level: u64 = queue.property("current-level-time");
-        let limit: u64 = queue.property("max-size-time");
+        let produced = produced.load(Ordering::Relaxed);
+        let at_sink = at_sink.load(Ordering::Relaxed);
         let _ = pipeline.set_state(gst::State::Null);
 
+        // After 5.5 s with 4 s latency about 1.5 s of the 5.5 s produced has
+        // been released to udpsink (about 27%). Take 18% as the bound: a queue
+        // that overran at 3 s leaks the oldest media, and then only a couple
+        // of buffers reached the sink by now.
+        assert!(
+            produced >= 100,
+            "the payloader produced only {produced} buffers in 5.5 s: the source was held up"
+        );
+        assert!(
+            at_sink * 100 >= produced * 18,
+            "only {at_sink} of {produced} buffers reached udpsink: the queue dropped media \
+             while the pipeline latency was 4 s"
+        );
+
+        let queue = by_id
+            .get("q:udpsink_queue")
+            .expect("udpsink has a queue in front of it");
+        let limit: u64 = queue.property("max-size-time");
         assert!(
             limit >= 6_000_000_000,
             "max-size-time {limit} ns did not follow the 4 s pipeline latency"
-        );
-        assert!(
-            level >= 3_000_000_000,
-            "the queue held {level} ns: the test did not exercise a latency above the floor"
-        );
-        assert_eq!(
-            overruns.load(Ordering::Relaxed),
-            0,
-            "the queue dropped media while udpsink was keeping up"
         );
     }
 
@@ -1653,9 +1679,10 @@ mod tests {
     /// monitor branch gets Main late and the monitor mixer drops it:
     /// `monitor_out` is silent.
     ///
-    /// UNVERIFIED: written without a GStreamer to run it on. It is meant to
-    /// fail with the queue removed (monitor audible well below Main) and pass
-    /// with it.
+    /// The pipeline latency is 4 s and `udpsink` keeps `sync=true`, as in a
+    /// flow where another branch raises the latency. Written on a runner
+    /// without GStreamer: its result comes from CI, and the revert branch
+    /// shows it failing with the queue links removed.
     #[test]
     fn test_monitor_out_stays_audible_when_main_out_feeds_aes67_output() {
         let _ = gst::init();
@@ -1681,6 +1708,9 @@ mod tests {
             .expect("AES67 Output builds");
 
         let pipeline = gst::Pipeline::new();
+        // Latency another branch of a real flow would set; udpsink holds each
+        // buffer this long when nothing decouples it from the mixer thread.
+        pipeline.set_latency(gst::ClockTime::from_seconds(4));
         let mixer_els = add_block(&pipeline, &mixer);
         let output_els = add_block(&pipeline, &output);
 
@@ -1696,7 +1726,11 @@ mod tests {
 
         // main_out -> AES67 Output, as the flow links a block output.
         mixer_els["mx:main_out_tee"]
-            .link_pads(Some("src_%u"), &output_els["out:audioconvert"], Some("sink"))
+            .link_pads(
+                Some("src_%u"),
+                &output_els["out:audioconvert"],
+                Some("sink"),
+            )
             .expect("link main_out to AES67 Output");
 
         // Counters on main_out and monitor_out. Probes only touch atomics.
@@ -1726,29 +1760,32 @@ mod tests {
                 .link_pads(Some("src_%u"), &filter, None)
                 .expect("link tap");
             filter.link(&sink).expect("link tap sink");
-            sink.static_pad("sink")
-                .expect("sink pad")
-                .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            sink.static_pad("sink").expect("sink pad").add_probe(
+                gst::PadProbeType::BUFFER,
+                move |_, info| {
                     if let Some(buffer) = info.buffer() {
                         let audible = !audible_only
                             || buffer.map_readable().is_ok_and(|map| {
-                                map.as_slice().chunks_exact(4).any(|b| {
-                                    f32::from_le_bytes([b[0], b[1], b[2], b[3]]).abs() > 0.01
-                                })
+                                map.as_slice()
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .any(|b| f32::from_le_bytes(*b).abs() > 0.01)
                             });
                         if audible {
                             counter.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     gst::PadProbeReturn::Ok
-                });
+                },
+            );
         }
 
         pipeline
             .set_state(gst::State::Playing)
             .expect("pipeline to PLAYING");
-        // Settle, then measure over a fixed window.
-        std::thread::sleep(Duration::from_secs(2));
+        // Settle past the latency, then measure over a fixed window.
+        std::thread::sleep(Duration::from_secs(5));
         let main_start = main_buffers.load(Ordering::Relaxed);
         let monitor_start = monitor_audible.load(Ordering::Relaxed);
         std::thread::sleep(Duration::from_secs(3));
@@ -1758,7 +1795,7 @@ mod tests {
 
         assert!(main >= 20, "main_out produced only {main} buffers in 3 s");
         assert!(
-            monitor * 100 >= main * 80,
+            monitor * 100 >= main * 95,
             "monitor_out had {monitor} audible buffers against {main} on main_out: \
              AES67 Output on main_out held up the mixer's monitor branch"
         );

@@ -242,10 +242,8 @@ fn build_sink_queue(
         .property("max-size-time", queue_max_size_time(None).nseconds())
         .build()
         .map_err(|e| BlockBuildError::ElementCreation(format!("{} queue: {}", sink, e)))?;
-    let monitor = install_queue_monitor(
-        QueueDropMonitor::labelled(instance_id, kind, sink),
-        &queue,
-    );
+    let monitor =
+        install_queue_monitor(QueueDropMonitor::labelled(instance_id, kind, sink), &queue);
     Ok((queue, monitor))
 }
 
