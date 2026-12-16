@@ -596,6 +596,76 @@ mod reserved_header {
         );
     }
 
+    /// About 2 s of video and audio through a plain `mp4mux` with robust
+    /// muxing settings like the recorder's, written by `filesink`. Returns the
+    /// file size in bytes.
+    fn two_second_file_size(reserved_max_duration_ns: u64) -> u64 {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("cost.mp4");
+        let pipeline = gst::Pipeline::new();
+        let mux = gst::ElementFactory::make("mp4mux")
+            .property(RESERVED, reserved_max_duration_ns)
+            .property("reserved-moov-update-period", 1_000_000_000u64)
+            .build()
+            .expect("mp4mux");
+        let sink = gst::ElementFactory::make("filesink")
+            .property("location", path.to_str().expect("utf-8 path"))
+            .build()
+            .expect("filesink");
+        pipeline.add_many([&mux, &sink]).unwrap();
+        mux.link(&sink).unwrap();
+
+        // 60 frames at 30 fps and 87 AAC buffers of 1024 samples at 44.1 kHz.
+        let video = video_source(&pipeline, 60, false);
+        video.link(&mux).unwrap();
+        let audio = audio_source(&pipeline, 87, false);
+        audio.link(&mux).unwrap();
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline accepts PLAYING");
+        let result = run_to_eos(&pipeline, Duration::from_secs(60), || {});
+        pipeline
+            .set_state(gst::State::Null)
+            .expect("pipeline to NULL");
+        result.expect("2 s recording ran to EOS without an error");
+        std::fs::metadata(&path).expect("stat recording").len()
+    }
+
+    /// Criterion 6 of #932: what the larger reservation costs on one 2 s file.
+    /// The same media is muxed with a 2 s reservation (what `splitmuxsink` sets
+    /// by itself) and with 3602 s (`max-size-time` plus the hour). The sizes go
+    /// to stderr as a `RESERVATION_SIZE_COST:` line, written straight to the
+    /// handle so that libtest's capture does not swallow it and the CI log has
+    /// the numbers even when the test passes. The assertions are loose on
+    /// purpose: the figure is for reading, not a limit.
+    #[test]
+    fn reservation_size_cost_on_a_two_second_file() {
+        use std::io::Write;
+
+        gst::init().expect("gst init");
+        if !plugins_available() {
+            return;
+        }
+        let small = two_second_file_size(SPLIT_SECS * 1_000_000_000);
+        let large = two_second_file_size(MIN_RESERVED_NS);
+
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "RESERVATION_SIZE_COST: reserved 2 s = {} bytes, reserved 3602 s = {} bytes, difference = {} bytes",
+            small,
+            large,
+            large as i64 - small as i64
+        );
+        assert!(small > 0 && large > 0, "empty file: {} / {}", small, large);
+        assert!(
+            large >= small,
+            "the larger reservation gave a smaller file: {} < {}",
+            large,
+            small
+        );
+    }
+
     /// `link_without_eos` of `stalled_track`, for the video input only.
     fn link_video_without_eos(
         pipeline: &gst::Pipeline,
