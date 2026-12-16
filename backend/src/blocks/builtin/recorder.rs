@@ -32,6 +32,7 @@
 //!
 //! Output files are written to: {media_path}/{output_dir}/{filename_prefix}_%05d.{ext}
 
+use super::branch_guard::contain_branch_failures;
 use super::inputs::input_is_connected;
 use super::refusal::{audio_refusal, refuse_input, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
@@ -838,6 +839,7 @@ impl BlockBuilder for RecorderBuilder {
                 retired: AtomicBool::new(false),
             });
             add_retired_input_probe(&sink_pad_for_drops, &activity);
+            contain_branch_failures(&video_input, &video_input_id)?;
             let probe_activity = Arc::clone(&activity);
             video_activities.push(activity);
 
@@ -1074,6 +1076,7 @@ impl BlockBuilder for RecorderBuilder {
                 retired: AtomicBool::new(false),
             });
             add_retired_input_probe(&sink_pad_for_drops, &activity);
+            contain_branch_failures(&audio_input, &audio_input_id)?;
             let probe_activity = Arc::clone(&activity);
             audio_activities.push(activity);
 
@@ -1477,6 +1480,7 @@ pub(crate) fn build_ts_passthrough(
         .map_err(|e| BlockBuildError::ElementCreation(format!("multifilesink: {}", e)))?;
 
     prepare_idle_recording_sink(&multifilesink);
+    contain_branch_failures(&ts_input, &input_id)?;
 
     multifilesink.set_property("location", location);
     // next-file=4 means split on each buffer that has the DISCONT flag, which

@@ -7,6 +7,7 @@ pub mod audioformat;
 pub mod audiogain;
 pub mod audioprocessor;
 pub mod audiorouter;
+pub(crate) mod branch_guard;
 pub mod compositor;
 pub mod decklink;
 pub(crate) mod decode_chain;
