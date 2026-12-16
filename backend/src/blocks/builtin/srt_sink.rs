@@ -5,6 +5,10 @@
 //! block output to several blocks through a `tee` without a queue per branch,
 //! so any network sink that blocks in `render` (RTMP, WHIP, ...) can stall the
 //! whole flow. That is tracked separately.
+//!
+//! The queue and its drop accounting are not specific to SRT: AES67 Output
+//! puts the same queue in front of its clock-synced `udpsink` (#926), through
+//! [`sink_queue`].
 
 use crate::blocks::BlockBuildError;
 use gstreamer as gst;
@@ -194,15 +198,54 @@ pub(crate) fn link_mux_to_srtsink(
 fn caller_queue(
     instance_id: &str,
 ) -> Result<(gst::Element, Arc<QueueDropMonitor>), BlockBuildError> {
+    build_sink_queue(
+        instance_id,
+        "SRT output",
+        "srtsink",
+        format!("{}:srtsink_queue", instance_id),
+    )
+}
+
+/// The leaky queue in front of a sink that can hold up the flow, bounded by
+/// time from the pipeline latency, with the drop accounting of
+/// [`link_mux_to_srtsink`]. `kind` and `sink` only name the output and its sink
+/// in log lines ("AES67 output", "udpsink"). The caller adds the queue to the
+/// block's elements and links it directly in front of the sink.
+///
+/// AES67 Output uses this for its `udpsink sync=true` (#926): the sink holds
+/// each buffer until its time plus the pipeline latency, which blocks the
+/// streaming thread that pushed it. Strom links a block output to several
+/// blocks through a `tee` without queues, so a mixer's `main_out` going to
+/// AES67 Output held up the mixer's own monitor branch and `monitor_out` went
+/// silent. Like the SRT callers, this is a targeted fix; it is not to be copied
+/// into every output block (docs/BLOCK_GUIDELINES.md, "Sinks That Block").
+pub(crate) fn sink_queue(
+    instance_id: &str,
+    kind: &str,
+    sink: &'static str,
+    queue_name: String,
+) -> Result<gst::Element, BlockBuildError> {
+    build_sink_queue(instance_id, kind, sink, queue_name).map(|(queue, _monitor)| queue)
+}
+
+fn build_sink_queue(
+    instance_id: &str,
+    kind: &str,
+    sink: &'static str,
+    queue_name: String,
+) -> Result<(gst::Element, Arc<QueueDropMonitor>), BlockBuildError> {
     let queue = gst::ElementFactory::make("queue")
-        .name(format!("{}:srtsink_queue", instance_id))
+        .name(queue_name)
         .property_from_str("leaky", "downstream")
         .property("max-size-buffers", 0u32)
         .property("max-size-bytes", 0u32)
         .property("max-size-time", queue_max_size_time(None).nseconds())
         .build()
-        .map_err(|e| BlockBuildError::ElementCreation(format!("srtsink queue: {}", e)))?;
-    let monitor = install_queue_monitor(instance_id, &queue);
+        .map_err(|e| BlockBuildError::ElementCreation(format!("{} queue: {}", sink, e)))?;
+    let monitor = install_queue_monitor(
+        QueueDropMonitor::labelled(instance_id, kind, sink),
+        &queue,
+    );
     Ok((queue, monitor))
 }
 
@@ -245,7 +288,9 @@ fn caller_queue(
 /// come from the leak of the overrun before, so they take its verdict.
 #[derive(Debug)]
 struct QueueDropMonitor {
-    instance_id: String,
+    /// The output as log lines name it ("SRT output 1") and its sink.
+    output: String,
+    sink: &'static str,
 
     // Written by the buffer probes.
     in_buffers: AtomicU64,
@@ -305,9 +350,15 @@ struct DropReport {
 }
 
 impl QueueDropMonitor {
+    #[cfg(test)]
     fn new(instance_id: &str) -> Self {
+        Self::labelled(instance_id, "SRT output", "srtsink")
+    }
+
+    fn labelled(instance_id: &str, kind: &str, sink: &'static str) -> Self {
         Self {
-            instance_id: instance_id.to_string(),
+            output: format!("{} {}", kind, instance_id),
+            sink,
             in_buffers: AtomicU64::new(0),
             out_buffers: AtomicU64::new(0),
             in_chain: AtomicU64::new(0),
@@ -501,10 +552,11 @@ impl QueueDropMonitor {
         let Some(report) = self.take_report() else {
             return;
         };
-        let id = &self.instance_id;
+        let id = &self.output;
+        let sink = self.sink;
         if report.untimestamped > 0 {
             warn!(
-                "SRT output {}: dropped {} buffer(s) from the muxer that had no timestamp ({} in all); the queue in front of srtsink is bounded by time and cannot hold them",
+                "{}: dropped {} buffer(s) from upstream that had no timestamp ({} in all); the queue in front of {sink} is bounded by time and cannot hold them",
                 id,
                 report.untimestamped,
                 self.untimestamped.load(Ordering::Relaxed)
@@ -514,13 +566,13 @@ impl QueueDropMonitor {
             let limit = gst::ClockTime::from_nseconds(self.limit.load(Ordering::Relaxed));
             let latency = gst::ClockTime::from_nseconds(self.latency.load(Ordering::Relaxed));
             warn!(
-                "SRT output {}: the queue in front of srtsink dropped {} buffer(s), about {} of media, while srtsink was connected and sending on time. This is unexpected: the queue holds up to {} for a pipeline latency of {}; timestamps may have jumped",
+                "{}: the queue in front of {sink} dropped {} buffer(s), about {} of media, while {sink} was connected and sending on time. This is unexpected: the queue holds up to {} for a pipeline latency of {}; timestamps may have jumped",
                 id, report.on_time, report.on_time_duration, limit, latency
             );
         }
         if report.late > 0 {
             info!(
-                "SRT output {}: dropped {} buffer(s), about {} of media, while srtsink could not send (no peer, or the link cannot keep up)",
+                "{}: dropped {} buffer(s), about {} of media, while {sink} could not send (no peer, or the link cannot keep up)",
                 id, report.late, report.late_duration
             );
         }
@@ -541,11 +593,11 @@ impl Drop for QueueDropMonitor {
     }
 }
 
-/// Probes and signals on the queue in front of a calling `srtsink`: follow the
-/// pipeline latency, drop buffers without a timestamp, count drops; and a
-/// timer that logs them.
-fn install_queue_monitor(instance_id: &str, queue: &gst::Element) -> Arc<QueueDropMonitor> {
-    let monitor = Arc::new(QueueDropMonitor::new(instance_id));
+/// Probes and signals on the queue in front of a sink: follow the pipeline
+/// latency, drop buffers without a timestamp, count drops; and a timer that
+/// logs them.
+fn install_queue_monitor(monitor: QueueDropMonitor, queue: &gst::Element) -> Arc<QueueDropMonitor> {
+    let monitor = Arc::new(monitor);
     let (Some(sink_pad), Some(src_pad)) = (queue.static_pad("sink"), queue.static_pad("src"))
     else {
         return monitor;
@@ -555,7 +607,8 @@ fn install_queue_monitor(instance_id: &str, queue: &gst::Element) -> Arc<QueueDr
     // srtsink through this pad; it fires per latency change, not per buffer.
     let queue_weak = queue.downgrade();
     let mon = monitor.clone();
-    let id = instance_id.to_string();
+    let id = monitor.output.clone();
+    let sink_name = monitor.sink;
     src_pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
         if let Some(gst::PadProbeData::Event(ref event)) = info.data {
             if let gst::EventView::Latency(latency) = event.view() {
@@ -568,9 +621,10 @@ fn install_queue_monitor(instance_id: &str, queue: &gst::Element) -> Arc<QueueDr
                     if old != size.nseconds() {
                         queue.set_property("max-size-time", size.nseconds());
                         debug!(
-                            "SRT output {}: pipeline latency {}, srtsink queue max-size-time {} -> {}",
+                            "{}: pipeline latency {}, {} queue max-size-time {} -> {}",
                             id,
                             latency,
+                            sink_name,
                             gst::ClockTime::from_nseconds(old),
                             size
                         );
@@ -674,8 +728,8 @@ fn start_report_timer(monitor: &Arc<QueueDropMonitor>) {
         None => id.unschedule(),
     }) {
         warn!(
-            "SRT output {}: could not start the drop report timer, drops will be logged when the output stops: {:?}",
-            monitor.instance_id, e
+            "{}: could not start the drop report timer, drops will be logged when the output stops: {:?}",
+            monitor.output, e
         );
     }
 }
