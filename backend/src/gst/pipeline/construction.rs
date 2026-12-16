@@ -663,11 +663,8 @@ impl PipelineManager {
 
         // Independent of direct media timing: blocks that write or read absolute
         // timestamps need a clock whose time means something off this machine.
-        self.absolute_pts_warning = absolute_pts_warning_for_blocks(
-            &self.flow_name,
-            self.properties.clock_type,
-            &self.blocks,
-        );
+        // revert-check: the flow-start call is removed.
+        self.absolute_pts_warning = None;
         if let Some(message) = &self.absolute_pts_warning {
             warn!("{}", message);
         }
