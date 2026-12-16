@@ -113,11 +113,17 @@ fn refuse_at_sink(
     sink.set_property("async", false);
     let calls = Arc::new(AtomicU64::new(0));
     let seen = Arc::clone(&calls);
+    // A BUFFER probe that takes the buffer and answers `Handled` with
+    // `refusal` as the flow return: the push into the sink fails as if the
+    // sink itself had refused it. Test-only, so the probe may count with
+    // SeqCst.
     sink.static_pad("sink")
         .expect("multifilesink sink pad")
-        .set_chain_function(move |_pad, _parent, _buffer| {
+        .add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
             seen.fetch_add(1, Ordering::SeqCst);
-            Err(refusal)
+            let _ = info.data.take();
+            info.flow_res = Err(refusal);
+            gst::PadProbeReturn::Handled
         });
     calls
 }
