@@ -153,10 +153,31 @@ fn describe_alive_webrtcbins(webrtcbins: &[glib::WeakRef<gst::Element>]) -> Vec<
 }
 
 /// The session ids `whepserversink` still lists, from its `get-sessions`
-/// action signal (gst-plugin-webrtc 0.15), or `None` if the element lacks it.
+/// action signal (gst-plugin-webrtc 0.15), or `None` if the element lacks it
+/// or the signal returns something other than a list of strings. It runs when
+/// a test has already failed, so it must not panic.
 fn listed_sessions(sink: &gst::Element) -> Option<Vec<String>> {
     gst::glib::subclass::signal::SignalId::lookup("get-sessions", sink.type_())?;
-    Some(sink.emit_by_name::<Vec<String>>("get-sessions", &[]))
+    sink.emit_by_name_with_values("get-sessions", &[])?
+        .get::<Vec<String>>()
+        .ok()
+}
+
+/// The diagnostic runs only after a failure, so its call into the real element
+/// is checked here: it must return, not panic, whatever the signal's type is.
+#[test]
+fn listed_sessions_returns_on_a_real_whepserversink() {
+    gst::init().expect("gstreamer init");
+    if !plugins_available() {
+        return;
+    }
+
+    let sink = gst::ElementFactory::make("whepserversink")
+        .build()
+        .expect("whepserversink");
+    // A fresh element has no sessions. `None` would mean the signal is missing
+    // or mistyped, which the diagnostic must report rather than hide.
+    assert_eq!(listed_sessions(&sink), Some(Vec::new()));
 }
 
 /// The failure message for a session that was not fully released.
