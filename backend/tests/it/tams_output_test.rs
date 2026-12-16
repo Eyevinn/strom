@@ -437,6 +437,147 @@ mod idle_input {
             segments
         );
     }
+
+    // #937: one MPEG-TS TAMS Output with a muxed track that never carries data.
+    // The report was that the other tracks then write nothing while the flow shows
+    // PLAYING with no error. These two tests run that case against the segmenter
+    // as it is: a track with no caps must not hold the others.
+
+    /// Wait up to `timeout` for segment bytes on disk or a bus error. Returns
+    /// the bytes seen and the first error, if any.
+    fn wait_for_bytes(
+        pipeline: &gst::Pipeline,
+        out: &TamsOutput,
+        timeout: Duration,
+    ) -> (u64, Option<String>) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(error) = bus_error(pipeline) {
+                return (total_bytes(&out.segments()), Some(error));
+            }
+            let bytes = total_bytes(&out.segments());
+            if bytes > 0 || Instant::now() >= deadline {
+                return (bytes, None);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn assert_playing(pipeline: &gst::Pipeline) {
+        let (result, current, pending) = pipeline.state(gst::ClockTime::from_seconds(15));
+        assert_eq!(
+            (result.expect("pipeline state readable"), current, pending),
+            (
+                gst::StateChangeSuccess::Success,
+                gst::State::Playing,
+                gst::State::VoidPending
+            ),
+            "the pipeline did not reach PLAYING"
+        );
+    }
+
+    /// Audio only: `audio_input_0` is live, `audio_input_1` never carries data.
+    #[test]
+    fn one_silent_audio_track_does_not_hold_the_other_audio_track() {
+        if !plugins_available() {
+            return;
+        }
+        let runtime = runtime();
+        let pipeline = gst::Pipeline::new();
+        let out = add_tams_output_props(
+            &pipeline,
+            "tams_two_audio",
+            &[
+                ("gateway_url", PropertyValue::String(UNREACHABLE_GATEWAY.into())),
+                ("segment_duration_ms", PropertyValue::UInt(1000)),
+                ("container", PropertyValue::String("mpegts".into())),
+                ("num_video_tracks", PropertyValue::UInt(0)),
+                ("num_audio_tracks", PropertyValue::UInt(2)),
+            ],
+        );
+        feed_audio(&pipeline, &out.input("audio_input_0"), -1);
+        feed_nothing(&pipeline, &out.input("audio_input_1"));
+        out.run_setups(&runtime);
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline accepts PLAYING");
+        let (bytes, error) = wait_for_bytes(&pipeline, &out, Duration::from_secs(20));
+        assert_playing(&pipeline);
+        pipeline
+            .set_state(gst::State::Null)
+            .expect("pipeline to NULL");
+        runtime.shutdown_background();
+
+        assert_eq!(error, None, "the pipeline posted an error");
+        assert!(
+            bytes > 0,
+            "a silent audio track held the live one: no segment bytes in 20 s ({:?})",
+            out.segments()
+        );
+    }
+
+    /// Video (x264 with B-frames) is the reference; the one audio track never
+    /// carries data.
+    #[test]
+    fn silent_audio_track_does_not_hold_video() {
+        if !plugins_available()
+            || !common::plugins_available(&["videotestsrc", "x264enc", "capsfilter"])
+        {
+            return;
+        }
+        let runtime = runtime();
+        let pipeline = gst::Pipeline::new();
+        let out = add_tams_output_props(
+            &pipeline,
+            "tams_video_silent_audio",
+            &[
+                ("gateway_url", PropertyValue::String(UNREACHABLE_GATEWAY.into())),
+                ("segment_duration_ms", PropertyValue::UInt(1000)),
+                ("container", PropertyValue::String("mpegts".into())),
+                ("num_video_tracks", PropertyValue::UInt(1)),
+                ("num_audio_tracks", PropertyValue::UInt(1)),
+            ],
+        );
+        let src = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .build()
+            .unwrap();
+        let caps = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("width", 160)
+                    .field("height", 90)
+                    .field("framerate", gst::Fraction::new(50, 1))
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let enc = x264_with_bframes();
+        pipeline.add_many([&src, &caps, &enc]).unwrap();
+        gst::Element::link_many([&src, &caps, &enc]).unwrap();
+        enc.link(&out.input("video_input_0")).unwrap();
+        feed_nothing(&pipeline, &out.input("audio_input_0"));
+        out.run_setups(&runtime);
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline accepts PLAYING");
+        let (bytes, error) = wait_for_bytes(&pipeline, &out, Duration::from_secs(20));
+        assert_playing(&pipeline);
+        pipeline
+            .set_state(gst::State::Null)
+            .expect("pipeline to NULL");
+        runtime.shutdown_background();
+
+        assert_eq!(error, None, "the pipeline posted an error");
+        assert!(
+            bytes > 0,
+            "a silent audio track held the video: no segment bytes in 20 s ({:?})",
+            out.segments()
+        );
+    }
 }
 
 /// A stub TAMS gateway: accepts flows, hands out upload URLs on itself, and
