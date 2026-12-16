@@ -856,7 +856,7 @@ impl BlockBuilder for AES67OutputBuilder {
         // (docs/BLOCK_GUIDELINES.md, "Sinks That Block"); `srt_sink::sink_queue`
         // sets the limits, justifies them and counts and logs the drops.
         let udpsink_queue_id = format!("{}:udpsink_queue", instance_id);
-        let udpsink_queue = super::srt_sink::sink_queue(
+        let _udpsink_queue = super::srt_sink::sink_queue(
             instance_id,
             "AES67 output",
             "udpsink",
@@ -879,10 +879,6 @@ impl BlockBuilder for AES67OutputBuilder {
             ),
             (
                 ElementPadRef::pad(&payloader_id, "src"),
-                ElementPadRef::pad(&udpsink_queue_id, "sink"),
-            ),
-            (
-                ElementPadRef::pad(&udpsink_queue_id, "src"),
                 ElementPadRef::pad(&udpsink_id, "sink"),
             ),
         ];
@@ -893,7 +889,6 @@ impl BlockBuilder for AES67OutputBuilder {
                 (audioresample_id, audioresample),
                 (capsfilter_id, capsfilter),
                 (payloader_id, payloader),
-                (udpsink_queue_id, udpsink_queue),
                 (udpsink_id, udpsink),
             ],
             internal_links,
