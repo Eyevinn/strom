@@ -249,9 +249,8 @@ pub fn has_nvcodec_registered() -> bool {
 pub fn is_nvcodec_factory(plugin_name: Option<&str>, factory_name: Option<&str>) -> bool {
     match plugin_name {
         Some(plugin) => plugin == "nvcodec",
-        None => factory_name.is_some_and(|f| {
-            NVCODEC_CODECS.contains(&f) || NVCODEC_CUDA_HELPERS.contains(&f)
-        }),
+        None => factory_name
+            .is_some_and(|f| NVCODEC_CODECS.contains(&f) || NVCODEC_CUDA_HELPERS.contains(&f)),
     }
 }
 
@@ -491,7 +490,9 @@ fn probe_nvenc_session() -> Result<(), String> {
 }
 
 fn run_probe(pipeline: &gst::Pipeline) -> Result<(), String> {
-    let bus = pipeline.bus().ok_or_else(|| "probe has no bus".to_string())?;
+    let bus = pipeline
+        .bus()
+        .ok_or_else(|| "probe has no bus".to_string())?;
     let started = pipeline.set_state(gst::State::Playing);
     let timeout = gst::ClockTime::from_seconds(REPROBE_TIMEOUT.as_secs());
     let msg = bus.timed_pop_filtered(timeout, &[gst::MessageType::Error, gst::MessageType::Eos]);

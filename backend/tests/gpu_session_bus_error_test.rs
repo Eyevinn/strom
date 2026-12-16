@@ -25,7 +25,10 @@ fn tracker() -> Arc<GpuSessionTracker> {
 #[test]
 fn an_error_from_an_nvcodec_element_is_recorded_and_probed() {
     gst::init().unwrap();
-    assert!(stand_in::register(), "the cudadownload stand-in is in place");
+    assert!(
+        stand_in::register(),
+        "the cudadownload stand-in is in place"
+    );
     let element = gst::ElementFactory::make("cudadownload").build().unwrap();
     let flow_id = uuid::Uuid::new_v4();
 
