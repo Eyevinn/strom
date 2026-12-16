@@ -71,7 +71,7 @@ impl BlockBuilder for MediaPlayerBuilder {
             ),
             _ => {
                 let (v, a) = track_counts(properties);
-                (v, a, OUT_TEE_PAD)
+                (v, a, "src")
             }
         };
         let mut outputs = Vec::new();
@@ -310,9 +310,8 @@ fn build_media_player(
                 .name(&queue_id)
                 .build()
                 .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", queue_id, e)))?;
-            let out = gst::ElementFactory::make("tee")
+            let out = gst::ElementFactory::make("identity")
                 .name(&out_id)
-                .property("allow-not-linked", true)
                 .build()
                 .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", out_id, e)))?;
 
