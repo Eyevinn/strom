@@ -622,7 +622,10 @@ mod interop_tests {
         assert!(cuda_gl_interop_unlikely_for(true, None));
         assert!(cuda_gl_interop_unlikely_for(
             true,
-            Some(&gl("NVIDIA Corporation", "NVIDIA GeForce RTX 3080/PCIe/SSE2"))
+            Some(&gl(
+                "NVIDIA Corporation",
+                "NVIDIA GeForce RTX 3080/PCIe/SSE2"
+            ))
         ));
     }
 
@@ -642,7 +645,10 @@ mod interop_tests {
     fn nvidia_renderer_is_not_flagged() {
         assert!(!cuda_gl_interop_unlikely_for(
             false,
-            Some(&gl("NVIDIA Corporation", "NVIDIA GeForce RTX 3080/PCIe/SSE2"))
+            Some(&gl(
+                "NVIDIA Corporation",
+                "NVIDIA GeForce RTX 3080/PCIe/SSE2"
+            ))
         ));
         // Either string naming NVIDIA is enough, as in the NVENC check.
         assert!(!cuda_gl_interop_unlikely_for(
