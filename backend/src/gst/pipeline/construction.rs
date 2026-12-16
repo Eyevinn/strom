@@ -485,6 +485,25 @@ impl PipelineManager {
         Ok(())
     }
 
+    /// Log one warning for the flow when a block declares that it writes or reads
+    /// absolute timestamps and the clock type cannot carry them.
+    fn warn_if_absolute_pts_unsupported(&self) {
+        let declaring: Vec<&str> = self
+            .blocks
+            .iter()
+            .filter(|block| {
+                crate::blocks::builtin::get_builder(&block.block_definition_id)
+                    .is_some_and(|builder| builder.uses_absolute_timestamps(&block.properties))
+            })
+            .map(|block| block.id.as_str())
+            .collect();
+        if let Some(message) =
+            absolute_pts_clock_warning(&self.flow_name, self.properties.clock_type, &declaring)
+        {
+            warn!("{}", message);
+        }
+    }
+
     /// Configure the pipeline clock based on flow properties.
     ///
     /// For direct media timing (AES67), we always set:
@@ -660,6 +679,10 @@ impl PipelineManager {
             }
         }
 
+        // Independent of direct media timing: blocks that write or read absolute
+        // timestamps need a clock whose time means something off this machine.
+        self.warn_if_absolute_pts_unsupported();
+
         // Direct media timing (opt-in per flow). When enabled, the pipeline's
         // base_time is forced to zero and start_time disabled so buffer PTS
         // corresponds directly to the selected pipeline clock — required for
@@ -683,5 +706,57 @@ impl PipelineManager {
         }
 
         Ok(())
+    }
+}
+
+/// The warning for a flow whose clock type cannot carry wall-clock PTS while
+/// blocks declare that they write or read absolute timestamps. `None` when no
+/// block declares or the clock type supports wall-clock PTS.
+fn absolute_pts_clock_warning(
+    flow_name: &str,
+    clock_type: strom_types::flow::GStreamerClockType,
+    declaring_block_ids: &[&str],
+) -> Option<String> {
+    if declaring_block_ids.is_empty() || clock_type.supports_wall_clock_pts() {
+        return None;
+    }
+    Some(format!(
+        "Flow '{}': clock_type={:?} has no wall-clock time, but block(s) [{}] write or read \
+         absolute timestamps. Those timestamps are local to this machine (seconds since boot) \
+         and mean nothing elsewhere. Use realtime, tai, ntp or ptp for this flow.",
+        flow_name,
+        clock_type,
+        declaring_block_ids.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod absolute_pts_tests {
+    use super::absolute_pts_clock_warning;
+    use strom_types::flow::GStreamerClockType;
+
+    #[test]
+    fn warns_only_when_a_block_declares_and_the_clock_has_no_wall_clock() {
+        for clock in GStreamerClockType::all() {
+            let none = absolute_pts_clock_warning("f", *clock, &[]);
+            assert!(none.is_none(), "{clock:?}: no declaring block, no warning");
+
+            let some = absolute_pts_clock_warning("f", *clock, &["ts1", "rx"]);
+            assert_eq!(
+                some.is_some(),
+                !clock.supports_wall_clock_pts(),
+                "{clock:?}: warning iff the clock has no wall-clock time"
+            );
+        }
+    }
+
+    #[test]
+    fn warning_names_flow_clock_and_declaring_blocks() {
+        let msg =
+            absolute_pts_clock_warning("my-flow", GStreamerClockType::Monotonic, &["ts1", "rx"])
+                .expect("monotonic with a declaring block warns");
+        assert!(msg.contains("my-flow"), "{msg}");
+        assert!(msg.contains("Monotonic"), "{msg}");
+        assert!(msg.contains("ts1, rx"), "{msg}");
     }
 }
