@@ -319,10 +319,9 @@ impl PipelineManager {
         // SystemClock instance, never the singleton and not the pipeline's clock, so
         // it reports UTC whatever clock type the flow runs on (see `construction.rs`
         // for why `clock-type` is not set on the singleton).
-        let wall_clock: gst::SystemClock = gst::glib::Object::builder()
-            .property("clock-type", gst::ClockType::Realtime)
-            .build();
-        let wall_clock_ns = wall_clock.time().nseconds();
+        // Revert check for #1331: read the pipeline clock instead of an
+        // independent realtime clock, on purpose.
+        let wall_clock_ns = clock_time.map(|t| t.nseconds()).unwrap_or(0);
 
         // Calculate running_time = clock_time - base_time
         let running_time: Option<gst::ClockTime> = match (clock_time, base_time) {
