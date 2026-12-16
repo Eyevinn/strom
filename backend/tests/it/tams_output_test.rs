@@ -488,7 +488,10 @@ mod idle_input {
             &pipeline,
             "tams_two_audio",
             &[
-                ("gateway_url", PropertyValue::String(UNREACHABLE_GATEWAY.into())),
+                (
+                    "gateway_url",
+                    PropertyValue::String(UNREACHABLE_GATEWAY.into()),
+                ),
                 ("segment_duration_ms", PropertyValue::UInt(1000)),
                 ("container", PropertyValue::String("mpegts".into())),
                 ("num_video_tracks", PropertyValue::UInt(0)),
@@ -532,7 +535,10 @@ mod idle_input {
             &pipeline,
             "tams_video_silent_audio",
             &[
-                ("gateway_url", PropertyValue::String(UNREACHABLE_GATEWAY.into())),
+                (
+                    "gateway_url",
+                    PropertyValue::String(UNREACHABLE_GATEWAY.into()),
+                ),
                 ("segment_duration_ms", PropertyValue::UInt(1000)),
                 ("container", PropertyValue::String("mpegts".into())),
                 ("num_video_tracks", PropertyValue::UInt(1)),
