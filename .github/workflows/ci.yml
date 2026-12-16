@@ -448,6 +448,64 @@ jobs:
       - name: Unit tests
         run: node --test backend/static/tests/*.test.js
 
+  # The served WHEP/WHIP pages in a real browser. Static JS above only parses them
+  # and tests pure helpers; this loads the pages unmodified (Playwright answers
+  # every request they make, so there is no Strom server and no GStreamer) and
+  # checks what the listener or the sender gets: audible elements, offers, teardown.
+  # Chromium only (#883). The tests are `backend/static/tests/*.pw.js`, a name the
+  # `*.test.js` glob above does not match. The npm manifest beside them is for
+  # this job alone: nothing under backend/static/tests is embedded or shipped.
+  browser-tests:
+    name: Browser Tests (Chromium)
+    # See preflight. Dependabot's labels are not `ci:` labels, so labelling its
+    # PRs after they open still costs nothing.
+    if: github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend/static/tests
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      # `npm ci` takes @playwright/test at the version pinned in package.json and
+      # package-lock.json; the browser build it downloads follows from that version.
+      - name: Install Playwright
+        run: npm ci --no-audit --no-fund
+
+      - name: Cache Chromium
+        id: browsers
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('backend/static/tests/package-lock.json') }}
+
+      # Download on a miss. --with-deps also installs the system libraries Chromium
+      # needs, which no cache restores: on a hit they are installed alone.
+      - name: Install Chromium
+        if: steps.browsers.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+
+      - name: Install Chromium system libraries
+        if: steps.browsers.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
+
+      - name: Browser tests
+        run: npx playwright test
+
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-test-results
+          path: backend/static/tests/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
   # Linux x86_64 build
   build-linux-x86_64:
     name: Build (Linux x86_64)
