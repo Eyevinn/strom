@@ -104,6 +104,19 @@ fn whep_output_starts_and_follows_a_size_change_av1() {
     ) {
         return;
     }
+    // #1328 adds the SVT-AV1 version lookup (`svtav1_version.rs`); this skip comes out
+    // once a macOS run shows the lookup returns 4.x and the test passes repeatedly.
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "SVT-AV1 4.2 (Homebrew) deadlocks with hierarchical-levels=2 under the load of the \
+         parallel test run on the 3-vCPU macOS runner: \"bug, no frame in undisplayed queue\", \
+         then svt_av1_enc_send_picture or svt_av1_enc_deinit waits forever. Main run \
+         42829059439 hung the job; in diag runs 42839687702, 42845199548 and 42849724251 it \
+         hung in 11 of 95 loaded runs with hierarchical-levels=2, 0 of 30 with 1; alone it \
+         passed 80 of 80 (42837468782) (#1252)",
+    ) {
+        return;
+    }
     // The Video Encoder's software AV1 encoders, either will do.
     if common::missing_elements(&["svtav1enc", "av1enc"]).len() == 2
         && !common::require_or_skip(&["svtav1enc or av1enc"])
