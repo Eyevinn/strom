@@ -186,8 +186,14 @@ fn final_pmt(bytes: &[u8]) -> Pmt {
 /// (last track first) and run to EOS. Returns what the muxed bytes say.
 fn run_once(nv: usize, na: usize) -> Observed {
     let mut props: HashMap<String, PropertyValue> = HashMap::new();
-    props.insert("num_video_tracks".to_string(), PropertyValue::UInt(nv as u64));
-    props.insert("num_audio_tracks".to_string(), PropertyValue::UInt(na as u64));
+    props.insert(
+        "num_video_tracks".to_string(),
+        PropertyValue::UInt(nv as u64),
+    );
+    props.insert(
+        "num_audio_tracks".to_string(),
+        PropertyValue::UInt(na as u64),
+    );
     // Listener that nothing connects to: the test reads the muxer's output,
     // never the socket. wait_for_connection=false keeps srtsink from blocking.
     props.insert(
@@ -252,7 +258,8 @@ fn run_once(nv: usize, na: usize) -> Observed {
         } else {
             format!("video_input_{}", i)
         };
-        enc.link(&input(&target)).expect("link video into the block");
+        enc.link(&input(&target))
+            .expect("link video into the block");
         let pad = enc.static_pad("src").expect("encoder src pad");
         let id = pad
             .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
@@ -307,7 +314,12 @@ fn run_once(nv: usize, na: usize) -> Observed {
                 .src()
                 .map(|o| o.name().to_string())
                 .unwrap_or_else(|| "unknown".to_string());
-            panic!("pipeline errored: {}: {} ({:?})", src, err.error(), err.debug());
+            panic!(
+                "pipeline errored: {}: {} ({:?})",
+                src,
+                err.error(),
+                err.debug()
+            );
         }
     };
 
@@ -412,7 +424,12 @@ fn two_video_and_two_audio_tracks_keep_their_pids() {
     let seen = run_and_restart(2, 2);
     let base = VIDEO_PID_BASE;
 
-    assert_eq!(seen.pmt.video_pids(), vec![base, base + 1], "{:?}", seen.pmt);
+    assert_eq!(
+        seen.pmt.video_pids(),
+        vec![base, base + 1],
+        "{:?}",
+        seen.pmt
+    );
     assert_eq!(
         seen.pmt.audio_pids(),
         vec![base + 2, base + 3],

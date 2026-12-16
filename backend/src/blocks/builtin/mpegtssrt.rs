@@ -544,10 +544,7 @@ impl BlockBuilder for MpegTsSrtOutputBuilder {
                     let mux_sink = match request_mux_pad(&mux, video_pid) {
                         Ok(p) => p,
                         Err(e) => {
-                            error!(
-                                "MPEGTSSRT {}: video track {}: {}",
-                                instance_id_clone, i, e
-                            );
+                            error!("MPEGTSSRT {}: video track {}: {}", instance_id_clone, i, e);
                             if let Some(input) = pad.parent_element() {
                                 refuse_input(
                                     &input,
@@ -849,7 +846,9 @@ struct PidLayout {
 
 impl PidLayout {
     fn new(num_video_tracks: usize, num_audio_tracks: usize) -> Self {
-        let video = (0..num_video_tracks).map(|i| FIRST_PID + i as u32).collect();
+        let video = (0..num_video_tracks)
+            .map(|i| FIRST_PID + i as u32)
+            .collect();
         let audio = (0..num_audio_tracks)
             .map(|j| FIRST_PID + num_video_tracks as u32 + j as u32)
             .collect();
@@ -880,12 +879,13 @@ fn request_mux_pad(mux: &gst::Element, pid: u32) -> Result<gst::Pad, String> {
     let template = mux.pad_template("sink_%d").ok_or_else(|| {
         format!("mpegtsmux has no sink_%d pad template (needed for {name}, PID {pid})")
     })?;
-    mux.request_pad(&template, Some(&name), None).ok_or_else(|| {
-        format!(
-            "mpegtsmux refused sink pad {name} for PID {pid:#x} ({pid}); \
+    mux.request_pad(&template, Some(&name), None)
+        .ok_or_else(|| {
+            format!(
+                "mpegtsmux refused sink pad {name} for PID {pid:#x} ({pid}); \
              the PID is in use or reserved"
-        )
-    })
+            )
+        })
 }
 
 /// The suffix of a video track's element names, matching the internal element
