@@ -326,3 +326,296 @@ mod stalled_track {
         );
     }
 }
+
+/// An MP4 recorder with a split length keeps the header reservation of its
+/// `mp4mux` an hour longer than one split (strom#932).
+///
+/// With robust muxing, `splitmuxsink` lowers the muxer's `reserved-max-duration`
+/// to `max-size-time` when it takes the muxer over. That is enough while video
+/// delivers, because every file is cut on a video GOP. Once the stall watchdog
+/// has ended the video, `splitmuxsink` has no GOP to cut on: the audio that goes
+/// on arriving lands in one file whose header outgrows its reservation, and the
+/// recorder fails the flow with "Not enough free reserved header space".
+///
+/// Reverting the fix (`reservation::keep_reserved_duration` in the recorder)
+/// leaves the reservation at one split: the first two tests read 2 s back and
+/// then see the error on the bus.
+mod reserved_header {
+    use super::*;
+    use std::collections::BTreeMap;
+    use strom_types::PropertyValue;
+
+    const STALL_TIMEOUT: Duration = Duration::from_secs(1);
+    const SPLIT_SECS: u64 = 2;
+    /// `max-size-time` plus the hour of headroom, in nanoseconds.
+    const MIN_RESERVED_NS: u64 = (SPLIT_SECS + 3600) * 1_000_000_000;
+    const RESERVED: &str = "reserved-max-duration";
+
+    fn split_recorder(
+        pipeline: &gst::Pipeline,
+        instance_id: &str,
+        media_root: &Path,
+        split_secs: Option<u64>,
+    ) -> Recorder {
+        let mut props = vec![
+            ("container", PropertyValue::String("mp4".into())),
+            ("num_video_tracks", PropertyValue::UInt(1)),
+            ("num_audio_tracks", PropertyValue::UInt(1)),
+        ];
+        if let Some(secs) = split_secs {
+            props.push(("max_size_time_secs", PropertyValue::UInt(secs)));
+        }
+        add_recorder(pipeline, instance_id, media_root, &props)
+    }
+
+    /// Run `pipeline` until EOS, calling `on_tick` about every 100 ms. Err on
+    /// the first error message or when `timeout` passes.
+    fn run_to_eos(
+        pipeline: &gst::Pipeline,
+        timeout: Duration,
+        mut on_tick: impl FnMut(),
+    ) -> Result<(), String> {
+        let bus = pipeline.bus().expect("pipeline has a bus");
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            on_tick();
+            let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) else {
+                continue;
+            };
+            match msg.view() {
+                gst::MessageView::Eos(_) => return Ok(()),
+                gst::MessageView::Error(err) => {
+                    return Err(format!(
+                        "{} ({:?})",
+                        err.error(),
+                        err.debug().map(|d| d.to_string())
+                    ))
+                }
+                _ => {}
+            }
+        }
+        Err(format!("no EOS within {:?}", timeout))
+    }
+
+    fn reserved_ns(pipeline: &gst::Pipeline, instance_id: &str) -> Option<u64> {
+        // The sink's `muxer` property rather than a lookup by name: the muxer
+        // joins the sink's bin only once the sink leaves NULL.
+        pipeline
+            .by_name(&format!("{}:splitmuxsink", instance_id))
+            .and_then(|sink| sink.property::<Option<gst::Element>>("muxer"))
+            .map(|mux| mux.property::<u64>(RESERVED))
+    }
+
+    /// Top-level box walk: `ftyp`, `moov` and `mdat` present and every box
+    /// inside the file, which is what a finalised file looks like.
+    fn assert_readable_mp4(path: &Path) {
+        let data = std::fs::read(path).expect("read recording");
+        let mut types: Vec<[u8; 4]> = Vec::new();
+        let mut pos = 0usize;
+        while pos < data.len() {
+            assert!(pos + 8 <= data.len(), "{:?}: truncated box header", path);
+            let mut size = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as u64;
+            let kind: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
+            if size == 1 {
+                assert!(pos + 16 <= data.len(), "{:?}: truncated large size", path);
+                size = u64::from_be_bytes(data[pos + 8..pos + 16].try_into().unwrap());
+            } else if size == 0 {
+                size = (data.len() - pos) as u64;
+            }
+            assert!(
+                size >= 8 && pos as u64 + size <= data.len() as u64,
+                "{:?}: box {:?} of {} bytes runs past the end of the file ({} bytes)",
+                path,
+                String::from_utf8_lossy(&kind),
+                size,
+                data.len()
+            );
+            types.push(kind);
+            pos += size as usize;
+        }
+        for needed in [b"ftyp", b"moov", b"mdat"] {
+            assert!(
+                types.contains(needed),
+                "{:?} has no {} box: {:?}",
+                path,
+                String::from_utf8_lossy(needed),
+                types
+                    .iter()
+                    .map(|t| String::from_utf8_lossy(t).to_string())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// 2 s split, live audio and video, video stopped after about 3 s with no
+    /// EOS (so the stall watchdog ends it) and audio running about 18 s.
+    ///
+    /// Reads the muxer's reservation while PLAYING, once per file, and expects
+    /// the hour on top of one split in every file. Then expects no error, EOS,
+    /// and every file readable.
+    #[test]
+    fn a_long_video_stall_does_not_overflow_the_header() {
+        if !plugins_available() {
+            return;
+        }
+        strom::blocks::builtin::recorder::set_track_stall_timeout_for_tests(STALL_TIMEOUT);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let media_root = tmp.path();
+        let pipeline = gst::Pipeline::new();
+        let rec = split_recorder(&pipeline, "rec_hdr", media_root, Some(SPLIT_SECS));
+        let video = video_source(&pipeline, 90, true);
+        link_video_without_eos(&pipeline, &video, &rec.input("video_input_0"));
+        let audio = audio_source(&pipeline, 43 * 18, true);
+        audio.link(&rec.input("audio_input_0")).unwrap();
+        rec.run_setups();
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline accepts PLAYING");
+
+        // Reservation read back per number of files on disk at the time.
+        let mut seen: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+        let result = run_to_eos(&pipeline, Duration::from_secs(90), || {
+            let files = recordings(media_root, "rec_hdr").len();
+            if let Some(ns) = reserved_ns(&pipeline, "rec_hdr") {
+                seen.entry(files).or_default().push(ns);
+            }
+        });
+        pipeline
+            .set_state(gst::State::Null)
+            .expect("pipeline to NULL");
+
+        let files = recordings(media_root, "rec_hdr");
+        for (n, values) in &seen {
+            assert!(
+                values.iter().all(|v| *v >= MIN_RESERVED_NS),
+                "with {} file(s) on disk the muxer reserved {:?} ns, under one split plus an hour ({} ns)",
+                n,
+                values,
+                MIN_RESERVED_NS
+            );
+        }
+        assert!(
+            seen.len() >= 2,
+            "the reservation was read with only {:?} file(s) on disk; need it across at least two",
+            seen.keys().collect::<Vec<_>>()
+        );
+        result.expect("recording through a video stall ran to EOS without an error");
+        assert!(files.len() >= 2, "expected several files, got {:?}", files);
+        for f in &files {
+            assert_readable_mp4(f);
+        }
+    }
+
+    /// One hour of audio running time, after the video has ended, through the
+    /// recorder's `splitmuxsink` and `mp4mux`. Audio is not live, so it is
+    /// pushed as fast as it can be encoded. 16 kHz mono keeps that cheap.
+    ///
+    /// The video ends with a normal EOS after 3 s, which puts `splitmuxsink` in
+    /// the same state as the watchdog's EOS does: no more GOPs, no more splits.
+    /// With a 2 s reservation the file overflows after a couple of seconds of
+    /// audio.
+    #[test]
+    fn an_hour_of_audio_after_the_video_ends_fits_the_header() {
+        if !plugins_available() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let media_root = tmp.path();
+        let pipeline = gst::Pipeline::new();
+        let rec = split_recorder(&pipeline, "rec_hour", media_root, Some(SPLIT_SECS));
+        let video = video_source(&pipeline, 90, false);
+        video.link(&rec.input("video_input_0")).unwrap();
+
+        let src = gst::ElementFactory::make("audiotestsrc")
+            .property("num-buffers", 3600i32)
+            .property("samplesperbuffer", 16000i32)
+            .property("is-live", false)
+            .build()
+            .expect("audiotestsrc");
+        let caps = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("audio/x-raw")
+                    .field("rate", 16000i32)
+                    .field("channels", 1i32)
+                    .build(),
+            )
+            .build()
+            .expect("capsfilter");
+        let conv = gst::ElementFactory::make("audioconvert").build().unwrap();
+        let enc = gst::ElementFactory::make("avenc_aac")
+            .build()
+            .expect("avenc_aac");
+        pipeline.add_many([&src, &caps, &conv, &enc]).unwrap();
+        gst::Element::link_many([&src, &caps, &conv, &enc]).unwrap();
+        enc.link(&rec.input("audio_input_0")).unwrap();
+        rec.run_setups();
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline accepts PLAYING");
+        let mut reserved = Vec::new();
+        let result = run_to_eos(&pipeline, Duration::from_secs(400), || {
+            reserved.extend(reserved_ns(&pipeline, "rec_hour"));
+        });
+        pipeline
+            .set_state(gst::State::Null)
+            .expect("pipeline to NULL");
+
+        assert!(
+            reserved.iter().all(|v| *v >= MIN_RESERVED_NS) && !reserved.is_empty(),
+            "reservation while PLAYING: {:?}, want at least {} ns",
+            reserved,
+            MIN_RESERVED_NS
+        );
+        result.expect("an hour of audio after the video ended ran to EOS without an error");
+        let files = recordings(media_root, "rec_hour");
+        assert!(!files.is_empty(), "no recording written");
+        for f in &files {
+            assert_readable_mp4(f);
+        }
+    }
+
+    /// No split length: the recorder leaves the muxer's reservation as built, 12
+    /// hours. Read before PLAYING, where `splitmuxsink` has not touched it.
+    #[test]
+    fn without_a_split_length_the_reservation_is_unchanged() {
+        if !plugins_available() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pipeline = gst::Pipeline::new();
+        let _rec = split_recorder(&pipeline, "rec_nosplit", tmp.path(), None);
+        assert_eq!(
+            reserved_ns(&pipeline, "rec_nosplit"),
+            Some(12 * 3600 * 1_000_000_000)
+        );
+    }
+
+    /// `link_without_eos` of `stalled_track`, for the video input only.
+    fn link_video_without_eos(
+        pipeline: &gst::Pipeline,
+        source: &gst::Element,
+        target: &gst::Element,
+    ) {
+        let gate = gst::ElementFactory::make("identity")
+            .build()
+            .expect("identity");
+        gate.static_pad("src").expect("src pad").add_probe(
+            gst::PadProbeType::EVENT_DOWNSTREAM,
+            |_pad, info| match info.data.as_ref() {
+                Some(gst::PadProbeData::Event(e)) if e.type_() == gst::EventType::Eos => {
+                    gst::PadProbeReturn::Drop
+                }
+                _ => gst::PadProbeReturn::Ok,
+            },
+        );
+        pipeline.add(&gate).unwrap();
+        source.link(&gate).unwrap();
+        gate.link(target).expect("link source into recorder");
+    }
+}
