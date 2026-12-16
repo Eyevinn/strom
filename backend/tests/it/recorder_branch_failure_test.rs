@@ -14,9 +14,9 @@
 //! pad that refuses every buffer with the flow return under test: the recorder
 //! is the real one, and the refusal is where a muxer or file sink would answer.
 //!
-//! The tests fail with the boundary removed (the `contain_branch_failures` call
-//! in `build_ts_passthrough`): the counting leg then stops within a buffer or
-//! two of the refusal, and the source posts "Internal data stream error".
+//! The tests fail with the boundary removed (`build_ts_passthrough` made to use
+//! a plain `identity` instead of `branch_guard_input`): the counting leg then
+//! stops within a buffer or two of the refusal, and the source posts "Internal data stream error".
 //! `a_buffer_without_pts_into_mp4_does_not_stop_the_source` is the exception:
 //! the recorder's muxer-intake probe already drops a buffer without PTS, so it
 //! passes with or without the boundary and guards the end-to-end claim only.
@@ -221,16 +221,17 @@ fn a_buffer_without_pts_into_mp4_does_not_stop_the_source() {
     // Strip the PTS of one buffer, after the recording has started.
     let stripped = Arc::new(AtomicU64::new(0));
     let seen = Arc::clone(&stripped);
-    tee.static_pad("sink")
-        .expect("tee sink pad")
-        .add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
+    tee.static_pad("sink").expect("tee sink pad").add_probe(
+        gst::PadProbeType::BUFFER,
+        move |_pad, info| {
             if seen.fetch_add(1, Ordering::Relaxed) == 45 {
                 if let Some(gst::PadProbeData::Buffer(buffer)) = info.data.as_mut() {
                     buffer.make_mut().set_pts(gst::ClockTime::NONE);
                 }
             }
             gst::PadProbeReturn::Ok
-        });
+        },
+    );
 
     let _running = Running(pipeline.clone());
     pipeline
