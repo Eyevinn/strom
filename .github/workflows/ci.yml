@@ -460,7 +460,11 @@ jobs:
     # See preflight. Dependabot's labels are not `ci:` labels, so labelling its
     # PRs after they open still costs nothing.
     if: github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:')
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: that label now resolves to ubuntu-26.04, which
+    # Playwright 1.57 does not support ("does not support chromium on
+    # ubuntu26.04-x64"). 24.04 is what the other jobs here use. Moving to a newer
+    # image means bumping @playwright/test first.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
       run:
