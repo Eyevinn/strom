@@ -21,9 +21,9 @@ pub struct WebSocketClient {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for WebSocketClient {
     fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+        // Revert check for #1316: the abort is taken out on purpose. Dropping
+        // the handle detaches the task, so the loop keeps running.
+        let _ = self.task.take();
     }
 }
 
