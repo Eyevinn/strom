@@ -60,6 +60,7 @@ pub mod media_download_test;
 pub mod media_player_control_test;
 pub mod media_player_error_event_test;
 pub mod media_player_hls_test;
+pub mod media_player_unwired_output_test;
 pub mod media_upload_test;
 pub mod mediaplayer_gl_context_test;
 pub mod mpegtssrt_absent_caller_test;
