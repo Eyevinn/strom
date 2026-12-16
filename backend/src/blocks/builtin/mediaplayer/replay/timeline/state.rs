@@ -3,14 +3,15 @@
 
 use super::super::grid::FrameGrid;
 use super::{lock, mono_ns, Applied, Bounds, PlayerStats, Region, ReplayTimeline, TimeDomain, MS};
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use strom_types::replay::{
-    ReplayAngleDiagnostics, ReplayAngleInfo, ReplayAngleState, ReplayCause, ReplayCommandResult,
-    ReplayCue, ReplayDecodeRecord, ReplayDiagnostics, ReplayEventKind, ReplayExtent, ReplayFrame,
-    ReplayGrid, ReplayGridRate, ReplayGroupInfo, ReplayInstant, ReplayLiveMargin, ReplayMotion,
-    ReplayOnAir, ReplayPosition, ReplayQueueState, ReplayRampState, ReplayRange, ReplayReady,
-    ReplaySpan, ReplayState, ReplayTimeDomain,
+    ReplayAngleDiagnostics, ReplayAngleInfo, ReplayAngleState, ReplayAudioLevel, ReplayCause,
+    ReplayCommandResult, ReplayCue, ReplayDecodeRecord, ReplayDiagnostics, ReplayEventKind,
+    ReplayExtent, ReplayFrame, ReplayGrid, ReplayGridRate, ReplayGroupInfo, ReplayInstant,
+    ReplayLiveMargin, ReplayMotion, ReplayOnAir, ReplayPosition, ReplayQueueState, ReplayRampState,
+    ReplayRange, ReplayReady, ReplaySpan, ReplayState, ReplayTimeDomain,
 };
 use strom_types::tai::{format_utc_ms, tai_to_utc_ns};
 use strom_types::FlowId;
@@ -125,7 +126,7 @@ fn rate(g: &FrameGrid) -> ReplayGridRate {
 }
 
 /// UTC ns now, from the host's wall clock.
-fn wall_utc_ns() -> i64 {
+pub(super) fn wall_utc_ns() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i64)
@@ -300,6 +301,8 @@ impl ReplayTimeline {
             grid: self.grid_api(),
             jog_grid: self.jog_grid(),
             follow_live: self.follow_live(),
+            audio: self.audio_on(),
+            audio_levels: audio_levels(&players),
             live_margin: ReplayLiveMargin {
                 ms: (margin_ns / MS).max(0) as u64,
                 source: margin_source,
@@ -309,12 +312,24 @@ impl ReplayTimeline {
             range: None,
             angles: players.iter().map(|p| self.angle_state(p, &v)).collect(),
             queue: ReplayQueueState::default(),
+            following: self.following(),
         };
         let Some(b) = bounds else {
             return s;
         };
-        let (cursor, speed) = self.advance(&mut lock(&self.anchor), now, &b);
-        let a = *lock(&self.anchor);
+        let following = self.following().is_some();
+        let (cursor, speed) = match following.then(|| self.cursor_tai(now)).flatten() {
+            Some(c) => c,
+            None => self.advance(&mut lock(&self.anchor), now, &b),
+        };
+        let mut a = *lock(&self.anchor);
+        if following {
+            // The anchor is not in use while following: the leader's motion
+            // is the group's, and it has no cue of its own.
+            a.live = false;
+            a.region = None;
+            a.ramp = None;
+        }
         s.queue = ReplayQueueState {
             clip_ref: a.region.and_then(|_| lock(&self.cue_ref).clone()),
             waiting: self.queued(),
@@ -459,4 +474,16 @@ impl ReplayTimeline {
             source,
         }
     }
+}
+
+/// The audio level of each player with an audio output, by block id.
+pub fn audio_levels(players: &[Arc<PlayerStats>]) -> BTreeMap<String, ReplayAudioLevel> {
+    players
+        .iter()
+        .filter(|p| p.has_audio.load(Ordering::Relaxed))
+        .map(|p| {
+            let (peak, rms) = p.audio_levels.read();
+            (p.block_id.clone(), ReplayAudioLevel { peak, rms })
+        })
+        .collect()
 }

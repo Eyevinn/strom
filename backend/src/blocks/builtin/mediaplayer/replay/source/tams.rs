@@ -21,9 +21,18 @@ pub struct TamsIndex {
 impl TamsIndex {
     pub fn new(gateway: &str, flow_id: &str, auth: AuthMethod) -> Result<Self> {
         Ok(Self {
-            client: TamsClient::new(gateway, auth)?,
+            client: TamsClient::with_pool_idle_timeout(
+                gateway,
+                auth,
+                crate::tams::client::READER_POOL_IDLE_TIMEOUT,
+            )?,
             flow_id: flow_id.to_string(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pool_idle_timeout_for_test(&self) -> Option<std::time::Duration> {
+        self.client.pool_idle_timeout()
     }
 
     /// The segments of the first `max_pages` pages of a listing, and whether
@@ -104,6 +113,7 @@ impl SourceIndex for TamsIndex {
                     timerange: Some(timerange(start_ns, end_ns)),
                     limit: None,
                     reverse_order: false,
+                    ..Default::default()
                 },
                 MAX_PAGES,
             )
@@ -124,6 +134,7 @@ impl SourceIndex for TamsIndex {
             timerange: None,
             limit: Some(1),
             reverse_order: false,
+            ..Default::default()
         };
         Ok(self.query(q, 1).await?.0.into_iter().next())
     }
@@ -133,6 +144,7 @@ impl SourceIndex for TamsIndex {
             timerange: None,
             limit: Some(1),
             reverse_order: true,
+            ..Default::default()
         };
         Ok(self.query(q, 1).await?.0.into_iter().next())
     }
@@ -142,10 +154,25 @@ impl SourceIndex for TamsIndex {
     /// answers this from the end of its index, where a `timerange` query may
     /// scan the flow (0.06–0.12 s against 0.8–1.0 s on a loaded gateway).
     async fn newest(&self, after_ns: i64, page: usize, max_pages: usize) -> Result<Since> {
+        self.newest_live(after_ns, page, max_pages, 0).await
+    }
+
+    /// With `wait_ms` > 0 the first page asks the gateway to hold the
+    /// request until a segment newer than `after_ns` is registered (see
+    /// [`SegmentQuery::newer_than`]).
+    async fn newest_live(
+        &self,
+        after_ns: i64,
+        page: usize,
+        max_pages: usize,
+        wait_ms: u32,
+    ) -> Result<Since> {
         let q = SegmentQuery {
             timerange: None,
             limit: Some(page.max(1) as u32),
             reverse_order: true,
+            newer_than: (wait_ms > 0).then(|| timestamp(after_ns)),
+            wait_ms: (wait_ms > 0).then_some(wait_ms),
         };
         read_newest(after_ns, page, max_pages, |next: Option<NextPage>| {
             let q = &q;
