@@ -113,7 +113,12 @@ fn section_start(packet: &[u8]) -> Option<&[u8]> {
 
 /// The PMT PID of the first program in the first PAT.
 fn pmt_pid_from_pat(bytes: &[u8]) -> Option<u16> {
-    for packet in bytes.chunks_exact(188).filter(|p| pid_of(p) == 0) {
+    for packet in bytes
+        .as_chunks::<188>()
+        .0
+        .iter()
+        .filter(|p| pid_of(p.as_slice()) == 0)
+    {
         let Some(s) = section_start(packet) else {
             continue;
         };
@@ -137,7 +142,12 @@ fn pmt_pid_from_pat(bytes: &[u8]) -> Option<u16> {
 /// Every PMT on `pmt_pid`, in stream order.
 fn pmts(bytes: &[u8], pmt_pid: u16) -> Vec<Pmt> {
     let mut out = Vec::new();
-    for packet in bytes.chunks_exact(188).filter(|p| pid_of(p) == pmt_pid) {
+    for packet in bytes
+        .as_chunks::<188>()
+        .0
+        .iter()
+        .filter(|p| pid_of(p.as_slice()) == pmt_pid)
+    {
         let Some(s) = section_start(packet) else {
             continue;
         };
@@ -167,12 +177,12 @@ fn pmts(bytes: &[u8], pmt_pid: u16) -> Vec<Pmt> {
 /// The PMT the bytes ended on: it lists every stream once all branches linked.
 fn final_pmt(bytes: &[u8]) -> Pmt {
     assert!(
-        !bytes.is_empty() && bytes.len() % 188 == 0,
+        !bytes.is_empty() && bytes.len().is_multiple_of(188),
         "the muxer tap holds {} bytes, not a whole number of 188-byte packets",
         bytes.len()
     );
     assert!(
-        bytes.chunks_exact(188).all(|p| p[0] == 0x47),
+        bytes.as_chunks::<188>().0.iter().all(|p| p[0] == 0x47),
         "lost TS sync in the muxed bytes"
     );
     let pmt_pid = pmt_pid_from_pat(bytes).expect("a PAT with a program in the muxed bytes");
@@ -296,7 +306,7 @@ fn run_once(nv: usize, na: usize) -> Observed {
         .add_probe(
             gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
             move |_, info| {
-                let mut append = |b: &gst::BufferRef| {
+                let append = |b: &gst::BufferRef| {
                     if let Ok(map) = b.map_readable() {
                         tap.lock().unwrap().extend_from_slice(map.as_slice());
                     }
