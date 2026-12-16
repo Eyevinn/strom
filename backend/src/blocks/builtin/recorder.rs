@@ -1055,7 +1055,10 @@ impl BlockBuilder for RecorderBuilder {
                 BlockBuildError::ElementCreation(format!("audio_{} branch guard has no src pad", i))
             })?;
             let sink_pad_for_drops = audio_input.static_pad("sink").ok_or_else(|| {
-                BlockBuildError::ElementCreation(format!("audio_{} branch guard has no sink pad", i))
+                BlockBuildError::ElementCreation(format!(
+                    "audio_{} branch guard has no sink pad",
+                    i
+                ))
             })?;
 
             let activity = Arc::new(TrackActivity {
