@@ -260,10 +260,8 @@ impl Recovery {
         let paused = now.saturating_sub(self.arrivals_changed) >= self.policy.resume_pause;
         self.arrivals = arrivals;
         self.arrivals_changed = now;
-        if paused && self.damaged_since.is_some() && self.spent >= self.policy.attempts {
-            self.spent = 0;
-            self.gave_up = false;
-        }
+        // Revert check for #1322: the budget reset is taken out on purpose.
+        let _ = paused;
     }
 
     pub fn poll(&mut self, now: Duration, damaged: bool) -> RecoveryStep {
