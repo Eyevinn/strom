@@ -32,7 +32,15 @@
 //!
 //! Output files are written to: {media_path}/{output_dir}/{filename_prefix}_%05d.{ext}
 
-use super::branch_guard::branch_guard_input;
+// REVERT CHECK ONLY (do not merge): the recording branches start at a plain
+// `identity` again, as before the branch guard. The tests are unchanged.
+fn branch_guard_input(name: &str) -> Result<gst::Element, BlockBuildError> {
+    let _ = super::branch_guard::branch_guard_input;
+    Ok(gst::ElementFactory::make("identity")
+        .name(name)
+        .build()
+        .expect("identity"))
+}
 use super::inputs::input_is_connected;
 use super::refusal::{audio_refusal, refuse_input, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
