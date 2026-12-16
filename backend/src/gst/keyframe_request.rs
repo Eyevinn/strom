@@ -778,6 +778,55 @@ mod tests {
         assert_eq!(clock.get(), ms(4000), "the loop ended with the session");
     }
 
+    /// The loop feeds the arrival count to the policy. Video goes quiet past
+    /// the pause after the budget is spent, then resumes: the loop must ask
+    /// again, from attempt 1. This fails if `VideoDamage::depayloaded` stops
+    /// bumping `arrivals`, or if `recover_while` stops passing `arrivals()` to
+    /// `Recovery::observe`, because the policy then never sees video resume.
+    /// The clock is simulated, so the test does not sleep.
+    #[test]
+    fn the_loop_asks_again_when_video_resumes_after_the_budget_is_spent() {
+        let damage = VideoDamage::default();
+        let stop = AtomicBool::new(false);
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let mut steps = Vec::new();
+        recover_while(
+            RecoveryPolicy {
+                interval: ms(200),
+                attempts: 2,
+                poll: ms(100),
+                resume_pause: ms(500),
+            },
+            &damage,
+            || stop.load(Ordering::SeqCst),
+            || clock.get(),
+            |d| {
+                let t = clock.get() + d;
+                clock.set(t);
+                // A gap at 100 ms damages the slot. Nothing arrives after it
+                // while the budget is spent (requests at 100 and 300 ms, given
+                // up at 400 ms). Video returns, still damaged, at 1200 ms: a
+                // pause of 1100 ms, past the 500 ms resume pause.
+                if t == ms(100) || t == ms(1200) {
+                    damage.depayloaded(true, false);
+                }
+                if t >= ms(1300) {
+                    stop.store(true, Ordering::SeqCst);
+                }
+            },
+            |s| steps.push((clock.get(), s)),
+        );
+        assert_eq!(
+            steps,
+            vec![
+                (ms(100), RecoveryStep::Request { attempt: 1 }),
+                (ms(300), RecoveryStep::Request { attempt: 2 }),
+                (ms(400), RecoveryStep::GaveUp { requests: 2 }),
+                (ms(1200), RecoveryStep::Request { attempt: 1 }),
+            ]
+        );
+    }
+
     #[test]
     fn the_default_recovery_policy_is_rate_limited_and_bounded() {
         let p = RecoveryPolicy::default();
