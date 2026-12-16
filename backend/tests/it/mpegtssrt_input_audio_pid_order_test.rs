@@ -387,7 +387,7 @@ fn assert_outputs_follow_pid_order(decode: bool) {
             .iter()
             .zip(fallback)
             .map(|(pid, fallback)| AudioOutputMapping {
-                pid: Some(*pid),
+                pid: Some(u32::try_from(*pid).expect("test PIDs are positive")),
                 fallback,
             })
             .collect();
