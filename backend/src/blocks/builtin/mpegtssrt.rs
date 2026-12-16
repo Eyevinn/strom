@@ -353,7 +353,7 @@ impl BlockBuilder for MpegTsSrtOutputBuilder {
         // first. `prog-map` is read when a pad's stream is created, so it has
         // to be set here, while the pads do not exist yet.
         let layout = PidLayout::new(num_video_tracks, num_audio_tracks);
-        if let Some(pcr_pad) = layout.pcr_pad_name() {
+        if let (false, Some(pcr_pad)) = (true, layout.pcr_pad_name()) {
             // The pad-name form of PCR_<program> (a string, not a PID) is read
             // the same way by GStreamer 1.22, the floor: gstbasetsmux.c at the
             // 1.22 tag compares the pad's name with the string.
@@ -879,7 +879,7 @@ fn request_mux_pad(mux: &gst::Element, pid: u32) -> Result<gst::Pad, String> {
     let template = mux.pad_template("sink_%d").ok_or_else(|| {
         format!("mpegtsmux has no sink_%d pad template (needed for {name}, PID {pid})")
     })?;
-    mux.request_pad(&template, Some(&name), None)
+    mux.request_pad(&template, None, None)
         .ok_or_else(|| {
             format!(
                 "mpegtsmux refused sink pad {name} for PID {pid:#x} ({pid}); \
