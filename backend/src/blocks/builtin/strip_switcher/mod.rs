@@ -1,0 +1,81 @@
+//! Strip Switcher block: a cut-only program switcher that also makes a strip.
+//!
+//! N video inputs in, two videos out (and, with `audio`, the program's audio):
+//! - `pgm_out`: the selected input, scaled to `pgm_resolution` at
+//!   `pgm_framerate`. Cut only: no transitions, FX, keys or PiP (a second bus is
+//!   optional, see Buses below).
+//! - `strip_out`: the first `strip_inputs` inputs as tiles in 1 or 2 rows, one
+//!   video. The other inputs are bus-only (a media player cued to a clip, say).
+//!
+//! With `audio` on the block also has `audio_in_<i>` pads, one per input, and
+//! `audio_pgm_out`: the audio of the input on program, cut with the video by the
+//! same `program` change. The strip stays video only. Off (the default) the
+//! block has no audio pads and is as it was.
+//!
+//! # Buses and strip sets
+//!
+//! - `buses` (1 or 2, default 1). With 2 the block has a second, independent
+//!   selector over the same inputs: the pad `prv_out` (the same scaling, rate
+//!   and caps as `pgm_out`; only the selected input is scaled) and, with
+//!   `audio`, `audio_prv_out`. The live property `preview` is the input on the
+//!   second bus, with the same bounds as `program`.
+//! - `strip_sets` (default 1) and the live property `strip_set`: for a strip that
+//!   pages through more sources than it has tiles. The strip keeps
+//!   `strip_inputs` tiles, and tile `i` shows input `strip_set * strip_inputs + i`.
+//!   With more than one set each tile has a small selector in front of it.
+//!   Switching the set is one live call. The strip-layout API is the same
+//!   whatever the set. `strip_sets * strip_inputs` must not exceed `num_inputs`;
+//!   inputs after the last set are bus-only.
+//! - Up to 40 inputs (four sets of the strip's ten tiles).
+//! - One `PATCH .../blocks/<id>/properties` with any of `program`, `preview` and
+//!   `strip_set` applies them in one call, in that order, and answers with the
+//!   resulting values of all three: `{"properties": {"program": 3, "preview": 0}}`.
+//!   A value that is out of bounds is listed in `rejected`; the others still apply.
+//!
+//! No selector feeds another: every selector (the buses, the audio buses, the
+//! tiles) is fed from its input's own tee, the buses through a queue that drops
+//! the oldest frames when not read (so a stalled consumer loses frames, and the
+//! program audio loses audio, instead of holding the cut back). A design with switchers in series (selectors
+//! cascaded) deadlocked in GStreamer's input-selector: a selector committing
+//! its pad pushes an event upstream, into the selector in front of it, while
+//! another thread waits for a lock the first holds. Every selector, with one
+//! bus and one set as with more, has a leaky queue behind its source pad and runs
+//! with `sync-streams` off, because input-selector holds a lock across its push
+//! (see docs/UPSTREAM_NOTES.md, Switching). The queues in front of the sink
+//! pads are there as well.
+//!
+//! The block exists so a monitor of many sources costs one encode, not one per
+//! source, and so the program and the strip are cut from the same frames.
+//! Labels, tally and anything else drawn over the strip belong to the client,
+//! which gets the tile rectangles from the strip-layout API.
+//!
+//! ```text
+//! queue_i -> input_i -> videoconvert_i -> tee_i        [no tee with one branch]
+//!   tee_i.src_0 -> strip compositor (tile i)           [strip_sets = 1, in the strip]
+//!   tee_i.src_0 -> strip_sel_<i mod strip_inputs>.sink_<i div strip_inputs> [strip_sets > 1]
+//!   tee_i -> pgm_queue_i -> selector.sink_i
+//!   tee_i -> prv_queue_i -> selector_prv.sink_i                    [buses = 2]
+//! selector -> pgm_convert -> pgm_scale -> pgm_rate -> pgm_caps   => pgm_out
+//! selector_prv -> prv_convert -> prv_scale -> prv_rate -> prv_caps => prv_out
+//! strip_sel_t -> strip compositor (tile t)                       [strip_sets > 1]
+//! audio_queue_i -> convert -> resample -> audio_rate stereo F32 -> audio_selector
+//!   (buses = 2: -> audio_tee_i -> audio_{pgm,prv}_queue_i -> audio_selector[_prv])
+//! audio_selector => audio_pgm_out, audio_selector_prv => audio_prv_out [audio=true]
+//! strip compositor -> strip_caps                                 => strip_out
+//! ```
+//!
+//! Backend: the CPU `compositor` and `input-selector`. A GL backend is future work.
+
+mod builder;
+mod definition;
+pub mod layout;
+
+pub use builder::{
+    apply_rank, order_patch, program_of, set_program, Settings, StripSwitcherBuilder,
+    ACTIVE_INPUT_PROPERTY, AUDIO_PREVIEW_SELECTOR_ID, AUDIO_SELECTOR_ID, PREVIEW_SELECTOR_ID,
+    SELECTOR_ID, STRIP_MIXER_ID, STRIP_SET_PROPERTY,
+};
+pub use definition::get_blocks;
+
+/// Block definition id.
+pub const BLOCK_ID: &str = "builtin.strip_switcher";

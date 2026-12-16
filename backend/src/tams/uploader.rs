@@ -1216,6 +1216,7 @@ async fn batch_requests(
             timerange: Some(span),
             limit: Some(((unknown.len() * 2).max(100)) as u32),
             reverse_order: false,
+            ..Default::default()
         };
         let listed = match client.list_segments_paged(&flow_id, &query, 4).await {
             Ok((listed, false)) => listed,
@@ -1667,6 +1668,7 @@ async fn registered_object(
         timerange: Some(timerange),
         limit: Some(10),
         reverse_order: false,
+        ..Default::default()
     };
     let listed = match client.list_segments(tams_flow_id, &query, 1).await {
         Ok(l) => l,
