@@ -79,9 +79,6 @@ impl WebSocketClient {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if let Some(old) = self.task.take() {
-                old.abort();
-            }
             self.task = Some(tokio::spawn(async move {
                 Self::native_connection_loop(url, tx, ctx).await;
             }));
