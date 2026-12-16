@@ -371,3 +371,118 @@ fn unlinked_video_out_is_discarded_undecoded() {
     drop(client);
     drop(server);
 }
+
+/// Wiring guard for #953: the WHEP Input built with `whepclientsrc` must drive
+/// a WebRTC session it removes from itself above NULL down to NULL, and must
+/// leave every other removed child alone (`strom::gst::orphan_guard`).
+///
+/// webrtcsrc's own task removes each session bin from a thread of its own, a race
+/// this test cannot force. It checks the wiring instead, on the real block and
+/// without starting a pipeline or touching the network: a plain bin holding a
+/// `webrtcbin`, the shape webrtcsrc removes, is taken to READY and removed from
+/// the `whepclientsrc` bin, and must end at NULL. Without the
+/// `orphan_guard::install_for_webrtc_sessions` call in `build_whepclientsrc` it
+/// stays at READY. A `fakesink` removed the same way is not a session and must be
+/// left as it was: the guard that failed in #1320 acted on every removed child.
+///
+/// The NULL transition runs on another thread by design, so the test polls for
+/// it. The whole test runs under a watchdog: it fails with a message, and never
+/// hangs the `it` binary.
+#[test]
+fn whepclientsrc_bin_drives_a_removed_session_to_null() {
+    if !available() || !common::plugins_available(&["webrtcbin"]) {
+        return;
+    }
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        removed_session_is_driven_to_null();
+        let _ = done_tx.send(());
+    });
+    match done_rx.recv_timeout(Duration::from_secs(60)) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("removed-session test did not finish within 60 s: a state change is stuck")
+        }
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => worker
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+    }
+}
+
+fn removed_session_is_driven_to_null() {
+    let props: HashMap<String, PropertyValue> = [
+        (
+            "whep_endpoint".to_string(),
+            PropertyValue::String("http://192.0.2.1:9/whep/endpoint".to_string()),
+        ),
+        (
+            "implementation".to_string(),
+            PropertyValue::String("whepclientsrc".to_string()),
+        ),
+    ]
+    .into();
+    let ctx = common::block::context();
+    let built = get_builder("builtin.whep_input")
+        .expect("whep_input builder")
+        .build("cli", &props, &ctx)
+        .expect("WHEP Input builds");
+    let bin = built
+        .elements
+        .iter()
+        .find(|(id, _)| id == "cli:whepclientsrc")
+        .map(|(_, e)| e.clone())
+        .expect("the block has a whepclientsrc")
+        .downcast::<gst::Bin>()
+        .expect("whepclientsrc is a bin");
+
+    // A session as webrtcsrc builds it: a plain bin holding a webrtcbin.
+    let session = gst::Bin::builder().name("orphan-guard-session").build();
+    let webrtcbin = gst::ElementFactory::make("webrtcbin")
+        .build()
+        .expect("webrtcbin is part of the WebRTC plugins");
+    session.add(&webrtcbin).unwrap();
+    // Not a session: no webrtcbin inside.
+    let other = gst::Bin::builder().name("orphan-guard-other").build();
+    let sink = gst::ElementFactory::make("fakesink")
+        .build()
+        .expect("fakesink is part of gstreamer core");
+    other.add(&sink).unwrap();
+
+    for child in [&session, &other] {
+        bin.add(child).unwrap();
+        child
+            .set_state(gst::State::Ready)
+            .expect("child reaches READY");
+        assert_eq!(child.current_state(), gst::State::Ready);
+        bin.remove(child).unwrap();
+    }
+
+    // The lock is taken on the removing thread, so these do not wait.
+    assert!(
+        session.is_locked_state(),
+        "removed session was not caught: orphan_guard::install_for_webrtc_sessions \
+         is missing from build_whepclientsrc"
+    );
+    assert!(
+        !other.is_locked_state(),
+        "a removed child that is not a WebRTC session was locked by the guard"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while session.current_state() != gst::State::Null {
+        assert!(
+            Instant::now() < deadline,
+            "removed session left in {:?}, not driven to NULL within 20 s",
+            session.current_state()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        other.current_state(),
+        gst::State::Ready,
+        "a removed child that is not a WebRTC session was moved by the guard"
+    );
+
+    let _ = other.set_state(gst::State::Null);
+    let _ = session.set_state(gst::State::Null);
+}
