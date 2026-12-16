@@ -35,6 +35,7 @@
 
 mod command;
 mod edge;
+mod follow;
 mod queue;
 mod state;
 mod stats;
@@ -83,6 +84,19 @@ const DEFAULT_EDGE_STEP_NS: i64 = 1_000_000_000;
 /// Slack over one edge step before a group that follows live counts as
 /// having lost the edge (index polls and uploads jitter).
 const LIVE_SLACK_NS: i64 = 250_000_000;
+
+/// A group that follows live on the wall clock keeps its cursor on the
+/// line `wall edge - margin` (see [`ReplayTimeline::wall_edge`]). Errors up
+/// to this are left alone: half a frame at 25 fps, so two groups that are
+/// each inside the band are still within a frame of each other, and nothing
+/// moves for the jitter of two clocks.
+const LIVE_DEAD_BAND_NS: i64 = 20_000_000;
+/// Once correcting, it goes on until the error is under this.
+const LIVE_SETTLED_NS: i64 = 1_000_000;
+/// The fastest correction: ns of cursor per second of running time (2%: a
+/// frame is repeated or skipped about every two seconds while it lasts, and
+/// the shared lag moves slower than this, so the cursor can follow it).
+const LIVE_SLEW_NS_PER_S: i64 = 20_000_000;
 
 const MS: i64 = 1_000_000;
 
@@ -349,7 +363,14 @@ struct Eval {
 #[derive(Debug, Clone, Copy)]
 struct Live {
     /// Where the group plays from when live: the live edge minus the margin.
+    /// On the wall clock's live edge when `wall`, else on the edge the index
+    /// knows.
     from: i64,
+    /// The line of a group that follows live on the wall clock (see
+    /// [`ReplayTimeline::wall_edge`]), the same instant for every group of
+    /// the store, or `None`. Unlike `from` it is not held to the media the
+    /// index has.
+    line: Option<i64>,
     /// The same on the edge's smooth estimate (see [`EdgeTracker`]): where a
     /// group that goes live from ahead of `from` is put back to.
     smooth_from: i64,
@@ -432,8 +453,21 @@ fn start_time_of(el: &gst::Element) -> Option<i64> {
     el.start_time().map(|t| t.nseconds() as i64)
 }
 
+/// The host's wall clock as TAI, ns.
+fn wall_tai_ns() -> i64 {
+    #[cfg(test)]
+    if let Some(t) = tests::TEST_WALL.with(|w| w.get()) {
+        return t;
+    }
+    strom_types::tai::utc_to_tai_ns(state::wall_utc_ns())
+}
+
 /// Host monotonic time, ns since the first call.
 fn mono_ns() -> i64 {
+    #[cfg(test)]
+    if let Some(t) = tests::TEST_WALL.with(|w| w.get()) {
+        return t - tests::WALL0;
+    }
     static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
     EPOCH.elapsed().as_nanos() as i64
 }
@@ -521,9 +555,16 @@ pub struct ReplayTimeline {
     edge: Mutex<EdgeTracker>,
     /// The margin a `live {margin_ms}` set for the run, or [`UNKNOWN`].
     margin_set_ns: AtomicI64,
+    /// The wall clock (TAI ns) minus the flow's running time, as of the last
+    /// look at the flow clock, or [`UNKNOWN`] (no clock yet, or a counter).
+    wall_k: AtomicI64,
+    /// The cursor is being steered back to the wall clock's line.
+    slewing: AtomicBool,
     /// `follow_live` as a command set it for the run.
     follow_live_set: Mutex<Option<bool>>,
     /// A command has been applied this run (`start_mode` only acts before).
+    /// The audio switch (`audio` command), on by default.
+    audio_on: AtomicBool,
     commanded: AtomicBool,
     /// The group became ready with `start_mode: live`: the next look at the
     /// cursor takes it live.
@@ -543,6 +584,8 @@ pub struct ReplayTimeline {
     /// The clip queue (`cue_next`). Taken after `anchor`; nothing else is
     /// taken while it is held.
     queue: Mutex<queue::Queue>,
+    /// The group this one takes its cursor from, while it follows.
+    follow: Mutex<Option<follow::FollowLink>>,
     /// What the group does by itself (a bounded play ends, it goes live).
     events: tokio::sync::broadcast::Sender<ReplayEvent>,
 }
@@ -619,7 +662,10 @@ impl ReplayTimeline {
             last_pushed: Mutex::new(None),
             edge: Mutex::new(EdgeTracker::default()),
             margin_set_ns: AtomicI64::new(UNKNOWN),
+            wall_k: AtomicI64::new(UNKNOWN),
+            slewing: AtomicBool::new(false),
             follow_live_set: Mutex::new(None),
+            audio_on: AtomicBool::new(true),
             commanded: AtomicBool::new(false),
             start_live: AtomicBool::new(false),
             resume_live: AtomicBool::new(false),
@@ -627,6 +673,7 @@ impl ReplayTimeline {
             watch: Mutex::new(state::Watch::default()),
             event_seq: Mutex::new(0),
             queue: Mutex::new(queue::Queue::default()),
+            follow: Mutex::new(None),
             events: tokio::sync::broadcast::channel(64).0,
         }
     }
@@ -678,7 +725,12 @@ impl ReplayTimeline {
             *lock(&self.created) = Instant::now();
             *lock(&self.edge) = EdgeTracker::default();
             self.margin_set_ns.store(UNKNOWN, Ordering::Relaxed);
+            self.wall_k.store(UNKNOWN, Ordering::Relaxed);
             *lock(&self.follow_live_set) = None;
+            // A new run does not follow: the link was to a leader of the last
+            // one, and a group that follows refuses every other command.
+            *lock(&self.follow) = None;
+            self.audio_on.store(true, Ordering::Relaxed);
             self.commanded.store(false, Ordering::Relaxed);
             self.start_live.store(false, Ordering::Relaxed);
             self.resume_live.store(false, Ordering::Relaxed);
@@ -773,6 +825,11 @@ impl ReplayTimeline {
             return on;
         }
         self.players().iter().all(|p| p.config.follow_live)
+    }
+
+    /// The audio switch: off silences the audio outputs whatever the speed.
+    pub fn audio_on(&self) -> bool {
+        self.audio_on.load(Ordering::Relaxed)
     }
 
     /// The first player's start mode.
@@ -948,6 +1005,7 @@ impl ReplayTimeline {
                             .get_or_insert_with(|| start_time_of(&el).unwrap_or(now));
                     }
                     self.resume(s, &el, base, now);
+                    self.wall_k.store(wall_tai_ns() - now, Ordering::Relaxed);
                     return now;
                 }
             }
@@ -970,7 +1028,10 @@ impl ReplayTimeline {
         let extents: Vec<(i64, i64)> = players.iter().filter_map(|p| p.extent()).collect();
         let b = group_bounds(&extents);
         if let Some(b) = &b {
-            lock(&self.edge).observe(mono_ns(), b.live_end);
+            let mono = mono_ns();
+            if lock(&self.edge).observe(mono, b.live_end) && self.wall_clock_domain() {
+                edge::observe_lag(&self.store_key(), mono, wall_tai_ns() - b.live_end);
+            }
         }
         self.watch_changes(&players, b.as_ref());
         let b = b?;
@@ -1011,13 +1072,89 @@ impl ReplayTimeline {
         (o != UNKNOWN).then(|| grid.floor_frame(o))
     }
 
-    /// What [`eval`] needs besides the anchor and bounds.
-    fn live_params(&self, b: &Bounds) -> Live {
+    /// Whether the group's times are real TAI on a flow clock: what the wall
+    /// clock's live edge needs.
+    fn wall_clock_domain(&self) -> bool {
+        self.counter.load(Ordering::Relaxed) == NO_COUNTER && self.time_domain() == TimeDomain::Tai
+    }
+
+    /// The store the group reads, the key of the lag shared by its groups.
+    fn store_key(&self) -> String {
+        self.players()
+            .first()
+            .and_then(|p| p.source_ident().store)
+            .unwrap_or_default()
+    }
+
+    /// The step of the live edge: the segment duration the source reports
+    /// (the largest of the angles), else the edge's own, else the default.
+    fn segment_ns(&self) -> i64 {
+        self.players()
+            .iter()
+            .filter_map(|p| p.segment_ns())
+            .max()
+            .or_else(|| lock(&self.edge).step())
+            .unwrap_or(DEFAULT_EDGE_STEP_NS)
+    }
+
+    /// The live edge at running time `rt`, from the wall clock: `wall - lag - step`,
+    /// where the lag is the least by which any group of this store
+    /// has seen the index behind the wall clock (see [`edge::shared_lag`]).
+    /// A group sees an edge at some point of its poll, then holds it for up
+    /// to a step; the step takes that off, so every group has the media the
+    /// cursor needs where the margin is at least a step. It is the
+    /// same instant for every group of the store, whatever the phase of its
+    /// own polls, so two flows that play live agree on the cursor. It does
+    /// not assume the recorder's clock is this host's: a skew moves the
+    /// edge (and so the cursor) equally in every group, and shows as a
+    /// different lag. `None` where the wall clock says nothing (a counter, test
+    /// material, no sample yet).
+    fn wall_edge(&self, rt: i64) -> Option<i64> {
+        if !self.wall_clock_domain() {
+            return None;
+        }
+        let k = self.wall_k.load(Ordering::Relaxed);
+        if k == UNKNOWN {
+            return None;
+        }
+        let lag = edge::shared_lag(&self.store_key(), mono_ns())?;
+        Some(
+            k.saturating_add(rt)
+                .saturating_sub(lag)
+                .saturating_sub(self.segment_ns()),
+        )
+    }
+
+    /// Where a group plays from when live at `rt`: the live edge minus the
+    /// margin, held to the media the index has (the cursor is never put where
+    /// there is none), and the wall clock's line when there is one. The
+    /// group stays on the wall clock's line whatever the index knows at the
+    /// moment: a late poll holds the cursor at the edge of the media, it
+    /// does not change the model.
+    fn live_from(&self, b: &Bounds, rt: i64, margin: i64) -> (i64, Option<i64>) {
+        match self.wall_edge(rt) {
+            Some(edge) => {
+                let line = edge.saturating_sub(margin);
+                (line.min(b.live_end - 1), Some(line))
+            }
+            None => (b.live_end.saturating_sub(margin), None),
+        }
+    }
+
+    /// What [`eval`] needs besides the anchor and bounds, at running time
+    /// `rt`.
+    fn live_params(&self, b: &Bounds, rt: i64) -> Live {
         let (est, growing) = lock(&self.edge).estimate(mono_ns(), b.live_end);
         let margin = self.live_margin().0;
+        let (from, line) = self.live_from(b, rt, margin);
         Live {
-            from: b.live_end.saturating_sub(margin),
-            smooth_from: est.saturating_sub(margin),
+            from,
+            line,
+            smooth_from: if line.is_some() {
+                from
+            } else {
+                est.saturating_sub(margin)
+            },
             slack: self.live_slack(),
             growing,
             follow: self.follow_live(),
@@ -1030,7 +1167,7 @@ impl ReplayTimeline {
     /// tick, the state) moves the group on. The new line starts where the
     /// old one ended, so callers at nearby running times still agree.
     fn advance(&self, a: &mut Anchor, rt: i64, b: &Bounds) -> (i64, f64) {
-        let l = self.live_params(b);
+        let l = self.live_params(b, rt);
         if rt >= a.rt && self.resume_live.swap(false, Ordering::Relaxed) && a.live {
             // The flow played again after a pause while following live.
             let to = l.from.clamp(b.start, b.end - 1);
@@ -1084,6 +1221,53 @@ impl ReplayTimeline {
                 let growing = prev.region.is_some_and(|r| r.end > b.end) && l.growing;
                 let e = eval(&prev, rt, b, Live { growing, ..l });
                 return (e.tai, e.speed);
+            }
+        }
+        if let Some(line) = l.line.filter(|_| {
+            rt >= a.rt
+                && a.live
+                && a.region.is_none()
+                && a.speed == 1.0
+                && a.ramp.is_none()
+                && !self.flow_paused.load(Ordering::Relaxed)
+        }) {
+            // Following live on the wall clock. The cursor goes on at 1x; its
+            // distance from the line is closed slowly (never faster than
+            // `LIVE_SLEW_NS_PER_S`, and not at all inside the dead band), so
+            // a change of the line (the shared lag moves, a clock drifts) is
+            // a gentle change of speed, not a jump. At the end of the media
+            // the cursor holds, and the line it follows is drawn from there:
+            // when the media comes it goes on from where it held, not from
+            // where it would have been. A cursor more than `slack` behind
+            // the line is a lost edge, for `EdgeMoved`.
+            let cur = a.tai.unwrap_or(b.start).saturating_add(rt - a.rt);
+            let mut to = cur;
+            if cur >= b.live_end - 1 {
+                to = b.live_end - 1;
+            } else {
+                let err = cur.saturating_sub(line);
+                let slewing = self.slewing.load(Ordering::Relaxed);
+                let band = if slewing {
+                    LIVE_SETTLED_NS
+                } else {
+                    LIVE_DEAD_BAND_NS
+                };
+                if err.abs() > band && err >= -l.slack {
+                    let dt = (rt - a.rt).clamp(0, 1_000_000_000);
+                    let max = (LIVE_SLEW_NS_PER_S as i128 * dt as i128 / 1_000_000_000) as i64;
+                    to = cur + (-err).clamp(-max, max);
+                    self.slewing.store(true, Ordering::Relaxed);
+                } else {
+                    self.slewing.store(false, Ordering::Relaxed);
+                }
+            }
+            if to != cur {
+                a.rt = rt;
+                a.tai = Some(to.clamp(b.start, b.end - 1));
+            } else if rt - a.rt > 1_000_000_000 {
+                // Keep `dt` short for the next correction.
+                a.rt = rt;
+                a.tai = Some(cur.clamp(b.start, b.end - 1));
             }
         }
         // The cue's out reached with a clip queued: the clip starts.
@@ -1199,9 +1383,9 @@ impl ReplayTimeline {
         lock(&self.edge).estimate(mono_ns(), b.live_end).1
     }
 
-    /// Where `live` plays from: the live edge minus the margin.
-    fn live_target(&self, b: &Bounds) -> i64 {
-        b.live_end.saturating_sub(self.live_margin().0)
+    /// Where `live` plays from at `rt`: the live edge minus the margin.
+    fn live_target(&self, b: &Bounds, rt: i64) -> i64 {
+        self.live_from(b, rt, self.live_margin().0).0
     }
 
     /// The cursor at a running time.
@@ -1211,6 +1395,19 @@ impl ReplayTimeline {
 
     /// The cursor at a running time, and the speed.
     pub fn cursor_tai(&self, rt: i64) -> Option<(i64, f64)> {
+        if let Some((leader, offset)) = self.leader(rt) {
+            // A leader that is only cued: the live picture, not its first frame.
+            if self.live_while_held() && leader.held_on_cue_start(rt) {
+                let b = self.bounds()?;
+                let t = self.live_target(&b, rt);
+                self.note_followed(t);
+                return Some((t, 1.0));
+            }
+            let (t, speed) = leader.cursor_tai(rt)?;
+            let t = t.saturating_add(offset);
+            self.note_followed(t);
+            return Some((t, speed));
+        }
         let b = self.bounds()?;
         Some(self.advance(&mut lock(&self.anchor), rt, &b))
     }
@@ -1222,6 +1419,9 @@ impl ReplayTimeline {
 
     /// The cue the group holds, if any.
     pub fn cue(&self) -> Option<Region> {
+        if lock(&self.follow).is_some() {
+            return None;
+        }
         lock(&self.anchor).region
     }
 
