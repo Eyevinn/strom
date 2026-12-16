@@ -2957,7 +2957,7 @@ dependencies = [
 [[package]]
 name = "gst-plugin-isobmff"
 version = "0.15.4"
-source = "git+https://github.com/srperens/gst-plugin-isobmff?tag=v0.15.4-strom1#67c55391bf432d62a9214191d4b3d3d7a62228e4"
+source = "git+https://github.com/Eyevinn/gst-plugin-isobmff?tag=v0.15.4-strom1#67c55391bf432d62a9214191d4b3d3d7a62228e4"
 dependencies = [
  "anyhow",
  "bitstream-io",
