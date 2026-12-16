@@ -339,4 +339,46 @@ mod tests {
             "loop kept running after the client was dropped"
         );
     }
+
+    /// A second `connect` on the same client must stop the first task (#913). The first
+    /// task owns the only sender of `rx1`, so once it is aborted `rx1` is disconnected.
+    /// Without the abort the first loop keeps running, sends `Reconnecting { attempt: 2 }`
+    /// after its 1 s backoff and `rx1` never reports `Disconnected`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn second_connect_stops_previous_loop() {
+        let (tx1, rx1) = channel();
+        let (tx2, rx2) = channel();
+        let mut client = WebSocketClient::new_with_auth(closed_port_url(), None);
+        client.connect(tx1, egui::Context::default());
+
+        let first = rx1
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first attempt");
+        assert!(matches!(
+            first,
+            AppMessage::ConnectionStateChanged(ConnectionState::Reconnecting { attempt: 1 })
+        ));
+
+        client.connect(tx2, egui::Context::default());
+        // Anything already queued before the second connect is not a failure.
+        while rx1.try_recv().is_ok() {}
+
+        let wait = Duration::from_millis(2500);
+        let got = tokio::task::spawn_blocking(move || rx1.recv_timeout(wait))
+            .await
+            .unwrap();
+        assert!(
+            matches!(got, Err(RecvTimeoutError::Disconnected)),
+            "previous loop kept running after a second connect"
+        );
+
+        // The replacement task is alive and reports its own first attempt.
+        let second = rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("replacement attempt");
+        assert!(matches!(
+            second,
+            AppMessage::ConnectionStateChanged(ConnectionState::Reconnecting { attempt: 1 })
+        ));
+    }
 }
