@@ -987,6 +987,7 @@ fn build_raw_audio_chain(
 }
 
 /// Build audio chain for already-encoded audio: parser -> mux
+#[allow(clippy::too_many_arguments)]
 fn build_encoded_audio_chain(
     bin: &gst::Bin,
     mux: &gst::Element,

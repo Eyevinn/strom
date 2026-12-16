@@ -292,14 +292,23 @@ fn run_once(nv: usize, na: usize) -> Observed {
         .expect("mpegtsmux src pad")
         // Test tap on the muxer output, never in the block: a buffer probe is
         // how the test reads the muxed bytes without a network round trip.
-        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-            if let Some(gst::PadProbeData::Buffer(buffer)) = info.data.as_ref() {
-                if let Ok(map) = buffer.map_readable() {
-                    tap.lock().unwrap().extend_from_slice(map.as_slice());
+        // mpegtsmux pushes buffer lists, so the probe takes both.
+        .add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+            move |_, info| {
+                let mut append = |b: &gst::BufferRef| {
+                    if let Ok(map) = b.map_readable() {
+                        tap.lock().unwrap().extend_from_slice(map.as_slice());
+                    }
+                };
+                match info.data {
+                    Some(gst::PadProbeData::Buffer(ref b)) => append(b),
+                    Some(gst::PadProbeData::BufferList(ref l)) => l.iter().for_each(append),
+                    _ => {}
                 }
-            }
-            gst::PadProbeReturn::Ok
-        })
+                gst::PadProbeReturn::Ok
+            },
+        )
         .expect("tap attaches to the muxer src pad");
 
     pipeline
