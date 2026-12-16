@@ -2248,4 +2248,72 @@ mod tests {
             assert!(!text.contains("TLS"), "{}", text);
         }
     }
+
+    /// A clocksync takes its clock from the pipeline when it is added, and one
+    /// without a clock lets a new stream through at decode speed.
+    #[test]
+    fn an_element_added_before_the_first_play_has_the_flow_clock() {
+        let _ = gst::init();
+        let main = gst::Pipeline::new();
+        main.set_state(gst::State::Playing).unwrap();
+        main.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+        let state = test_state();
+        state.main_pipeline.set(Some(&main));
+
+        let internal = gst::Pipeline::new();
+        assert!(state.follow_main_clock(&internal));
+        let clocksync = gst::ElementFactory::make("clocksync").build().unwrap();
+        internal.add(&clocksync).unwrap();
+
+        assert!(clocksync.clock().is_some());
+        assert_eq!(clocksync.base_time(), main.base_time());
+        main.set_state(gst::State::Null).unwrap();
+    }
+
+    /// A pipeline that gains a sink while playing loses its state, and a pause
+    /// sent then only changes its target.
+    #[test]
+    fn a_pause_after_a_late_link_reaches_every_appsink() {
+        let _ = gst::init();
+        let mut state = Arc::into_inner(test_state()).unwrap();
+        state.video_appsrcs = vec![gst_app::AppSrc::builder().build()];
+        state.audio_appsrcs = vec![gst_app::AppSrc::builder().build()];
+        state.video_slots = MediaPlayerState::free_slots(1);
+        state.audio_slots = MediaPlayerState::free_slots(1);
+        state.sync = false;
+        let state = Arc::new(state);
+        let pipeline = gst::Pipeline::new();
+        *state.internal_pipeline.write().unwrap() = Some(pipeline.clone());
+
+        let link = |factory: &str, kind: TrackKind| {
+            let bin = gst::parse::bin_from_description(factory, true).unwrap();
+            pipeline.add(&bin).unwrap();
+            let pad = bin.static_pad("src").unwrap();
+            let hold = pad
+                .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
+                    gst::PadProbeReturn::Ok
+                })
+                .unwrap();
+            bin.sync_state_with_parent().unwrap();
+            route_pad(&pipeline, &pad, &state, "late", false, kind, "");
+            pad.remove_probe(hold);
+        };
+        link("audiotestsrc", TrackKind::Audio);
+        pipeline.set_state(gst::State::Playing).unwrap();
+        pipeline.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+
+        link("videotestsrc", TrackKind::Video);
+        state.pause().unwrap();
+        pipeline.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+
+        for sink in pipeline
+            .iterate_elements()
+            .into_iter()
+            .flatten()
+            .filter(|e| e.is::<gst_app::AppSink>())
+        {
+            assert_eq!(sink.current_state(), gst::State::Paused, "{}", sink.name());
+        }
+        state.shutdown();
+    }
 }

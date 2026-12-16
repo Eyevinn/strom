@@ -264,6 +264,9 @@ impl MediaPlayerState {
     /// Run `internal` on the flow's clock and base time, so a running time
     /// means the same in both pipelines (see `timing`). Without a start time
     /// the internal pipeline keeps that base time through pause and resume.
+    /// The clock is also handed to `internal`'s elements now, not only when
+    /// it plays: an element added later takes the clock and base time from
+    /// the pipeline, and a clocksync without a clock paces nothing.
     /// Returns false when the flow is not playing yet.
     pub fn follow_main_clock(&self, internal: &gst::Pipeline) -> bool {
         let Some(main) = self.main_pipeline.upgrade() else {
@@ -275,6 +278,7 @@ impl MediaPlayerState {
         internal.use_clock(Some(&clock));
         internal.set_start_time(gst::ClockTime::NONE);
         internal.set_base_time(base);
+        let _ = internal.set_clock(Some(&clock));
         true
     }
 
@@ -711,6 +715,9 @@ impl MediaPlayerState {
             failure.to_string()
         };
         if is_stopped(pipeline) {
+            // Before the source starts, so the bridge chains it brings up
+            // pace their first buffers too.
+            self.follow_main_clock(pipeline);
             self.expect_source();
             self.up_from_ready(pipeline, gst::State::Paused)
                 .map_err(fail)?;
@@ -786,7 +793,22 @@ impl MediaPlayerState {
             self.expect_source();
             self.up_from_ready(pipeline, gst::State::Paused)
         } else {
-            pipeline.set_state(gst::State::Paused)
+            // A pause that reaches the pipeline while it changes state, on
+            // its way up or after a sink added while it plays made it lose
+            // its state, only changes its target: a chain already PLAYING
+            // plays on (gstelement.c `gst_element_set_state_func`). The
+            // appsinks are paused themselves, so no data leaves for the flow
+            // either way.
+            pipeline.set_state(gst::State::Paused).inspect(|_| {
+                for sink in pipeline
+                    .iterate_elements()
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| e.is::<gst_app::AppSink>())
+                {
+                    let _ = sink.set_state(gst::State::Paused);
+                }
+            })
         };
         result.map_err(|e| {
             self.mark_source_ready();
