@@ -17,6 +17,10 @@
 //! The tests fail with the boundary removed (`build_ts_passthrough` made to use
 //! a plain `identity` instead of `branch_guard_input`): the counting leg then
 //! stops within a buffer or two of the refusal, and the source posts "Internal data stream error".
+//! The EOS and NOT_LINKED tests fail through the branch-dropped check instead.
+//! The unit tests in `branch_guard.rs` pin the return mapping, including that
+//! `FLUSHING` is passed upstream (an end-to-end `FLUSHING` cannot be made to
+//! happen on demand).
 //! `a_buffer_without_pts_into_mp4_does_not_stop_the_source` is the exception:
 //! the recorder's muxer-intake probe already drops a buffer without PTS, so it
 //! passes with or without the boundary and guards the end-to-end claim only.
@@ -63,6 +67,14 @@ impl Drop for Running {
 /// Returns the tee, for the caller to link the recorder on, and the count.
 fn source_with_counting_leg(pipeline: &gst::Pipeline) -> (gst::Element, Arc<AtomicU64>) {
     let encoder = video_source(pipeline, -1, true);
+    counting_leg(pipeline, &encoder)
+}
+
+/// `encoder` into a `tee`, with a counting `appsink` on one leg.
+fn counting_leg(
+    pipeline: &gst::Pipeline,
+    encoder: &gst::Element,
+) -> (gst::Element, Arc<AtomicU64>) {
     let tee = gst::ElementFactory::make("tee")
         .property("allow-not-linked", true)
         .build()
@@ -194,6 +206,25 @@ fn run_ts_passthrough_refusing(instance_id: &str, refusal: gst::FlowError) {
     drop(running);
 }
 
+/// The branch answers `EOS`, as a sink that has finished does.
+///
+/// Without the boundary the tee may or may not carry this back to the source,
+/// so the source check alone could pass. The check that the branch is dropped
+/// after the first refusal fails without it: a plain `identity` forwards every
+/// buffer to the refusing sink.
+#[test]
+fn eos_from_the_recording_branch_does_not_stop_the_source() {
+    run_ts_passthrough_refusing("rec_guard_eos", gst::FlowError::Eos);
+}
+
+/// The branch answers `NOT_LINKED`. The tee tolerates it for its own legs, so
+/// the source would run either way; the branch-dropped check is what fails
+/// without the boundary.
+#[test]
+fn not_linked_from_the_recording_branch_does_not_stop_the_source() {
+    run_ts_passthrough_refusing("rec_guard_notlinked", gst::FlowError::NotLinked);
+}
+
 /// The branch answers `ERROR`, as a file sink or a muxer does.
 #[test]
 fn an_error_from_the_recording_branch_does_not_stop_the_source() {
@@ -248,4 +279,89 @@ fn a_buffer_without_pts_into_mp4_does_not_stop_the_source() {
     });
 
     assert_source_kept_running(&pipeline, &counter, "rec_guard_nopts");
+}
+
+/// Which input of an mp4 recorder is under test.
+#[derive(Clone, Copy)]
+enum Track {
+    Video,
+    Audio,
+}
+
+/// Fail the branch behind the recorder's `video_input_0` or `audio_input_0`
+/// and check the source keeps running.
+///
+/// The failure is injected at the sink pad of the track's own queue, which the
+/// recorder builds when the first caps arrive. The refusal goes back through
+/// the parser to the input (the branch guard), as a muxer's refusal would on
+/// its way back through the queue. A recorder with only the track under test
+/// is used, so nothing else can be the reason the source stops.
+///
+/// Without the boundary at that input (a plain `identity`) the refusal goes
+/// straight to the tee and the source stops: the counting leg falls short.
+fn run_mp4_track_refusing(instance_id: &str, track: Track, refusal: gst::FlowError) {
+    if !plugins_ready() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pipeline = gst::Pipeline::new();
+    let (rec, source, input, queue_name) = match track {
+        Track::Video => (
+            add_mp4_recorder(&pipeline, instance_id, tmp.path(), 1, 0),
+            video_source(&pipeline, -1, true),
+            "video_input_0",
+            format!("{instance_id}:video_0_queue"),
+        ),
+        Track::Audio => (
+            add_mp4_recorder(&pipeline, instance_id, tmp.path(), 0, 1),
+            audio_source(&pipeline, -1, true),
+            "audio_input_0",
+            format!("{instance_id}:audio_0_queue"),
+        ),
+    };
+    let (tee, counter) = counting_leg(&pipeline, &source);
+    tee.link(&rec.input(input)).expect("link tee to recorder");
+    rec.run_setups();
+
+    let running = Running(pipeline.clone());
+    pipeline
+        .set_state(gst::State::Playing)
+        .expect("pipeline accepts PLAYING");
+
+    // The queue exists once the track's caps have been seen.
+    let mut queue = None;
+    wait_until("the recorder to build the track's queue", || {
+        queue = pipeline.by_name(&queue_name);
+        queue.is_some()
+    });
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&calls);
+    queue
+        .expect("queue found")
+        .static_pad("sink")
+        .expect("queue sink pad")
+        .add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let _ = info.data.take();
+            info.flow_res = Err(refusal);
+            gst::PadProbeReturn::Handled
+        });
+    wait_until("the recording branch to refuse a buffer", || {
+        calls.load(Ordering::SeqCst) >= 1
+    });
+
+    assert_source_kept_running(&pipeline, &counter, instance_id);
+    drop(running);
+}
+
+/// The video input: the branch behind `video_input_0` answers `ERROR`.
+#[test]
+fn an_error_in_the_video_branch_does_not_stop_the_source() {
+    run_mp4_track_refusing("rec_guard_video", Track::Video, gst::FlowError::Error);
+}
+
+/// The audio input: the branch behind `audio_input_0` answers `ERROR`.
+#[test]
+fn an_error_in_the_audio_branch_does_not_stop_the_source() {
+    run_mp4_track_refusing("rec_guard_audio", Track::Audio, gst::FlowError::Error);
 }

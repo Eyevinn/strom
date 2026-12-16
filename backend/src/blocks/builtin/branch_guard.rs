@@ -166,3 +166,175 @@ mod imp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// What the stand-in for the recording branch answers.
+    const ANSWER_OK: u8 = 0;
+    const ANSWER_ERROR: u8 = 1;
+    const ANSWER_NOT_NEGOTIATED: u8 = 2;
+    const ANSWER_NOT_SUPPORTED: u8 = 3;
+    const ANSWER_EOS: u8 = 4;
+    const ANSWER_NOT_LINKED: u8 = 5;
+    const ANSWER_FLUSHING: u8 = 6;
+
+    fn answer(code: u8) -> Result<gst::FlowSuccess, gst::FlowError> {
+        match code {
+            ANSWER_OK => Ok(gst::FlowSuccess::Ok),
+            ANSWER_ERROR => Err(gst::FlowError::Error),
+            ANSWER_NOT_NEGOTIATED => Err(gst::FlowError::NotNegotiated),
+            ANSWER_NOT_SUPPORTED => Err(gst::FlowError::NotSupported),
+            ANSWER_EOS => Err(gst::FlowError::Eos),
+            ANSWER_NOT_LINKED => Err(gst::FlowError::NotLinked),
+            _ => Err(gst::FlowError::Flushing),
+        }
+    }
+
+    /// A guard with a pad of ours behind it, standing in for the recording
+    /// branch, and a pad of ours in front, standing in for the tee. Only core
+    /// GStreamer is needed.
+    struct Harness {
+        guard: gst::Element,
+        upstream: gst::Pad,
+        /// Kept alive: a pad does not own its peer.
+        _branch: gst::Pad,
+        /// What the branch answers next. Changed by the test.
+        branch_answer: Arc<AtomicU8>,
+        /// How many buffers reached the branch.
+        reached_branch: Arc<AtomicUsize>,
+    }
+
+    impl Harness {
+        fn new(name: &str) -> Self {
+            gst::init().unwrap();
+            let guard = branch_guard_input(name).expect("guard builds");
+
+            let branch_answer = Arc::new(AtomicU8::new(ANSWER_OK));
+            let reached_branch = Arc::new(AtomicUsize::new(0));
+            let (code, reached) = (Arc::clone(&branch_answer), Arc::clone(&reached_branch));
+            let branch = gst::Pad::builder(gst::PadDirection::Sink)
+                .chain_function(move |_pad, _parent, _buffer| {
+                    reached.fetch_add(1, Ordering::SeqCst);
+                    answer(code.load(Ordering::SeqCst))
+                })
+                .build();
+            let upstream = gst::Pad::builder(gst::PadDirection::Src).build();
+
+            guard
+                .static_pad("src")
+                .unwrap()
+                .link(&branch)
+                .expect("guard links to the branch");
+            upstream
+                .link(&guard.static_pad("sink").unwrap())
+                .expect("upstream links to the guard");
+
+            branch.set_active(true).unwrap();
+            guard
+                .set_state(gst::State::Paused)
+                .expect("guard goes to PAUSED");
+            upstream.set_active(true).unwrap();
+            assert!(upstream.push_event(gst::event::StreamStart::new("branch-guard-test")));
+            let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+            assert!(upstream.push_event(gst::event::Segment::new(&segment)));
+
+            Self {
+                guard,
+                upstream,
+                _branch: branch,
+                branch_answer,
+                reached_branch,
+            }
+        }
+
+        fn set_branch_answer(&self, code: u8) {
+            self.branch_answer.store(code, Ordering::SeqCst);
+        }
+
+        fn push(&self) -> Result<gst::FlowSuccess, gst::FlowError> {
+            self.upstream.push(gst::Buffer::new())
+        }
+
+        fn reached_branch(&self) -> usize {
+            self.reached_branch.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = self.guard.set_state(gst::State::Null);
+        }
+    }
+
+    /// Success passes through and the branch sees every buffer.
+    #[test]
+    fn success_passes_through() {
+        let h = Harness::new("guard_ok");
+        for _ in 0..5 {
+            assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
+        }
+        assert_eq!(h.reached_branch(), 5);
+    }
+
+    /// Every return that is a failure of the branch is answered `OK` upstream,
+    /// and the branch gets no buffer after the first. With a plain `identity`
+    /// in its place the upstream push would return the failure, and the branch
+    /// would see all three buffers.
+    #[test]
+    fn a_failure_of_the_branch_is_contained_and_latches() {
+        for (label, code) in [
+            ("error", ANSWER_ERROR),
+            ("not_negotiated", ANSWER_NOT_NEGOTIATED),
+            ("not_supported", ANSWER_NOT_SUPPORTED),
+            ("eos", ANSWER_EOS),
+            ("not_linked", ANSWER_NOT_LINKED),
+        ] {
+            let h = Harness::new(&format!("guard_{label}"));
+            h.set_branch_answer(code);
+            for n in 0..3 {
+                assert_eq!(
+                    h.push(),
+                    Ok(gst::FlowSuccess::Ok),
+                    "{label}: push {n} was not answered OK upstream"
+                );
+            }
+            assert_eq!(
+                h.reached_branch(),
+                1,
+                "{label}: the branch kept receiving buffers after it had failed"
+            );
+        }
+    }
+
+    /// The latch holds also when the branch would answer `OK` again: the
+    /// recording is not resumed behind the user's back.
+    #[test]
+    fn the_latch_does_not_release() {
+        let h = Harness::new("guard_latch");
+        h.set_branch_answer(ANSWER_EOS);
+        assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
+        h.set_branch_answer(ANSWER_OK);
+        assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
+        assert_eq!(h.reached_branch(), 1);
+    }
+
+    /// `FLUSHING` goes upstream as it is and is not a failure: the branch is
+    /// not latched off, and the buffer after the flush reaches it. With the
+    /// containing arm applied to `FLUSHING` the first assertion would see `OK`.
+    #[test]
+    fn flushing_is_passed_upstream_and_does_not_latch() {
+        let h = Harness::new("guard_flushing");
+        h.set_branch_answer(ANSWER_FLUSHING);
+        assert_eq!(h.push(), Err(gst::FlowError::Flushing));
+        assert_eq!(h.push(), Err(gst::FlowError::Flushing));
+        assert_eq!(h.reached_branch(), 2);
+
+        h.set_branch_answer(ANSWER_OK);
+        assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
+        assert_eq!(h.reached_branch(), 3);
+    }
+}
