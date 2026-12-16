@@ -35,6 +35,10 @@ pub(super) struct Lane {
     pub(super) ident: SourceIdent,
     /// Why the source cannot be shown, found while decoding it.
     pub(super) error: Mutex<Option<String>>,
+    /// The layout (memory, format, size, interlacing) this source decodes
+    /// to, from its first decoded segment. Sources of different sizes may
+    /// take turns on one player: the output follows the lane shown.
+    pub(super) caps: Mutex<Option<gst::Caps>>,
     pub(super) created: Instant,
     /// The `client_ref` of the command that switched to it.
     pub(super) client_ref: Option<String>,
@@ -70,6 +74,7 @@ impl Lane {
             uri,
             ident,
             error: Mutex::new(None),
+            caps: Mutex::new(None),
             created: Instant::now(),
             client_ref,
             item,
