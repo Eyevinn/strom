@@ -33,7 +33,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use tracing::warn;
+use tracing::{debug, warn};
 
 // Protocol constants and timerange formatting live in `strom_types::tams` so the
 // frontend can share them. Re-exported here for ergonomic use within the backend.
@@ -351,6 +351,52 @@ pub struct TamsClient {
     api: reqwest::Client,
     /// Presigned object URLs (no credentials): any host, normal redirects.
     objects: reqwest::Client,
+    /// How long an idle pooled connection is kept; `None`: the HTTP client's
+    /// default.
+    pool_idle_timeout: Option<Duration>,
+}
+
+/// For a client that polls a gateway for a long time (the replay reader):
+/// idle connections are dropped from the pool after this, shorter than the
+/// keep-alive of a typical object store or proxy, so a connection the server
+/// has already closed is rarely picked for the next request. Not the default of
+/// [`TamsClient::new`]: the other users of the client (the TAMS output, the
+/// uploader, retention) keep the HTTP client's own pool timeout.
+pub(crate) const READER_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Tries of an idempotent GET that finds its (pooled) connection closed by
+/// the other end before an answer: the retries are at once, on a new
+/// connection, with no wait.
+const STALE_CONNECTION_RETRIES: u32 = 2;
+
+/// Whether a request failed because the connection it was sent on was closed
+/// or reset before any answer: a stale keep-alive connection the server had
+/// closed. Safe to send again at once when the request is an idempotent GET.
+pub(crate) fn is_stale_connection(e: &reqwest::Error) -> bool {
+    if e.is_timeout() || e.is_status() || e.is_builder() || e.is_decode() {
+        return false;
+    }
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(c) = cause {
+        if let Some(io) = c.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind::*;
+            if matches!(
+                io.kind(),
+                ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof
+            ) {
+                return true;
+            }
+        }
+        let m = c.to_string().to_lowercase();
+        if m.contains("connection closed before message completed")
+            || m.contains("connection reset")
+            || m.contains("broken pipe")
+        {
+            return true;
+        }
+        cause = c.source();
+    }
+    false
 }
 
 /// Parse a gateway URL: it must be an absolute http(s) URL.
@@ -372,19 +418,46 @@ impl TamsClient {
     /// http(s), and for OSC auth whose SAT may not go to this gateway (see
     /// [`osc_service_id`]).
     pub fn new(base_url: impl Into<String>, auth: AuthMethod) -> Result<Self> {
+        Self::build(base_url, auth, None)
+    }
+
+    /// As [`TamsClient::new`], and idle pooled connections are dropped after
+    /// `idle`. For a client that polls a gateway for a long time.
+    pub fn with_pool_idle_timeout(
+        base_url: impl Into<String>,
+        auth: AuthMethod,
+        idle: Duration,
+    ) -> Result<Self> {
+        Self::build(base_url, auth, Some(idle))
+    }
+
+    /// How long an idle pooled connection is kept; `None`: the HTTP client's
+    /// default.
+    pub fn pool_idle_timeout(&self) -> Option<Duration> {
+        self.pool_idle_timeout
+    }
+
+    fn build(
+        base_url: impl Into<String>,
+        auth: AuthMethod,
+        pool_idle_timeout: Option<Duration>,
+    ) -> Result<Self> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let base = check_gateway_url(&base_url)?;
         if let AuthMethod::Osc { service_id, .. } = &auth {
             check_osc_gateway(&base_url, service_id, gateway_is_allow_listed(&base_url))
                 .map_err(|e| anyhow!(e))?;
         }
-        let api = reqwest::Client::builder()
+        let mut api = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
-            .redirect(same_origin_redirects())
-            .build()
-            .context("building TAMS HTTP client")?;
-        let objects = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .redirect(same_origin_redirects());
+        let mut objects = reqwest::Client::builder().timeout(Duration::from_secs(30));
+        if let Some(idle) = pool_idle_timeout {
+            api = api.pool_idle_timeout(idle);
+            objects = objects.pool_idle_timeout(idle);
+        }
+        let api = api.build().context("building TAMS HTTP client")?;
+        let objects = objects
             .build()
             .context("building TAMS object HTTP client")?;
         Ok(Self {
@@ -393,6 +466,7 @@ impl TamsClient {
             auth,
             api,
             objects,
+            pool_idle_timeout,
         })
     }
 
@@ -405,6 +479,20 @@ impl TamsClient {
         body: Option<&serde_json::Value>,
         headers: &[(&'static str, String)],
     ) -> Result<reqwest::Response> {
+        self.send_authed_within(method, url, body, headers, None)
+            .await
+    }
+
+    /// As [`Self::send_authed`], with `timeout` in place of the client's
+    /// own for this request (a long-poll the gateway holds).
+    async fn send_authed_within(
+        &self,
+        method: reqwest::Method,
+        url: reqwest::Url,
+        body: Option<&serde_json::Value>,
+        headers: &[(&'static str, String)],
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::Response> {
         if !same_origin(&url, &self.base) {
             bail!(
                 "refusing to send gateway credentials to {}: not the gateway origin {}",
@@ -414,6 +502,7 @@ impl TamsClient {
         }
         let context = format!("{} {}", method, redact_url(url.as_str()));
         let mut retried = false;
+        let mut stale = 0;
         loop {
             let mut req = self.api.request(method.clone(), url.clone());
             if let Some(body) = body {
@@ -422,14 +511,22 @@ impl TamsClient {
             for (name, value) in headers {
                 req = req.header(*name, value);
             }
-            let resp = self
-                .auth
-                .apply(req)
-                .await?
-                .send()
-                .await
-                .map_err(|e| anyhow::Error::new(e.without_url()))
-                .context(context.clone())?;
+            if let Some(t) = timeout {
+                req = req.timeout(t);
+            }
+            let resp = match self.auth.apply(req).await?.send().await {
+                Ok(r) => r,
+                Err(e)
+                    if method == reqwest::Method::GET
+                        && stale < STALE_CONNECTION_RETRIES
+                        && is_stale_connection(&e) =>
+                {
+                    stale += 1;
+                    debug!("TAMS: {} on a closed connection, sending again", context);
+                    continue;
+                }
+                Err(e) => return Err(anyhow::Error::new(e.without_url()).context(context.clone())),
+            };
             // A 401 with a cached token (OSC SAT) may only mean the token went
             // stale while the cache still held it (e.g. after the machine
             // slept). Drop it and retry once with a freshly minted one.
@@ -745,6 +842,26 @@ pub struct SegmentQuery {
     pub timerange: Option<String>,
     pub limit: Option<u32>,
     pub reverse_order: bool,
+    /// Long-poll extension of tams-gateway: `newer_than` is the `ts_end`
+    /// (`sec:nanosec`) of the newest segment the caller has. With it, the
+    /// gateway holds the first page until a segment newer than that is
+    /// registered, or `wait_ms` has passed, then answers as usual. A store
+    /// that does not know the parameters ignores them and answers at once.
+    pub newer_than: Option<String>,
+    pub wait_ms: Option<u32>,
+}
+
+/// How much longer than the gateway's hold a long-poll request may take.
+const LONG_POLL_SLACK: Duration = Duration::from_secs(10);
+
+/// The timeout of one page request: a held long-poll (the first page, with
+/// `newer_than` and `wait_ms`) outlasts the client's own timeout by the hold
+/// and a little more; any other request keeps the client's.
+fn poll_timeout(query: &SegmentQuery, next: Option<&NextPage>) -> Option<Duration> {
+    match (&query.newer_than, query.wait_ms, next) {
+        (Some(_), Some(w), None) => Some(Duration::from_millis(u64::from(w)) + LONG_POLL_SLACK),
+        _ => None,
+    }
 }
 
 impl SegmentQuery {
@@ -759,6 +876,13 @@ impl SegmentQuery {
         }
         if self.reverse_order {
             p.push(("reverse_order", "true".to_string()));
+        }
+        // Only on the first page: a later one is not held.
+        if page.is_none() {
+            if let (Some(n), Some(w)) = (&self.newer_than, self.wait_ms) {
+                p.push(("newer_than", n.clone()));
+                p.push(("wait_ms", w.to_string()));
+            }
         }
         // Lets a spec-complete store return object_timerange for partial use;
         // others ignore it.
@@ -889,8 +1013,9 @@ impl TamsClient {
             Some(NextPage::Key(k)) => with_query(&first, &query.params(Some(k)))?,
             Some(NextPage::Link(l)) => self.resolve(l)?,
         };
+        let timeout = poll_timeout(query, next);
         let resp = self
-            .send_authed(reqwest::Method::GET, url, None, &[])
+            .send_authed_within(reqwest::Method::GET, url, None, &[], timeout)
             .await?;
         if !resp.status().is_success() {
             return Err(status_error(resp, format!("GET {}", first)).await);
@@ -952,13 +1077,20 @@ impl TamsClient {
     }
 
     async fn fetch_object_limited(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>> {
-        let mut resp = self
-            .objects
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| anyhow::Error::new(e.without_url()))
-            .context("GET media object")?;
+        let mut stale = 0;
+        let mut resp = loop {
+            match self.objects.get(url).send().await {
+                Ok(r) => break r,
+                // A pooled connection the store had closed: again at once, on
+                // a new one.
+                Err(e) if stale < STALE_CONNECTION_RETRIES && is_stale_connection(&e) => {
+                    stale += 1;
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::new(e.without_url()).context("GET media object"))
+                }
+            }
+        };
         if !resp.status().is_success() {
             return Err(status_error(resp, "GET media object".to_string()).await);
         }
@@ -994,6 +1126,208 @@ impl TamsClient {
 mod tests {
     use super::*;
 
+    /// Only the replay reader shortens the pool's idle timeout; every other user
+    /// of the client keeps the HTTP client's default.
+    #[test]
+    fn the_pool_idle_timeout_is_set_only_when_asked_for() {
+        let plain = TamsClient::new("http://gw.example", AuthMethod::None).unwrap();
+        assert_eq!(plain.pool_idle_timeout(), None);
+        let reader = TamsClient::with_pool_idle_timeout(
+            "http://gw.example",
+            AuthMethod::None,
+            READER_POOL_IDLE_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(reader.pool_idle_timeout(), Some(READER_POOL_IDLE_TIMEOUT));
+        let index = crate::blocks::builtin::mediaplayer::replay::source::tams::TamsIndex::new(
+            "http://gw.example",
+            "flow",
+            AuthMethod::None,
+        )
+        .unwrap();
+        assert_eq!(
+            index.pool_idle_timeout_for_test(),
+            Some(READER_POOL_IDLE_TIMEOUT)
+        );
+    }
+
+    /// A server that closes the first connection without an answer (the
+    /// store dropped an idle keep-alive connection the client then reused)
+    /// and serves the next: the object arrives within one fetch, no backoff.
+    #[tokio::test]
+    async fn a_closed_connection_is_retried_at_once_on_a_new_one() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let n = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let first = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    if first {
+                        // Closed before any answer.
+                        drop(sock);
+                        return;
+                    }
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello")
+                        .await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        let client = TamsClient::new("http://127.0.0.1:1", AuthMethod::None).unwrap();
+        let t0 = std::time::Instant::now();
+        let bytes = client
+            .fetch_object(&format!("http://{}/obj", addr))
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"hello");
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A server on a local port: it closes the first `closed` connections after
+    /// reading the request, then answers each request with `answer`. Returns the
+    /// address, the number of connections accepted, and the request lines seen.
+    async fn flaky_server(
+        closed: u32,
+        answer: &'static [u8],
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicU32>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n, l) = (accepted.clone(), lines.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let seq = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let l = l.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let k = sock.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..k]).to_string();
+                    l.lock()
+                        .unwrap()
+                        .push(text.lines().next().unwrap_or("").to_string());
+                    if seq < closed {
+                        drop(sock);
+                        return;
+                    }
+                    let _ = sock.write_all(answer).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (addr, accepted, lines)
+    }
+
+    /// The GET of a segment listing goes through `send_authed_within`: a
+    /// connection closed before any answer is retried at once on a new one.
+    #[tokio::test]
+    async fn a_listing_on_a_closed_connection_is_sent_again() {
+        let (addr, accepted, _) = flaky_server(
+            1,
+            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n[]",
+        )
+        .await;
+        let client = TamsClient::new(format!("http://{}", addr), AuthMethod::None).unwrap();
+        let t0 = std::time::Instant::now();
+        let (page, _) = client
+            .list_segments_page("f", &SegmentQuery::default(), None)
+            .await
+            .unwrap();
+        assert!(page.is_empty());
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t0.elapsed()
+        );
+    }
+
+    /// Only a GET is sent again: a DELETE that finds its connection closed may
+    /// have been carried out, so the error is returned and nothing is repeated.
+    #[tokio::test]
+    async fn a_delete_on_a_closed_connection_is_not_sent_again() {
+        let (addr, accepted, lines) =
+            flaky_server(1, b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n").await;
+        let client = TamsClient::new(format!("http://{}", addr), AuthMethod::None).unwrap();
+        let r = client.delete_segments("f", "_").await;
+        assert!(r.is_err(), "{:?}", r.ok());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(lines.lock().unwrap().len(), 1);
+    }
+
+    /// A GET whose connection is closed more often than the retries allow gives
+    /// up with the error, not an endless loop.
+    #[tokio::test]
+    async fn a_listing_gives_up_after_the_stale_connection_retries() {
+        let (addr, accepted, _) = flaky_server(100, b"").await;
+        let client = TamsClient::new(format!("http://{}", addr), AuthMethod::None).unwrap();
+        let r = client
+            .list_segments_page("f", &SegmentQuery::default(), None)
+            .await;
+        assert!(r.is_err());
+        // The first send and the retries, no more.
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1 + STALE_CONNECTION_RETRIES
+        );
+    }
+
+    /// A held long-poll asks the gateway with `newer_than` and `wait_ms`, on the
+    /// first page only, and may take as long as the hold plus the slack.
+    #[tokio::test]
+    async fn a_long_poll_carries_its_hold_and_is_given_time_for_it() {
+        let q = SegmentQuery {
+            newer_than: Some("5:6".into()),
+            wait_ms: Some(3000),
+            ..Default::default()
+        };
+        assert_eq!(
+            poll_timeout(&q, None),
+            Some(Duration::from_millis(3000) + LONG_POLL_SLACK)
+        );
+        // A later page is not held, and a plain listing keeps the client's own.
+        assert_eq!(poll_timeout(&q, Some(&NextPage::Key("k".into()))), None);
+        assert_eq!(poll_timeout(&SegmentQuery::default(), None), None);
+        // On the wire: the parameters reach the gateway.
+        let (addr, _, lines) = flaky_server(
+            0,
+            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n[]",
+        )
+        .await;
+        let client = TamsClient::new(format!("http://{}", addr), AuthMethod::None).unwrap();
+        client.list_segments_page("f", &q, None).await.unwrap();
+        let line = lines.lock().unwrap()[0].clone();
+        assert!(
+            line.contains("newer_than=5%3A6") || line.contains("newer_than=5:6"),
+            "{}",
+            line
+        );
+        assert!(line.contains("wait_ms=3000"), "{}", line);
+    }
+
     #[test]
     fn paging_prefers_next_key() {
         assert_eq!(
@@ -1026,7 +1360,18 @@ mod tests {
             timerange: Some("[1:0_2:0)".into()),
             limit: Some(10),
             reverse_order: true,
+            newer_than: Some("5:6".into()),
+            wait_ms: Some(3000),
         };
+        let p = q.params(Some("k"));
+        assert!(!p.iter().any(|(k, _)| *k == "newer_than" || *k == "wait_ms"));
+        let p = q.params(None);
+        assert!(p.contains(&("newer_than", "5:6".to_string())));
+        assert!(p.contains(&("wait_ms", "3000".to_string())));
+        let plain = SegmentQuery::default().params(None);
+        assert!(!plain
+            .iter()
+            .any(|(k, _)| *k == "newer_than" || *k == "wait_ms"));
         let p = q.params(Some("k"));
         assert!(p.contains(&("timerange", "[1:0_2:0)".to_string())));
         assert!(p.contains(&("limit", "10".to_string())));

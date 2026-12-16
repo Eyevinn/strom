@@ -292,6 +292,10 @@ pub async fn create_app_with_config(
             get(api::vision_mixer_page::get_pgm_endpoint),
         )
         .route(
+            "/flows/{flow_id}/blocks/{block_id}/strip-layout",
+            get(api::strip_switcher::get_strip_layout),
+        )
+        .route(
             "/flows/{flow_id}/blocks/{block_id}/whep-endpoint",
             get(api::whep_endpoint::get_whep_endpoint),
         )

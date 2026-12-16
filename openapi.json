@@ -2803,6 +2803,60 @@
         }
       }
     },
+    "/api/flows/{flow_id}/blocks/{block_id}/strip-layout": {
+      "get": {
+        "tags": [
+          "blocks"
+        ],
+        "summary": "Get the strip layout of a Strip Switcher block: the strip's size and each\ninput's tile, for a page that maps a click on the strip to an input.",
+        "operationId": "get_strip_layout",
+        "parameters": [
+          {
+            "name": "flow_id",
+            "in": "path",
+            "description": "Flow ID (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "block_id",
+            "in": "path",
+            "description": "Strip Switcher block ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The strip's canvas and tiles",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StripLayout"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The block's settings do not make a valid strip",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Flow not found, or the block is not a Strip Switcher"
+          }
+        }
+      }
+    },
     "/api/flows/{flow_id}/blocks/{block_id}/transition": {
       "post": {
         "tags": [
@@ -10864,6 +10918,30 @@
           }
         }
       },
+      "ReplayAudioLevel": {
+        "type": "object",
+        "description": "The level of one player's audio, per channel `[left, right]`, in dBFS\n(floor -120; mono is repeated). `peak` is the loudest sample of the last\ntick(s), falling about 20 dB in 300 ms; `rms` is of the last tick.",
+        "required": [
+          "peak",
+          "rms"
+        ],
+        "properties": {
+          "peak": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "float"
+            }
+          },
+          "rms": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "float"
+            }
+          }
+        }
+      },
       "ReplayCause": {
         "type": "string",
         "description": "Why an event came: the command that caused it, or something that happened\nby itself.",
@@ -10880,9 +10958,12 @@
           "end",
           "mark",
           "follow_live",
+          "audio",
           "source",
           "cue_next",
           "clear_queue",
+          "follow",
+          "unfollow",
           "cue_end",
           "caught_up",
           "edge_moved",
@@ -11201,6 +11282,55 @@
           },
           {
             "type": "object",
+            "description": "Take this group's cursor and speed from another group of the same\nflow, `offset_ms` later on the time axis. The group's own motion is\nnot used while it follows, and every command but `follow` and\n`unfollow` is refused (409).",
+            "required": [
+              "group",
+              "cmd"
+            ],
+            "properties": {
+              "cmd": {
+                "type": "string",
+                "enum": [
+                  "follow"
+                ]
+              },
+              "group": {
+                "type": "string"
+              },
+              "live_while_held": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "While the leader is held on the first frame of its cue (cued, not\nrolled), show the live picture instead of that frame. The group\nfollows the leader from the first moment it plays or is\nmoved. Default false."
+              },
+              "offset_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "Added to the leader's cursor; default 0."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Stop following. The cursor and the speed go on from where they were,\nwith no cue, and not live.",
+            "required": [
+              "cmd"
+            ],
+            "properties": {
+              "cmd": {
+                "type": "string",
+                "enum": [
+                  "unfollow"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Drop the cue. The cursor, the speed and a running ramp stay.",
             "required": [
               "cmd"
@@ -11295,6 +11425,25 @@
                 "type": "string",
                 "enum": [
                   "follow_live"
+                ]
+              },
+              "on": {
+                "type": "boolean"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The group's audio switch (default on). Audio plays only while the\nswitch is on and the group plays forward at exactly 1x; otherwise the\naudio outputs are silent. Changes nothing about the motion; a playlist\nsends it with each play.",
+            "required": [
+              "on",
+              "cmd"
+            ],
+            "properties": {
+              "cmd": {
+                "type": "string",
+                "enum": [
+                  "audio"
                 ]
               },
               "on": {
@@ -11662,6 +11811,23 @@
           },
           "start": {
             "$ref": "#/components/schemas/ReplayInstant"
+          }
+        }
+      },
+      "ReplayFollowing": {
+        "type": "object",
+        "description": "The leader of a group that follows.",
+        "required": [
+          "group",
+          "offset_ms"
+        ],
+        "properties": {
+          "group": {
+            "type": "string"
+          },
+          "offset_ms": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -12223,8 +12389,33 @@
               "$ref": "#/components/schemas/ReplayAngleState"
             }
           },
+          "audio": {
+            "type": "boolean",
+            "description": "The audio switch (`audio` command; default true). Audio is heard when\nit is on and the group plays forward at 1x."
+          },
+          "audio_levels": {
+            "type": "object",
+            "description": "The audio level of each player with `audio` on, by block id (`{}`\nwhen none has). Of the audio actually pushed, so -120 whenever it is\nsilent (below 1x, paused, reverse, the switch off, a gap).",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ReplayAudioLevel"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "follow_live": {
             "type": "boolean"
+          },
+          "following": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReplayFollowing",
+                "description": "The group this one takes its cursor from (`follow`), if any."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "grid": {
             "$ref": "#/components/schemas/ReplayGrid"
@@ -14013,6 +14204,81 @@
       },
       "String": {
         "type": "string"
+      },
+      "StripLayout": {
+        "type": "object",
+        "description": "A Strip Switcher's strip: its canvas and where each input's tile sits.",
+        "required": [
+          "width",
+          "height",
+          "columns",
+          "rows",
+          "tiles"
+        ],
+        "properties": {
+          "columns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "height": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StripTile"
+            }
+          },
+          "width": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "StripTile": {
+        "type": "object",
+        "description": "One input's tile in a Strip Switcher's strip, in pixels of the strip.",
+        "required": [
+          "input",
+          "x",
+          "y",
+          "width",
+          "height"
+        ],
+        "properties": {
+          "height": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "input": {
+            "type": "integer",
+            "description": "Input number (`video_in_<input>`) of the tile in the first strip set. With `strip_sets` above 1, while set `s` is shown (the live property `strip_set`), tile `i` shows input `s * strip_inputs + i`.",
+            "minimum": 0
+          },
+          "width": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "x": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "y": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
       },
       "StromEvent": {
         "oneOf": [
