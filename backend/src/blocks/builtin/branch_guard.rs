@@ -56,8 +56,12 @@ glib::wrapper! {
 ///   `NOT_LINKED`) is a failure of this branch: upstream gets `OK`, and the
 ///   branch drops its input from then on.
 pub(crate) fn branch_guard_input(name: &str) -> Result<gst::Element, BlockBuildError> {
-    let guard: BranchGuard = glib::Object::builder().property("name", name).build();
-    Ok(guard.upcast())
+    // REVERT CHECK ONLY (do not merge): plain identity at every call site.
+    let _ = std::marker::PhantomData::<BranchGuard>;
+    gst::ElementFactory::make("identity")
+        .name(name)
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("identity {}: {}", name, e)))
 }
 
 mod imp {
