@@ -38,7 +38,7 @@ These are rules, not a description of the code. The code is the source of truth 
 ## Absolute Timestamps
 - **A block that writes or reads absolute PTS declares it**, by overriding `BlockBuilder::uses_absolute_timestamps` and answering from its properties (Reference Timestamp always; EFP SRT Input when `normalize_segment=never`). At flow start Strom logs one warning per flow, naming the clock type and the declaring blocks, when any block declares and the flow's clock type has no wall-clock time (`GStreamerClockType::supports_wall_clock_pts()` is false: `Monotonic`, the default). The check runs whatever `direct_media_timing` is. The defaults stay; the warning is how an operator learns that the combination loses the time (#1103).
 - A new block of this kind adopts the declaration in its own PR and does not add a clock check of its own. A warning that tells the operator to change another setting checks that the advice keeps absolute PTS.
-- Checked by `absolute_pts_tests` (the decision over every clock type) and one test per adopting block.
+- Checked by `absolute_pts_tests` (the decision over every clock type, and the block lookup), `configure_clock_warns_for_absolute_pts_on_monotonic_clock` and `configure_clock_does_not_warn_on_a_wall_clock` (the call at flow start, whatever `direct_media_timing` is), and one test per adopting block. Dynamic and sub-flow blocks are not covered by the flow-start check.
 
 ## GStreamer Memory Formats
 - A block emits the memory type it naturally produces (system, GL, CUDA, ...). The **consuming** block adapts its own input. A producer does not know its consumer, so any producer-side download is wrong for half the graph and costs a GPU round trip per frame in the other half.
