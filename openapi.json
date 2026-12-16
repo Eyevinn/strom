@@ -8763,6 +8763,100 @@
           }
         }
       },
+      "GpuReprobe": {
+        "type": "object",
+        "description": "The last re-probe of GPU session creation, run after a failure.",
+        "required": [
+          "at",
+          "ok"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "When the re-probe finished (ISO 8601 format with timezone)"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it failed, when it did"
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "Whether the re-probe opened a CUDA context and an NVENC session"
+          }
+        }
+      },
+      "GpuSessionFailure": {
+        "type": "object",
+        "description": "The last GPU session failure seen on a flow's bus.",
+        "required": [
+          "at",
+          "flow_id",
+          "element",
+          "error"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "When the failure was seen (ISO 8601 format with timezone)"
+          },
+          "element": {
+            "type": "string",
+            "description": "Name of the `nvcodec` element that posted the error"
+          },
+          "error": {
+            "type": "string",
+            "description": "The element's error text"
+          },
+          "flow_id": {
+            "type": "string",
+            "description": "Flow whose pipeline posted the error"
+          }
+        }
+      },
+      "GpuSessionInfo": {
+        "type": "object",
+        "description": "GPU session state of the process, reported in the system info. `/health`\ndoes not report it: that stays a liveness check.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "last_failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GpuSessionFailure"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_reprobe": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GpuReprobe"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/GpuSessionState"
+          }
+        }
+      },
+      "GpuSessionState": {
+        "type": "string",
+        "description": "Whether this process can open GPU (CUDA/NVENC) sessions, judged from the\nsession failures it has already seen.",
+        "enum": [
+          "no_gpu",
+          "ok",
+          "failed"
+        ]
+      },
       "GpuStats": {
         "type": "object",
         "description": "GPU statistics for a single GPU device.",
@@ -16572,6 +16666,9 @@
           "git_tag": {
             "type": "string",
             "description": "Git tag (if on a tagged commit)"
+          },
+          "gpu_session": {
+            "$ref": "#/components/schemas/GpuSessionInfo"
           },
           "gstreamer_version": {
             "type": "string",

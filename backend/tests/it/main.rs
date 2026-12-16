@@ -42,6 +42,7 @@ pub mod flow_id_honoured_test;
 pub mod gl_memory_link_test;
 pub mod gl_probe_test;
 pub mod gpu_selection_test;
+pub mod gpu_session_health_test;
 pub mod html_remote_control_property_test;
 pub mod inter_gl_context_test;
 pub mod internal_pipeline_thread_priority_test;
