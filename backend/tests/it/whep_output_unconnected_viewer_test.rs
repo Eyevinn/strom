@@ -121,6 +121,161 @@ fn post_offer(port: u16, offer: &str) -> String {
     response.lines().next().unwrap_or_default().to_string()
 }
 
+/// One line for each `webrtcbin` in `webrtcbins` that can still be upgraded:
+/// its refcount, its parent and its state. A bin that is gone is left out, so
+/// an empty result means no session's `webrtcbin` is alive.
+///
+/// The refcount excludes the reference the upgrade here takes. It is dropped
+/// when this function returns, so the caller can set the pipeline to NULL
+/// afterwards without this diagnostic holding a bin. Call it before that, as a
+/// bin's parent and state are gone after teardown.
+fn describe_alive_webrtcbins(webrtcbins: &[glib::WeakRef<gst::Element>]) -> Vec<String> {
+    webrtcbins
+        .iter()
+        .enumerate()
+        .filter_map(|(index, weak)| {
+            let webrtcbin = weak.upgrade()?;
+            let refcount = webrtcbin.ref_count().saturating_sub(1);
+            let parent = match webrtcbin.parent() {
+                Some(parent) => format!("parent \"{}\"", parent.name()),
+                None => "no parent".to_string(),
+            };
+            Some(format!(
+                "webrtcbin #{} \"{}\": refcount {}, {}, state {:?}",
+                index,
+                webrtcbin.name(),
+                refcount,
+                parent,
+                webrtcbin.current_state()
+            ))
+        })
+        .collect()
+}
+
+/// The session ids `whepserversink` still lists, from its `get-sessions`
+/// action signal (gst-plugin-webrtc 0.15), or `None` if the element lacks it
+/// or the signal returns something other than a list of strings. It runs when
+/// a test has already failed, so it must not panic.
+fn listed_sessions(sink: &gst::Element) -> Option<Vec<String>> {
+    gst::glib::subclass::signal::SignalId::lookup("get-sessions", sink.type_())?;
+    sink.emit_by_name_with_values("get-sessions", &[])?
+        .get::<Vec<String>>()
+        .ok()
+}
+
+/// The diagnostic runs only after a failure, so its call into the real element
+/// is checked here: it must return, not panic, whatever the signal's type is.
+#[test]
+fn listed_sessions_returns_on_a_real_whepserversink() {
+    gst::init().expect("gstreamer init");
+    if !plugins_available() {
+        return;
+    }
+
+    let sink = gst::ElementFactory::make("whepserversink")
+        .build()
+        .expect("whepserversink");
+    // A fresh element has no sessions. `None` would mean the signal is missing
+    // or mistyped, which the diagnostic must report rather than hide.
+    assert_eq!(listed_sessions(&sink), Some(Vec::new()));
+}
+
+/// The failure message for a session that was not fully released.
+fn leak_report(alive: &[String], sessions: Option<&[String]>, removed: &[String]) -> String {
+    let alive = if alive.is_empty() {
+        "none alive".to_string()
+    } else {
+        alive.join("; ")
+    };
+    let sessions = match sessions {
+        Some(ids) => format!("{:?}", ids),
+        None => "unavailable (no get-sessions signal)".to_string(),
+    };
+    format!(
+        "a viewer that never connected still has its session after 45 s \
+         (consumer-removed: {:?}; whepserversink still lists sessions: {}; \
+         webrtcbins: {})",
+        removed, sessions, alive
+    )
+}
+
+/// The diagnostic names what holds a `webrtcbin`. The test holds one on
+/// purpose, so it does not depend on the leak happening.
+#[test]
+fn leak_report_names_refcount_parent_and_state() {
+    gst::init().expect("gstreamer init");
+    if !plugins_available() {
+        return;
+    }
+
+    let held = gst::ElementFactory::make("webrtcbin")
+        .name("diag-webrtcbin")
+        .build()
+        .expect("webrtcbin");
+    let extra_holder = held.clone();
+    let parent = gst::Pipeline::with_name("diag-parent");
+    parent.add(&held).expect("add webrtcbin to parent");
+    let weak = held.downgrade();
+
+    // The test's two strong refs and the parent's make at least three. The
+    // helper's own upgrade must not be counted: expect what the test sees.
+    let expected = held.ref_count();
+    assert!(
+        expected >= 3,
+        "test setup holds the webrtcbin: {}",
+        expected
+    );
+    let lines = describe_alive_webrtcbins(std::slice::from_ref(&weak));
+    assert_eq!(lines.len(), 1, "one alive webrtcbin: {:?}", lines);
+    let line = &lines[0];
+    assert!(line.contains("\"diag-webrtcbin\""), "name: {}", line);
+    assert!(
+        line.contains(&format!("refcount {},", expected)),
+        "refcount: {}",
+        line
+    );
+    assert!(line.contains("parent \"diag-parent\""), "parent: {}", line);
+    assert!(line.contains("state Null"), "state: {}", line);
+
+    // The helper's upgrade is gone again: the same call reports the same count.
+    let again = describe_alive_webrtcbins(std::slice::from_ref(&weak));
+    assert_eq!(&lines, &again, "the helper must not keep a ref");
+
+    let peer = ["peer-1".to_string()];
+    let message = leak_report(&lines, Some(&peer[..]), &peer);
+    assert!(
+        message.contains("consumer-removed: [\"peer-1\"]"),
+        "{}",
+        message
+    );
+    assert!(
+        message.contains("still lists sessions: [\"peer-1\"]"),
+        "{}",
+        message
+    );
+    assert!(message.contains("refcount"), "{}", message);
+    assert!(
+        leak_report(&lines, None, &[]).contains("unavailable"),
+        "missing signal is said"
+    );
+
+    // Without a parent, and once the last holder lets go.
+    parent.remove(&held).expect("remove from parent");
+    let orphan = describe_alive_webrtcbins(std::slice::from_ref(&weak)).join("; ");
+    assert!(orphan.contains("no parent"), "no parent: {}", orphan);
+    assert!(
+        orphan.contains(&format!("refcount {},", held.ref_count())),
+        "refcount: {}",
+        orphan
+    );
+    drop(held);
+    drop(extra_holder);
+    assert!(
+        describe_alive_webrtcbins(std::slice::from_ref(&weak)).is_empty(),
+        "a released webrtcbin is not reported"
+    );
+}
+
 #[test]
 fn viewer_that_never_connects_is_ended() {
     gst::init().expect("gstreamer init");
@@ -246,11 +401,14 @@ fn viewer_that_never_connects_is_ended() {
         std::thread::sleep(Duration::from_millis(250));
     };
 
+    // Describe the survivors before teardown: afterwards a bin's parent and
+    // state say nothing about the failure. No strong ref outlives the helpers.
+    let report = (!ended).then(|| {
+        let alive = describe_alive_webrtcbins(&webrtcbins.lock().unwrap());
+        let sessions = listed_sessions(&by_id[&format!("{}:whepserversink", INSTANCE)]);
+        leak_report(&alive, sessions.as_deref(), &removed.lock().unwrap())
+    });
+
     let _ = pipeline.set_state(gst::State::Null);
-    assert!(
-        ended,
-        "a viewer that never connected still has its session after 45 s \
-         (consumer-removed: {:?})",
-        removed.lock().unwrap()
-    );
+    assert!(ended, "{}", report.unwrap_or_default());
 }

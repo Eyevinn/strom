@@ -6870,6 +6870,28 @@
           }
         }
       },
+      "AudioOutputMapping": {
+        "type": "object",
+        "description": "What one audio output of an MPEG-TS/SRT input carries, as reported by\n[`StromEvent::MpegTsSrtAudioMap`].",
+        "required": [
+          "fallback"
+        ],
+        "properties": {
+          "fallback": {
+            "type": "boolean",
+            "description": "The feed has no stream for this output, so it carries the first one."
+          },
+          "pid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "PID of the audio stream the output carries, or `None` if the stream-id\ndid not give one.",
+            "minimum": 0
+          }
+        }
+      },
       "AudioProcessorGovernorState": {
         "type": "string",
         "description": "What the clip budget governor is doing, from the element's\n`governor-state` meter field.",
@@ -8505,6 +8527,15 @@
             "format": "int64",
             "description": "Current running time in nanoseconds (clock_time - base_time)",
             "minimum": 0
+          },
+          "wall_clock_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Wall-clock (UTC) time in nanoseconds since the UNIX epoch, sampled from an\nindependent realtime system clock right next to `base_time_ns` and `clock_time_ns`.\nIt is read whatever clock the flow itself runs on, so it is available on the\ndefault monotonic clock too.\n\nTogether with `running_time_ns` it anchors the pipeline's running time to the\nwall clock: a buffer with running time `R` was on air at about\n`wall_clock_ns - running_time_ns + R`.\n\nThe anchor holds for one PLAYING episode only. Pause and resume, or a restart, change\nthe pipeline's base time and with it the offset between wall clock and running\ntime; a changed `base_time_ns` shows a new episode, and an anchor taken before it\nmust be dropped. Even within an episode the realtime clock is\nslewed by NTP against the pipeline clock, so this is an observation at one\ninstant, not a constant: re-anchor often enough for the precision needed. It is\na single sample, not a per-buffer mapping.",
+            "minimum": 0
           }
         }
       },
@@ -8762,6 +8793,100 @@
             "minimum": 0
           }
         }
+      },
+      "GpuReprobe": {
+        "type": "object",
+        "description": "The last re-probe of GPU session creation, run after a failure.",
+        "required": [
+          "at",
+          "ok"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "When the re-probe finished (ISO 8601 format with timezone)"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it failed, when it did"
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "Whether the re-probe opened a CUDA context and an NVENC session"
+          }
+        }
+      },
+      "GpuSessionFailure": {
+        "type": "object",
+        "description": "The last GPU session failure seen on a flow's bus.",
+        "required": [
+          "at",
+          "flow_id",
+          "element",
+          "error"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "When the failure was seen (ISO 8601 format with timezone)"
+          },
+          "element": {
+            "type": "string",
+            "description": "Name of the `nvcodec` element that posted the error"
+          },
+          "error": {
+            "type": "string",
+            "description": "The element's error text"
+          },
+          "flow_id": {
+            "type": "string",
+            "description": "Flow whose pipeline posted the error"
+          }
+        }
+      },
+      "GpuSessionInfo": {
+        "type": "object",
+        "description": "GPU session state of the process, reported in the system info. `/health`\ndoes not report it: that stays a liveness check.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "last_failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GpuSessionFailure"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_reprobe": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GpuReprobe"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/GpuSessionState"
+          }
+        }
+      },
+      "GpuSessionState": {
+        "type": "string",
+        "description": "Whether this process can open GPU (CUDA/NVENC) sessions, judged from the\nsession failures it has already seen.",
+        "enum": [
+          "no_gpu",
+          "ok",
+          "failed"
+        ]
       },
       "GpuStats": {
         "type": "object",
@@ -16468,6 +16593,47 @@
                 ]
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "An MPEG-TS/SRT input with `map_audio_by_pid` assigned its audio outputs\nto the audio streams of the feed. Sent each time the demuxer finishes a\nstream list, so a caller reconnecting with other PIDs sends a new one.",
+            "required": [
+              "data",
+              "type"
+            ],
+            "properties": {
+              "data": {
+                "type": "object",
+                "description": "An MPEG-TS/SRT input with `map_audio_by_pid` assigned its audio outputs\nto the audio streams of the feed. Sent each time the demuxer finishes a\nstream list, so a caller reconnecting with other PIDs sends a new one.",
+                "required": [
+                  "flow_id",
+                  "block_id",
+                  "outputs"
+                ],
+                "properties": {
+                  "block_id": {
+                    "type": "string"
+                  },
+                  "flow_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "outputs": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/AudioOutputMapping"
+                    },
+                    "description": "One entry per audio output, in output order (`audio_out_0` first)."
+                  }
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "MpegTsSrtAudioMap"
+                ]
+              }
+            }
           }
         ],
         "description": "Event types that can be broadcast to all connected clients.",
@@ -16572,6 +16738,9 @@
           "git_tag": {
             "type": "string",
             "description": "Git tag (if on a tagged commit)"
+          },
+          "gpu_session": {
+            "$ref": "#/components/schemas/GpuSessionInfo"
           },
           "gstreamer_version": {
             "type": "string",

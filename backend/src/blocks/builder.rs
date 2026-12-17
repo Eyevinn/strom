@@ -605,6 +605,19 @@ pub trait BlockBuilder: Send + Sync {
     ) -> Option<ExternalPads> {
         None
     }
+
+    /// Whether this block instance writes or reads absolute timestamps, given its properties.
+    ///
+    /// A block declares it when its output or its behaviour only makes sense if the
+    /// pipeline clock's time means something outside this machine (for example a
+    /// wall-clock capture time put on the wire). At flow start Strom logs one warning
+    /// per flow when any block declares and the flow's clock type does not carry
+    /// wall-clock PTS (`GStreamerClockType::supports_wall_clock_pts`).
+    ///
+    /// The default is `false`: a block that never handles absolute time says nothing.
+    fn uses_absolute_timestamps(&self, _properties: &HashMap<String, PropertyValue>) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
