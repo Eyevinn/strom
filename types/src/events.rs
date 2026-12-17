@@ -3,6 +3,7 @@
 use crate::element::PropertyValue;
 use crate::system_monitor::SystemStats;
 use crate::thread_stats::ThreadStats;
+use crate::vision_mixer::{PipTransforms, Zone};
 use crate::FlowId;
 use serde::{Deserialize, Serialize};
 
@@ -408,6 +409,21 @@ pub enum StromEvent {
         preview_pip: Option<usize>,
         /// PiP index on PGM, or `None` if PGM is an input.
         program_pip: Option<usize>,
+    },
+    /// Vision mixer PiP layout changed. Carries the values now in effect, after
+    /// rects and crops were clamped, not the values the caller sent.
+    VisionMixerPipChanged {
+        #[cfg_attr(feature = "openapi", schema(value_type = String, format = Uuid))]
+        flow_id: FlowId,
+        block_id: String,
+        /// Index of the PiP that changed.
+        pip_index: usize,
+        /// Background input of the PiP, or `None` if it has none.
+        bg: Option<usize>,
+        /// Zones of the PiP, in order.
+        zones: Vec<Zone>,
+        /// Per-source crop, keyed by input index. Sources without a crop are absent.
+        transforms: PipTransforms,
     },
     /// Vision mixer DSK layer toggled
     VisionMixerDskChanged {
@@ -945,6 +961,21 @@ impl StromEvent {
                     block_id, flow_id, pvw, pgm
                 )
             }
+            StromEvent::VisionMixerPipChanged {
+                flow_id,
+                block_id,
+                pip_index,
+                zones,
+                ..
+            } => {
+                format!(
+                    "Vision mixer {} in flow {}: PiP {} changed ({} zones)",
+                    block_id,
+                    flow_id,
+                    pip_index,
+                    zones.len()
+                )
+            }
             StromEvent::VisionMixerDskChanged {
                 flow_id,
                 block_id,
@@ -1130,6 +1161,7 @@ impl StromEvent {
             StromEvent::BufferAgeProbeActivated { .. } => "BufferAgeProbeActivated",
             StromEvent::BufferAgeProbeDeactivated { .. } => "BufferAgeProbeDeactivated",
             StromEvent::VisionMixerStateChanged { .. } => "VisionMixerStateChanged",
+            StromEvent::VisionMixerPipChanged { .. } => "VisionMixerPipChanged",
             StromEvent::VisionMixerDskChanged { .. } => "VisionMixerDskChanged",
             StromEvent::VisionMixerOverlayAlphaChanged { .. } => "VisionMixerOverlayAlphaChanged",
             StromEvent::VisionMixerFtbChanged { .. } => "VisionMixerFtbChanged",
@@ -1182,6 +1214,7 @@ impl StromEvent {
             | StromEvent::BufferAgeProbeActivated { flow_id, .. }
             | StromEvent::BufferAgeProbeDeactivated { flow_id, .. }
             | StromEvent::VisionMixerStateChanged { flow_id, .. }
+            | StromEvent::VisionMixerPipChanged { flow_id, .. }
             | StromEvent::VisionMixerDskChanged { flow_id, .. }
             | StromEvent::VisionMixerOverlayAlphaChanged { flow_id, .. }
             | StromEvent::VisionMixerFtbChanged { flow_id, .. }
@@ -1267,6 +1300,7 @@ impl StromEvent {
             | StromEvent::BufferAgeProbeActivated { .. }
             | StromEvent::BufferAgeProbeDeactivated { .. }
             | StromEvent::VisionMixerStateChanged { .. }
+            | StromEvent::VisionMixerPipChanged { .. }
             | StromEvent::VisionMixerDskChanged { .. }
             | StromEvent::VisionMixerOverlayAlphaChanged { .. }
             | StromEvent::VisionMixerFtbChanged { .. }
@@ -1618,6 +1652,14 @@ mod event_accessor_tests {
                 program_input: Some(1),
                 preview_pip: None,
                 program_pip: None,
+            },
+            StromEvent::VisionMixerPipChanged {
+                flow_id: id,
+                block_id: "mix0".to_string(),
+                pip_index: 0,
+                bg: Some(1),
+                zones: vec![],
+                transforms: PipTransforms::new(),
             },
             StromEvent::VisionMixerDskChanged {
                 flow_id: id,

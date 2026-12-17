@@ -16192,6 +16192,72 @@
           },
           {
             "type": "object",
+            "description": "Vision mixer PiP layout changed. Carries the values now in effect, after\nrects and crops were clamped, not the values the caller sent.",
+            "required": [
+              "data",
+              "type"
+            ],
+            "properties": {
+              "data": {
+                "type": "object",
+                "description": "Vision mixer PiP layout changed. Carries the values now in effect, after\nrects and crops were clamped, not the values the caller sent.",
+                "required": [
+                  "flow_id",
+                  "block_id",
+                  "pip_index",
+                  "zones",
+                  "transforms"
+                ],
+                "properties": {
+                  "bg": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "description": "Background input of the PiP, or `None` if it has none.",
+                    "minimum": 0
+                  },
+                  "block_id": {
+                    "type": "string"
+                  },
+                  "flow_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "pip_index": {
+                    "type": "integer",
+                    "description": "Index of the PiP that changed.",
+                    "minimum": 0
+                  },
+                  "transforms": {
+                    "type": "object",
+                    "description": "Per-source crop, keyed by input index. Sources without a crop are absent.",
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/SourceCrop"
+                    },
+                    "propertyNames": {
+                      "type": "string"
+                    }
+                  },
+                  "zones": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/Zone"
+                    },
+                    "description": "Zones of the PiP, in order."
+                  }
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "VisionMixerPipChanged"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Vision mixer DSK layer toggled",
             "required": [
               "data",

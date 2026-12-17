@@ -576,7 +576,8 @@ action.
 
 All state-changing actions broadcast a `VisionMixerStateChanged`
 WebSocket event so multiple operator panels stay in sync in real time.
-Stinger takes also emit `StingerCued`, `StingerStarted`,
+A PiP layout change also emits `VisionMixerPipChanged`, with the layout after
+clamping. Stinger takes also emit `StingerCued`, `StingerStarted`,
 `StingerCompleted` and `StingerFailed`.
 
 ### 7.1 Keyboard shortcuts (operator page)
