@@ -22,10 +22,15 @@ on:
     # set, so the three defaults have to be listed again or pushes to a PR stop
     # triggering CI.
     types: [opened, synchronize, reopened, labeled]
+  # macOS and Windows builds run here, every night on main, instead of on every
+  # merge (see build-macos and build-windows). 02:00 UTC is outside working hours
+  # in Europe. A scheduled run always uses the default branch.
+  schedule:
+    - cron: '0 2 * * *'
   workflow_dispatch:
     inputs:
       platforms:
-        description: "Which extra platform builds to run on a branch (they run on main and on ci:macos / ci:windows PRs anyway)"
+        description: "Which extra platform builds to run on a branch (they run nightly on main and on ci:macos / ci:windows PRs anyway)"
         type: choice
         default: both
         options: [both, macos, windows, none]
@@ -34,11 +39,13 @@ on:
 # `ci:` label cancels the run in progress and starts a full one, so a PR never
 # builds macOS/Windows twice at once (a label run used to be left running on
 # the old commit next to the push run). On main a running build is left to
-# finish, and only the newest waiting push is kept: without this a burst of
-# merges stacked up one 45-minute macOS + Windows pair per commit. Any other
-# label gets a group of its own, cancels nothing, and its run skips every job.
+# finish, and only the newest waiting push is kept. A push to main runs the
+# Linux jobs only (about 11 minutes), so that wait is short; macOS and Windows
+# run in the nightly run, which has a group of its own so a 45-minute run never
+# holds a merge's Linux gate back. Any other label gets a group of its own,
+# cancels nothing, and its run skips every job.
 concurrency:
-  group: ci-${{ github.ref }}${{ (github.event.action == 'labeled' && !startsWith(github.event.label.name, 'ci:')) && format('-unrelated-label-{0}', github.run_id) || '' }}
+  group: ci-${{ github.ref }}${{ (github.event.action == 'labeled' && !startsWith(github.event.label.name, 'ci:')) && format('-unrelated-label-{0}', github.run_id) || (github.event_name == 'schedule' && '-nightly' || '') }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -672,8 +679,12 @@ jobs:
   # the workflow and most diffs contain no `target_os = "windows"` code.
   build-windows:
     name: Build (Windows)
+    # Nightly on main, not on every merge: a push to main is gated by the Linux
+    # jobs alone, so a merge does not wait on a 45-minute run and the agents
+    # that build main see a result in about 11 minutes. A pull request that
+    # touches this platform asks for it with the ci:windows label.
     if: >-
-      github.event_name == 'push'
+      github.event_name == 'schedule'
       || (github.event_name == 'pull_request'
           && contains(github.event.pull_request.labels.*.name, 'ci:windows'))
       || (github.event_name == 'workflow_dispatch'
@@ -789,8 +800,12 @@ jobs:
   # that makes sure it happens at all.
   build-macos:
     name: Build (macOS)
+    # Nightly on main, not on every merge: a push to main is gated by the Linux
+    # jobs alone, so a merge does not wait on a 45-minute run and the agents
+    # that build main see a result in about 11 minutes. A pull request that
+    # touches this platform asks for it with the ci:macos label.
     if: >-
-      github.event_name == 'push'
+      github.event_name == 'schedule'
       || (github.event_name == 'pull_request'
           && contains(github.event.pull_request.labels.*.name, 'ci:macos'))
       || (github.event_name == 'workflow_dispatch'
