@@ -494,8 +494,7 @@ fn unlinked_video_out_is_discarded_undecoded() {
         "an unlinked video_out must not create a video decoder"
     );
     assert!(
-        video_out_diagnostic(&client.pipeline, None)
-            .contains("no video_decodebin in the pipeline"),
+        video_out_diagnostic(&client.pipeline, None).contains("no video_decodebin in the pipeline"),
         "the diagnostic must say when there is no decodebin"
     );
     assert!(
