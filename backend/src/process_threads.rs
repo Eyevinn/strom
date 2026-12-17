@@ -16,9 +16,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 
-use strom_types::ProcessThreadStats;
 #[cfg(target_os = "linux")]
 use strom_types::ProcessThreadCpu;
+use strom_types::ProcessThreadStats;
 
 use crate::thread_registry::ThreadRegistry;
 
@@ -104,7 +104,9 @@ impl ProcessThreadSampler {
         // Re-borrow the reading just stored, so it is not cloned.
         let current = &self.baseline.as_ref()?.reading;
 
-        let delta_total = current.total_ticks.saturating_sub(previous.reading.total_ticks);
+        let delta_total = current
+            .total_ticks
+            .saturating_sub(previous.reading.total_ticks);
         let num_cpus = self.num_cpus;
 
         let previous_ticks: HashMap<u64, u64> = previous
@@ -211,7 +213,11 @@ fn unix_millis() -> i64 {
 fn read_process() -> Option<Reading> {
     let mut threads = Vec::new();
     for entry in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
-        let Some(tid) = entry.file_name().to_str().and_then(|s| s.parse::<u64>().ok()) else {
+        let Some(tid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
             continue;
         };
         // A thread can exit between the listing and the read: skip it.
