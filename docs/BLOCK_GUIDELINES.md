@@ -54,6 +54,13 @@ These are rules, not a description of the code. The code is the source of truth 
 - Check what the target actually accepts from the negotiated caps, not only the caps name. That means the codec, and also `profile` where the target restricts it.
 - **A refusal fails the flow, with a message the operator can act on.** Post an element error from the block (`gst::element_error!`) saying what arrived, what the target needs, and which block property fixes it. Do not only log the refusal and leave the pad unlinked: the flow then shows only `Internal data stream error`, or a track goes missing without a word.
 
+## Static Outputs
+- **A block's static output pad ends in a `tee` with `allow-not-linked=true`**, and the external pad points at the tee's `src_%u` template (see Compositor, Audio Router, Thumbnail). Leaving an output unwired is a normal choice, and a plain element (`identity`, `queue`) in front of the pad answers its first buffer with `not-linked`, which posts a pipeline error. The tee drops it quietly. The Media Player's unwired `audio_out` did exactly that (#1032). The linker's own handling of unlinked pads covers only dynamic pads.
+- A wired output still fails loudly: a tee returns the linked pad's flow result, and `allow-not-linked` only changes the case where every src pad is unlinked. An output unlinked at runtime is then dropped silently (the intended trade-off).
+- Exception: Media Player Timeline mode still ends its outputs in `identity` (own build in `mediaplayer/replay/mod.rs`), so an unwired output there still posts `not-linked` until #1404.
+- GL and CUDA memory and allocation queries pass through the tee. This is covered for caps negotiation in CI and by a post-merge GPU check.
+- Checked by `media_player_unwired_output_test`, which plays a Media Player with only `video_out` wired and fails on a `PipelineError`. A new block with several static outputs should get the same kind of test.
+
 ## Property Descriptions
 - A property's `description` is UI text: it says what the property does, plus the unit, range or special values (`0 = off`) the operator needs to set it. Aim for under 150 characters, and never go over 200.
 - Why the property exists, its trade-offs, and how it works go in the code and the PR, not in the description.
