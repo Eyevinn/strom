@@ -8,7 +8,12 @@
 //!   output sees EOS;
 //! - audio and video arrive at the block's outputs again, within
 //!   [`RECOVERY_BOUND`], without the client pipeline being restarted;
-//! - the whepsrc of the lost session is finalized once it is replaced.
+//! - the whepsrc of the lost session is NULL and out of the pipeline once it is
+//!   replaced (not finalized: upstream keeps the element alive, see
+//!   `docs/UPSTREAM_NOTES.md` and the last test here).
+//!
+//! The leak of failed attempts against a server that is down is measured in
+//! `tests/whep_input_failed_attempts_test.rs`, its own test binary.
 
 use crate::common;
 
@@ -405,15 +410,31 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
             waited
         );
 
-        // The lost session's whepsrc is finalized once replaced.
+        // The lost session's whepsrc is NULL and out of the pipeline once
+        // replaced. Whether it is also finalized is up to upstream (see the
+        // last test here), so a live element is fine if nothing uses it.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while old_whepsrc.upgrade().is_some() {
-            if Instant::now() >= deadline {
-                panic!(
-                    "the old whepsrc of restart {} is still alive 10 s after the rebuild\n{}",
-                    restart,
-                    describe_holder(&old_whepsrc)
-                );
+        loop {
+            match old_whepsrc.upgrade() {
+                None => break,
+                Some(old) => {
+                    let state = old.current_state();
+                    let pending = old.pending_state();
+                    let parent = old.parent().map(|p| p.name().to_string());
+                    if state == gst::State::Null
+                        && pending == gst::State::VoidPending
+                        && parent.is_none()
+                    {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        panic!(
+                            "the old whepsrc of restart {} is still in use 10 s after the \
+                             rebuild (state {:?}/{:?}, parent {:?})",
+                            restart, state, pending, parent
+                        );
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -475,12 +496,14 @@ fn ref_count_of(element: &gst::Element) -> u32 {
     unsafe { (*(raw as *mut gstreamer::glib::gobject_ffi::GObject)).ref_count }
 }
 
-/// Upstream question behind the test above, with none of Strom's block code:
-/// is a `whepsrc` finalized once it is set to NULL and removed from its
-/// pipeline? If this fails, the old session of the reconnect test is held by
-/// gst-plugins-rs or GStreamer itself, not by the block.
+/// The known-upstream check, with none of Strom's block code: a `whepsrc` set to
+/// NULL and removed from its pipeline is not finalized (`docs/UPSTREAM_NOTES.md`,
+/// "`whepsrc` ... not finalized after NULL and removal"). This test PASSES while
+/// upstream leaks the element and FAILS once upstream finalizes it, so we notice
+/// the fix: then the note and the block's handling of the old session can be
+/// revisited.
 #[test]
-fn a_bare_whepsrc_is_finalized_after_null_and_removal() {
+fn upstream_a_bare_whepsrc_is_not_finalized_after_null_and_removal() {
     if !available() {
         return;
     }
@@ -534,17 +557,22 @@ fn a_bare_whepsrc_is_finalized_after_null_and_removal() {
     pipeline.remove(&whepsrc).expect("remove the whepsrc");
     drop(whepsrc);
 
+    // Give a finalize 10 s to happen. Upstream not finalizing is the expected
+    // result.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while weak.upgrade().is_some() {
-        if Instant::now() >= deadline {
-            panic!(
-                "a bare whepsrc is still alive 10 s after NULL and removal: \
-                 not Strom's holder\n{}",
-                describe_holder(&weak)
-            );
-        }
+    while weak.upgrade().is_some() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
+    assert!(
+        weak.upgrade().is_some(),
+        "a bare whepsrc is now finalized after NULL and removal: upstream fixed the leak. \
+         Update the entry in docs/UPSTREAM_NOTES.md and revisit this test and the block's \
+         handling of the old session"
+    );
+    eprintln!(
+        "bare whepsrc still alive 10 s after NULL and removal (known upstream):\n{}",
+        describe_holder(&weak)
+    );
 
     let _ = pipeline.set_state(gst::State::Null);
     drop(server);

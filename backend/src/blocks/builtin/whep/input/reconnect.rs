@@ -23,6 +23,28 @@ use tracing::{info, warn};
 /// How long a session may take to connect before it counts as lost.
 pub(super) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Test override of [`ATTEMPT_TIMEOUT`] and the backoff, in milliseconds; 0 means
+/// the real schedule. Set only through [`set_timing_for_test`].
+static TEST_ATTEMPT_TIMEOUT_MS: AtomicU64 = AtomicU64::new(0);
+static TEST_BACKOFF_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Shorten the reconnect schedule of every WHEP Input in this process: a session
+/// that has not connected after `attempt_timeout` counts as lost, and each
+/// attempt waits `backoff` (flat). `Duration::ZERO` for both restores the real
+/// schedule. For tests that need many attempts in seconds; it is process-wide,
+/// so a test that calls it runs in its own test binary.
+pub fn set_timing_for_test(attempt_timeout: Duration, backoff: Duration) {
+    TEST_ATTEMPT_TIMEOUT_MS.store(attempt_timeout.as_millis() as u64, Ordering::SeqCst);
+    TEST_BACKOFF_MS.store(backoff.as_millis() as u64, Ordering::SeqCst);
+}
+
+fn attempt_timeout() -> Duration {
+    match TEST_ATTEMPT_TIMEOUT_MS.load(Ordering::SeqCst) {
+        0 => ATTEMPT_TIMEOUT,
+        ms => Duration::from_millis(ms),
+    }
+}
+
 /// Longest wait between two attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -170,7 +192,7 @@ pub(super) fn supervise(watch: Arc<SessionWatch>, label: String, mut session: im
             attempt = 0;
         }
         let never_connected = !watch.connected.load(Ordering::SeqCst);
-        let timed_out = never_connected && up_since.elapsed() > ATTEMPT_TIMEOUT;
+        let timed_out = never_connected && up_since.elapsed() > attempt_timeout();
         if !watch.lost.load(Ordering::SeqCst) && !timed_out {
             continue;
         }
@@ -188,12 +210,15 @@ pub(super) fn supervise(watch: Arc<SessionWatch>, label: String, mut session: im
         // outer loop then judges it.
         loop {
             attempt += 1;
-            let delay = backoff(attempt);
+            let delay = match TEST_BACKOFF_MS.load(Ordering::SeqCst) {
+                0 => backoff(attempt),
+                ms => Duration::from_millis(ms),
+            };
             info!(
-                "{}: reconnect attempt {} in {}s",
+                "{}: reconnect attempt {} in {:.1}s",
                 label,
                 attempt,
-                delay.as_secs()
+                delay.as_secs_f32()
             );
             if !pause(&watch, &mut session, delay) {
                 return;

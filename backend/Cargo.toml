@@ -312,6 +312,13 @@ path = "tests/vision_mixer_input_format_test.rs"
 name = "whep_fanout_bench"
 path = "tests/whep_fanout_bench.rs"
 
+# Counts the memory, threads and open file descriptors of the whole process, which other
+# tests in a shared process change while it counts, and shortens the reconnect schedule of
+# every WHEP Input in its process (#1356).
+[[test]]
+name = "whep_input_failed_attempts_test"
+path = "tests/whep_input_failed_attempts_test.rs"
+
 # Aborts the process if its guard regresses (#1283); an abort would end every
 # test in its binary and not name this one.
 [[test]]

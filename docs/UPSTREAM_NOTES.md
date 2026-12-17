@@ -614,9 +614,11 @@ workaround can go once we move past that version.
 - **Hint:** a guess: references held inside the element after NULL, such as the signaller's
   session objects or async tasks (a pending DELETE), or handlers on its children that capture
   the parent. The source was not read.
-- **Tests:** `whep_input_reconnect_test::a_bare_whepsrc_is_finalized_after_null_and_removal`
-  (fails on this), and `whep_input_reconnects_after_the_server_restarts_twice`, which shows the
-  same counts for the old session of a Strom WHEP Input.
+- **Tests:** `whep_input_reconnect_test::upstream_a_bare_whepsrc_is_not_finalized_after_null_and_removal`
+  passes while upstream leaks the element and fails once upstream finalizes it, so a fix is
+  noticed. `whep_input_reconnects_after_the_server_restarts_twice` requires only that the old
+  session is NULL and out of the pipeline, and `whep_input_failed_attempts_test` measures what
+  failed attempts against a server that is down cost in memory, threads and file descriptors.
 - **Upstream:** not searched.
 - **Found in:** [#1414](https://github.com/Eyevinn/strom/pull/1414), for
   [#1356](https://github.com/Eyevinn/strom/issues/1356).
