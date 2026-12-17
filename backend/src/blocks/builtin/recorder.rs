@@ -49,6 +49,8 @@ use strom_types::{
 };
 use tracing::{debug, error, info, warn};
 
+mod reservation;
+
 pub struct RecorderBuilder;
 
 // Default values
@@ -741,6 +743,11 @@ impl BlockBuilder for RecorderBuilder {
                 }
                 if m.has_property("reserved-moov-update-period") {
                     m.set_property("reserved-moov-update-period", two_seconds_ns);
+                }
+                // With a split length, splitmuxsink lowers the reservation to one
+                // split; keep it an hour longer for audio that outlives the video.
+                if container == "mp4" && max_size_time_secs > 0 {
+                    reservation::keep_reserved_duration(&m, max_size_time_secs);
                 }
                 m
             }

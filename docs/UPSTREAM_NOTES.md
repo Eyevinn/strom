@@ -633,6 +633,15 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** TAMS Output segmenter.
 
+### `splitmuxsink`: robust muxing overwrites the muxer's `reserved-max-duration` with `max-size-time`
+- **Seen on:** GStreamer 1.22 and 1.28 (source read, branches `1.22` and `1.28` of gst-plugins-good). Measured: draft PR [#1403](https://github.com/Eyevinn/strom/pull/1403) (fix disabled), Check (Linux) run 49917683760, read the muxer's `reserved-max-duration` back as 2000000000 ns (= `max-size-time`, 2 s) while PLAYING with `use-robust-muxing`. Platform: the Linux CI image (`.github/ci-images/linux.Dockerfile`, `ubuntu:26.04` packages; exact GStreamer version not read from the log here). The Strom test reads the value back while PLAYING.
+- **Symptom:** an `mp4mux` given a long `reserved-max-duration` (Strom sets 12 h) and handed to a `splitmuxsink` with `use-robust-muxing` and `max-size-time` ends up reserving one split. Once the reference (primary video) stream has ended, `splitmuxsink` makes no more split decisions (they are all taken on that stream's GOPs), so audio that goes on arriving fills one file past its header reservation: "Not enough free reserved header space", which fails the Strom flow. Reported on the issue as reproducing 5 of 5 with a 2 s split and a 9 s video stall.
+- **Repro:** untested as `gst-launch`: `splitmuxsink muxer=<mp4mux reserved-max-duration=43200000000000> use-robust-muxing=true max-size-time=2000000000`, one video and one audio pad, EOS on the video pad, audio for more than a few seconds.
+- **Hint:** `update_muxer_properties` in `gstsplitmuxsink.c` (1.28 around `:738-765`, called at `:845` and `:3981`; 1.22 around `:718-745`, `:825`, `:3733`) sets `reserved-max-duration` from the time threshold when robust muxing is on. Guess: the intent is a header sized for one fragment, which is right only while the reference stream keeps cutting files.
+- **Tests:** `backend/tests/it/recorder_stall_test.rs`, module `reserved_header`.
+- **Upstream:** not searched.
+- **Found in:** strom#932. Workaround: the Recorder (`backend/src/blocks/builtin/recorder/reservation.rs`) sets the muxer's reservation to `max-size-time` plus one hour and puts it back from a `notify` handler whenever `splitmuxsink` lowers it. Audio-only stretches past that hour are not handled.
+
 ## Switching
 
 ### `input-selector`: a cut deadlocks when an upstream event meets a push held under the reader lock
