@@ -2611,7 +2611,7 @@ pub(super) mod tests {
         assert_eq!(clips.len(), 2);
         let mono = &clips[0].data;
         assert!(mono.iter().any(|v| v.abs() > 0.1), "the track is silent");
-        for f in mono.as_chunks::<audio::CHANNELS>().0 {
+        for f in mono.as_chunks::<{ audio::CHANNELS }>().0 {
             assert_eq!(f[0], f[1]);
         }
     }
