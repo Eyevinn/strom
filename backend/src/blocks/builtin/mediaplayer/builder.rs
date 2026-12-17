@@ -38,9 +38,9 @@ pub(super) fn track_counts(properties: &HashMap<String, PropertyValue>) -> (usiz
     )
 }
 
-/// The request pad template of the `tee` that ends each playlist output slot.
+/// The request pad template of the `tee` that ends each output slot, in every mode.
 /// The tee has `allow-not-linked=true`, so an output nobody wired is dropped
-/// quietly instead of posting `not-linked` on the slot's queue (#1032).
+/// quietly instead of posting `not-linked` on the slot's queue (#1032, #1404).
 const OUT_TEE_PAD: &str = "src_%u";
 
 /// The suffix that names a track slot's elements and pads. Slot 0 has none, so
@@ -61,19 +61,12 @@ impl BlockBuilder for MediaPlayerBuilder {
     ) -> Option<ExternalPads> {
         // A timeline player has one video output, and an audio output when
         // its `audio` property is on. An invalid mode fails the build; until
-        // then show the playlist pads.
-        let (num_video, num_audio, out_pad) = match PlayerMode::from_properties(properties) {
-            // The timeline engine still ends its outputs in an `identity`.
-            Ok(PlayerMode::Timeline) => (
-                1,
-                usize::from(super::replay::audio_wanted(properties)),
-                "src",
-            ),
-            _ => {
-                let (v, a) = track_counts(properties);
-                (v, a, OUT_TEE_PAD)
-            }
+        // then show the playlist pads. Every mode ends its outputs in a tee.
+        let (num_video, num_audio) = match PlayerMode::from_properties(properties) {
+            Ok(PlayerMode::Timeline) => (1, usize::from(super::replay::audio_wanted(properties))),
+            _ => track_counts(properties),
         };
+        let out_pad = OUT_TEE_PAD;
         let mut outputs = Vec::new();
         for (count, media_type, kind, tag) in [
             (num_video, MediaType::Video, "video", "V"),
