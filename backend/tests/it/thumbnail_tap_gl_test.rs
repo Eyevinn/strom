@@ -167,8 +167,9 @@ impl Drop for Flow {
     }
 }
 
-/// The thumbnail's size, from the tap's default config.
-const THUMBNAIL: (i32, i32) = (320, 180);
+/// The thumbnail's size for the 4:3 sources below: they keep their shape
+/// inside the tap's default 320x180 box (#1160).
+const THUMBNAIL: (i32, i32) = (240, 180);
 
 /// Run the block on GL memory in `caps` and expect a JPEG thumbnail, scaled
 /// on the GPU: what enters the tap's `gldownload` is already thumbnail-sized.
@@ -277,5 +278,43 @@ fn gl_rectangle_texture_gives_a_thumbnail() {
     expect_thumbnail(
         "video/x-raw(memory:GLMemory),format=RGBA,width=640,height=480,framerate=30/1,\
          texture-target=rectangle",
+    );
+}
+
+/// Guard for #1160: a portrait source gave a 320x180 landscape thumbnail
+/// (stretched on the GPU path). It keeps its shape, 9:16 within rounding, and
+/// the JPEG has the size of the frame the GPU scaled.
+#[test]
+#[serial_test::serial(gl)]
+fn gl_portrait_source_gives_a_portrait_thumbnail() {
+    if !common::gl_available(GL_REQUIRED) || !common::plugins_available(REQUIRED) {
+        return;
+    }
+    let flow = Flow::start(
+        "video/x-raw(memory:GLMemory),format=RGBA,width=1080,height=1920,framerate=30/1",
+    );
+    let negotiated = flow.wait_for_caps();
+    let (jpeg, factories) = flow.thumbnail();
+    let errors = flow.errors();
+    assert!(
+        errors.is_empty(),
+        "{negotiated}: the flow failed: {errors:?}"
+    );
+    let (w, h) = flow
+        .downloaded_size()
+        .unwrap_or_else(|| panic!("{negotiated}: not downloaded (branch: {factories:?})"));
+    assert!(h > w, "not portrait on the GPU: {w}x{h}");
+    assert!(
+        (w as f64 / h as f64 - 9.0 / 16.0).abs() < 0.02,
+        "{w}x{h} is not 9:16 within rounding"
+    );
+    let jpeg = jpeg
+        .unwrap_or_else(|| panic!("{negotiated}: no thumbnail arrived (branch: {factories:?})"));
+    let img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+        .expect("the thumbnail is a JPEG");
+    assert_eq!(
+        (img.width() as i32, img.height() as i32),
+        (w, h),
+        "the JPEG is not the size of the frame"
     );
 }
