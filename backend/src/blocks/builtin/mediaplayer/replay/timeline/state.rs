@@ -7,11 +7,12 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use strom_types::replay::{
-    ReplayAngleDiagnostics, ReplayAngleInfo, ReplayAngleState, ReplayAudioLevel, ReplayCause,
-    ReplayCommandResult, ReplayCue, ReplayDecodeRecord, ReplayDiagnostics, ReplayEventKind,
-    ReplayExtent, ReplayFrame, ReplayGrid, ReplayGridRate, ReplayGroupInfo, ReplayInstant,
-    ReplayLiveMargin, ReplayMotion, ReplayOnAir, ReplayPosition, ReplayQueueState, ReplayRampState,
-    ReplayRange, ReplayReady, ReplaySpan, ReplayState, ReplayTimeDomain,
+    ReplayAngleDiagnostics, ReplayAngleInfo, ReplayAngleState, ReplayAudioLevel,
+    ReplayAudioTracks, ReplayCause, ReplayCommandResult, ReplayCue, ReplayDecodeRecord,
+    ReplayDiagnostics, ReplayEventKind, ReplayExtent, ReplayFrame, ReplayGrid, ReplayGridRate,
+    ReplayGroupInfo, ReplayInstant, ReplayLiveMargin, ReplayMotion, ReplayOnAir, ReplayPosition,
+    ReplayQueueState, ReplayRampState, ReplayRange, ReplayReady, ReplaySpan, ReplayState,
+    ReplayTimeDomain,
 };
 use strom_types::tai::{format_utc_ms, tai_to_utc_ns};
 use strom_types::FlowId;
@@ -303,6 +304,8 @@ impl ReplayTimeline {
             follow_live: self.follow_live(),
             audio: self.audio_on(),
             audio_levels: audio_levels(&players),
+            audio_tracks: self.audio_tracks(),
+            audio_track_info: audio_track_info(&players),
             live_margin: ReplayLiveMargin {
                 ms: (margin_ns / MS).max(0) as u64,
                 source: margin_source,
@@ -484,6 +487,24 @@ pub fn audio_levels(players: &[Arc<PlayerStats>]) -> BTreeMap<String, ReplayAudi
         .map(|p| {
             let (peak, rms) = p.audio_levels.read();
             (p.block_id.clone(), ReplayAudioLevel { peak, rms })
+        })
+        .collect()
+}
+
+/// The audio tracks found by each player with an audio output, by block id.
+pub fn audio_track_info(players: &[Arc<PlayerStats>]) -> BTreeMap<String, ReplayAudioTracks> {
+    players
+        .iter()
+        .filter(|p| p.has_audio.load(Ordering::Relaxed))
+        .map(|p| {
+            let labels = lock(&p.audio_track_labels).clone();
+            (
+                p.block_id.clone(),
+                ReplayAudioTracks {
+                    count: labels.len() as u32,
+                    labels,
+                },
+            )
         })
         .collect()
 }

@@ -11001,6 +11001,28 @@
           }
         }
       },
+      "ReplayAudioTracks": {
+        "type": "object",
+        "description": "The audio tracks one player found in its source (the latest segment it\ndecoded with audio).",
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Tracks found; valid `audio_tracks` indices for this player are\n`0..count`.",
+            "minimum": 0
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": "One label per track, in index order; `null` where the source gives\nnone (always, for now)."
+          }
+        }
+      },
       "ReplayCause": {
         "type": "string",
         "description": "Why an event came: the command that caused it, or something that happened\nby itself.",
@@ -11499,6 +11521,18 @@
               "cmd"
             ],
             "properties": {
+              "audio_tracks": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The audio tracks that are heard, as 0-based indices (the k-th\naudio pad of a segment's demuxer), for every player of the group.\nAbsent means all tracks (so a command without it also undoes an\nearlier choice); `[]` means silence. A player that lacks an index\nplays nothing for it. An index of 8 or more is refused\n(`out_of_range`). The chosen tracks are summed."
+              },
               "cmd": {
                 "type": "string",
                 "enum": [
@@ -12461,6 +12495,28 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "audio_track_info": {
+            "type": "object",
+            "description": "The audio tracks found by each player with an audio output, by block\nid (`{}` when none has).",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ReplayAudioTracks"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "audio_tracks": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The tracks the `audio` command chose, 0-based; `null` = all tracks."
           },
           "follow_live": {
             "type": "boolean"

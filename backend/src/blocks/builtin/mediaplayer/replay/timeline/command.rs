@@ -236,7 +236,8 @@ impl ReplayTimeline {
             Command::Unfollow {} => return self.apply_unfollow(client_ref, now, b.as_ref()),
             // The audio switch is not motion: a follower takes it too (its
             // players read it), and answers with its leader's cursor.
-            Command::Audio { on } if self.following().is_some() => {
+            Command::Audio { on, audio_tracks } if self.following().is_some() => {
+                self.set_audio_tracks(audio_tracks)?;
                 self.audio_on.store(*on, Ordering::Relaxed);
                 let (tai, speed) = self
                     .cursor_tai(now)
@@ -300,9 +301,11 @@ impl ReplayTimeline {
         if let Command::CueNext { .. } | Command::ClearQueue {} = cmd {
             return self.apply_queue(cmd, client_ref, now, &b, self.output_grid());
         }
-        if let Command::Audio { on } = cmd {
-            // Not motion: the switch is read by the players' audio output.
-            self.audio_on.store(on, Ordering::Relaxed);
+        if let Command::Audio { on, audio_tracks } = &cmd {
+            // Not motion: the switch and the track choice are read by the
+            // players' audio output. A bad index refuses the whole command.
+            self.set_audio_tracks(audio_tracks)?;
+            self.audio_on.store(*on, Ordering::Relaxed);
             let mut a = lock(&self.anchor);
             let (cur, cur_speed) = self.advance(&mut a, now, &b);
             return Ok(Applied {

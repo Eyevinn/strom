@@ -101,7 +101,7 @@ fn every_command_from_every_state_does_what_the_table_says() {
             replace: None,
         },
         Command::ClearQueue {},
-        Command::Audio { on: false },
+        Command::Audio { on: false, audio_tracks: None },
     ];
     let rt = S;
     for follow in [true, false] {

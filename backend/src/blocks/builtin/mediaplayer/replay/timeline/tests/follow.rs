@@ -132,11 +132,11 @@ fn a_follower_takes_the_audio_switch() {
     let (clip, cams, _keep) = groups();
     cams.apply_at(follow("clip", None), 0).unwrap();
     assert!(cams.audio_on());
-    let applied = cams.apply_at(Command::Audio { on: false }, TICK).unwrap();
+    let applied = cams.apply_at(Command::Audio { on: false, audio_tracks: None }, TICK).unwrap();
     assert!(!cams.audio_on());
     assert_eq!(Some((applied.tai, applied.speed)), clip.cursor_tai(TICK));
     assert_eq!(cams.following().unwrap().group, "clip");
-    cams.apply_at(Command::Audio { on: true }, 2 * TICK)
+    cams.apply_at(Command::Audio { on: true, audio_tracks: None }, 2 * TICK)
         .unwrap();
     assert!(cams.audio_on());
 }
