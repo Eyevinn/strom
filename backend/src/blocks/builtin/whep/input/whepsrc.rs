@@ -511,10 +511,16 @@ impl WhepSession {
             let mixer_pad = resample_src.and_then(|pad| pad.peer());
             for element in &elements {
                 if let Err(e) = element.set_state(gst::State::Null) {
-                    debug!("WHEP Input: old audio chain element did not reach NULL: {}", e);
+                    debug!(
+                        "WHEP Input: old audio chain element did not reach NULL: {}",
+                        e
+                    );
                 }
                 if let Err(e) = pipeline.remove(element) {
-                    debug!("WHEP Input: could not remove an old audio chain element: {}", e);
+                    debug!(
+                        "WHEP Input: could not remove an old audio chain element: {}",
+                        e
+                    );
                 }
             }
             if let (Some(liveadder), Some(pad)) = (&liveadder, mixer_pad) {
