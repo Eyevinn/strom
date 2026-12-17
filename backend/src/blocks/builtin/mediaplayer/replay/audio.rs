@@ -136,12 +136,7 @@ pub type TrackPieces = Vec<(i64, Vec<f32>)>;
 /// A segment's clips, one per track that has audio: `tracks[k]` are the
 /// decoded pieces of the k-th audio track (see [`assemble`]). A track that
 /// leaves nothing gets no clip, and the others keep their track number.
-pub fn assemble_tracks(
-    seg: i64,
-    tracks: &[TrackPieces],
-    lo_ns: i64,
-    hi_ns: i64,
-) -> Vec<AudioClip> {
+pub fn assemble_tracks(seg: i64, tracks: &[TrackPieces], lo_ns: i64, hi_ns: i64) -> Vec<AudioClip> {
     tracks
         .iter()
         .take(MAX_TRACKS)
