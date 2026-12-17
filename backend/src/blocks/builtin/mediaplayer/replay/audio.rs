@@ -35,8 +35,50 @@ use std::sync::Arc;
 pub const RATE: i64 = 48_000;
 /// Channels of the stored and output audio.
 pub const CHANNELS: usize = 2;
-/// Audio tracks kept per source; further ones are discarded.
-pub const MAX_TRACKS: usize = 8;
+/// Audio tracks kept per source; further ones are discarded. The most an
+/// `audio_tracks` index may name.
+pub const MAX_TRACKS: usize = strom_types::replay::MAX_AUDIO_TRACKS;
+
+/// The tracks that are heard: bit k is track k (`MAX_TRACKS` bits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackMask(u8);
+
+impl TrackMask {
+    /// Every track.
+    pub const ALL: Self = Self(u8::MAX);
+
+    /// The mask of an `audio_tracks` choice: `None` is all tracks, a list
+    /// is those tracks (an index at or above [`MAX_TRACKS`] names nothing).
+    pub fn of(tracks: Option<&[u32]>) -> Self {
+        match tracks {
+            None => Self::ALL,
+            Some(t) => Self(
+                t.iter()
+                    .filter(|k| (**k as usize) < MAX_TRACKS)
+                    .fold(0u8, |m, k| m | (1 << k)),
+            ),
+        }
+    }
+
+    /// Whether track `k` is in the mask.
+    pub fn has(self, k: usize) -> bool {
+        k < MAX_TRACKS && self.0 & (1 << k) != 0
+    }
+
+    fn only(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    fn both(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+}
+
+impl Default for TrackMask {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
 /// Fade at the edges of a span of audio and over a jump: 5 ms.
 const FADE: usize = 240;
 /// Gaps up to this many samples between clips count as no gap.
@@ -199,15 +241,17 @@ impl AudioStore {
         self.tracks.len()
     }
 
-    /// The sum at unity of the audio of every track at
+    /// The sum at unity of the audio of the tracks in `mask` at
     /// `[from, from + out.len()/CHANNELS)`, with the edge fades of each
-    /// track; `out` is zeroed by the caller. Whether any track had audio
-    /// there.
-    fn read_faded(&self, from: i64, out: &mut [f32]) -> bool {
+    /// track; `out` is zeroed by the caller. Whether any of them had audio
+    /// there. A track in `mask` that the store lacks adds nothing.
+    fn read_faded(&self, from: i64, mask: TrackMask, out: &mut [f32]) -> bool {
         let mut any = false;
+        let mut first = true;
         let mut scratch: Vec<f32> = Vec::new();
-        for (i, t) in self.tracks.values().enumerate() {
-            if i == 0 {
+        for (_, t) in self.tracks.iter().filter(|(k, _)| mask.has(**k)) {
+            if first {
+                first = false;
                 any |= read_faded(t, from, out);
             } else {
                 scratch.clear();
@@ -320,6 +364,8 @@ pub struct Want {
     /// Audio is to be heard: the audio switch is on, forward at exactly 1x,
     /// and the player is showing its own source.
     pub active: bool,
+    /// The tracks that are heard (the group's `audio_tracks`).
+    pub tracks: TrackMask,
 }
 
 /// Time the limiter takes to give the gain back, s.
@@ -379,6 +425,8 @@ pub struct AudioOut {
     clock: Option<i64>,
     /// The source sample the next chunk continues with, while audio plays.
     next_src: Option<i64>,
+    /// The tracks the last chunk with audio was made from.
+    tracks: TrackMask,
     limiter: Limiter,
 }
 
@@ -423,7 +471,33 @@ impl AudioOut {
                 } else {
                     src
                 };
-                audible = store.read_faded(start, &mut samples);
+                let mask = want.tracks;
+                let before = self.tracks;
+                if continues && before != mask {
+                    // The choice changed between ticks: tracks that stay go
+                    // on, the ones that join fade in and the ones that leave
+                    // fade out, over the same short ramp as any other edge.
+                    audible = store.read_faded(start, mask.both(before), &mut samples);
+                    let mut joining = vec![0.0f32; n * CHANNELS];
+                    audible |= store.read_faded(start, mask.only(before), &mut joining);
+                    ramp(&mut joining, 0, FADE.min(n), |i| {
+                        (i + 1) as f32 / FADE as f32
+                    });
+                    let mut leaving = vec![0.0f32; FADE.min(n) * CHANNELS];
+                    store.read_faded(start, before.only(mask), &mut leaving);
+                    let len = leaving.len() / CHANNELS;
+                    ramp(&mut leaving, 0, len, |i| 1.0 - (i + 1) as f32 / FADE as f32);
+                    audible |= leaving.iter().any(|v| *v != 0.0);
+                    for (s, j) in samples.iter_mut().zip(&joining) {
+                        *s += *j;
+                    }
+                    for (s, l) in samples.iter_mut().zip(&leaving) {
+                        *s += *l;
+                    }
+                } else {
+                    audible = store.read_faded(start, mask, &mut samples);
+                }
+                self.tracks = mask;
                 if !continues {
                     // A jump: the new audio fades in over the old one
                     // fading out, or from silence when none was playing.
@@ -432,7 +506,7 @@ impl AudioOut {
                     });
                     if let Some(old) = self.next_src {
                         let mut tail = vec![0.0f32; FADE.min(n) * CHANNELS];
-                        store.read_faded(old, &mut tail);
+                        store.read_faded(old, before, &mut tail);
                         let len = tail.len() / CHANNELS;
                         ramp(&mut tail, 0, len, |i| 1.0 - (i + 1) as f32 / FADE as f32);
                         for (s, t) in samples.iter_mut().zip(&tail) {
@@ -449,7 +523,7 @@ impl AudioOut {
                 if let Some(old) = self.next_src.take() {
                     let len = FADE.min(n);
                     let mut tail = vec![0.0f32; len * CHANNELS];
-                    store.read_faded(old, &mut tail);
+                    store.read_faded(old, self.tracks, &mut tail);
                     ramp(&mut tail, 0, len, |i| 1.0 - (i + 1) as f32 / FADE as f32);
                     samples[..tail.len()].copy_from_slice(&tail);
                     audible = tail.iter().any(|v| *v != 0.0);
@@ -655,6 +729,104 @@ mod tests {
             .unwrap()
     }
 
+    fn want_tracks(src_ns: i64, tracks: Option<&[u32]>) -> Want {
+        Want {
+            tracks: TrackMask::of(tracks),
+            ..play(src_ns)
+        }
+    }
+
+    /// Three tracks of constant 0.25, 0.125 and 0.0625 over a second.
+    fn three_tracks() -> AudioStore {
+        let mut s = AudioStore::default();
+        for (k, v) in [0.25f32, 0.125, 0.0625].into_iter().enumerate() {
+            s.insert(track_clip(k, 1, 0, 48_000, v));
+        }
+        s
+    }
+
+    fn mid_value(tracks: Option<&[u32]>) -> f32 {
+        let s = three_tracks();
+        let c = AudioOut::new()
+            .chunk(&s, 0, period_ns(), want_tracks(ns_of(5_000), tracks))
+            .unwrap();
+        c.samples[600 * CHANNELS]
+    }
+
+    #[test]
+    fn audio_tracks_absent_is_all_empty_is_silence_a_subset_is_summed() {
+        assert!((mid_value(None) - 0.4375).abs() < 1e-6);
+        assert!((mid_value(Some(&[0, 1, 2])) - 0.4375).abs() < 1e-6);
+        assert!((mid_value(Some(&[0, 2])) - 0.3125).abs() < 1e-6);
+        assert!(
+            (mid_value(Some(&[1, 1])) - 0.125).abs() < 1e-6,
+            "a repeat counts once"
+        );
+        let s = three_tracks();
+        let c = AudioOut::new()
+            .chunk(&s, 0, period_ns(), want_tracks(ns_of(5_000), Some(&[])))
+            .unwrap();
+        assert!(!c.audible && c.samples.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn an_index_the_player_lacks_plays_nothing() {
+        // Two tracks only: 5 adds nothing, and is not an error.
+        let mut s = AudioStore::default();
+        s.insert(track_clip(0, 1, 0, 48_000, 0.25));
+        s.insert(track_clip(1, 1, 0, 48_000, 0.125));
+        let at = |tracks: &[u32]| {
+            AudioOut::new()
+                .chunk(&s, 0, period_ns(), want_tracks(ns_of(5_000), Some(tracks)))
+                .unwrap()
+        };
+        let c = at(&[1, 5]);
+        assert!((c.samples[600 * CHANNELS] - 0.125).abs() < 1e-6);
+        let c = at(&[5]);
+        assert!(!c.audible && c.samples.iter().all(|v| *v == 0.0));
+        // An index at or above the cap names nothing.
+        assert_eq!(
+            TrackMask::of(Some(&[MAX_TRACKS as u32])),
+            TrackMask::of(Some(&[]))
+        );
+    }
+
+    #[test]
+    fn a_selection_change_between_ticks_crossfades() {
+        let s = three_tracks();
+        let mut out = AudioOut::new();
+        let c1 = out
+            .chunk(&s, 0, period_ns(), want_tracks(ns_of(5_000), Some(&[0])))
+            .unwrap();
+        assert!((c1.samples[600 * CHANNELS] - 0.25).abs() < 1e-6);
+        // The next tick continues the source, with track 1 instead of 0.
+        let c2 = out
+            .chunk(
+                &s,
+                period_ns(),
+                period_ns(),
+                want_tracks(ns_of(5_000) + period_ns(), Some(&[1])),
+            )
+            .unwrap();
+        assert!(c2.audible);
+        let v = |i: usize| c2.samples[i * CHANNELS];
+        assert!(
+            (v(0) - 0.25).abs() < 0.01,
+            "starts where the old track was: {}",
+            v(0)
+        );
+        for i in 1..FADE {
+            let step = (v(i) - v(i - 1)).abs();
+            assert!(step < 0.002, "no click at {i}: {step}");
+        }
+        assert!(v(FADE / 2) < v(0) && v(FADE / 2) > 0.125, "in between");
+        assert!(
+            (v(FADE + 10) - 0.125).abs() < 1e-6,
+            "then only the new track"
+        );
+        assert!((v(900) - 0.125).abs() < 1e-6);
+    }
+
     #[test]
     fn two_tracks_are_summed_at_unity() {
         let mut s = AudioStore::default();
@@ -818,6 +990,7 @@ mod tests {
         Want {
             source_ns: Some(src_ns),
             active: true,
+            tracks: TrackMask::ALL,
         }
     }
 
@@ -932,6 +1105,7 @@ mod tests {
         let silent = Want {
             source_ns: Some(ns_of(5_960)),
             active: false,
+            tracks: TrackMask::ALL,
         };
         let c = out.chunk(&s, period_ns(), period_ns(), silent).unwrap();
         assert_eq!(

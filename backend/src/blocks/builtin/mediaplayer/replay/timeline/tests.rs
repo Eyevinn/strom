@@ -1495,15 +1495,154 @@ fn the_audio_switch_is_on_by_default_and_does_not_move_the_group() {
     let tl = timeline_of(std::slice::from_ref(&p));
     assert!(tl.state().audio);
     let before = tl.apply_at(Command::Speed { speed: 0.5 }, 0).unwrap();
-    let r = tl.apply_at(Command::Audio { on: false }, 0).unwrap();
+    let r = tl
+        .apply_at(
+            Command::Audio {
+                on: false,
+                audio_tracks: None,
+            },
+            0,
+        )
+        .unwrap();
     assert_eq!(r.speed, before.speed);
     assert!(!tl.state().audio);
-    tl.apply_at(Command::Audio { on: true }, 0).unwrap();
+    tl.apply_at(
+        Command::Audio {
+            on: true,
+            audio_tracks: None,
+        },
+        0,
+    )
+    .unwrap();
     assert!(tl.state().audio);
-    tl.apply_at(Command::Audio { on: false }, 0).unwrap();
+    tl.apply_at(
+        Command::Audio {
+            on: false,
+            audio_tracks: None,
+        },
+        0,
+    )
+    .unwrap();
     tl.unregister_player(&p);
     tl.register_player(&p);
     assert!(tl.audio_on(), "a new run starts with audio on");
+}
+
+fn audio_cmd(on: bool, tracks: Option<Vec<u32>>) -> Command {
+    Command::Audio {
+        on,
+        audio_tracks: tracks,
+    }
+}
+
+#[test]
+fn audio_tracks_command_sets_the_selection_and_absent_means_all() {
+    let p = player("cam0", BASE, BASE + 60 * S, Some((50, 1)));
+    let tl = timeline_of(std::slice::from_ref(&p));
+    assert_eq!(tl.state().audio_tracks, None);
+    assert_eq!(tl.audio_track_mask(), super::super::audio::TrackMask::ALL);
+    // A subset, sorted and without repeats.
+    let before = tl.apply_at(Command::Speed { speed: 0.5 }, 0).unwrap();
+    let r = tl
+        .apply_at(audio_cmd(true, Some(vec![2, 0, 2])), 0)
+        .unwrap();
+    assert_eq!(r.speed, before.speed, "not motion");
+    assert_eq!(tl.state().audio_tracks, Some(vec![0, 2]));
+    assert!(tl.audio_track_mask().has(0) && !tl.audio_track_mask().has(1));
+    // Empty is silence, and is reported as such (not as all).
+    tl.apply_at(audio_cmd(true, Some(vec![])), 0).unwrap();
+    assert_eq!(tl.state().audio_tracks, Some(vec![]));
+    assert!(!tl.audio_track_mask().has(0));
+    let v = serde_json::to_value(tl.state()).unwrap();
+    assert_eq!(v["audio_tracks"], serde_json::json!([]));
+    // Absent means all again.
+    tl.apply_at(audio_cmd(true, Some(vec![1])), 0).unwrap();
+    tl.apply_at(audio_cmd(false, None), 0).unwrap();
+    assert_eq!(tl.state().audio_tracks, None);
+    assert_eq!(
+        serde_json::to_value(tl.state()).unwrap()["audio_tracks"],
+        serde_json::Value::Null
+    );
+    // A new run starts with all.
+    tl.apply_at(audio_cmd(true, Some(vec![1])), 0).unwrap();
+    tl.unregister_player(&p);
+    tl.register_player(&p);
+    assert_eq!(tl.audio_tracks(), None, "a new run starts with all tracks");
+}
+
+#[test]
+fn an_audio_tracks_index_over_the_cap_is_refused_and_changes_nothing() {
+    let p = player("cam0", BASE, BASE + 60 * S, Some((50, 1)));
+    let tl = timeline_of(std::slice::from_ref(&p));
+    tl.apply_at(audio_cmd(true, Some(vec![1])), 0).unwrap();
+    let cap = strom_types::replay::MAX_AUDIO_TRACKS as u32;
+    // The last valid index is accepted.
+    tl.apply_at(audio_cmd(true, Some(vec![cap - 1])), 0)
+        .unwrap();
+    for bad in [vec![0, cap], vec![u32::MAX]] {
+        let e = tl.apply_at(audio_cmd(false, Some(bad)), 0).unwrap_err();
+        assert!(matches!(e, CommandError::OutOfRange(_)), "{e:?}");
+        assert!(matches!(
+            e.code(),
+            strom_types::replay::ReplayErrorCode::OutOfRange
+        ));
+    }
+    assert_eq!(tl.state().audio_tracks, Some(vec![cap - 1]));
+    assert!(tl.state().audio, "the switch was not changed either");
+}
+
+#[test]
+fn audio_tracks_parses_from_the_wire_and_a_typo_is_still_refused() {
+    let r = parse_command(serde_json::json!({
+        "cmd": "audio", "on": true, "audio_tracks": [1, 3], "client_ref": "x"
+    }))
+    .unwrap();
+    assert_eq!(r.command, audio_cmd(true, Some(vec![1, 3])));
+    let r = parse_command(serde_json::json!({"cmd": "audio", "on": true})).unwrap();
+    assert_eq!(r.command, audio_cmd(true, None));
+    assert!(
+        parse_command(serde_json::json!({"cmd": "audio", "on": true, "audio_track": [1]})).is_err()
+    );
+}
+
+#[test]
+fn the_state_reports_track_count_and_labels_per_player() {
+    let (tl, p) = one_player(INGEST, TimeDomain::Tai);
+    // No audio output: nothing listed.
+    assert!(tl.state().audio_track_info.is_empty());
+    assert_eq!(
+        serde_json::to_value(tl.state()).unwrap()["audio_track_info"],
+        serde_json::json!({})
+    );
+    // An audio output that has found nothing yet: zero, never missing.
+    p.has_audio.store(true, Ordering::Relaxed);
+    let v = serde_json::to_value(tl.state()).unwrap();
+    assert_eq!(
+        v["audio_track_info"][p.block_id.as_str()],
+        serde_json::json!({"count": 0, "labels": []})
+    );
+    // Three tracks found: no labels yet, `null` each.
+    p.note_audio_tracks(3);
+    let v = serde_json::to_value(tl.state()).unwrap();
+    assert_eq!(
+        v["audio_track_info"][p.block_id.as_str()],
+        serde_json::json!({"count": 3, "labels": [null, null, null]})
+    );
+    // A later segment with fewer tracks.
+    p.note_audio_tracks(1);
+    assert_eq!(tl.state().audio_track_info[&p.block_id].count, 1);
+}
+
+#[test]
+fn an_older_state_without_the_new_fields_still_deserializes() {
+    let (tl, _p) = one_player(INGEST, TimeDomain::Tai);
+    let mut v = serde_json::to_value(tl.state()).unwrap();
+    let o = v.as_object_mut().unwrap();
+    o.remove("audio_tracks");
+    o.remove("audio_track_info");
+    let s: strom_types::replay::ReplayState = serde_json::from_value(v).unwrap();
+    assert_eq!(s.audio_tracks, None);
+    assert!(s.audio_track_info.is_empty());
 }
 
 #[test]
