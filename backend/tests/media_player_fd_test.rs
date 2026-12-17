@@ -62,6 +62,8 @@ async fn run_cycle(state: &AppState, name: &str, playlist: &[String], switches: 
             if let Err(e) = player.goto(i % count) {
                 errors.push(format!("switch {}: {}", i, e));
             }
+            // MUTATION CHECK for #1405, do not merge: leak one FD per switch.
+            std::mem::forget(std::fs::File::open("/proc/self/stat").unwrap());
         }
         // `player` goes with the thread: no handle on the state outlives the stop.
         errors
