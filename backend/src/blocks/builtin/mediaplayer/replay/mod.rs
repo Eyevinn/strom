@@ -480,11 +480,8 @@ pub fn build(
         .name(&queue_id)
         .build()
         .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", queue_id, e)))?;
-    // The output is a tee with `allow-not-linked`: an output nobody wired
-    // drops its buffers instead of posting `not-linked` (#1404, as #1032).
-    let out = gst::ElementFactory::make("tee")
+    let out = gst::ElementFactory::make("identity")
         .name(&out_id)
-        .property("allow-not-linked", true)
         .build()
         .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", out_id, e)))?;
 
@@ -502,9 +499,8 @@ pub fn build(
             .build()
             .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", queue_id, e)))?;
         let out_id = format!("{}:audio_out", instance_id);
-        let out = gst::ElementFactory::make("tee")
+        let out = gst::ElementFactory::make("identity")
             .name(&out_id)
-            .property("allow-not-linked", true)
             .build()
             .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", out_id, e)))?;
         Some((id, appsrc, queue_id, queue, out_id, out))
