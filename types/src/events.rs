@@ -423,6 +423,10 @@ pub enum StromEvent {
         /// Zones of the PiP, in order.
         zones: Vec<Zone>,
         /// Per-source crop, keyed by input index. Sources without a crop are absent.
+        #[cfg_attr(
+            feature = "openapi",
+            schema(value_type = std::collections::HashMap<String, crate::vision_mixer::SourceCrop>)
+        )]
         transforms: PipTransforms,
     },
     /// Vision mixer DSK layer toggled
