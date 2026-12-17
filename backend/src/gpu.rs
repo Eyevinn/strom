@@ -408,8 +408,18 @@ impl GpuSessionTracker {
     }
 }
 
+static TRACKER: OnceLock<Arc<GpuSessionTracker>> = OnceLock::new();
+
+/// Test seam: install the process-wide tracker before anything reads it, so an
+/// integration test can drive the real bus handler on a host without NVIDIA
+/// hardware (the default tracker is `no_gpu` there and records nothing).
+/// Returns false when a tracker is already in place. Not for production code.
+#[doc(hidden)]
+pub fn install_tracker_for_test(tracker: Arc<GpuSessionTracker>) -> bool {
+    TRACKER.set(tracker).is_ok()
+}
+
 fn tracker() -> &'static Arc<GpuSessionTracker> {
-    static TRACKER: OnceLock<Arc<GpuSessionTracker>> = OnceLock::new();
     TRACKER.get_or_init(|| {
         Arc::new(GpuSessionTracker::new(
             has_nvcodec_registered(),
