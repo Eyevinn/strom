@@ -163,15 +163,16 @@ jobs:
 
           # Build once. `Executable tests/x.rs (path)` is how cargo names the
           # binary it built.
-          if ! cargo test --package strom --features "$LOOP_FEATURES" "${test_args[@]}" --no-run 2>/tmp/build.log; then
+          if ! CARGO_TERM_COLOR=never cargo test --package strom --features "$LOOP_FEATURES" "${test_args[@]}" --no-run 2>/tmp/build.log; then
             cat /tmp/build.log
             echo "::error::the test binary did not build"
             exit 2
           fi
           cat /tmp/build.log | tail -5
-          bin=$(sed -n 's/^ *Executable .* (\(.*\))$/\1/p' /tmp/build.log | tail -1)
+          # Strip colour codes as well, in case a cargo config turns colour on.
+          bin=$(sed 's/\x1b\[[0-9;]*m//g' /tmp/build.log | sed -n 's/^ *Executable .* (\(.*\))$/\1/p' | tail -1)
           case "$bin" in /*) ;; *) bin="/work/$bin" ;; esac
-          if [ -z "$bin" ] || [ ! -x "$bin" ]; then
+          if [ -z "$bin" ] || [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
             echo "::error::could not find the built test binary in the cargo output"
             exit 2
           fi
