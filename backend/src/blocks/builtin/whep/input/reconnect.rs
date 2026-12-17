@@ -15,8 +15,8 @@
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_webrtc::{WebRTCICEConnectionState, WebRTCPeerConnectionState};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -273,8 +273,7 @@ pub(super) fn supervise(watch: Arc<SessionWatch>, label: String, mut session: im
             if !session.endpoint_answers() {
                 warn!(
                     "{}: reconnect attempt {}: the server does not answer, not building a session",
-                    label,
-                    attempt
+                    label, attempt
                 );
                 continue;
             }
@@ -317,7 +316,9 @@ mod tests {
     fn probe_tells_a_listening_port_from_a_closed_one() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        assert!(endpoint_answers(&format!("http://127.0.0.1:{port}/whep?t=x")));
+        assert!(endpoint_answers(&format!(
+            "http://127.0.0.1:{port}/whep?t=x"
+        )));
         drop(listener);
         assert!(!endpoint_answers(&format!("http://127.0.0.1:{port}/whep")));
     }
