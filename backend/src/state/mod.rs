@@ -9,6 +9,7 @@ use crate::discovery::DiscoveryService;
 use crate::events::EventBroadcaster;
 use crate::gst::{ElementDiscovery, PipelineError, PipelineManager};
 use crate::ports::{PortPool, PortReservationStore};
+use crate::process_threads::{ProcessThreadSampler, MIN_WINDOW};
 use crate::ptp_monitor::PtpMonitor;
 use crate::sharing::ChannelRegistry;
 use crate::storage::{JsonFileStorage, Storage};
@@ -90,6 +91,8 @@ struct AppStateInner {
     affinity_manager: AffinityManager,
     /// Thread CPU sampler for measuring per-thread CPU usage
     thread_cpu_sampler: parking_lot::Mutex<ThreadCpuSampler>,
+    /// Sampler for the CPU use of every thread in the process (`/api/system/threads`)
+    process_thread_sampler: parking_lot::Mutex<ProcessThreadSampler>,
     /// Channel registry for inter-pipeline sharing
     channel_registry: ChannelRegistry,
     /// AES67 stream discovery service (SAP/mDNS)
@@ -187,6 +190,7 @@ impl AppState {
                 thread_registry: ThreadRegistry::new(),
                 affinity_manager,
                 thread_cpu_sampler: parking_lot::Mutex::new(ThreadCpuSampler::new()),
+                process_thread_sampler: parking_lot::Mutex::new(ProcessThreadSampler::new()),
                 channel_registry: ChannelRegistry::new(),
                 discovery: DiscoveryService::new(events, sap_multicast_addresses.clone()),
                 ptp_monitor: PtpMonitor::new(),
@@ -399,6 +403,25 @@ impl AppState {
     pub fn get_thread_stats(&self) -> strom_types::ThreadStats {
         let mut sampler = self.inner.thread_cpu_sampler.lock();
         sampler.sample(&self.inner.thread_registry)
+    }
+
+    /// Get CPU use of the process and of every thread in it.
+    ///
+    /// Samples on the request path, at most once per second. The first call
+    /// after start takes a baseline and waits one second for a window to
+    /// measure; later calls answer at once. Returns `None` when the platform
+    /// cannot be read.
+    pub async fn get_process_thread_stats(&self) -> Option<strom_types::ProcessThreadStats> {
+        if let Some(stats) = self.refresh_process_threads() {
+            return Some(stats);
+        }
+        tokio::time::sleep(MIN_WINDOW + std::time::Duration::from_millis(50)).await;
+        self.refresh_process_threads()
+    }
+
+    fn refresh_process_threads(&self) -> Option<strom_types::ProcessThreadStats> {
+        let mut sampler = self.inner.process_thread_sampler.lock();
+        sampler.refresh(&self.inner.thread_registry)
     }
 
     /// Start background services (SAP discovery, etc).
