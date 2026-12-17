@@ -14,7 +14,7 @@
 //! Input, which emits raw video in system memory. The EFP/SRT Output had the
 //! same mismatch; its shape test runs with the `efp` feature.
 
-pub mod common;
+use crate::common;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -219,7 +219,19 @@ fn efpsrt_output_builds_every_input_it_exposes() {
     );
 }
 
+/// Run a main loop on the default context, as many tests of this binary do
+/// (and the server does). The pipeline manager's bus signal watch lives on that
+/// context, so while it runs the watch takes each message off the bus.
+fn run_default_main_loop() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        std::thread::spawn(|| gst::glib::MainLoop::new(None, false).run());
+    });
+}
+
 fn start(flow: &Flow) -> PipelineManager {
+    run_default_main_loop();
     let mut manager = common::manager::build(flow).expect("flow builds");
     manager.start().expect("flow starts");
     manager
