@@ -1117,7 +1117,7 @@ impl eframe::App for StromApp {
                         }
                     }
 
-                    self.system_info = Some(system_info);
+                    self.system_info = Some(*system_info);
                 }
                 AppMessage::AuthStatusLoaded(status) => {
                     tracing::info!(

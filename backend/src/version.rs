@@ -94,6 +94,7 @@ pub fn get() -> SystemInfo {
         process_started_at: get_process_startup_time().to_rfc3339(),
         system_boot_time,
         hostname,
+        gpu_session: crate::gpu::gpu_session_info(),
     }
 }
 
