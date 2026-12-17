@@ -857,17 +857,17 @@ mod tests {
         s.insert(clip(1, 0, 1000, 0.5));
         s.insert(clip(2, 1000, 1000, 0.25));
         let mut out = vec![0.0f32; 200 * CHANNELS];
-        s.read(900, &mut out);
+        s.tracks[&0].read(900, &mut out);
         assert_eq!(out[0], 0.5);
         assert_eq!(out[199 * CHANNELS], 0.25);
         assert_eq!(
-            s.spans(0, 2000),
+            s.tracks[&0].spans(0, 2000),
             vec![(0, 2000)],
             "abutting clips are one span"
         );
         s.evict_except(&HashSet::from([2]));
         let mut out = vec![0.0f32; 10 * CHANNELS];
-        s.read(0, &mut out);
+        s.tracks[&0].read(0, &mut out);
         assert_eq!(out[0], 0.0);
         assert_eq!(s.bytes_of(1), 0);
         assert!(s.bytes_of(2) > 0);

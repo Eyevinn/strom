@@ -1483,11 +1483,7 @@ pub fn decode_audio(
             let out: SharedOut = Arc::default();
             collect_into(&sink, &out, false);
             let pre: &[CodedFrame] = preroll.get(*k).map(|p| p.as_slice()).unwrap_or(&[]);
-            let total: usize = pre
-                .iter()
-                .chain(&tracks[*k])
-                .map(|f| f.buffer.size())
-                .sum();
+            let total: usize = pre.iter().chain(&tracks[*k]).map(|f| f.buffer.size()).sum();
             src.set_max_bytes(total as u64 + 1);
             branches.push((*k, src, out, pre));
         }
@@ -2564,11 +2560,7 @@ pub(super) mod tests {
         let c = mid_chunk(&store_of(&clips, |_| true), at);
         let from = (at - clips[0].start) as usize;
         for i in 0..960 {
-            let fade = if i < 240 {
-                (i + 1) as f32 / 240.0
-            } else {
-                1.0
-            };
+            let fade = if i < 240 { (i + 1) as f32 / 240.0 } else { 1.0 };
             for ch in 0..audio::CHANNELS {
                 let want = clips[0].data[(from + i) * audio::CHANNELS + ch] * fade;
                 assert_eq!(c.samples[i * audio::CHANNELS + ch], want, "sample {i}");
