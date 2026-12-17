@@ -38,6 +38,7 @@ pub mod drop_on_latency_test;
 pub mod efpsrt_data_roundtrip_test;
 pub mod enum_property_read_test;
 pub mod failed_start_teardown_test;
+pub mod flow_debug_wall_clock_test;
 pub mod flow_id_honoured_test;
 pub mod gl_memory_link_test;
 pub mod gl_probe_test;

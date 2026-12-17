@@ -700,6 +700,23 @@ pub struct FlowDebugInfo {
     pub running_time_ns: Option<u64>,
     /// Human-readable running_time (how long the pipeline has been playing)
     pub running_time_formatted: Option<String>,
+    /// Wall-clock (UTC) time in nanoseconds since the UNIX epoch, sampled from an
+    /// independent realtime system clock right next to `base_time_ns` and `clock_time_ns`.
+    /// It is read whatever clock the flow itself runs on, so it is available on the
+    /// default monotonic clock too.
+    ///
+    /// Together with `running_time_ns` it anchors the pipeline's running time to the
+    /// wall clock: a buffer with running time `R` was on air at about
+    /// `wall_clock_ns - running_time_ns + R`.
+    ///
+    /// The anchor holds for one PLAYING episode only. Pause and resume, or a restart, change
+    /// the pipeline's base time and with it the offset between wall clock and running
+    /// time; a changed `base_time_ns` shows a new episode, and an anchor taken before it
+    /// must be dropped. Even within an episode the realtime clock is
+    /// slewed by NTP against the pipeline clock, so this is an observation at one
+    /// instant, not a constant: re-anchor often enough for the precision needed. It is
+    /// a single sample, not a per-buffer mapping.
+    pub wall_clock_ns: Option<u64>,
 
     // -- Clock information --
     /// Clock type being used (e.g., "PTP", "Monotonic", "Realtime")
