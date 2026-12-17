@@ -532,6 +532,37 @@ fn is_wsl() -> bool {
         .unwrap_or(false)
 }
 
+/// True when CUDA-GL interop is likely unavailable on this host, so a
+/// `cudadownload` in front of a GL consumer may fail or copy through system
+/// memory. Only a cheap guess for a log line, never a gate: unknown is `false`.
+pub fn cuda_gl_interop_unlikely() -> bool {
+    #[cfg(not(target_os = "macos"))]
+    let wsl = is_wsl();
+    #[cfg(target_os = "macos")]
+    let wsl = false;
+    cuda_gl_interop_unlikely_for(wsl, gl_renderer_info().as_ref())
+}
+
+/// The decision behind [`cuda_gl_interop_unlikely`], pure so it can be tested.
+///
+/// WSL always counts (its D3D layer is documented as blocking the interop).
+/// Otherwise only a GL renderer that was read and is not NVIDIA counts; an
+/// unread one (`None`, or both strings empty) is unknown and gives `false`.
+fn cuda_gl_interop_unlikely_for(is_wsl: bool, gl: Option<&GlRendererInfo>) -> bool {
+    if is_wsl {
+        return true;
+    }
+    let Some(info) = gl else {
+        return false;
+    };
+    if info.vendor.trim().is_empty() && info.renderer.trim().is_empty() {
+        return false;
+    }
+    ![&info.vendor, &info.renderer]
+        .iter()
+        .any(|s| s.to_lowercase().contains("nvidia"))
+}
+
 /// Sanity bound on the detected core count, not a performance policy: it sits
 /// above anything Apple silicon reports, and clamping is logged rather than
 /// silent. Deliberately loose, because the errors are asymmetric — overshooting
@@ -907,6 +938,66 @@ mod tests {
                 bad
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod interop_tests {
+    use super::*;
+
+    fn gl(vendor: &str, renderer: &str) -> GlRendererInfo {
+        GlRendererInfo {
+            renderer: renderer.to_string(),
+            version: String::new(),
+            vendor: vendor.to_string(),
+            glsl_version: String::new(),
+        }
+    }
+
+    #[test]
+    fn wsl_is_unlikely_whatever_the_renderer() {
+        assert!(cuda_gl_interop_unlikely_for(true, None));
+        assert!(cuda_gl_interop_unlikely_for(
+            true,
+            Some(&gl(
+                "NVIDIA Corporation",
+                "NVIDIA GeForce RTX 3080/PCIe/SSE2"
+            ))
+        ));
+    }
+
+    #[test]
+    fn non_nvidia_renderer_is_unlikely() {
+        assert!(cuda_gl_interop_unlikely_for(
+            false,
+            Some(&gl("Mesa", "llvmpipe (LLVM 15.0.6, 256 bits)"))
+        ));
+        assert!(cuda_gl_interop_unlikely_for(
+            false,
+            Some(&gl("Intel", "Mesa Intel(R) UHD Graphics 630"))
+        ));
+    }
+
+    #[test]
+    fn nvidia_renderer_is_not_flagged() {
+        assert!(!cuda_gl_interop_unlikely_for(
+            false,
+            Some(&gl(
+                "NVIDIA Corporation",
+                "NVIDIA GeForce RTX 3080/PCIe/SSE2"
+            ))
+        ));
+        // Either string naming NVIDIA is enough, as in the NVENC check.
+        assert!(!cuda_gl_interop_unlikely_for(
+            false,
+            Some(&gl("", "NVIDIA GeForce RTX 3080"))
+        ));
+    }
+
+    #[test]
+    fn unknown_renderer_gives_no_warning() {
+        assert!(!cuda_gl_interop_unlikely_for(false, None));
+        assert!(!cuda_gl_interop_unlikely_for(false, Some(&gl("", ""))));
     }
 }
 
