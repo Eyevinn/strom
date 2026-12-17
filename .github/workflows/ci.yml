@@ -225,6 +225,11 @@ jobs:
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
 
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
+
       # --no-fail-fast: without it cargo stops at the first failing test
       # binary, and every binary after it alphabetically never runs, so one
       # flaky or crashing test hides the rest of the suite.
@@ -283,6 +288,11 @@ jobs:
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
 
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -328,6 +338,11 @@ jobs:
       - name: Setup sccache
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
+
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
 
       - name: Run Clippy on frontend
         run: cargo clippy --package strom-frontend --target wasm32-unknown-unknown --all-features -- -D warnings
@@ -384,6 +399,11 @@ jobs:
       - name: Setup sccache
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
+
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
 
       # The features the shipped Linux binary has (release.yml), so the EFP
       # plugin's static registration runs on 1.22 too.
@@ -480,6 +500,11 @@ jobs:
       - name: Setup sccache
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
+
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
 
       # Must NOT share a key with check-linux: rust-cache saves only once per
       # key and skips saving on a full-match restore. check-linux finishes
@@ -594,6 +619,11 @@ jobs:
       - name: Setup sccache
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
+
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
 
       # save-if main: see check-linux.
       - name: Cache Rust dependencies
@@ -739,6 +769,11 @@ jobs:
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
 
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
+
       - name: Run Clippy
         run: |
           cargo clippy --package strom --features efp -- -D warnings
@@ -856,6 +891,11 @@ jobs:
       - name: Setup sccache
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
+
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
 
       - name: Run Clippy
         run: |
