@@ -253,6 +253,11 @@ pub fn create_whipserversrc_for_session(
             }
 
             if element_name.starts_with("webrtcbin") {
+                // First, and before the signaller's `webrtcbin-ready` handler
+                // connects its own: this runs while webrtcsrc adds the session
+                // bin, ahead of that signal (see the module).
+                super::ice_complete_guard::install(&element, &block_id_for_callback);
+
                 if element.has_property("ice-transport-policy") {
                     element.set_property_from_str("ice-transport-policy", &ice_transport_policy);
                     info!(
