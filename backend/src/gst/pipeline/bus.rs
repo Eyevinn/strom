@@ -1,3 +1,4 @@
+use crate::gst::flow_error::identify_first_flow_error;
 use super::warning_gate::{mask_digits, WarningGate, WARNING_REPEAT_INTERVAL};
 use super::PipelineManager;
 use gstreamer as gst;
@@ -137,6 +138,15 @@ impl PipelineManager {
                         "Pipeline error in flow '{}': {} (debug: {:?}, source: {:?})",
                         flow_name, error_msg, debug_info, source
                     );
+
+                    // The posting element may only have passed on an error an
+                    // element below it returned without posting one (#1413).
+                    if let Some(first) = err.src().and_then(identify_first_flow_error) {
+                        error!(
+                            "Pipeline error in flow '{}': first fatal flow return was {:?} from element {} (pad {} pushed into it)",
+                            flow_name, first.flow, first.element_path, first.pad_name
+                        );
+                    }
 
                     events.broadcast(StromEvent::PipelineError {
                         flow_id,
