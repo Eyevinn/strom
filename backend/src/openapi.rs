@@ -19,6 +19,7 @@ use strom_types::api::{
     UpdatePipConfigRequest, UpdatePipConfigResponse, UpdatePropertyRequest, VisionMixerState,
     WebRtcConnectionStats, WebRtcStats, WebRtcStatsResponse,
 };
+use strom_types::api::{GpuReprobe, GpuSessionFailure, GpuSessionInfo, GpuSessionState};
 use strom_types::audioprocessor::AudioProcessorGovernorState;
 use strom_types::auth::{LoginRequest, LoginResponse};
 use strom_types::block::{
@@ -271,6 +272,10 @@ use utoipa::OpenApi;
             ExternalPads,
             ExternalPad,
             SystemInfo,
+            GpuSessionInfo,
+            GpuSessionState,
+            GpuSessionFailure,
+            GpuReprobe,
             SystemClockInfo,
             LogLevelResponse,
             SetLogLevelRequest,

@@ -2983,6 +2983,23 @@ impl AppState {
             PipelineError::InvalidFlow(format!("Pipeline not running for flow: {}", flow_id))
         })?;
         manager.select_vision_mixer_pip_for_preview(block_instance_id, pip_idx)?;
+        drop(pipelines);
+
+        // PVW is a PiP now. The overlay keeps the PiP's bg in `pvw_input`, the event says None.
+        let overlay = crate::blocks::builtin::vision_mixer::overlay::get_overlay_state(
+            flow_id,
+            block_instance_id,
+        );
+        self.inner
+            .events
+            .broadcast(StromEvent::VisionMixerStateChanged {
+                flow_id: *flow_id,
+                block_id: block_instance_id.to_string(),
+                preview_input: None,
+                program_input: overlay.as_ref().and_then(|s| s.pgm_input()),
+                preview_pip: overlay.as_ref().and_then(|s| s.pvw_pip()),
+                program_pip: overlay.as_ref().and_then(|s| s.pgm_pip()),
+            });
         Ok(())
     }
 
@@ -3001,6 +3018,24 @@ impl AppState {
             PipelineError::InvalidFlow(format!("Pipeline not running for flow: {}", flow_id))
         })?;
         manager.apply_vision_mixer_pip_config(block_instance_id, pip_idx, bg, zones, transforms)?;
+        drop(pipelines);
+
+        // Broadcast what is now in effect (rects and crops are clamped on the way in).
+        if let Some(s) = crate::blocks::builtin::vision_mixer::overlay::get_overlay_state(
+            flow_id,
+            block_instance_id,
+        ) {
+            self.inner
+                .events
+                .broadcast(StromEvent::VisionMixerPipChanged {
+                    flow_id: *flow_id,
+                    block_id: block_instance_id.to_string(),
+                    pip_index: pip_idx,
+                    bg: s.pip_bg_input(pip_idx),
+                    zones: s.pip_zones(pip_idx),
+                    transforms: s.pip_transforms(pip_idx),
+                });
+        }
         Ok(())
     }
 

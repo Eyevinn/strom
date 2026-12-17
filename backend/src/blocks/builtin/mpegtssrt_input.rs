@@ -32,6 +32,7 @@ pub mod audio_by_pid;
 
 use self::audio_by_pid::PidOrderedAudio;
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
+use crate::events::EventBroadcaster;
 use crate::gst::ts_arrival_clock::{self, ArrivalClock};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -556,10 +557,28 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
             }
         );
 
+        // Forward the audio map as an event. Without `map_audio_by_pid` the
+        // demuxer posts no such message, so no handler is connected.
+        let bus_message_handler = if map_audio_by_pid {
+            let handler_instance_id = instance_id.to_string();
+            Some(Box::new(
+                move |bus: &gst::Bus, flow_id: FlowId, events: EventBroadcaster| {
+                    audio_by_pid::connect_audio_map_handler(
+                        bus,
+                        flow_id,
+                        events,
+                        handler_instance_id,
+                    )
+                },
+            ) as crate::blocks::BusMessageConnectFn)
+        } else {
+            None
+        };
+
         Ok(BlockBuildResult {
             elements,
             internal_links,
-            bus_message_handler: None,
+            bus_message_handler,
             pad_properties: HashMap::new(),
         })
     }

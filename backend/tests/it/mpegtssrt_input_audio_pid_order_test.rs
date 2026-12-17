@@ -13,6 +13,10 @@
 //! with the stream's PID, and the id travels through `decodebin`, so the
 //! STREAM_START events on each output say which stream it carries.
 //!
+//! The block's own bus handler forwards each map as `StromEvent::MpegTsSrtAudioMap`
+//! (#1158). The test connects that handler (`built.bus_message_handler`) and
+//! feeds it every bus message, then checks the events against the map messages.
+//!
 //! The second caller reconnects on the same listener with three streams on
 //! new PIDs: every output moves to its own stream (the reconnect case of #877).
 
@@ -24,7 +28,8 @@ use std::time::Duration;
 use strom::blocks::builtin::mpegtssrt_input::audio_by_pid::AUDIO_MAP_MESSAGE;
 use strom::blocks::builtin::mpegtssrt_input::MpegTsSrtInputBuilder;
 use strom::blocks::BlockBuilder;
-use strom_types::PropertyValue;
+use strom::events::EventBroadcaster;
+use strom_types::{AudioOutputMapping, FlowId, PropertyValue, StromEvent};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -85,7 +90,12 @@ struct Seen {
     maps: Vec<AudioMap>,
     /// The demuxer's pads, in the order it added them.
     pad_order: Vec<String>,
+    /// The `MpegTsSrtAudioMap` events the block's handler sent, in order.
+    events: Vec<AudioMapEvent>,
 }
+
+/// One `MpegTsSrtAudioMap` event: its flow, its block, and its outputs.
+type AudioMapEvent = (FlowId, String, Vec<AudioOutputMapping>);
 
 /// One audio map message: the PID each output carries, and which outputs
 /// are fallbacks.
@@ -113,7 +123,7 @@ fn run(decode: bool, a: &[u32], b: &[u32]) -> (Seen, Seen, Option<String>) {
     props.insert("keep_listening".to_string(), PropertyValue::Bool(true));
 
     let ctx = common::block::context();
-    let built = MpegTsSrtInputBuilder
+    let mut built = MpegTsSrtInputBuilder
         .build(instance_id, &props, &ctx)
         .expect("mpegts/srt input block builds");
 
@@ -164,8 +174,23 @@ fn run(decode: bool, a: &[u32], b: &[u32]) -> (Seen, Seen, Option<String>) {
     }
 
     let bus = pipeline.bus().expect("pipeline has a bus");
+
+    // The block's real handler. It is connected as the flow does at start,
+    // and fed below from the sync handler: a signal watch would race
+    // `first_error` for the messages on the bus.
+    let flow_id = FlowId::new_v4();
+    let broadcaster = EventBroadcaster::with_capacity(64);
+    let mut event_rx = broadcaster.subscribe();
+    let connect = built
+        .bus_message_handler
+        .take()
+        .expect("with map_audio_by_pid the block has a bus message handler");
+    let handler_id = connect(&bus, flow_id, broadcaster.clone());
+
     let map_writer = maps.clone();
-    bus.set_sync_handler(move |_bus, msg| {
+    bus.set_sync_handler(move |bus, msg| {
+        // What a signal watch does for each message.
+        bus.emit_by_name::<()>("message", &[msg]);
         if let gst::MessageView::Element(element) = msg.view() {
             if let Some(s) = element
                 .structure()
@@ -199,6 +224,7 @@ fn run(decode: bool, a: &[u32], b: &[u32]) -> (Seen, Seen, Option<String>) {
         }
         maps.lock().unwrap().clear();
         pad_order.lock().unwrap().clear();
+        while event_rx.try_recv().is_ok() {}
         let caller = caller(port, pids);
         caller
             .set_state(gst::State::Playing)
@@ -211,7 +237,19 @@ fn run(decode: bool, a: &[u32], b: &[u32]) -> (Seen, Seen, Option<String>) {
             error = found;
         }
         let _ = caller.set_state(gst::State::Null);
+        let mut events = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let StromEvent::MpegTsSrtAudioMap {
+                flow_id,
+                block_id,
+                outputs,
+            } = event
+            {
+                events.push((flow_id, block_id, outputs));
+            }
+        }
         let seen = Seen {
+            events,
             stream_ids: logs.iter().map(|l| l.lock().unwrap().clone()).collect(),
             maps: maps.lock().unwrap().clone(),
             pad_order: pad_order.lock().unwrap().clone(),
@@ -230,6 +268,13 @@ fn run(decode: bool, a: &[u32], b: &[u32]) -> (Seen, Seen, Option<String>) {
 
     let _ = pipeline.set_state(gst::State::Null);
     bus.unset_sync_handler();
+    bus.disconnect(handler_id);
+    let expected_flow_id = flow_id;
+    for seen in [&from_a, &from_b] {
+        for (flow_id, _, _) in &seen.events {
+            assert_eq!(*flow_id, expected_flow_id);
+        }
+    }
 
     // The tees and the demuxer's closures must not keep the pipeline alive.
     let weak = pipeline.downgrade();
@@ -322,6 +367,34 @@ fn assert_outputs_follow_pid_order(decode: bool) {
             "{mode}: with the {caller}, the {AUDIO_MAP_MESSAGE} message reports the wrong \
              mapping (pids, fallback)"
         );
+
+        // The block's handler forwards every map message as one event, for its
+        // own block, with the same mapping: PIDs ascending, fallback where the
+        // feed has no stream of its own.
+        assert_eq!(
+            seen.events.len(),
+            seen.maps.len(),
+            "{mode}: with the {caller}, the handler sent {} MpegTsSrtAudioMap events for {} map \
+             messages",
+            seen.events.len(),
+            seen.maps.len()
+        );
+        let (_, block_id, outputs) = seen.events.last().unwrap_or_else(|| {
+            panic!("{mode}: with the {caller}, the block sent no MpegTsSrtAudioMap event")
+        });
+        assert_eq!(block_id, "tsin");
+        let want: Vec<AudioOutputMapping> = expected
+            .iter()
+            .zip(fallback)
+            .map(|(pid, fallback)| AudioOutputMapping {
+                pid: Some(u32::try_from(*pid).expect("test PIDs are positive")),
+                fallback,
+            })
+            .collect();
+        assert_eq!(
+            outputs, &want,
+            "{mode}: with the {caller}, the MpegTsSrtAudioMap event reports the wrong outputs"
+        );
     }
 }
 
@@ -333,4 +406,28 @@ fn passthrough_audio_outputs_follow_pid_order() {
 #[test]
 fn decode_audio_outputs_follow_pid_order() {
     assert_outputs_follow_pid_order(true);
+}
+
+/// Without `map_audio_by_pid` the demuxer posts no audio map, so the block
+/// connects no handler and sends no event.
+#[test]
+fn no_audio_map_handler_without_map_audio_by_pid() {
+    gst::init().unwrap();
+    if !common::plugins_available(REQUIRED) {
+        eprintln!("skipping: required GStreamer elements are missing");
+        return;
+    }
+    let mut props: HashMap<String, PropertyValue> = HashMap::new();
+    props.insert("num_video_tracks".to_string(), PropertyValue::UInt(0));
+    props.insert("num_audio_tracks".to_string(), PropertyValue::UInt(2));
+    props.insert("map_audio_by_pid".to_string(), PropertyValue::Bool(false));
+    props.insert(
+        "srt_uri".to_string(),
+        PropertyValue::String("srt://192.0.2.1:9000?mode=listener".to_string()),
+    );
+    let ctx = common::block::context();
+    let built = MpegTsSrtInputBuilder
+        .build("tsin", &props, &ctx)
+        .expect("mpegts/srt input block builds");
+    assert!(built.bus_message_handler.is_none());
 }

@@ -51,7 +51,7 @@
 
 ## GStreamer Queues
 - Leave `queue`, `queue2`, and `multiqueue` elements with default property values unless there is a documented latency requirement that justifies overriding them.
-- Exceptions, each said and linked where the queue is created: a leaky queue (`leaky=downstream`) behind an `input-selector` source pad, to keep the selector's push lock out of a deadlock cycle (`docs/UPSTREAM_NOTES.md`, Switching); a leaky queue in front of a selector sink pad, so an input that is not selected, and so not read, cannot hold back the tee that feeds the other branches (on video it is short, three buffers, because it is only there to be dropped from; on audio it keeps the queue's default size, since a drop on the active path would be heard); and `flush-on-eos` on an input queue, as the `compositor` block does. None is a latency tool: do not use one to hide a slow consumer.
+- Exceptions, each said and linked where the queue is created: a leaky queue (`leaky=downstream`) behind an `input-selector` source pad, to keep the selector's push lock out of a deadlock cycle (`docs/UPSTREAM_NOTES.md`, Switching); a leaky queue in front of a selector sink pad, so an input that is not selected, and so not read, cannot hold back the tee that feeds the other branches (on video it is short, three buffers, because it is only there to be dropped from; on audio it keeps the queue's default size, since a drop on the active path would be heard); a leaky queue with a time bound taken from the pipeline latency in front of a clock-synced sink (`udpsink sync=true` in AES67 Output, the SRT callers), since the sink holds the pushing thread for the latency and the queue must hold that much without dropping (`docs/BLOCK_GUIDELINES.md`, "Sinks That Block"; #926); and `flush-on-eos` on an input queue, as the `compositor` block does. None is a latency tool: do not use one to hide a slow consumer.
 
 ## Block Guidelines
 @docs/BLOCK_GUIDELINES.md
@@ -84,6 +84,7 @@ The block contract (what a block emits and accepts, memory formats, output block
 ## API Contract
 - Every new endpoint must have a `#[utoipa::path(...)]` annotation AND be registered in `openapi.rs`. Both are required — an annotation without registration does not appear in the schema.
 - After changes to API types or endpoints, run the snapshot test (`cargo test --test it openapi_test`). If it fails, update `openapi.json` in the repo root intentionally — do not silently let the schema drift.
+- `GET /health` is liveness only: it answers 200 `"OK"` while the process serves requests, whatever the GPU, storage, PTP or any dependency is doing. A non-200 makes whatever probes it restart the process and drop every flow, including flows that need nothing that failed (#1335, decided by the maintainers). Capability and dependency state goes in `SystemInfo` (`GET /api/version`), as `gpu_session` does, or in a separate readiness endpoint. Checked by `backend/tests/it/gpu_session_health_test.rs`.
 
 ## WebSocket Contract
 - Any type referenced by a new `StromEvent` variant must have a `ToSchema` annotation (`#[cfg_attr(feature = "openapi", derive(ToSchema))]`). If the variant introduces new inner types, those need `ToSchema` too.

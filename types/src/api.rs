@@ -700,6 +700,23 @@ pub struct FlowDebugInfo {
     pub running_time_ns: Option<u64>,
     /// Human-readable running_time (how long the pipeline has been playing)
     pub running_time_formatted: Option<String>,
+    /// Wall-clock (UTC) time in nanoseconds since the UNIX epoch, sampled from an
+    /// independent realtime system clock right next to `base_time_ns` and `clock_time_ns`.
+    /// It is read whatever clock the flow itself runs on, so it is available on the
+    /// default monotonic clock too.
+    ///
+    /// Together with `running_time_ns` it anchors the pipeline's running time to the
+    /// wall clock: a buffer with running time `R` was on air at about
+    /// `wall_clock_ns - running_time_ns + R`.
+    ///
+    /// The anchor holds for one PLAYING episode only. Pause and resume, or a restart, change
+    /// the pipeline's base time and with it the offset between wall clock and running
+    /// time; a changed `base_time_ns` shows a new episode, and an anchor taken before it
+    /// must be dropped. Even within an episode the realtime clock is
+    /// slewed by NTP against the pipeline clock, so this is an observation at one
+    /// instant, not a constant: re-anchor often enough for the precision needed. It is
+    /// a single sample, not a per-buffer mapping.
+    pub wall_clock_ns: Option<u64>,
 
     // -- Clock information --
     /// Clock type being used (e.g., "PTP", "Monotonic", "Realtime")
@@ -804,6 +821,70 @@ pub struct SystemInfo {
     /// Server hostname (for generating external URLs)
     #[serde(default)]
     pub hostname: String,
+    // GPU session state (see `GpuSessionInfo`). Absent from servers that predate
+    // it, which deserialize as the default.
+    #[serde(default)]
+    pub gpu_session: GpuSessionInfo,
+}
+
+/// Whether this process can open GPU (CUDA/NVENC) sessions, judged from the
+/// session failures it has already seen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GpuSessionState {
+    /// No `nvcodec` encoder or decoder is registered. Not a fault.
+    #[default]
+    NoGpu,
+    /// No failure seen, or the re-probe after the last failure opened a session
+    /// (a transient shortage such as full VRAM).
+    Ok,
+    /// The re-probe after the last failure could not open a session: this
+    /// process cannot open GPU sessions. Cleared only by a later successful
+    /// re-probe, which runs after the next failure.
+    Failed,
+}
+
+/// The last GPU session failure seen on a flow's bus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct GpuSessionFailure {
+    /// When the failure was seen (ISO 8601 format with timezone)
+    pub at: String,
+    /// Flow whose pipeline posted the error
+    pub flow_id: String,
+    /// Name of the `nvcodec` element that posted the error
+    pub element: String,
+    /// The element's error text
+    pub error: String,
+}
+
+/// The last re-probe of GPU session creation, run after a failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct GpuReprobe {
+    /// When the re-probe finished (ISO 8601 format with timezone)
+    pub at: String,
+    /// Whether the re-probe opened a CUDA context and an NVENC session
+    pub ok: bool,
+    /// Why it failed, when it did
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// GPU session state of the process, reported in the system info. `/health`
+/// does not report it: that stays a liveness check.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct GpuSessionInfo {
+    // State, as judged from the failures seen and the re-probe after them.
+    pub state: GpuSessionState,
+    // The last failure, kept visible after a passing re-probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<GpuSessionFailure>,
+    // The last re-probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reprobe: Option<GpuReprobe>,
 }
 
 impl SystemInfo {
@@ -1409,4 +1490,32 @@ pub struct StripLayout {
     pub columns: usize,
     pub rows: usize,
     pub tiles: Vec<StripTile>,
+}
+
+#[cfg(test)]
+mod gpu_session_tests {
+    use super::*;
+
+    #[test]
+    fn system_info_without_gpu_session_still_deserializes() {
+        // What an older server sends: Open Live Ingest deserializes this type
+        // from a pinned release and its test server omits the field.
+        let json = r#"{"version":"0.8.4","git_hash":"a","git_tag":"","git_branch":"main",
+            "git_dirty":false,"build_timestamp":"t"}"#;
+        let info: SystemInfo = serde_json::from_str(json).unwrap();
+        assert_eq!(info.gpu_session, GpuSessionInfo::default());
+    }
+
+    #[test]
+    fn gpu_session_state_names_are_snake_case() {
+        let names: Vec<String> = [
+            GpuSessionState::NoGpu,
+            GpuSessionState::Ok,
+            GpuSessionState::Failed,
+        ]
+        .iter()
+        .map(|s| serde_json::to_string(s).unwrap())
+        .collect();
+        assert_eq!(names, [r#""no_gpu""#, r#""ok""#, r#""failed""#]);
+    }
 }

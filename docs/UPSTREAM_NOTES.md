@@ -535,7 +535,7 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** #1257 (capabilities review).
 
-### `whepserversink` (`whep_signaller`): a second ICE gathering `complete` aborts the process
+### `whepserversink` and `whipserversrc` (signallers): a second ICE gathering `complete` aborts the process
 - **Seen on:** gst-plugin-webrtc 0.15.4. Seen in the field (Linux) and reproduced on macOS.
 - **Symptom:** when a viewer's webrtcbin reports `ice-gathering-state` `complete` a second time,
   the signaller panics with "SDP answer Sender needs to be valid". The panic is in a GObject
@@ -552,14 +552,22 @@ workaround can go once we move past that version.
   back to `gathering` and reach `complete` again. The WHIP server signaller
   (`src/whip_signaller/imp.rs`, around line 681) has the same `.expect` on `sdp_answer`, under
   the same lock, in the `notify::ice-gathering-state` handler it connects in `webrtcbin-ready`
-  (read, not run). WHIP Input (`whipserversrc`) has no guard for it.
+  (read, not run). WHIP Input (`whipserversrc`) is guarded the same way since #1289: its
+  signaller connects the handler in `webrtcbin-ready` and `webrtcsrc` has no `consumer-added`, so
+  the guard is connected from a `deep-element-added` handler on the session's `whipserversrc`,
+  which GStreamer emits for the webrtcbin when `webrtcsrc` adds the session bin, before
+  `webrtcbin-ready` (read in gst-plugins-rs 0.15.4 `webrtcsrc/imp.rs` 2128-2133 and GStreamer
+  1.28.2 `gstbin.c` 1109-1148; not measured on the floor, 1.22).
 - **Tests:** `whep_output_repeated_ice_complete_test::second_ice_gathering_complete_does_not_abort`
-  (a test binary of its own, since the panic aborts the process). WHEP Output works around it:
+  (a test binary of its own, since the panic aborts the process) and
+  `whip_input_repeated_ice_complete_test::second_ice_gathering_complete_does_not_abort` for
+  WHIP Input. WHEP Output works around it:
   it stops the emission on every `complete` after the first, in a handler connected in
   `consumer-added`, before the signaller's own
-  (`backend/src/blocks/builtin/whep/output/ice_complete_guard.rs`).
+  (`backend/src/blocks/builtin/whep/output/ice_complete_guard.rs`); WHIP Input does the same in
+  `backend/src/blocks/builtin/whip/input/ice_complete_guard.rs`.
 - **Upstream:** not searched.
-- **Found in:** #1283.
+- **Found in:** #1283 (WHEP), #1289 (WHIP).
 
 ### `whepserversink` (webrtcsink): a viewer that never connects keeps its session forever
 - **Seen on:** gst-plugin-webrtc 0.15.4, GStreamer 1.28.2 (Linux, Docker), GLib 2.88; leak
@@ -633,6 +641,15 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** TAMS Output segmenter.
 
+### `splitmuxsink`: robust muxing overwrites the muxer's `reserved-max-duration` with `max-size-time`
+- **Seen on:** GStreamer 1.22 and 1.28 (source read, branches `1.22` and `1.28` of gst-plugins-good). Measured: draft PR [#1403](https://github.com/Eyevinn/strom/pull/1403) (fix disabled), Check (Linux) run 49917683760, read the muxer's `reserved-max-duration` back as 2000000000 ns (= `max-size-time`, 2 s) while PLAYING with `use-robust-muxing`. Platform: the Linux CI image (`.github/ci-images/linux.Dockerfile`, `ubuntu:26.04` packages; exact GStreamer version not read from the log here). The Strom test reads the value back while PLAYING.
+- **Symptom:** an `mp4mux` given a long `reserved-max-duration` (Strom sets 12 h) and handed to a `splitmuxsink` with `use-robust-muxing` and `max-size-time` ends up reserving one split. Once the reference (primary video) stream has ended, `splitmuxsink` makes no more split decisions (they are all taken on that stream's GOPs), so audio that goes on arriving fills one file past its header reservation: "Not enough free reserved header space", which fails the Strom flow. Reported on the issue as reproducing 5 of 5 with a 2 s split and a 9 s video stall.
+- **Repro:** untested as `gst-launch`: `splitmuxsink muxer=<mp4mux reserved-max-duration=43200000000000> use-robust-muxing=true max-size-time=2000000000`, one video and one audio pad, EOS on the video pad, audio for more than a few seconds.
+- **Hint:** `update_muxer_properties` in `gstsplitmuxsink.c` (1.28 around `:738-765`, called at `:845` and `:3981`; 1.22 around `:718-745`, `:825`, `:3733`) sets `reserved-max-duration` from the time threshold when robust muxing is on. Guess: the intent is a header sized for one fragment, which is right only while the reference stream keeps cutting files.
+- **Tests:** `backend/tests/it/recorder_stall_test.rs`, module `reserved_header`.
+- **Upstream:** not searched.
+- **Found in:** strom#932. Workaround: the Recorder (`backend/src/blocks/builtin/recorder/reservation.rs`) sets the muxer's reservation to `max-size-time` plus one hour and puts it back from a `notify` handler whenever `splitmuxsink` lowers it. Audio-only stretches past that hour are not handled.
+
 ## Switching
 
 ### `input-selector`: a cut deadlocks when an upstream event meets a push held under the reader lock
@@ -675,3 +692,45 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** Strip Switcher with two buses. Workaround: `sync-streams` off on the
   selectors of such a block.
+
+## Playback
+
+### GL window of a `vtdec` context is never released in a process with no main run loop
+- **Seen on:** GStreamer 1.28.6 (Homebrew, macOS). Linux is flat (measured, GStreamer 1.24.2).
+  Windows was not measured.
+- **Symptom:** every file switch that creates a new GL context leaves one `GstGLWindowCocoa`
+  alive, and with it a `GMainContext` whose wakeup is a pipe pair: two FDs per switch. Measured
+  in a test process: 600 back-to-back switches took the open FDs from 16 to 1220. With 500 ms
+  between switches the count stayed at 24, because the previous context is still alive and each
+  new `vtdec` reuses it.
+- **Repro:** `uridecodebin3 ! fakesink`, READY, set the uri, PLAYING, a hundred times in a
+  process that runs no Cocoa run loop: FDs 8 -> 213. With a `CFRunLoop` running on the main
+  thread: 8 -> 11. Measured, no Strom code involved.
+- **Hint:** guess from a `leaks` tracer snapshot (one live `GstGLWindowCocoa` per switch and
+  nothing else of note). On a fast switch the old decoder and its GL context are gone before the
+  new `vtdec` negotiates, so each switch creates a context and a Cocoa window. The window is
+  released through the main dispatch queue, which nothing services in such a process. Strom runs
+  a Cocoa run loop on the main thread in production (`gstreamer::macos_main` headless, winit with
+  the GUI), where the windows are released.
+- **Tests:** `media_player_fd_test` guards FD growth on Linux only. It does not run on macOS,
+  where it would fail for this reason.
+- **Upstream:** not searched.
+- **Found in:** #1044 (Media Player file switches under the storm test of #963). No change in the
+  player. Keeping the internal pipeline's GL context across switches would also save a context,
+  thread and window per fast switch; not done.
+
+### `GstStream` left alive after each file switch (GStreamer 1.24)
+- **Seen on:** GStreamer 1.24.2, Ubuntu 24.04. GStreamer 1.28.6 on macOS showed none. GStreamer
+  1.28 on Linux (CI, run 49981774432): no `GstStream` alive after the stop, 10 calm switches
+  400 ms apart (test `file_switches_leave_no_gststream_alive_after_the_stop`).
+- **Symptom:** the `leaks` tracer shows one `GstStream` per file switch still alive after the
+  flow stopped, each with its caps, tag list and a small buffer. Also on calm switches: 20
+  switches 500 ms apart left 20 streams. A few KB per switch, no FDs. Measured.
+- **Repro:** the Media Player in a flow, `GST_TRACERS=leaks`, switch files, stop the flow, list
+  live objects. Untested as `gst-launch`.
+- **Hint:** the leak seen on 1.24.2 does not reproduce on 1.28 in this test, which points at a
+  GStreamer issue fixed between the two. Which upstream change fixed it is not known.
+- **Tests:** `media_player_stream_leak_test` (own test binary, Linux), asserts no `GstStream` is
+  alive after the stop.
+- **Upstream:** not searched. Not reproduced on 1.28, so nothing to report there.
+- **Found in:** #1044.

@@ -16,8 +16,10 @@
 //! keeps it until that pad is removed, then takes its new stream. `decodebin`
 //! removes first, so its outputs are free when the new batch is ranked.
 
+use crate::events::EventBroadcaster;
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use strom_types::{AudioOutputMapping, FlowId, StromEvent};
 use tracing::{debug, info, warn};
 
 /// Name of the element message the demuxer posts each time it assigns the
@@ -27,6 +29,89 @@ use tracing::{debug, info, warn};
 /// - `fallback` (array of `bool`): the feed has no stream for this output, so
 ///   it carries the first stream.
 pub const AUDIO_MAP_MESSAGE: &str = "strom-mpegtssrt-audio-map";
+
+/// Whether `source` is the demuxer of the MPEG-TS/SRT input `instance_id`:
+/// `{id}:tsdemux` in passthrough, `{id}:decodebin` in decode mode. Block ids
+/// are only unique within a flow, so another input, in this or another flow,
+/// is told apart by its id here and by the flow id when the event is sent.
+pub(super) fn is_demuxer_of(instance_id: &str, source: &str) -> bool {
+    source
+        .strip_prefix(instance_id)
+        .is_some_and(|rest| rest == ":tsdemux" || rest == ":decodebin")
+}
+
+/// Read the outputs out of an [`AUDIO_MAP_MESSAGE`] structure. `None` if the
+/// structure is not that message, or its two arrays disagree in length. A PID
+/// of -1 (the stream-id gave none) becomes `None`.
+pub fn outputs_from_structure(s: &gst::StructureRef) -> Option<Vec<AudioOutputMapping>> {
+    if s.name() != AUDIO_MAP_MESSAGE {
+        return None;
+    }
+    let pids: Vec<i32> = s
+        .get::<gst::Array>("pids")
+        .ok()?
+        .iter()
+        .filter_map(|v| v.get::<i32>().ok())
+        .collect();
+    let fallback: Vec<bool> = s
+        .get::<gst::Array>("fallback")
+        .ok()?
+        .iter()
+        .filter_map(|v| v.get::<bool>().ok())
+        .collect();
+    if pids.len() != fallback.len() {
+        return None;
+    }
+    Some(
+        pids.into_iter()
+            .zip(fallback)
+            .map(|(pid, fallback)| AudioOutputMapping {
+                pid: u32::try_from(pid).ok(),
+                fallback,
+            })
+            .collect(),
+    )
+}
+
+/// Bus handler of the MPEG-TS/SRT input: forwards the block's own
+/// [`AUDIO_MAP_MESSAGE`] as `StromEvent::MpegTsSrtAudioMap`. Holds only
+/// strings, no GStreamer object. Uses `connect_message`, like the other
+/// blocks; the bus watch is set up by the pipeline.
+pub(super) fn connect_audio_map_handler(
+    bus: &gst::Bus,
+    flow_id: FlowId,
+    events: EventBroadcaster,
+    instance_id: String,
+) -> gst::glib::SignalHandlerId {
+    bus.connect_message(None, move |_bus, msg| {
+        let gst::MessageView::Element(element_msg) = msg.view() else {
+            return;
+        };
+        let Some(s) = element_msg.structure() else {
+            return;
+        };
+        if s.name() != AUDIO_MAP_MESSAGE {
+            return;
+        }
+        let Some(source) = msg.src() else {
+            return;
+        };
+        if !is_demuxer_of(&instance_id, source.name().as_str()) {
+            return;
+        }
+        match outputs_from_structure(s) {
+            Some(outputs) => events.broadcast(StromEvent::MpegTsSrtAudioMap {
+                flow_id,
+                block_id: instance_id.clone(),
+                outputs,
+            }),
+            None => warn!(
+                "MPEGTSSRT Input {}: malformed {} message, not forwarded",
+                instance_id, AUDIO_MAP_MESSAGE
+            ),
+        }
+    })
+}
 
 /// The audio outputs of one block in PID-ordered mode.
 ///
@@ -406,7 +491,63 @@ fn pid_from_stream_id(stream_id: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{assign_outputs, pid_from_stream_id};
+    use super::{
+        assign_outputs, is_demuxer_of, outputs_from_structure, pid_from_stream_id,
+        AUDIO_MAP_MESSAGE,
+    };
+    use gstreamer as gst;
+    use strom_types::AudioOutputMapping;
+
+    #[test]
+    fn only_the_blocks_own_demuxer_is_accepted() {
+        assert!(is_demuxer_of("tsin", "tsin:tsdemux"));
+        assert!(is_demuxer_of("tsin", "tsin:decodebin"));
+        // Another input, one whose id extends this one, and inner elements.
+        assert!(!is_demuxer_of("tsin", "tsin2:tsdemux"));
+        assert!(!is_demuxer_of("tsin", "other:decodebin"));
+        assert!(!is_demuxer_of("tsin", "tsin:srtsrc"));
+        assert!(!is_demuxer_of("tsin", "tsdemux0"));
+        assert!(!is_demuxer_of("tsin", "tsin"));
+    }
+
+    #[test]
+    fn message_maps_to_outputs_with_missing_pid_as_none() {
+        gst::init().unwrap();
+        let s = gst::Structure::builder(AUDIO_MAP_MESSAGE)
+            .field("pids", gst::Array::new([0x41i32, -1]))
+            .field("fallback", gst::Array::new([false, true]))
+            .build();
+        assert_eq!(
+            outputs_from_structure(&s),
+            Some(vec![
+                AudioOutputMapping {
+                    pid: Some(0x41),
+                    fallback: false
+                },
+                AudioOutputMapping {
+                    pid: None,
+                    fallback: true
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn other_or_malformed_structures_give_no_outputs() {
+        gst::init().unwrap();
+        let other = gst::Structure::builder("level")
+            .field("pids", gst::Array::new([1i32]))
+            .field("fallback", gst::Array::new([false]))
+            .build();
+        assert_eq!(outputs_from_structure(&other), None);
+        let uneven = gst::Structure::builder(AUDIO_MAP_MESSAGE)
+            .field("pids", gst::Array::new([1i32, 2]))
+            .field("fallback", gst::Array::new([false]))
+            .build();
+        assert_eq!(outputs_from_structure(&uneven), None);
+        let empty = gst::Structure::builder(AUDIO_MAP_MESSAGE).build();
+        assert_eq!(outputs_from_structure(&empty), None);
+    }
 
     /// The decode-mode guard: `decodebin` sorts its pads by stream-id, so a
     /// test feed always reaches the block in PID order there.
