@@ -1,5 +1,7 @@
 //! Reading a pipeline's bus until a deadline.
 
+use std::sync::mpsc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -69,4 +71,47 @@ pub fn collect_errors(bus: &gst::Bus, window: Duration) -> Vec<BusError> {
         }
     }
     errors
+}
+
+/// Every error the bus carries from now on, in the order they are posted.
+///
+/// [`first_error`] pops the bus, so it only sees an error nobody else took. A
+/// manager that has started owns a signal watch on the default main context,
+/// and while any test of the binary runs a loop there, that watch pops each
+/// message first (#1254). `sync-message` is emitted in the posting thread
+/// before the message is queued, so the watch cannot take these. Call this
+/// before the pipeline starts, or an early error is missed. The handler holds
+/// only the sender, never the pipeline.
+pub fn watch_errors(bus: &gst::Bus) -> mpsc::Receiver<BusError> {
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    bus.enable_sync_message_emission();
+    bus.connect_sync_message(Some("error"), move |_bus, msg| {
+        if let Some(error) = bus_error(msg) {
+            // The receiver is gone once the test has stopped listening.
+            let _ = tx.lock().unwrap().send(error);
+        }
+    });
+    rx
+}
+
+/// The first error from `errors` within `wait`, then every one that follows
+/// within `window` of it.
+pub fn recv_errors(
+    errors: &mpsc::Receiver<BusError>,
+    wait: Duration,
+    window: Duration,
+) -> Vec<BusError> {
+    let Ok(first) = errors.recv_timeout(wait) else {
+        return Vec::new();
+    };
+    let mut all = vec![first];
+    let deadline = Instant::now() + window;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match errors.recv_timeout(left) {
+            Ok(error) => all.push(error),
+            Err(_) => break,
+        }
+    }
+    all
 }
