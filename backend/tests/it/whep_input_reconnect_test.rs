@@ -308,6 +308,27 @@ impl Client {
             .downgrade()
     }
 
+    /// Wait for the first session's media, without the PLAYING check (the
+    /// pipeline is still completing its state change until media flows).
+    fn wait_for_first_media(&self, more: (u64, u64), bound: Duration) {
+        let start = Instant::now();
+        loop {
+            let audio = self.audio.buffers.load(Ordering::SeqCst);
+            let video = self.video.buffers.load(Ordering::SeqCst);
+            if audio >= more.0 && video >= more.1 {
+                return;
+            }
+            assert!(
+                start.elapsed() < bound,
+                "no first media after {:?}: audio {}, video {}",
+                bound,
+                audio,
+                video
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Wait until both outputs have delivered `audio_more` and `video_more`
     /// buffers beyond `(audio_from, video_from)`, checking the client is alive
     /// all the while. Returns how long it took, or panics at `bound`.
@@ -343,7 +364,11 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
     let port = server.port;
     let client = build_client(&server.url());
 
-    client.wait_for_media((0, 0), (25, 5), Duration::from_secs(30));
+    // Until the first session connects, the live appsinks keep the pipeline
+    // in PAUSED (async state change), so PLAYING is asserted only once media
+    // has arrived, and from then on for every wait.
+    client.wait_for_first_media((25, 5), Duration::from_secs(30));
+    client.assert_alive("after the first media");
 
     for restart in 1..=2 {
         let old_whepsrc = client.whepsrc();
