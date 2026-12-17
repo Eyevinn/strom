@@ -597,6 +597,30 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** [#1290](https://github.com/Eyevinn/strom/pull/1290)
 
+### `whepsrc` (webrtcsrc, WHEP signaller): not finalized after NULL and removal
+- **Seen on:** gst-plugin-webrtc 0.15.4, GStreamer 1.28 (Linux CI image). Other platforms and
+  1.22 not checked.
+- **Symptom:** a `whepsrc` that connected to a WHEP server and played for 2 s, then was set to
+  NULL, removed from its pipeline and dropped by the test, is still alive 10 s later: its own
+  ref count is 7 (one held by the report itself), it has no parent, and its inner `webrtcbin`
+  has a ref count of 10. Measured once on CI with no Strom block code in the pipeline. Whether
+  it is ever finalized after more than 10 s is not checked. In Strom's WHEP Input, which
+  rebuilds the session's `whepsrc` on reconnect, every reconnect leaves one such element (and
+  its `webrtcbin`) behind.
+- **Repro:** in Rust, play a bare pipeline `whepsrc whep-endpoint=http://192.0.2.1:8000/whep/x`
+  against a `whepserversink`, link each added pad to a `fakesink`, wait for webrtcbin's
+  `connection-state` to be `connected`, then set the `whepsrc` to NULL, remove it, drop it and
+  watch a `WeakRef` to it. Not tried as a `gst-launch` line.
+- **Hint:** a guess: references held inside the element after NULL, such as the signaller's
+  session objects or async tasks (a pending DELETE), or handlers on its children that capture
+  the parent. The source was not read.
+- **Tests:** `whep_input_reconnect_test::a_bare_whepsrc_is_finalized_after_null_and_removal`
+  (fails on this), and `whep_input_reconnects_after_the_server_restarts_twice`, which shows the
+  same counts for the old session of a Strom WHEP Input.
+- **Upstream:** not searched.
+- **Found in:** [#1414](https://github.com/Eyevinn/strom/pull/1414), for
+  [#1356](https://github.com/Eyevinn/strom/issues/1356).
+
 ## Muxing
 
 ### `splitmuxsink`: a fragment is closed one GOP after its last frame

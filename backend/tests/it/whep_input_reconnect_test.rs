@@ -528,7 +528,9 @@ fn a_bare_whepsrc_is_finalized_after_null_and_removal() {
     std::thread::sleep(Duration::from_secs(2));
 
     let weak = whepsrc.downgrade();
-    whepsrc.set_state(gst::State::Null).expect("whepsrc to NULL");
+    whepsrc
+        .set_state(gst::State::Null)
+        .expect("whepsrc to NULL");
     pipeline.remove(&whepsrc).expect("remove the whepsrc");
     drop(whepsrc);
 
