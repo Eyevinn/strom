@@ -26,6 +26,7 @@
 pub mod common;
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -99,6 +100,12 @@ fn closed_port() -> u16 {
 /// wait for data (`async=false`): with no media the pipeline must still reach
 /// PLAYING, which is when the reconnect supervisor starts timing sessions.
 fn start_client(url: &str) -> gst::Pipeline {
+    start_client_with(url, false)
+}
+
+/// As [`start_client`]; `async_sinks` leaves the sinks at their default, which
+/// wait for data before the pipeline counts as prerolled.
+fn start_client_with(url: &str, async_sinks: bool) -> gst::Pipeline {
     common::init_static_plugins();
     let props: HashMap<String, PropertyValue> = [
         (
@@ -130,7 +137,7 @@ fn start_client(url: &str) -> gst::Pipeline {
         }
         let sink = gst::ElementFactory::make("fakesink")
             .property("sync", false)
-            .property("async", false)
+            .property("async", async_sinks)
             .build()
             .expect("fakesink");
         pipeline.add(&sink).unwrap();
@@ -167,8 +174,47 @@ fn grows_monotonically(series: &[i64]) -> bool {
     never_down && net as usize >= series.len() / 2
 }
 
+/// Both tests share process-wide counters and timing, so they run one at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// A flow that starts while the server is down, with the default (async) sinks,
+/// must still time out its first session and retry. The pipeline may not reach
+/// PLAYING here, since nothing ever arrives to preroll the sinks; the supervisor
+/// has to count the attempt timer from the start of the state change instead.
+/// With the supervisor judging only `current_state() == PLAYING` no attempt is
+/// ever made if the pipeline stays short of PLAYING; this test then times out.
+#[test]
+fn flow_started_against_a_down_server_with_async_sinks_still_retries() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    common::init_static_plugins();
+    if !common::plugins_available(REQUIRED) {
+        return;
+    }
+    strom::gpu::detect_gpu_capabilities();
+    set_timing_for_test(ATTEMPT_TIMEOUT, BACKOFF);
+
+    let url = format!("http://127.0.0.1:{}/whep/endpoint", closed_port());
+    let base = attempts_for_test();
+    let pipeline = start_client_with(&url, true);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while attempts_for_test() - base < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "only {} reconnect attempts in 60 s with async sinks (pipeline state {:?})",
+            attempts_for_test() - base,
+            pipeline.current_state()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = pipeline.set_state(gst::State::Null);
+    // Let the supervisor see the flow gone and end before the next test counts.
+    std::thread::sleep(Duration::from_millis(500));
+}
+
 #[test]
 fn failed_attempts_against_a_down_server_do_not_grow_threads_or_fds() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     common::init_static_plugins();
     if !common::plugins_available(REQUIRED) {
         return;

@@ -473,8 +473,12 @@ impl WhepSession {
                 }
                 // The old session's ghost pads go; a new session adds its own.
                 for ghost in wrapper.src_pads() {
-                    let _ = ghost.set_active(false);
-                    let _ = wrapper.remove_pad(&ghost);
+                    if let Err(e) = ghost.set_active(false) {
+                        debug!("WHEP Input: could not deactivate an old ghost pad: {}", e);
+                    }
+                    if let Err(e) = wrapper.remove_pad(&ghost) {
+                        debug!("WHEP Input: could not remove an old ghost pad: {}", e);
+                    }
                 }
             }
         }
@@ -506,8 +510,12 @@ impl WhepSession {
                 .and_then(|e| e.static_pad("src"));
             let mixer_pad = resample_src.and_then(|pad| pad.peer());
             for element in &elements {
-                let _ = element.set_state(gst::State::Null);
-                let _ = pipeline.remove(element);
+                if let Err(e) = element.set_state(gst::State::Null) {
+                    debug!("WHEP Input: old audio chain element did not reach NULL: {}", e);
+                }
+                if let Err(e) = pipeline.remove(element) {
+                    debug!("WHEP Input: could not remove an old audio chain element: {}", e);
+                }
             }
             if let (Some(liveadder), Some(pad)) = (&liveadder, mixer_pad) {
                 liveadder.release_request_pad(&pad);
@@ -530,6 +538,17 @@ impl Session for WhepSession {
         };
         let state = pipeline.current_state();
         if state == gst::State::Playing {
+            self.started = true;
+            return FlowState::Running;
+        }
+        // A pipeline whose sinks wait for data (the default for live sinks,
+        // `async=true`) can sit in a state change toward PLAYING until media
+        // arrives, and a first session that never connects sends none. The flow
+        // was started all the same, so the attempt timer must run: the pending
+        // state says so, current_state() alone does not.
+        let (_, _, pending) = pipeline.state(gst::ClockTime::ZERO);
+        let starting = pending >= gst::State::Paused && pending > state;
+        if starting {
             self.started = true;
             FlowState::Running
         } else if self.started && state < gst::State::Paused {
