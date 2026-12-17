@@ -88,3 +88,115 @@ fn the_element_that_returned_the_error_is_named_not_the_queue() {
         "the healthy branch holds no fatal result: {healthy:?}"
     );
 }
+
+/// An appsink whose callback returns `FlowError::Error` without posting
+/// anything, as the culprit in the field does.
+fn failing_appsink(name: &str) -> gstreamer_app::AppSink {
+    let sink = gst::ElementFactory::make("appsink")
+        .name(name)
+        .property("sync", false)
+        .build()
+        .unwrap()
+        .downcast::<gstreamer_app::AppSink>()
+        .unwrap();
+    sink.set_callbacks(
+        gstreamer_app::AppSinkCallbacks::builder()
+            .new_sample(|_| Err(gst::FlowError::Error))
+            .build(),
+    );
+    sink
+}
+
+fn wait_for_flow_error(pad: &gst::Pad) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pad.last_flow_result() != Err(gst::FlowError::Error) {
+        assert!(
+            Instant::now() < deadline,
+            "the error never reached {}",
+            pad.name()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The vision mixer keeps its branches in bins behind ghost pads. Here the
+/// failing appsink sits inside a bin reached through the bin's sink ghost pad:
+/// `videotestsrc ! queue_pre ! [bin: sink ghost -> culprit_sink]`. The peer of
+/// `queue_pre`'s src pad is the ghost pad, so the walk has to enter the bin.
+#[test]
+fn the_walk_enters_a_bin_through_its_sink_ghost_pad() {
+    gst::init().unwrap();
+
+    let pipeline = gst::Pipeline::with_name("ghost_in");
+    let src = make("videotestsrc", "src");
+    let queue_pre = make("queue", "queue_pre");
+    let bin = gst::Bin::with_name("bin");
+    let culprit = failing_appsink("culprit_sink");
+    bin.add(&culprit).unwrap();
+    let ghost = gst::GhostPad::builder_with_target(&culprit.static_pad("sink").unwrap())
+        .unwrap()
+        .name("sink")
+        .build();
+    bin.add_pad(&ghost).unwrap();
+
+    pipeline
+        .add_many([&src, &queue_pre, bin.upcast_ref()])
+        .unwrap();
+    gst::Element::link_many([&src, &queue_pre, bin.upcast_ref()]).unwrap();
+
+    pipeline.set_state(gst::State::Playing).unwrap();
+    wait_for_flow_error(&queue_pre.static_pad("src").unwrap());
+
+    let found = identify_first_flow_error(queue_pre.upcast_ref());
+    pipeline.set_state(gst::State::Null).unwrap();
+
+    let found = found.expect("a fatal flow return is held below the queue");
+    assert_eq!(found.element_name, "culprit_sink");
+    assert_eq!(found.element_path, "ghost_in/bin/culprit_sink");
+    assert_eq!(found.pad_name, "src");
+    assert_eq!(found.flow, gst::FlowError::Error);
+}
+
+/// The walk also has to leave a bin through a src ghost pad:
+/// `videotestsrc ! [bin: queue_in -> src ghost] ! culprit_sink`. The peer of
+/// `queue_in`'s src pad is the inside of the ghost pad, which belongs to no
+/// element; the culprit is on the other side of the ghost pad.
+#[test]
+fn the_walk_leaves_a_bin_through_its_src_ghost_pad() {
+    gst::init().unwrap();
+
+    let pipeline = gst::Pipeline::with_name("ghost_out");
+    let src = make("videotestsrc", "src");
+    let bin = gst::Bin::with_name("bin");
+    let queue_in = make("queue", "queue_in");
+    bin.add(&queue_in).unwrap();
+    let ghost = gst::GhostPad::builder_with_target(&queue_in.static_pad("src").unwrap())
+        .unwrap()
+        .name("src")
+        .build();
+    bin.add_pad(&ghost).unwrap();
+    // The bin needs a sink side for the source to feed.
+    let sink_ghost = gst::GhostPad::builder_with_target(&queue_in.static_pad("sink").unwrap())
+        .unwrap()
+        .name("sink")
+        .build();
+    bin.add_pad(&sink_ghost).unwrap();
+    let culprit = failing_appsink("culprit_sink");
+
+    pipeline
+        .add_many([&src, bin.upcast_ref(), culprit.upcast_ref()])
+        .unwrap();
+    gst::Element::link_many([&src, bin.upcast_ref(), culprit.upcast_ref()]).unwrap();
+
+    pipeline.set_state(gst::State::Playing).unwrap();
+    wait_for_flow_error(&queue_in.static_pad("src").unwrap());
+
+    let found = identify_first_flow_error(queue_in.upcast_ref());
+    pipeline.set_state(gst::State::Null).unwrap();
+
+    let found = found.expect("a fatal flow return is held below the queue");
+    assert_eq!(found.element_name, "culprit_sink");
+    assert_eq!(found.element_path, "ghost_out/culprit_sink");
+    assert_eq!(found.pad_name, "src");
+    assert_eq!(found.flow, gst::FlowError::Error);
+}
