@@ -535,7 +535,7 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** #1257 (capabilities review).
 
-### `whepserversink` (`whep_signaller`): a second ICE gathering `complete` aborts the process
+### `whepserversink` and `whipserversrc` (signallers): a second ICE gathering `complete` aborts the process
 - **Seen on:** gst-plugin-webrtc 0.15.4. Seen in the field (Linux) and reproduced on macOS.
 - **Symptom:** when a viewer's webrtcbin reports `ice-gathering-state` `complete` a second time,
   the signaller panics with "SDP answer Sender needs to be valid". The panic is in a GObject
@@ -552,14 +552,22 @@ workaround can go once we move past that version.
   back to `gathering` and reach `complete` again. The WHIP server signaller
   (`src/whip_signaller/imp.rs`, around line 681) has the same `.expect` on `sdp_answer`, under
   the same lock, in the `notify::ice-gathering-state` handler it connects in `webrtcbin-ready`
-  (read, not run). WHIP Input (`whipserversrc`) has no guard for it.
+  (read, not run). WHIP Input (`whipserversrc`) is guarded the same way since #1289: its
+  signaller connects the handler in `webrtcbin-ready` and `webrtcsrc` has no `consumer-added`, so
+  the guard is connected from a `deep-element-added` handler on the session's `whipserversrc`,
+  which GStreamer emits for the webrtcbin when `webrtcsrc` adds the session bin, before
+  `webrtcbin-ready` (read in gst-plugins-rs 0.15.4 `webrtcsrc/imp.rs` 2128-2133 and GStreamer
+  1.28.2 `gstbin.c` 1109-1148; not measured on the floor, 1.22).
 - **Tests:** `whep_output_repeated_ice_complete_test::second_ice_gathering_complete_does_not_abort`
-  (a test binary of its own, since the panic aborts the process). WHEP Output works around it:
+  (a test binary of its own, since the panic aborts the process) and
+  `whip_input_repeated_ice_complete_test::second_ice_gathering_complete_does_not_abort` for
+  WHIP Input. WHEP Output works around it:
   it stops the emission on every `complete` after the first, in a handler connected in
   `consumer-added`, before the signaller's own
-  (`backend/src/blocks/builtin/whep/output/ice_complete_guard.rs`).
+  (`backend/src/blocks/builtin/whep/output/ice_complete_guard.rs`); WHIP Input does the same in
+  `backend/src/blocks/builtin/whip/input/ice_complete_guard.rs`.
 - **Upstream:** not searched.
-- **Found in:** #1283.
+- **Found in:** #1283 (WHEP), #1289 (WHIP).
 
 ### `whepserversink` (webrtcsink): a viewer that never connects keeps its session forever
 - **Seen on:** gst-plugin-webrtc 0.15.4, GStreamer 1.28.2 (Linux, Docker), GLib 2.88; leak
