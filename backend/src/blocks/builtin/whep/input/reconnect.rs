@@ -189,7 +189,12 @@ pub(super) fn supervise(watch: Arc<SessionWatch>, label: String, mut session: im
         loop {
             attempt += 1;
             let delay = backoff(attempt);
-            info!("{}: reconnect attempt {} in {}s", label, attempt, delay.as_secs());
+            info!(
+                "{}: reconnect attempt {} in {}s",
+                label,
+                attempt,
+                delay.as_secs()
+            );
             if !pause(&watch, &mut session, delay) {
                 return;
             }

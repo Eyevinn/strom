@@ -186,7 +186,10 @@ pub(super) fn build_whepsrc(
             .name("whep-reconnect".to_string())
             .spawn(move || supervise(watch_for_thread, label, session));
         if let Err(e) = spawned {
-            error!("WHEP Input: could not start the reconnect supervisor: {}", e);
+            error!(
+                "WHEP Input: could not start the reconnect supervisor: {}",
+                e
+            );
         }
     }));
     ctx.register_stop_drain(Box::new(move || watch.stop()));
@@ -346,7 +349,6 @@ fn make_session(cfg: &SessionConfig, generation: u64) -> Result<gst::Element, Bl
             None
         });
     }
-
 
     // Set up WHEP diagnostic probes if enabled
     let probe_registry = whep_probe::setup_whep_probes(&whepsrc, &cfg.instance_id);
