@@ -1,6 +1,16 @@
 name: Sync OSC Fork
 
 on:
+  # Called by release.yml once a stable release is published. A release created
+  # by the workflow's own GITHUB_TOKEN does not start other workflows, so a
+  # `release: published` trigger here would never fire.
+  workflow_call:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: false
+        default: "prod"
+        type: string
   workflow_dispatch:
     inputs:
       environment:
