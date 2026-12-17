@@ -50,6 +50,9 @@ pub(super) struct Lane {
     /// another source for this angle. Not a queued clip's lane on the
     /// source shown.
     pub(super) announce: bool,
+    /// Whether the audio tracks beyond the limit were logged for this
+    /// source (once per source, not per segment).
+    pub(super) audio_discard_logged: AtomicBool,
 }
 
 impl Lane {
@@ -79,6 +82,7 @@ impl Lane {
             client_ref,
             item,
             announce,
+            audio_discard_logged: AtomicBool::new(false),
         })
     }
 

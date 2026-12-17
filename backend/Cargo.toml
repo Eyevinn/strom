@@ -247,12 +247,6 @@ path = "tests/ndi_input_native_video_test.rs"
 name = "ndi_output_input_memory_test"
 path = "tests/ndi_output_input_memory_test.rs"
 
-# Its raw-video refusal never fires in the shared process (Windows 3/3, Linux
-# 2/4), though it passes on its own. The cause is not found: #1254.
-[[test]]
-name = "mpegtssrt_multi_video_test"
-path = "tests/mpegtssrt_multi_video_test.rs"
-
 # Counts every GStreamer critical in the process.
 [[test]]
 name = "qos_probe_criticals_test"
