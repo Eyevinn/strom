@@ -79,6 +79,7 @@ pub mod pipeline_thread_reset_test;
 pub mod port_pool_test;
 pub mod property_not_found_status_test;
 pub mod property_type_panic_test;
+pub mod recorder_branch_failure_test;
 pub mod recorder_stall_test;
 pub mod recorder_test;
 pub mod replay_source_offsets_test;
