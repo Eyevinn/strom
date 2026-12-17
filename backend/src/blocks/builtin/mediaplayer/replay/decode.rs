@@ -2519,9 +2519,9 @@ pub(super) mod tests {
         for (k, c) in clips.iter().enumerate() {
             assert_eq!(c.track, k);
         }
-        for k in 1..4 {
-            let ratio = peaks[k] / peaks[k - 1];
-            assert!((1.5..2.6).contains(&ratio), "track {k}: {peaks:?}");
+        for w in peaks.windows(2) {
+            let ratio = w[1] / w[0];
+            assert!((1.5..2.6).contains(&ratio), "{peaks:?}");
         }
     }
 
