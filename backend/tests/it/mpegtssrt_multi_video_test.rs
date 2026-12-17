@@ -235,18 +235,12 @@ fn run_default_main_loop() {
     });
 }
 
-/// Build `flow`, let `before_start` see the manager, then start it.
-fn start_with(flow: &Flow, before_start: impl FnOnce(&PipelineManager)) -> PipelineManager {
+fn start(flow: &Flow) -> PipelineManager {
     gst::init().expect("gstreamer init");
     run_default_main_loop();
     let mut manager = common::manager::build(flow).expect("flow builds");
-    before_start(&manager);
     manager.start().expect("flow starts");
     manager
-}
-
-fn start(flow: &Flow) -> PipelineManager {
-    start_with(flow, |_| {})
 }
 
 /// The guard for the refusal: four raw tracks fail the flow, and the error
@@ -258,16 +252,17 @@ async fn four_raw_video_tracks_fail_the_flow_naming_the_video_encoder() {
     if !common::plugins_available(REQUIRED) {
         return;
     }
+    run_default_main_loop();
     let block_id = "tsout_raw";
-    let mut errors_rx = None;
-    let mut manager = start_with(
-        &sender_flow(block_id, common::free_udp_port(), false),
-        |manager| {
-            let bus = manager.pipeline().bus().expect("pipeline bus");
-            errors_rx = Some(common::bus::watch_errors(&bus));
-        },
-    );
-    let errors_rx = errors_rx.expect("errors watched before start");
+    let flow = sender_flow(block_id, common::free_udp_port(), false);
+    let mut manager = common::manager::build(&flow).expect("flow builds");
+    let bus = manager.pipeline().bus().expect("pipeline bus");
+    let errors_rx = common::bus::watch_errors(&bus);
+    // The refusal can arrive while `start` is still changing state, and then
+    // `start` itself returns the error (#1254). Either way the watcher, which
+    // was connected before the start, has the refusal; keep the start error
+    // only to say it if the refusal is missing.
+    let start_error = manager.start().err();
     // Wait for the refusal rather than for a fixed window: with the other
     // tests running beside it, the caps that trigger it can take more than the
     // 3 s this used to allow. The refusals of all four inputs come together.
@@ -281,7 +276,8 @@ async fn four_raw_video_tracks_fail_the_flow_naming_the_video_encoder() {
     assert!(
         !errors.is_empty(),
         "raw video on {TRACKS} video tracks must fail the flow, but it ran without \
-         an error: the video links never resolved to the block's inputs"
+         an error: the video links never resolved to the block's inputs \
+         (start error: {start_error:?})"
     );
     let refused: Vec<_> = errors
         .iter()
