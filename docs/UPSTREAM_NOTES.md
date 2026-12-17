@@ -688,8 +688,8 @@ workaround can go once we move past that version.
 ## Playback
 
 ### GL window of a `vtdec` context is never released in a process with no main run loop
-- **Seen on:** GStreamer 1.28.6 (Homebrew, macOS). Linux and Windows not affected (measured on
-  Linux, GStreamer 1.24.2: flat).
+- **Seen on:** GStreamer 1.28.6 (Homebrew, macOS). Linux is flat (measured, GStreamer 1.24.2).
+  Windows was not measured.
 - **Symptom:** every file switch that creates a new GL context leaves one `GstGLWindowCocoa`
   alive, and with it a `GMainContext` whose wakeup is a pipe pair: two FDs per switch. Measured
   in a test process: 600 back-to-back switches took the open FDs from 16 to 1220. With 500 ms
@@ -712,17 +712,17 @@ workaround can go once we move past that version.
   thread and window per fast switch; not done.
 
 ### `GstStream` left alive after each file switch (GStreamer 1.24)
-- **Seen on:** GStreamer 1.24.2, Ubuntu 24.04. GStreamer 1.28.6 on macOS showed none. Result on
-  1.28 under Linux: checked by the new test `media_player_stream_leak_test` in the PR that adds
-  it; the CI result is recorded in that PR.
+- **Seen on:** GStreamer 1.24.2, Ubuntu 24.04. GStreamer 1.28.6 on macOS showed none. GStreamer
+  1.28 on Linux (CI, run 49981774432): no `GstStream` alive after the stop, 10 calm switches
+  400 ms apart (test `file_switches_leave_no_gststream_alive_after_the_stop`).
 - **Symptom:** the `leaks` tracer shows one `GstStream` per file switch still alive after the
   flow stopped, each with its caps, tag list and a small buffer. Also on calm switches: 20
   switches 500 ms apart left 20 streams. A few KB per switch, no FDs. Measured.
 - **Repro:** the Media Player in a flow, `GST_TRACERS=leaks`, switch files, stop the flow, list
   live objects. Untested as `gst-launch`.
-- **Hint:** the macOS run on 1.28.6 showing none points at a 1.24 issue fixed since. Not
-  confirmed, and the fixing change is not identified.
+- **Hint:** the leak seen on 1.24.2 does not reproduce on 1.28 in this test, which points at a
+  GStreamer issue fixed between the two. Which upstream change fixed it is not known.
 - **Tests:** `media_player_stream_leak_test` (own test binary, Linux), asserts no `GstStream` is
   alive after the stop.
-- **Upstream:** not searched.
+- **Upstream:** not searched. Not reproduced on 1.28, so nothing to report there.
 - **Found in:** #1044.
