@@ -407,11 +407,13 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
         // The lost session's whepsrc is finalized once replaced.
         let deadline = Instant::now() + Duration::from_secs(10);
         while old_whepsrc.upgrade().is_some() {
-            assert!(
-                Instant::now() < deadline,
-                "the old whepsrc of restart {} is still alive 10 s after the rebuild",
-                restart
-            );
+            if Instant::now() >= deadline {
+                panic!(
+                    "the old whepsrc of restart {} is still alive 10 s after the rebuild\n{}",
+                    restart,
+                    describe_holder(&old_whepsrc)
+                );
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
@@ -419,4 +421,55 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
     client.assert_alive("after two restarts");
     drop(client);
     drop(server);
+}
+
+/// What is left of an element that should have been finalized, to name what
+/// still holds it.
+fn describe_holder(weak: &gst::glib::WeakRef<gst::Element>) -> String {
+    let Some(element) = weak.upgrade() else {
+        return "the element is gone".to_string();
+    };
+    // The upgrade above holds one reference of its own.
+    let ref_count = ref_count_of(&element);
+    let mut out = format!(
+        "ref_count {} (one is this report), parent {:?}, state {:?}/{:?}",
+        ref_count,
+        element.parent().map(|p| p.name().to_string()),
+        element.current_state(),
+        element.pending_state(),
+    );
+    for pad in element.pads() {
+        out.push_str(&format!(
+            "\n  pad {} peer {:?}",
+            pad.name(),
+            pad.peer().map(|p| {
+                format!(
+                    "{}:{}",
+                    p.parent().map(|o| o.name().to_string()).unwrap_or_default(),
+                    p.name()
+                )
+            })
+        ));
+    }
+    if let Ok(bin) = element.clone().downcast::<gst::Bin>() {
+        for child in bin.iterate_recurse().into_iter().flatten() {
+            if child.name().starts_with("webrtcbin") {
+                let count = ref_count_of(&child);
+                out.push_str(&format!(
+                    "\n  {} ref_count {} (one is the iterator), state {:?}",
+                    child.name(),
+                    count,
+                    child.current_state()
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn ref_count_of(element: &gst::Element) -> u32 {
+    use gstreamer::glib::translate::ToGlibPtr;
+    let raw: *mut gst::ffi::GstElement = element.to_glib_none().0;
+    // A GstElement starts with its GObject.
+    unsafe { (*(raw as *mut gstreamer::glib::gobject_ffi::GObject)).ref_count }
 }

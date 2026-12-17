@@ -550,8 +550,12 @@ impl Session for WhepSession {
             );
         }
 
-        let wrapper = self.wrapper.upgrade().ok_or("the block's whepsrc bin is gone")?;
-        let whepsrc = make_session(&self.config, generation, &wrapper).map_err(|e| e.to_string())?;
+        let wrapper = self
+            .wrapper
+            .upgrade()
+            .ok_or("the block's whepsrc bin is gone")?;
+        let whepsrc =
+            make_session(&self.config, generation, &wrapper).map_err(|e| e.to_string())?;
         wrapper
             .add(&whepsrc)
             .map_err(|e| format!("could not add the new whepsrc: {}", e))?;
