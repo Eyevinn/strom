@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use gstreamer_webrtc::WebRTCPeerConnectionState;
 use strom::blocks::builtin::get_builder;
 use strom_types::PropertyValue;
 
@@ -472,4 +473,91 @@ fn ref_count_of(element: &gst::Element) -> u32 {
     let raw: *mut gst::ffi::GstElement = element.to_glib_none().0;
     // A GstElement starts with its GObject.
     unsafe { (*(raw as *mut gstreamer::glib::gobject_ffi::GObject)).ref_count }
+}
+
+/// Upstream question behind the test above, with none of Strom's block code:
+/// is a `whepsrc` finalized once it is set to NULL and removed from its
+/// pipeline? If this fails, the old session of the reconnect test is held by
+/// gst-plugins-rs or GStreamer itself, not by the block.
+#[test]
+fn a_bare_whepsrc_is_finalized_after_null_and_removal() {
+    if !available() {
+        return;
+    }
+    let server = start_server("whep-bare-finalize", None);
+
+    let pipeline = gst::Pipeline::new();
+    let whepsrc = gst::ElementFactory::make("whepsrc")
+        .name("bare_whepsrc")
+        .property("whep-endpoint", server.url())
+        .build()
+        .expect("whepsrc");
+    whepsrc.set_property("stun-server", None::<&str>);
+    pipeline.add(&whepsrc).unwrap();
+
+    // Every pad the whepsrc adds ends in a fakesink, so the data flows.
+    let pipeline_weak = pipeline.downgrade();
+    whepsrc.connect_pad_added(move |_src, pad| {
+        let Some(pipeline) = pipeline_weak.upgrade() else {
+            return;
+        };
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .property("async", false)
+            .build()
+            .unwrap();
+        pipeline.add(&sink).unwrap();
+        sink.sync_state_with_parent().unwrap();
+        pad.link(&sink.static_pad("sink").unwrap()).unwrap();
+    });
+
+    pipeline
+        .set_state(gst::State::Playing)
+        .expect("bare pipeline starts");
+
+    // Wait for the session to connect.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !session_connected(&whepsrc) {
+        assert!(
+            Instant::now() < deadline,
+            "the bare whepsrc never connected to the WHEP server"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A little media, so the session is the working one it is in a flow.
+    std::thread::sleep(Duration::from_secs(2));
+
+    let weak = whepsrc.downgrade();
+    whepsrc.set_state(gst::State::Null).expect("whepsrc to NULL");
+    pipeline.remove(&whepsrc).expect("remove the whepsrc");
+    drop(whepsrc);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while weak.upgrade().is_some() {
+        if Instant::now() >= deadline {
+            panic!(
+                "a bare whepsrc is still alive 10 s after NULL and removal: \
+                 not Strom's holder\n{}",
+                describe_holder(&weak)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let _ = pipeline.set_state(gst::State::Null);
+    drop(server);
+}
+
+/// The webrtcbin inside `element` reports a connected peer connection.
+fn session_connected(element: &gst::Element) -> bool {
+    let Some(bin) = element.downcast_ref::<gst::Bin>() else {
+        return false;
+    };
+    for child in bin.iterate_recurse().into_iter().flatten() {
+        if child.name().starts_with("webrtcbin") && child.has_property("connection-state") {
+            let state = child.property::<WebRTCPeerConnectionState>("connection-state");
+            return state == WebRTCPeerConnectionState::Connected;
+        }
+    }
+    false
 }
