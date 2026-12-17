@@ -33,6 +33,7 @@ pub const REPLAY_FEATURES: &[&str] = &[
     "follow",
     "audio",
     "audio_levels",
+    "audio_tracks",
 ];
 
 /// Largest time offset of a source (or a player), ms: 24 h either way.
@@ -40,6 +41,10 @@ pub const MAX_SOURCE_OFFSET_MS: i64 = 86_400_000;
 
 /// Most clips a group's queue holds (`cue_next`).
 pub const MAX_QUEUE_LEN: usize = 64;
+
+/// Most audio tracks a replay source keeps (0-based indices `0..8`); an
+/// `audio_tracks` index at or above it is refused.
+pub const MAX_AUDIO_TRACKS: usize = 8;
 
 /// Longest `client_ref` a command may carry.
 pub const MAX_CLIENT_REF_LEN: usize = 64;
@@ -329,7 +334,17 @@ pub enum ReplayCommand {
     /// switch is on and the group plays forward at exactly 1x; otherwise the
     /// audio outputs are silent. Changes nothing about the motion; a playlist
     /// sends it with each play.
-    Audio { on: bool },
+    Audio {
+        on: bool,
+        /// The audio tracks that are heard, as 0-based indices (the k-th
+        /// audio pad of a segment's demuxer), for every player of the group.
+        /// Absent means all tracks (so a command without it also undoes an
+        /// earlier choice); `[]` means silence. A player that lacks an index
+        /// plays nothing for it. An index of 8 or more is refused
+        /// (`out_of_range`). The chosen tracks are summed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_tracks: Option<Vec<u32>>,
+    },
 }
 
 impl ReplayCommand {
@@ -557,6 +572,21 @@ pub struct ReplayAudioLevel {
     pub rms: [f32; 2],
 }
 
+/// The audio tracks one player found in its source (the latest segment it
+/// decoded with audio).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReplayAudioTracks {
+    /// Tracks found; valid `audio_tracks` indices for this player are
+    /// `0..count`.
+    #[serde(default)]
+    pub count: u32,
+    /// One label per track, in index order; `null` where the source gives
+    /// none (always, for now).
+    #[serde(default)]
+    pub labels: Vec<Option<String>>,
+}
+
 /// The state of a replay group. Unknown values are `null`, never `0`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -575,6 +605,13 @@ pub struct ReplayState {
     /// silent (below 1x, paused, reverse, the switch off, a gap).
     #[serde(default)]
     pub audio_levels: BTreeMap<String, ReplayAudioLevel>,
+    /// The tracks the `audio` command chose, 0-based; `null` = all tracks.
+    #[serde(default)]
+    pub audio_tracks: Option<Vec<u32>>,
+    /// The audio tracks found by each player with an audio output, by block
+    /// id (`{}` when none has).
+    #[serde(default)]
+    pub audio_track_info: BTreeMap<String, ReplayAudioTracks>,
     pub live_margin: ReplayLiveMargin,
     /// `null` until the group has media.
     pub motion: Option<ReplayMotion>,
@@ -968,6 +1005,31 @@ mod tests {
     }
 
     #[test]
+    fn audio_tracks_is_optional_and_additive() {
+        // Absent stays absent on the wire (older clients see no new field).
+        let c: ReplayCommand =
+            serde_json::from_value(json!({"cmd": "audio", "on": false})).unwrap();
+        assert_eq!(
+            c,
+            ReplayCommand::Audio {
+                on: false,
+                audio_tracks: None
+            }
+        );
+        // A negative index is not a track.
+        assert!(serde_json::from_value::<ReplayCommand>(
+            json!({"cmd": "audio", "on": true, "audio_tracks": [-1]})
+        )
+        .is_err());
+        // Other unknown fields are still refused.
+        assert!(serde_json::from_value::<ReplayCommand>(
+            json!({"cmd": "audio", "on": true, "tracks": [0]})
+        )
+        .is_err());
+        assert!(REPLAY_FEATURES.contains(&"audio_tracks"));
+    }
+
+    #[test]
     fn v1_commands_and_targets_are_gone() {
         for bad in [
             json!({"cmd": "seek_rel", "ms": 100}),
@@ -995,6 +1057,8 @@ mod tests {
             json!({"cmd": "mark", "label": "goal", "at": {"t": "5"}}),
             json!({"cmd": "follow_live", "on": false}),
             json!({"cmd": "audio", "on": true}),
+            json!({"cmd": "audio", "on": true, "audio_tracks": [0, 2]}),
+            json!({"cmd": "audio", "on": true, "audio_tracks": []}),
             json!({"cmd": "live", "margin_ms": 900}),
             json!({"cmd": "ramp", "to": 0.25, "duration_ms": 800}),
             json!({"cmd": "cue", "in": {"t": "1"}, "out": {"t": "2"},

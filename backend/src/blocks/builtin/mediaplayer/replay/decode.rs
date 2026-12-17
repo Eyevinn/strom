@@ -2449,6 +2449,7 @@ pub(super) mod tests {
         let want = audio::Want {
             source_ns: Some(audio::ns_of(at)),
             active: true,
+            tracks: audio::TrackMask::ALL,
         };
         audio::AudioOut::new()
             .chunk(store, 0, 20_000_000, want)
@@ -2648,6 +2649,7 @@ pub(super) mod tests {
             let want = audio::Want {
                 source_ns: Some(audio::ns_of(from) + rt),
                 active: true,
+                tracks: audio::TrackMask::ALL,
             };
             let c = out.chunk(&s, rt, 20_000_000, want).unwrap();
             assert!(c.samples.iter().all(|v| (-1.0..=1.0).contains(v)));
