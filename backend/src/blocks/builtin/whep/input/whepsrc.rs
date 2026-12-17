@@ -539,6 +539,10 @@ impl Session for WhepSession {
         }
     }
 
+    fn endpoint_answers(&mut self) -> bool {
+        super::reconnect::endpoint_answers(&self.config.whep_endpoint)
+    }
+
     fn rebuild(&mut self, generation: u64) -> Result<(), String> {
         let pipeline = self.pipeline().ok_or("the flow's pipeline is gone")?;
         let cut = self.config.stream_counter.load(Ordering::SeqCst);

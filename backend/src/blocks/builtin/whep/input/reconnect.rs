@@ -16,6 +16,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_webrtc::{WebRTCICEConnectionState, WebRTCPeerConnectionState};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -36,6 +37,45 @@ static TEST_BACKOFF_MS: AtomicU64 = AtomicU64::new(0);
 pub fn set_timing_for_test(attempt_timeout: Duration, backoff: Duration) {
     TEST_ATTEMPT_TIMEOUT_MS.store(attempt_timeout.as_millis() as u64, Ordering::SeqCst);
     TEST_BACKOFF_MS.store(backoff.as_millis() as u64, Ordering::SeqCst);
+}
+
+/// Reconnect attempts started in this process (probe or rebuild), for tests.
+static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of reconnect attempts started so far in this process. For tests that
+/// count attempts without relying on a session having been built.
+#[doc(hidden)]
+pub fn attempts_for_test() -> u64 {
+    ATTEMPTS.load(Ordering::SeqCst)
+}
+
+/// How long the probe waits for a connection to the endpoint.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Whether something accepts connections at the host and port of `endpoint`.
+///
+/// Building a `whepsrc` against a server that is down costs a thread and file
+/// descriptors that upstream never gives back (`docs/UPSTREAM_NOTES.md`), so a
+/// retry first asks whether the server is there. A TCP connect is enough for
+/// that: a server that accepts but then refuses the request is a case for the
+/// session itself. Blocks the calling thread for at most [`PROBE_TIMEOUT`] per
+/// resolved address, so call it from the supervisor thread only. The URL is
+/// never logged here.
+pub(super) fn endpoint_answers(endpoint: &str) -> bool {
+    let Ok(url) = url::Url::parse(endpoint) else {
+        // Not a URL we can probe: let the session fail on its own terms.
+        return true;
+    };
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return true;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match (host, port).to_socket_addrs() {
+        Ok(addrs) => addrs
+            .into_iter()
+            .any(|a| TcpStream::connect_timeout(&a, PROBE_TIMEOUT).is_ok()),
+        Err(_) => false,
+    }
 }
 
 fn attempt_timeout() -> Duration {
@@ -64,6 +104,12 @@ pub(super) enum FlowState {
 /// One WebRTC session that can be rebuilt.
 pub(super) trait Session: Send + 'static {
     fn flow_state(&mut self) -> FlowState;
+    /// Whether the server answers. Asked before each rebuild; when it does not,
+    /// nothing is built and the next attempt waits its backoff. Runs on the
+    /// supervisor thread, so it may block briefly.
+    fn endpoint_answers(&mut self) -> bool {
+        true
+    }
     /// Tear the old session down and build a new one that reports to
     /// `generation`. `Err` counts as a failed attempt.
     fn rebuild(&mut self, generation: u64) -> Result<(), String>;
@@ -223,6 +269,15 @@ pub(super) fn supervise(watch: Arc<SessionWatch>, label: String, mut session: im
             if !pause(&watch, &mut session, delay) {
                 return;
             }
+            ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+            if !session.endpoint_answers() {
+                warn!(
+                    "{}: reconnect attempt {}: the server does not answer, not building a session",
+                    label,
+                    attempt
+                );
+                continue;
+            }
             let generation = watch.begin_session();
             match session.rebuild(generation) {
                 Ok(()) => {
@@ -256,6 +311,15 @@ mod tests {
         assert!(!watch.lost.load(Ordering::SeqCst));
         watch.mark(new, false, true);
         assert!(watch.lost.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn probe_tells_a_listening_port_from_a_closed_one() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(endpoint_answers(&format!("http://127.0.0.1:{port}/whep?t=x")));
+        drop(listener);
+        assert!(!endpoint_answers(&format!("http://127.0.0.1:{port}/whep")));
     }
 
     struct Fake {

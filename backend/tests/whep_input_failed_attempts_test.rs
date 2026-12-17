@@ -1,11 +1,16 @@
 //! What failed reconnect attempts cost WHEP Input (#1356).
 //!
-//! A WHEP Input whose server is down rebuilds its `whepsrc` on every attempt,
+//! A WHEP Input whose server is down would rebuild its `whepsrc` on every attempt,
 //! and keeps doing so until the flow stops: about 3,000 attempts a day at the
 //! longest backoff (30 s). Upstream keeps the old `whepsrc` of an attempt alive
 //! after NULL and removal (`docs/UPSTREAM_NOTES.md`), so this test measures what
 //! that costs: per attempt, the change in resident memory, threads and open
 //! file descriptors of the process, printed so CI logs show the numbers.
+//!
+//! A retry first probes that the server answers and builds nothing while it does
+//! not, so a down server costs no thread or descriptor. The test counts attempts
+//! with `attempts_for_test`, fails when threads or descriptors grow, and fails
+//! when any attempt built a session.
 //!
 //! The test fails when threads or file descriptors grow monotonically across the
 //! measured attempts. Memory is reported, not judged: no limit has been set for
@@ -26,7 +31,7 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use strom::blocks::builtin::get_builder;
-use strom::blocks::builtin::whep::input::set_timing_for_test;
+use strom::blocks::builtin::whep::input::{attempts_for_test, set_timing_for_test};
 use strom_types::PropertyValue;
 
 const REQUIRED: &[&str] = &[
@@ -142,7 +147,7 @@ fn start_client(url: &str) -> gst::Pipeline {
 }
 
 /// Number of the session the block currently has: the whepsrc inside the
-/// block's bin is named `<id>_session_<n>`, and `n` is the attempt.
+/// block's bin is named `<id>_session_<n>`. The first is 0; each rebuild adds one.
 fn session_number(pipeline: &gst::Pipeline) -> Option<u64> {
     let wrapper = pipeline
         .by_name("cli:whepsrc")?
@@ -177,6 +182,9 @@ fn failed_attempts_against_a_down_server_do_not_grow_threads_or_fds() {
     let first = WARM_UP + 1;
     let last = WARM_UP + MEASURED as u64;
     let mut samples: Vec<(u64, Sample)> = Vec::new();
+    // Attempts are counted by the supervisor, not by sessions built: with the
+    // probe no session is built while the server is down.
+    let base = attempts_for_test();
     let mut seen = 0u64;
     let deadline = Instant::now() + Duration::from_secs(120);
     while seen < last {
@@ -188,9 +196,7 @@ fn failed_attempts_against_a_down_server_do_not_grow_threads_or_fds() {
             samples
         );
         std::thread::sleep(Duration::from_millis(20));
-        let Some(n) = session_number(&pipeline) else {
-            continue;
-        };
+        let n = attempts_for_test() - base;
         if n <= seen {
             continue;
         }
@@ -206,7 +212,14 @@ fn failed_attempts_against_a_down_server_do_not_grow_threads_or_fds() {
         gst::State::Playing,
         "the pipeline left PLAYING while the server was down"
     );
+    // No attempt may have built a session: the probe sees the closed port.
+    let built = session_number(&pipeline);
     let _ = pipeline.set_state(gst::State::Null);
+    assert_eq!(
+        built,
+        Some(0),
+        "an attempt built a new whepsrc although the server was down"
+    );
 
     eprintln!("attempt  rss_kb (change)  threads (change)  fds (change)");
     let mut previous: Option<Sample> = None;
