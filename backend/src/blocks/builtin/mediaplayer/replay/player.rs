@@ -654,7 +654,9 @@ impl ReplayPlayer {
                     if let Some(d) = store.segments.get_mut(&seg.start_ns) {
                         d.bytes += clips.iter().map(AudioClip::bytes).sum::<u64>();
                         let total = d.bytes;
+                        let found = clips.iter().map(|c| c.track + 1).max().unwrap_or(0);
                         store.audio.replace_seg(seg.start_ns, clips);
+                        stats.note_audio_tracks(found);
                         if seg.duration_ns() > 0 {
                             store.bytes_per_s = total as f64 * 1e9 / seg.duration_ns() as f64;
                         }
@@ -1126,6 +1128,7 @@ impl ReplayPlayer {
                             Want {
                                 source_ns: want,
                                 active,
+                                tracks: self.timeline.audio_track_mask(),
                             },
                         )
                     };
