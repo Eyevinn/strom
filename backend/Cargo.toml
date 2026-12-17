@@ -324,6 +324,12 @@ path = "tests/whep_fanout_bench.rs"
 name = "whep_output_repeated_ice_complete_test"
 path = "tests/whep_output_repeated_ice_complete_test.rs"
 
+# Aborts the process if its guard regresses (#1289); an abort would end every
+# test in its binary and not name this one.
+[[test]]
+name = "whip_input_repeated_ice_complete_test"
+path = "tests/whip_input_repeated_ice_complete_test.rs"
+
 # Re-ranks a factory to NONE and counts every GStreamer critical in the process.
 [[test]]
 name = "whip_slot_flush_test"
