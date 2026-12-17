@@ -10,6 +10,7 @@
 //! discarded undecoded.
 
 pub(crate) mod definition;
+mod reconnect;
 mod slot_plan;
 mod stream;
 mod video;

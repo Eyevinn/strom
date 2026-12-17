@@ -10,10 +10,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use strom_types::{block::*, element::ElementPadRef, PropertyValue};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
-use super::stream::setup_stream_with_caps_detection;
-use super::video::build_video_slots;
+use super::reconnect::{supervise, watch_webrtcbin, FlowState, Session, SessionWatch};
+use super::stream::{get_pipeline_from_element, setup_stream_with_caps_detection};
+use super::video::{build_video_slots, VideoSlots};
 use crate::blocks::builtin::webrtc_props::parse_drop_on_latency;
 
 /// Build using the stable whepsrc implementation
@@ -94,84 +95,6 @@ pub(super) fn build_whepsrc(
     let output_audioconvert_id = format!("{}:output_audioconvert", instance_id);
     let output_audioresample_id = format!("{}:output_audioresample", instance_id);
 
-    // Create whepsrc element (stable - direct properties)
-    let whepsrc = gst::ElementFactory::make("whepsrc")
-        .name(&whepsrc_id)
-        .build()
-        .map_err(|e| BlockBuildError::ElementCreation(format!("whepsrc: {}", e)))?;
-
-    // Set properties directly on whepsrc (no signaller child)
-    whepsrc.set_property("whep-endpoint", &whep_endpoint);
-    // Explicitly clear defaults when not configured,
-    // since whepsrc defaults to stun://stun.l.google.com:19302
-    match stun_server {
-        Some(ref stun) => whepsrc.set_property("stun-server", stun),
-        None => whepsrc.set_property("stun-server", None::<&str>),
-    }
-    if let Some(ref turn) = turn_server {
-        whepsrc.set_property("turn-server", turn);
-    }
-
-    // whepsrc owns the webrtcbin it builds and forwards this to it, so setting
-    // it here beats hooking the child: it lands before the element leaves NULL,
-    // which is the state webrtcbin requires for this property.
-    set_ice_transport_policy(&whepsrc, &ice_transport_policy, "WHEP Input (whepsrc)");
-
-    if let Some(token) = &auth_token {
-        whepsrc.set_property("auth-token", token);
-    }
-
-    // Set jitterbuffer latency on the internal webrtcbin.
-    // webrtcbin is created during whepsrc construction, so we must iterate
-    // existing children. We also install deep-element-added for any future additions.
-    if let Ok(bin) = whepsrc.clone().downcast::<gst::Bin>() {
-        // Set on already-existing children (webrtcbin and its internal rtpbin)
-        for element in bin.iterate_recurse().into_iter().flatten() {
-            let name = element.name();
-            if name.starts_with("webrtcbin") && element.has_property("latency") {
-                element.set_property("latency", jitterbuffer_latency_ms);
-                info!(
-                    "WHEP Input (whepsrc): Set jitterbuffer latency={}ms on existing {}",
-                    jitterbuffer_latency_ms, name
-                );
-            }
-            // Workaround for GStreamer rtpjitterbuffer packet_spacing bug:
-            // After a mute gap (no RTP packets), calculate_packet_spacing sees
-            // the large RTP timestamp jump as huge packet spacing. This corrupts
-            // lost timer scheduling, causing packets to be held for the duration
-            // of the mute gap instead of being output immediately.
-            // Setting drop-on-latency on rtpbin propagates to all its
-            // jitterbuffers, making them drop queued packets that exceed the
-            // configured latency — breaking the stall. Configurable because the
-            // workaround costs late packets a downstream WebRTC endpoint could
-            // still have used.
-            // Upstream: https://gitlab.freedesktop.org/gstreamer/gst-plugins-good/-/merge_requests/951
-            if name.starts_with("rtpbin") && element.has_property("drop-on-latency") {
-                element.set_property("drop-on-latency", drop_on_latency);
-                info!(
-                    "WHEP Input (whepsrc): Set drop-on-latency={} on existing {}",
-                    drop_on_latency, name
-                );
-            }
-        }
-
-        // Also catch any dynamically added webrtcbins, rtpbins and jitterbuffers
-        bin.connect("deep-element-added", false, move |values| {
-            let element = values[2].get::<gst::Element>().unwrap();
-            let element_name = element.name();
-
-            if element_name.starts_with("webrtcbin") && element.has_property("latency") {
-                element.set_property("latency", jitterbuffer_latency_ms);
-                info!(
-                    "WHEP Input (whepsrc): Set jitterbuffer latency={}ms on {}",
-                    jitterbuffer_latency_ms, element_name
-                );
-            }
-
-            None
-        });
-    }
-
     // Create liveadder - this is our always-present mixer for dynamic audio streams
     // force-live=true: operate in live mode and aggregate on timeout even without upstream live sources
     // start-time-selection=first: use the first buffer's timestamp as start time (essential for PTP clocks)
@@ -219,52 +142,61 @@ pub(super) fn build_whepsrc(
         .build()
         .map_err(|e| BlockBuildError::ElementCreation(format!("output_audioresample: {}", e)))?;
 
-    // Set up WHEP diagnostic probes if enabled
-    let probe_registry = whep_probe::setup_whep_probes(&whepsrc, &instance_id_owned);
-
     // Video output slots (none unless num_video_tracks is set)
     let (video_elements, video_links, video_slots) =
         build_video_slots(instance_id, properties, ctx)?;
 
-    // Counter for unique element naming
+    // Counter for unique element naming. It keeps counting across sessions, so
+    // a rebuilt session never reuses the name of a stream of the old one.
     let stream_counter = Arc::new(AtomicUsize::new(0));
 
-    // Clone references for the pad-added callback
-    let liveadder_weak = liveadder.downgrade();
-    let stream_counter_clone = Arc::clone(&stream_counter);
-    let probe_registry_clone = probe_registry.clone();
-
-    // Set up pad-added callback on whepsrc
-    // whepsrc also creates dynamic src_%u pads like whepclientsrc
-    whepsrc.connect_pad_added(move |src, pad| {
-        let pad_name = pad.name();
-
-        info!(
-            "WHEP (stable): New pad added on whepsrc: {} - waiting for caps to determine media type",
-            pad_name
-        );
-
-        if let Some(liveadder) = liveadder_weak.upgrade() {
-            let stream_num = stream_counter_clone.fetch_add(1, Ordering::SeqCst);
-            if let Err(e) = setup_stream_with_caps_detection(
-                src,
-                pad,
-                &liveadder,
-                &video_slots,
-                &instance_id_owned,
-                stream_num,
-                &probe_registry_clone,
-            ) {
-                error!("Failed to setup stream with caps detection: {}", e);
-            }
-        } else {
-            error!("WHEP (stable): liveadder no longer exists");
-        }
+    let watch = SessionWatch::new();
+    let config = Arc::new(SessionConfig {
+        instance_id: instance_id_owned,
+        whepsrc_id: whepsrc_id.clone(),
+        whep_endpoint,
+        auth_token,
+        stun_server,
+        turn_server,
+        ice_transport_policy,
+        jitterbuffer_latency_ms,
+        drop_on_latency,
+        liveadder: liveadder.downgrade(),
+        video_slots,
+        stream_counter,
+        watch: Arc::clone(&watch),
     });
 
+    // whepsrc owns the webrtcbin it builds, which reports the session state.
+    let whepsrc = make_session(&config, 0)?;
+
+    // A lost session is rebuilt in place while the flow runs (#1356). The
+    // supervisor starts with the flow, after the block is linked and before
+    // the pipeline leaves NULL, and ends when the flow stops.
+    let session = WhepSession {
+        config: Arc::clone(&config),
+        current: whepsrc.downgrade(),
+        pipeline: None,
+        started: false,
+    };
+    let watch_for_thread = Arc::clone(&watch);
+    let label = format!("WHEP Input '{}'", config.instance_id);
+    ctx.register_element_setup(Box::new(move |_flow_id, _events| {
+        let spawned = std::thread::Builder::new()
+            .name("whep-reconnect".to_string())
+            .spawn(move || supervise(watch_for_thread, label, session));
+        if let Err(e) = spawned {
+            error!("WHEP Input: could not start the reconnect supervisor: {}", e);
+        }
+    }));
+    ctx.register_stop_drain(Box::new(move || watch.stop()));
+
     debug!(
-        "WHEP Input (whepsrc stable) configured: endpoint={}, stun={:?}, turn={:?}, ice_transport_policy={}",
-        whep_endpoint, stun_server, turn_server, ice_transport_policy
+        "WHEP Input (whepsrc stable) configured: endpoint={}, stun={:?}, has_turn={}, ice_transport_policy={}",
+        crate::client_auth::redact_url(&config.whep_endpoint),
+        config.stun_server,
+        config.turn_server.is_some(),
+        config.ice_transport_policy
     );
 
     // Internal links: liveadder -> capsfilter -> audioconvert -> audioresample
@@ -301,4 +233,276 @@ pub(super) fn build_whepsrc(
         bus_message_handler: None,
         pad_properties: HashMap::new(),
     })
+}
+
+/// What a whepsrc session is built from; kept so a lost session can be built
+/// again. Holds no strong reference to a GStreamer element.
+struct SessionConfig {
+    instance_id: String,
+    whepsrc_id: String,
+    /// May carry a token: never log it as it is.
+    whep_endpoint: String,
+    auth_token: Option<String>,
+    stun_server: Option<String>,
+    turn_server: Option<String>,
+    ice_transport_policy: String,
+    jitterbuffer_latency_ms: u32,
+    drop_on_latency: bool,
+    liveadder: gst::glib::WeakRef<gst::Element>,
+    video_slots: Arc<VideoSlots>,
+    stream_counter: Arc<AtomicUsize>,
+    watch: Arc<SessionWatch>,
+}
+
+/// Build one whepsrc, configured and wired to the block's output chain through
+/// its `pad-added` handler. `generation` is the session number the state
+/// watchers report as.
+fn make_session(cfg: &SessionConfig, generation: u64) -> Result<gst::Element, BlockBuildError> {
+    let jitterbuffer_latency_ms = cfg.jitterbuffer_latency_ms;
+    let drop_on_latency = cfg.drop_on_latency;
+
+    // Create whepsrc element (stable - direct properties)
+    let whepsrc = gst::ElementFactory::make("whepsrc")
+        .name(&cfg.whepsrc_id)
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("whepsrc: {}", e)))?;
+
+    // Set properties directly on whepsrc (no signaller child)
+    whepsrc.set_property("whep-endpoint", &cfg.whep_endpoint);
+    // Explicitly clear defaults when not configured,
+    // since whepsrc defaults to stun://stun.l.google.com:19302
+    match cfg.stun_server {
+        Some(ref stun) => whepsrc.set_property("stun-server", stun),
+        None => whepsrc.set_property("stun-server", None::<&str>),
+    }
+    if let Some(ref turn) = cfg.turn_server {
+        whepsrc.set_property("turn-server", turn);
+    }
+
+    // whepsrc owns the webrtcbin it builds and forwards this to it, so setting
+    // it here beats hooking the child: it lands before the element leaves NULL,
+    // which is the state webrtcbin requires for this property.
+    set_ice_transport_policy(&whepsrc, &cfg.ice_transport_policy, "WHEP Input (whepsrc)");
+
+    if let Some(token) = &cfg.auth_token {
+        whepsrc.set_property("auth-token", token);
+    }
+
+    // Set jitterbuffer latency on the internal webrtcbin.
+    // webrtcbin is created during whepsrc construction, so we must iterate
+    // existing children. We also install deep-element-added for any future additions.
+    if let Ok(bin) = whepsrc.clone().downcast::<gst::Bin>() {
+        // Set on already-existing children (webrtcbin and its internal rtpbin)
+        for element in bin.iterate_recurse().into_iter().flatten() {
+            let name = element.name();
+            if name.starts_with("webrtcbin") && element.has_property("latency") {
+                element.set_property("latency", jitterbuffer_latency_ms);
+                info!(
+                    "WHEP Input (whepsrc): Set jitterbuffer latency={}ms on existing {}",
+                    jitterbuffer_latency_ms, name
+                );
+            }
+            if name.starts_with("webrtcbin") {
+                watch_webrtcbin(&element, &cfg.watch, generation);
+            }
+            // Workaround for GStreamer rtpjitterbuffer packet_spacing bug:
+            // After a mute gap (no RTP packets), calculate_packet_spacing sees
+            // the large RTP timestamp jump as huge packet spacing. This corrupts
+            // lost timer scheduling, causing packets to be held for the duration
+            // of the mute gap instead of being output immediately.
+            // Setting drop-on-latency on rtpbin propagates to all its
+            // jitterbuffers, making them drop queued packets that exceed the
+            // configured latency — breaking the stall. Configurable because the
+            // workaround costs late packets a downstream WebRTC endpoint could
+            // still have used.
+            // Upstream: https://gitlab.freedesktop.org/gstreamer/gst-plugins-good/-/merge_requests/951
+            if name.starts_with("rtpbin") && element.has_property("drop-on-latency") {
+                element.set_property("drop-on-latency", drop_on_latency);
+                info!(
+                    "WHEP Input (whepsrc): Set drop-on-latency={} on existing {}",
+                    drop_on_latency, name
+                );
+            }
+        }
+
+        // Also catch any dynamically added webrtcbins, rtpbins and jitterbuffers
+        let watch = Arc::clone(&cfg.watch);
+        bin.connect("deep-element-added", false, move |values| {
+            let element = values[2].get::<gst::Element>().unwrap();
+            let element_name = element.name();
+
+            if element_name.starts_with("webrtcbin") {
+                watch_webrtcbin(&element, &watch, generation);
+            }
+
+            if element_name.starts_with("webrtcbin") && element.has_property("latency") {
+                element.set_property("latency", jitterbuffer_latency_ms);
+                info!(
+                    "WHEP Input (whepsrc): Set jitterbuffer latency={}ms on {}",
+                    jitterbuffer_latency_ms, element_name
+                );
+            }
+
+            None
+        });
+    }
+
+
+    // Set up WHEP diagnostic probes if enabled
+    let probe_registry = whep_probe::setup_whep_probes(&whepsrc, &cfg.instance_id);
+
+    let liveadder_weak = cfg.liveadder.clone();
+    let video_slots = Arc::clone(&cfg.video_slots);
+    let stream_counter = Arc::clone(&cfg.stream_counter);
+    let instance_id = cfg.instance_id.clone();
+
+    // whepsrc also creates dynamic src_%u pads like whepclientsrc
+    whepsrc.connect_pad_added(move |src, pad| {
+        let pad_name = pad.name();
+
+        info!(
+            "WHEP (stable): New pad added on whepsrc: {} - waiting for caps to determine media type",
+            pad_name
+        );
+
+        if let Some(liveadder) = liveadder_weak.upgrade() {
+            let stream_num = stream_counter.fetch_add(1, Ordering::SeqCst);
+            if let Err(e) = setup_stream_with_caps_detection(
+                src,
+                pad,
+                &liveadder,
+                &video_slots,
+                &instance_id,
+                stream_num,
+                &probe_registry,
+            ) {
+                error!("Failed to setup stream with caps detection: {}", e);
+            }
+        } else {
+            error!("WHEP (stable): liveadder no longer exists");
+        }
+    });
+
+    Ok(whepsrc)
+}
+
+/// The block's whepsrc session, rebuilt by the reconnect supervisor.
+struct WhepSession {
+    config: Arc<SessionConfig>,
+    current: gst::glib::WeakRef<gst::Element>,
+    pipeline: Option<gst::glib::WeakRef<gst::Pipeline>>,
+    /// The flow has been PLAYING at least once.
+    started: bool,
+}
+
+impl WhepSession {
+    fn pipeline(&mut self) -> Option<gst::Pipeline> {
+        if self.pipeline.is_none() {
+            let current = self.current.upgrade()?;
+            let found = get_pipeline_from_element(&current);
+            self.pipeline = found.ok().map(|p| p.downgrade());
+        }
+        self.pipeline.as_ref().and_then(|p| p.upgrade())
+    }
+
+    /// Drive the old session to NULL and remove it, and the audio decode
+    /// chains it left. Runs on the supervisor thread, never a streaming one.
+    fn remove_old(&self, pipeline: &gst::Pipeline, cut: usize) {
+        if let Some(old) = self.current.upgrade() {
+            // Leaving PLAYING for NULL ends the session; whepsrc deletes the
+            // WHEP resource then, best effort.
+            if let Err(e) = old.set_state(gst::State::Null) {
+                warn!("WHEP Input: old whepsrc did not reach NULL: {}", e);
+            }
+            let parent = old.parent().and_then(|p| p.downcast::<gst::Bin>().ok());
+            if let Some(parent) = parent {
+                if let Err(e) = parent.remove(&old) {
+                    warn!("WHEP Input: could not remove the old whepsrc: {}", e);
+                }
+            }
+        }
+        // A stream's audio chain is decodebin_N -> stream_audioconvert_N ->
+        // stream_audioresample_N -> a liveadder request pad, behind
+        // stream_identity_N. Video streams free their own elements when their
+        // pad goes away.
+        let id = &self.config.instance_id;
+        let liveadder = self.config.liveadder.upgrade();
+        for n in 0..cut {
+            let probe = format!("{}:decodebin_{}", id, n);
+            if pipeline.by_name(&probe).is_none() {
+                continue;
+            }
+            let names = [
+                format!("{}:stream_identity_{}", id, n),
+                format!("{}:decodebin_{}", id, n),
+                format!("{}:stream_audioconvert_{}", id, n),
+                format!("{}:stream_audioresample_{}", id, n),
+            ];
+            let mut elements = Vec::new();
+            for name in &names {
+                if let Some(element) = pipeline.by_name(name) {
+                    elements.push(element);
+                }
+            }
+            let resample_src = pipeline
+                .by_name(&names[3])
+                .and_then(|e| e.static_pad("src"));
+            let mixer_pad = resample_src.and_then(|pad| pad.peer());
+            for element in &elements {
+                let _ = element.set_state(gst::State::Null);
+                let _ = pipeline.remove(element);
+            }
+            if let (Some(liveadder), Some(pad)) = (&liveadder, mixer_pad) {
+                liveadder.release_request_pad(&pad);
+            }
+        }
+    }
+}
+
+impl Session for WhepSession {
+    fn flow_state(&mut self) -> FlowState {
+        let Some(pipeline) = self.pipeline() else {
+            // Not in a pipeline yet is not started; a pipeline that has gone, or
+            // an element that has, means the flow is gone.
+            let not_yet = self.pipeline.is_none() && self.current.upgrade().is_some();
+            return if not_yet {
+                FlowState::NotStarted
+            } else {
+                FlowState::Gone
+            };
+        };
+        let state = pipeline.current_state();
+        if state == gst::State::Playing {
+            self.started = true;
+            FlowState::Running
+        } else if self.started && state < gst::State::Paused {
+            FlowState::Gone
+        } else {
+            FlowState::NotStarted
+        }
+    }
+
+    fn rebuild(&mut self, generation: u64) -> Result<(), String> {
+        let pipeline = self.pipeline().ok_or("the flow's pipeline is gone")?;
+        let cut = self.config.stream_counter.load(Ordering::SeqCst);
+        self.remove_old(&pipeline, cut);
+        if self.current.upgrade().is_some() {
+            warn!(
+                "WHEP Input: the old whepsrc is still referenced after removal ({})",
+                self.config.instance_id
+            );
+        }
+
+        let whepsrc = make_session(&self.config, generation).map_err(|e| e.to_string())?;
+        pipeline
+            .add(&whepsrc)
+            .map_err(|e| format!("could not add the new whepsrc: {}", e))?;
+        self.current = whepsrc.downgrade();
+        if let Err(e) = whepsrc.sync_state_with_parent() {
+            let _ = whepsrc.set_state(gst::State::Null);
+            let _ = pipeline.remove(&whepsrc);
+            return Err(format!("the new whepsrc did not start: {}", e));
+        }
+        Ok(())
+    }
 }
