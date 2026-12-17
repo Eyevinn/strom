@@ -20,6 +20,7 @@ pub mod sdp_transform;
 pub mod stinger;
 pub mod strip_switcher;
 pub mod system_clock;
+pub mod system_threads;
 pub mod version;
 pub mod vision_mixer_page;
 pub mod websocket;

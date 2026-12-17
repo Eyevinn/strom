@@ -28,6 +28,7 @@ pub mod mediaplayer;
 pub mod mixer;
 pub mod network;
 pub mod ports;
+pub mod process_threads;
 pub mod property_condition;
 pub mod relay;
 pub mod replay;
@@ -71,6 +72,7 @@ pub use ports::{
     AssignPortsRequest, CreateReservationRequest, PortEntry, PortInUse, PortPoolStatus,
     PortReservation, PortSpan, PortState, RenewReservationRequest,
 };
+pub use process_threads::{ProcessThreadCpu, ProcessThreadStats};
 pub use state::PipelineState;
 pub use stats::{
     BlockStats, BlockStatsResponse, FlowStats, FlowStatsAvailability, RtpJitterbufferStats,
