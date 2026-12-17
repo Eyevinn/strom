@@ -493,6 +493,28 @@ pub enum StromEvent {
         /// The program still changed, without the clip.
         program_changed: bool,
     },
+    /// An MPEG-TS/SRT input with `map_audio_by_pid` assigned its audio outputs
+    /// to the audio streams of the feed. Sent each time the demuxer finishes a
+    /// stream list, so a caller reconnecting with other PIDs sends a new one.
+    MpegTsSrtAudioMap {
+        #[cfg_attr(feature = "openapi", schema(value_type = String, format = Uuid))]
+        flow_id: FlowId,
+        block_id: String,
+        /// One entry per audio output, in output order (`audio_out_0` first).
+        outputs: Vec<AudioOutputMapping>,
+    },
+}
+
+/// What one audio output of an MPEG-TS/SRT input carries, as reported by
+/// [`StromEvent::MpegTsSrtAudioMap`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct AudioOutputMapping {
+    /// PID of the audio stream the output carries, or `None` if the stream-id
+    /// did not give one.
+    pub pid: Option<u32>,
+    /// The feed has no stream for this output, so it carries the first one.
+    pub fallback: bool,
 }
 
 impl StromEvent {
@@ -1045,6 +1067,17 @@ impl StromEvent {
                     ""
                 }
             ),
+            StromEvent::MpegTsSrtAudioMap {
+                flow_id,
+                block_id,
+                outputs,
+            } => format!(
+                "MPEG-TS/SRT input {} in flow {}: {} audio output(s) mapped, {} fallback",
+                block_id,
+                flow_id,
+                outputs.len(),
+                outputs.iter().filter(|o| o.fallback).count()
+            ),
         }
     }
 
@@ -1106,6 +1139,7 @@ impl StromEvent {
             StromEvent::StingerStarted { .. } => "StingerStarted",
             StromEvent::StingerCompleted { .. } => "StingerCompleted",
             StromEvent::StingerFailed { .. } => "StingerFailed",
+            StromEvent::MpegTsSrtAudioMap { .. } => "MpegTsSrtAudioMap",
         }
     }
 
@@ -1155,7 +1189,8 @@ impl StromEvent {
             | StromEvent::StingerCued { flow_id, .. }
             | StromEvent::StingerStarted { flow_id, .. }
             | StromEvent::StingerCompleted { flow_id, .. }
-            | StromEvent::StingerFailed { flow_id, .. } => Some(*flow_id),
+            | StromEvent::StingerFailed { flow_id, .. }
+            | StromEvent::MpegTsSrtAudioMap { flow_id, .. } => Some(*flow_id),
 
             // These only carry a source-side flow id (the flow publishing the output).
             StromEvent::SourceOutputAvailable { source_flow_id, .. }
@@ -1239,7 +1274,8 @@ impl StromEvent {
             | StromEvent::StingerCued { .. }
             | StromEvent::StingerStarted { .. }
             | StromEvent::StingerCompleted { .. }
-            | StromEvent::StingerFailed { .. } => false,
+            | StromEvent::StingerFailed { .. }
+            | StromEvent::MpegTsSrtAudioMap { .. } => false,
         }
     }
 }
@@ -1654,6 +1690,20 @@ mod event_accessor_tests {
                 reason: "clip missing".to_string(),
                 program_changed: true,
             },
+            StromEvent::MpegTsSrtAudioMap {
+                flow_id: id,
+                block_id: "tsin".to_string(),
+                outputs: vec![
+                    AudioOutputMapping {
+                        pid: Some(0x41),
+                        fallback: false,
+                    },
+                    AudioOutputMapping {
+                        pid: None,
+                        fallback: true,
+                    },
+                ],
+            },
         ]
     }
 
@@ -1661,7 +1711,7 @@ mod event_accessor_tests {
     fn every_variant_event_type_matches_its_serde_wire_tag() {
         let events = one_of_each_variant();
 
-        let variant_count = 49;
+        let variant_count = 50;
         assert_eq!(
             events.len(),
             variant_count,
@@ -1682,6 +1732,36 @@ mod event_accessor_tests {
                 "event_type() disagrees with the serde wire tag for {event:?}"
             );
         }
+    }
+
+    #[test]
+    fn mpegts_srt_audio_map_wire_shape() {
+        let event = StromEvent::MpegTsSrtAudioMap {
+            flow_id: flow_id(),
+            block_id: "tsin".to_string(),
+            outputs: vec![
+                AudioOutputMapping {
+                    pid: Some(65),
+                    fallback: false,
+                },
+                AudioOutputMapping {
+                    pid: None,
+                    fallback: true,
+                },
+            ],
+        };
+        let wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(wire["type"], "MpegTsSrtAudioMap");
+        assert_eq!(wire["data"]["block_id"], "tsin");
+        assert_eq!(wire["data"]["outputs"][0]["pid"], 65);
+        assert_eq!(wire["data"]["outputs"][0]["fallback"], false);
+        assert!(wire["data"]["outputs"][1]["pid"].is_null());
+        assert_eq!(wire["data"]["outputs"][1]["fallback"], true);
+        assert_eq!(event.flow_id(), Some(flow_id()));
+        assert!(!event.is_high_frequency());
+
+        let back: StromEvent = serde_json::from_value(wire).unwrap();
+        assert_eq!(back.event_type(), "MpegTsSrtAudioMap");
     }
 
     #[test]

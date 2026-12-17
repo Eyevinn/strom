@@ -6870,6 +6870,28 @@
           }
         }
       },
+      "AudioOutputMapping": {
+        "type": "object",
+        "description": "What one audio output of an MPEG-TS/SRT input carries, as reported by\n[`StromEvent::MpegTsSrtAudioMap`].",
+        "required": [
+          "fallback"
+        ],
+        "properties": {
+          "fallback": {
+            "type": "boolean",
+            "description": "The feed has no stream for this output, so it carries the first one."
+          },
+          "pid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "PID of the audio stream the output carries, or `None` if the stream-id\ndid not give one.",
+            "minimum": 0
+          }
+        }
+      },
       "AudioProcessorGovernorState": {
         "type": "string",
         "description": "What the clip budget governor is doing, from the element's\n`governor-state` meter field.",
@@ -16465,6 +16487,47 @@
                 "type": "string",
                 "enum": [
                   "StingerFailed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An MPEG-TS/SRT input with `map_audio_by_pid` assigned its audio outputs\nto the audio streams of the feed. Sent each time the demuxer finishes a\nstream list, so a caller reconnecting with other PIDs sends a new one.",
+            "required": [
+              "data",
+              "type"
+            ],
+            "properties": {
+              "data": {
+                "type": "object",
+                "description": "An MPEG-TS/SRT input with `map_audio_by_pid` assigned its audio outputs\nto the audio streams of the feed. Sent each time the demuxer finishes a\nstream list, so a caller reconnecting with other PIDs sends a new one.",
+                "required": [
+                  "flow_id",
+                  "block_id",
+                  "outputs"
+                ],
+                "properties": {
+                  "block_id": {
+                    "type": "string"
+                  },
+                  "flow_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "outputs": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/AudioOutputMapping"
+                    },
+                    "description": "One entry per audio output, in output order (`audio_out_0` first)."
+                  }
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "MpegTsSrtAudioMap"
                 ]
               }
             }
