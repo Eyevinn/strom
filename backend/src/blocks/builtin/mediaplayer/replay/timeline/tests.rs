@@ -1495,12 +1495,34 @@ fn the_audio_switch_is_on_by_default_and_does_not_move_the_group() {
     let tl = timeline_of(std::slice::from_ref(&p));
     assert!(tl.state().audio);
     let before = tl.apply_at(Command::Speed { speed: 0.5 }, 0).unwrap();
-    let r = tl.apply_at(Command::Audio { on: false, audio_tracks: None }, 0).unwrap();
+    let r = tl
+        .apply_at(
+            Command::Audio {
+                on: false,
+                audio_tracks: None,
+            },
+            0,
+        )
+        .unwrap();
     assert_eq!(r.speed, before.speed);
     assert!(!tl.state().audio);
-    tl.apply_at(Command::Audio { on: true, audio_tracks: None }, 0).unwrap();
+    tl.apply_at(
+        Command::Audio {
+            on: true,
+            audio_tracks: None,
+        },
+        0,
+    )
+    .unwrap();
     assert!(tl.state().audio);
-    tl.apply_at(Command::Audio { on: false, audio_tracks: None }, 0).unwrap();
+    tl.apply_at(
+        Command::Audio {
+            on: false,
+            audio_tracks: None,
+        },
+        0,
+    )
+    .unwrap();
     tl.unregister_player(&p);
     tl.register_player(&p);
     assert!(tl.audio_on(), "a new run starts with audio on");
@@ -1521,7 +1543,9 @@ fn audio_tracks_command_sets_the_selection_and_absent_means_all() {
     assert_eq!(tl.audio_track_mask(), super::super::audio::TrackMask::ALL);
     // A subset, sorted and without repeats.
     let before = tl.apply_at(Command::Speed { speed: 0.5 }, 0).unwrap();
-    let r = tl.apply_at(audio_cmd(true, Some(vec![2, 0, 2])), 0).unwrap();
+    let r = tl
+        .apply_at(audio_cmd(true, Some(vec![2, 0, 2])), 0)
+        .unwrap();
     assert_eq!(r.speed, before.speed, "not motion");
     assert_eq!(tl.state().audio_tracks, Some(vec![0, 2]));
     assert!(tl.audio_track_mask().has(0) && !tl.audio_track_mask().has(1));
@@ -1553,7 +1577,8 @@ fn an_audio_tracks_index_over_the_cap_is_refused_and_changes_nothing() {
     tl.apply_at(audio_cmd(true, Some(vec![1])), 0).unwrap();
     let cap = strom_types::replay::MAX_AUDIO_TRACKS as u32;
     // The last valid index is accepted.
-    tl.apply_at(audio_cmd(true, Some(vec![cap - 1])), 0).unwrap();
+    tl.apply_at(audio_cmd(true, Some(vec![cap - 1])), 0)
+        .unwrap();
     for bad in [vec![0, cap], vec![u32::MAX]] {
         let e = tl.apply_at(audio_cmd(false, Some(bad)), 0).unwrap_err();
         assert!(matches!(e, CommandError::OutOfRange(_)), "{e:?}");
