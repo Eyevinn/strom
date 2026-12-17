@@ -48,6 +48,7 @@ pub mod openapi;
 pub mod osc;
 pub mod paths;
 pub mod ports;
+pub mod process_threads;
 pub mod ptp_monitor;
 pub mod relay;
 pub mod rtsp_server;
@@ -335,6 +336,7 @@ pub async fn create_app_with_config(
         .route("/version", get(api::version::get_version))
         .route("/capabilities", get(api::capabilities::get_capabilities))
         .route("/system/clock", get(api::system_clock::get_system_clock))
+        .route("/system/threads", get(api::system_threads::get_system_threads))
         .route("/ws", get(api::websocket::websocket_handler))
         // gst-launch-1.0 import/export
         .route("/gst-launch/parse", post(api::gst_launch::parse_gst_launch))

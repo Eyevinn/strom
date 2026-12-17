@@ -78,6 +78,7 @@ pub mod pipeline_lifecycle_test;
 pub mod pipeline_start_failure_test;
 pub mod pipeline_thread_reset_test;
 pub mod port_pool_test;
+pub mod process_threads_test;
 pub mod property_not_found_status_test;
 pub mod property_type_panic_test;
 pub mod recorder_branch_failure_test;

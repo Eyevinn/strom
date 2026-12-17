@@ -55,6 +55,7 @@ use strom_types::ports::{
     AssignPortsRequest, CreateReservationRequest, PortEntry, PortInUse, PortPoolStatus,
     PortReservation, PortSpan, PortState, RenewReservationRequest,
 };
+use strom_types::process_threads::{ProcessThreadCpu, ProcessThreadStats};
 use strom_types::stats::{BlockStats, StatMetadata, StatValue, Statistic};
 use strom_types::whep::{IceServer, IceServersResponse, WhepStreamInfo, WhepStreamsResponse};
 use utoipa::openapi::schema::{Discriminator, Schema};
@@ -137,6 +138,7 @@ use utoipa::OpenApi;
         crate::api::version::get_version,
         crate::api::capabilities::get_capabilities,
         crate::api::system_clock::get_system_clock,
+        crate::api::system_threads::get_system_threads,
         crate::api::logging::get_log_level,
         crate::api::logging::set_log_level,
         crate::api::logging::get_gst_log_level,
@@ -277,6 +279,8 @@ use utoipa::OpenApi;
             GpuSessionFailure,
             GpuReprobe,
             SystemClockInfo,
+            ProcessThreadStats,
+            ProcessThreadCpu,
             LogLevelResponse,
             SetLogLevelRequest,
             GstLogLevelResponse,

@@ -6298,6 +6298,31 @@
         }
       }
     },
+    "/api/system/threads": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "summary": "Get CPU use of the Strom process and of every thread in it",
+        "description": "Returns the CPU use of the whole process and one entry per OS thread, with\nits thread id, name and CPU use. A thread that is also a GStreamer streaming\nthread in the thread registry carries its element, flow and block. CPU use\nis a percentage where 100 is one fully used core, averaged over\n`window_ms` (at least one second).\n\nThe first request after start takes about a second, because there is no\nearlier sample to measure against. After that, requests answer at once and\nget a new sample at most once per second.\n\nPer-thread numbers are built for Linux. On other platforms only the process\ntotal is reported, `per_thread_available` is false and `threads` is empty.",
+        "operationId": "get_system_threads",
+        "responses": {
+          "200": {
+            "description": "CPU use of the process and its threads",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProcessThreadStats"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The process CPU use could not be read"
+          }
+        }
+      }
+    },
     "/api/version": {
       "get": {
         "tags": [
@@ -10240,6 +10265,94 @@
           "probe_id": {
             "type": "string",
             "description": "Unique probe ID"
+          }
+        }
+      },
+      "ProcessThreadCpu": {
+        "type": "object",
+        "description": "CPU use of one OS thread in the Strom process.",
+        "required": [
+          "thread_id",
+          "name",
+          "cpu_usage"
+        ],
+        "properties": {
+          "block_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Block the element is inside, when it is in the thread registry"
+          },
+          "cpu_usage": {
+            "type": "number",
+            "format": "float",
+            "description": "CPU usage over the sampling window, where 100 is one fully used core"
+          },
+          "element_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GStreamer element that owns the thread, when it is in the thread registry"
+          },
+          "flow_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Flow the thread belongs to, when it is in the thread registry"
+          },
+          "name": {
+            "type": "string",
+            "description": "Thread name as the OS reports it (Linux truncates it to 15 characters)"
+          },
+          "thread_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Native thread ID (OS-specific)",
+            "minimum": 0
+          }
+        }
+      },
+      "ProcessThreadStats": {
+        "type": "object",
+        "description": "CPU use of the Strom process: the total and one entry per OS thread.",
+        "required": [
+          "process_cpu_usage",
+          "per_thread_available",
+          "threads",
+          "window_ms",
+          "timestamp"
+        ],
+        "properties": {
+          "per_thread_available": {
+            "type": "boolean",
+            "description": "True when `threads` is filled in on this platform. False means per-thread\nnumbers are not available here, and an empty `threads` does not mean the\nprocess has no threads."
+          },
+          "process_cpu_usage": {
+            "type": "number",
+            "format": "float",
+            "description": "CPU usage of the whole process over the sampling window, where 100 is one\nfully used core. Includes threads that have exited, so it is at least the\nsum of the listed threads."
+          },
+          "threads": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProcessThreadCpu"
+            },
+            "description": "One entry per live OS thread. Empty when `per_thread_available` is false."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Timestamp when this snapshot was taken (Unix timestamp in milliseconds)"
+          },
+          "window_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Length of the window the percentages are averaged over, in milliseconds",
+            "minimum": 0
           }
         }
       },
