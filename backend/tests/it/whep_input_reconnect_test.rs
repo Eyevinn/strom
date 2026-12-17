@@ -302,10 +302,17 @@ impl Client {
     }
 
     fn whepsrc(&self) -> gst::glib::WeakRef<gst::Element> {
-        self.pipeline
+        // The block exposes a stable bin as `cli:whepsrc`; the whepsrc of the
+        // current session is its only child.
+        let wrapper = self
+            .pipeline
             .by_name("cli:whepsrc")
-            .expect("the block has a whepsrc")
-            .downgrade()
+            .expect("the block has a whepsrc bin")
+            .downcast::<gst::Bin>()
+            .expect("the block's whepsrc is a bin");
+        let children = wrapper.children();
+        assert_eq!(children.len(), 1, "the bin holds one whepsrc");
+        children[0].downgrade()
     }
 
     /// Wait for the first session's media, without the PLAYING check (the

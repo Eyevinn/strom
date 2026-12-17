@@ -167,14 +167,25 @@ pub(super) fn build_whepsrc(
         watch: Arc::clone(&watch),
     });
 
+    // The flow's pipeline manager keeps a strong reference to every element a
+    // block returns for as long as the flow lives. The block therefore returns
+    // a stable bin under the whepsrc id and the session whepsrc lives inside
+    // it: a lost session is replaced within the bin, and the replaced whepsrc
+    // is finalized instead of being kept by the manager.
+    let wrapper = gst::Bin::builder().name(&whepsrc_id).build();
+
     // whepsrc owns the webrtcbin it builds, which reports the session state.
-    let whepsrc = make_session(&config, 0)?;
+    let whepsrc = make_session(&config, 0, &wrapper)?;
+    wrapper
+        .add(&whepsrc)
+        .map_err(|e| BlockBuildError::ElementCreation(format!("whepsrc: {}", e)))?;
 
     // A lost session is rebuilt in place while the flow runs (#1356). The
     // supervisor starts with the flow, after the block is linked and before
     // the pipeline leaves NULL, and ends when the flow stops.
     let session = WhepSession {
         config: Arc::clone(&config),
+        wrapper: wrapper.downgrade(),
         current: whepsrc.downgrade(),
         pipeline: None,
         started: false,
@@ -221,7 +232,7 @@ pub(super) fn build_whepsrc(
     ];
 
     let mut elements = vec![
-        (whepsrc_id, whepsrc),
+        (whepsrc_id, wrapper.upcast::<gst::Element>()),
         (liveadder_id, liveadder),
         (capsfilter_id, capsfilter),
         (output_audioconvert_id, output_audioconvert),
@@ -259,14 +270,20 @@ struct SessionConfig {
 
 /// Build one whepsrc, configured and wired to the block's output chain through
 /// its `pad-added` handler. `generation` is the session number the state
-/// watchers report as.
-fn make_session(cfg: &SessionConfig, generation: u64) -> Result<gst::Element, BlockBuildError> {
+/// watchers report as. Each pad the whepsrc adds is ghosted on `wrapper`, the
+/// stable bin the block exposes, and the stream is set up on the ghost pad.
+/// The caller adds the returned element to `wrapper`.
+fn make_session(
+    cfg: &SessionConfig,
+    generation: u64,
+    wrapper: &gst::Bin,
+) -> Result<gst::Element, BlockBuildError> {
     let jitterbuffer_latency_ms = cfg.jitterbuffer_latency_ms;
     let drop_on_latency = cfg.drop_on_latency;
 
     // Create whepsrc element (stable - direct properties)
     let whepsrc = gst::ElementFactory::make("whepsrc")
-        .name(&cfg.whepsrc_id)
+        .name(format!("{}_session_{}", cfg.whepsrc_id, generation))
         .build()
         .map_err(|e| BlockBuildError::ElementCreation(format!("whepsrc: {}", e)))?;
 
@@ -359,8 +376,29 @@ fn make_session(cfg: &SessionConfig, generation: u64) -> Result<gst::Element, Bl
     let instance_id = cfg.instance_id.clone();
 
     // whepsrc also creates dynamic src_%u pads like whepclientsrc
-    whepsrc.connect_pad_added(move |src, pad| {
+    let wrapper_weak = wrapper.downgrade();
+    whepsrc.connect_pad_added(move |_src, pad| {
         let pad_name = pad.name();
+        let Some(wrapper) = wrapper_weak.upgrade() else {
+            return;
+        };
+        let ghost = match gst::GhostPad::builder_with_target(pad) {
+            Ok(builder) => builder.name(pad_name.as_str()).build(),
+            Err(e) => {
+                error!("WHEP Input: could not ghost pad {}: {}", pad_name, e);
+                return;
+            }
+        };
+        if let Err(e) = ghost.set_active(true) {
+            error!("WHEP Input: could not activate ghost pad {}: {}", pad_name, e);
+            return;
+        }
+        if let Err(e) = wrapper.add_pad(&ghost) {
+            error!("WHEP Input: could not add ghost pad {}: {}", pad_name, e);
+            return;
+        }
+        let src: &gst::Element = wrapper.upcast_ref();
+        let pad: &gst::Pad = ghost.upcast_ref();
 
         info!(
             "WHEP (stable): New pad added on whepsrc: {} - waiting for caps to determine media type",
@@ -385,12 +423,25 @@ fn make_session(cfg: &SessionConfig, generation: u64) -> Result<gst::Element, Bl
         }
     });
 
+    // The ghost pad goes with the pad it exposes, as the pad did before.
+    let wrapper_weak = wrapper.downgrade();
+    whepsrc.connect_pad_removed(move |_src, pad| {
+        if let Some(wrapper) = wrapper_weak.upgrade() {
+            if let Some(ghost) = wrapper.static_pad(pad.name().as_str()) {
+                let _ = ghost.set_active(false);
+                let _ = wrapper.remove_pad(&ghost);
+            }
+        }
+    });
+
     Ok(whepsrc)
 }
 
 /// The block's whepsrc session, rebuilt by the reconnect supervisor.
 struct WhepSession {
     config: Arc<SessionConfig>,
+    /// The stable bin the block exposes; the session whepsrc lives inside it.
+    wrapper: gst::glib::WeakRef<gst::Bin>,
     current: gst::glib::WeakRef<gst::Element>,
     pipeline: Option<gst::glib::WeakRef<gst::Pipeline>>,
     /// The flow has been PLAYING at least once.
@@ -400,8 +451,8 @@ struct WhepSession {
 impl WhepSession {
     fn pipeline(&mut self) -> Option<gst::Pipeline> {
         if self.pipeline.is_none() {
-            let current = self.current.upgrade()?;
-            let found = get_pipeline_from_element(&current);
+            let wrapper = self.wrapper.upgrade()?;
+            let found = get_pipeline_from_element(wrapper.upcast_ref::<gst::Element>());
             self.pipeline = found.ok().map(|p| p.downgrade());
         }
         self.pipeline.as_ref().and_then(|p| p.upgrade())
@@ -416,10 +467,14 @@ impl WhepSession {
             if let Err(e) = old.set_state(gst::State::Null) {
                 warn!("WHEP Input: old whepsrc did not reach NULL: {}", e);
             }
-            let parent = old.parent().and_then(|p| p.downcast::<gst::Bin>().ok());
-            if let Some(parent) = parent {
-                if let Err(e) = parent.remove(&old) {
+            if let Some(wrapper) = self.wrapper.upgrade() {
+                if let Err(e) = wrapper.remove(&old) {
                     warn!("WHEP Input: could not remove the old whepsrc: {}", e);
+                }
+                // The old session's ghost pads go; a new session adds its own.
+                for ghost in wrapper.src_pads() {
+                    let _ = ghost.set_active(false);
+                    let _ = wrapper.remove_pad(&ghost);
                 }
             }
         }
@@ -466,7 +521,7 @@ impl Session for WhepSession {
         let Some(pipeline) = self.pipeline() else {
             // Not in a pipeline yet is not started; a pipeline that has gone, or
             // an element that has, means the flow is gone.
-            let not_yet = self.pipeline.is_none() && self.current.upgrade().is_some();
+            let not_yet = self.pipeline.is_none() && self.wrapper.upgrade().is_some();
             return if not_yet {
                 FlowState::NotStarted
             } else {
@@ -495,14 +550,15 @@ impl Session for WhepSession {
             );
         }
 
-        let whepsrc = make_session(&self.config, generation).map_err(|e| e.to_string())?;
-        pipeline
+        let wrapper = self.wrapper.upgrade().ok_or("the block's whepsrc bin is gone")?;
+        let whepsrc = make_session(&self.config, generation, &wrapper).map_err(|e| e.to_string())?;
+        wrapper
             .add(&whepsrc)
             .map_err(|e| format!("could not add the new whepsrc: {}", e))?;
         self.current = whepsrc.downgrade();
         if let Err(e) = whepsrc.sync_state_with_parent() {
             let _ = whepsrc.set_state(gst::State::Null);
-            let _ = pipeline.remove(&whepsrc);
+            let _ = wrapper.remove(&whepsrc);
             return Err(format!("the new whepsrc did not start: {}", e));
         }
         Ok(())
