@@ -221,6 +221,17 @@ path = "tests/ice_preflight_test.rs"
 name = "isobmff_plugin_test"
 path = "tests/isobmff_plugin_test.rs"
 
+# Counts the open file descriptors of the whole process, which other tests in a shared
+# process open and close while it counts (#1044).
+[[test]]
+name = "media_player_fd_test"
+path = "tests/media_player_fd_test.rs"
+
+# Sets GST_TRACERS=leaks, which GStreamer reads once in gst::init() for the whole process.
+[[test]]
+name = "media_player_stream_leak_test"
+path = "tests/media_player_stream_leak_test.rs"
+
 # Registers stand-ins under the real ndisrc and ndisrcdemux names.
 [[test]]
 name = "ndi_input_native_video_test"
