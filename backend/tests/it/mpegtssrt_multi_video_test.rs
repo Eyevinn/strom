@@ -198,6 +198,7 @@ fn output_props() -> HashMap<String, PV> {
 
 #[test]
 fn mpegtssrt_output_builds_every_input_it_exposes() {
+    gst::init().expect("gstreamer init");
     if !common::plugins_available(&["mpegtsmux", "srtsink"]) {
         return;
     }
@@ -209,6 +210,7 @@ fn mpegtssrt_output_builds_every_input_it_exposes() {
 #[cfg(feature = "efp")]
 #[test]
 fn efpsrt_output_builds_every_input_it_exposes() {
+    gst::init().expect("gstreamer init");
     common::init_static_plugins();
     if !common::plugins_available(&["efpmux", "srtsink"]) {
         return;
@@ -221,7 +223,10 @@ fn efpsrt_output_builds_every_input_it_exposes() {
 
 /// Run a main loop on the default context, as many tests of this binary do
 /// (and the server does). The pipeline manager's bus signal watch lives on that
-/// context, so while it runs the watch takes each message off the bus.
+/// context, so while it runs the watch takes each message off the bus before a
+/// test that pops the bus can. Beside the refusal test this is its guard: a
+/// wait that pops the bus loses the error to the watch (#1254). It is a race,
+/// not a certainty, on a given run.
 fn run_default_main_loop() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
@@ -230,11 +235,18 @@ fn run_default_main_loop() {
     });
 }
 
-fn start(flow: &Flow) -> PipelineManager {
+/// Build `flow`, let `before_start` see the manager, then start it.
+fn start_with(flow: &Flow, before_start: impl FnOnce(&PipelineManager)) -> PipelineManager {
+    gst::init().expect("gstreamer init");
     run_default_main_loop();
     let mut manager = common::manager::build(flow).expect("flow builds");
+    before_start(&manager);
     manager.start().expect("flow starts");
     manager
+}
+
+fn start(flow: &Flow) -> PipelineManager {
+    start_with(flow, |_| {})
 }
 
 /// The guard for the refusal: four raw tracks fail the flow, and the error
@@ -242,22 +254,28 @@ fn start(flow: &Flow) -> PipelineManager {
 /// all, because no video link was ever made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn four_raw_video_tracks_fail_the_flow_naming_the_video_encoder() {
+    gst::init().expect("gstreamer init");
     if !common::plugins_available(REQUIRED) {
         return;
     }
     let block_id = "tsout_raw";
-    let mut manager = start(&sender_flow(block_id, common::free_udp_port(), false));
-    let bus = manager.pipeline().bus().expect("pipeline bus");
+    let mut errors_rx = None;
+    let mut manager = start_with(
+        &sender_flow(block_id, common::free_udp_port(), false),
+        |manager| {
+            let bus = manager.pipeline().bus().expect("pipeline bus");
+            errors_rx = Some(common::bus::watch_errors(&bus));
+        },
+    );
+    let errors_rx = errors_rx.expect("errors watched before start");
     // Wait for the refusal rather than for a fixed window: with the other
     // tests running beside it, the caps that trigger it can take more than the
     // 3 s this used to allow. The refusals of all four inputs come together.
-    let mut errors: Vec<_> = common::bus::first_error(&bus, Duration::from_secs(20))
-        .into_iter()
-        .collect();
-    errors.extend(common::bus::collect_errors(
-        &bus,
+    let errors = common::bus::recv_errors(
+        &errors_rx,
+        Duration::from_secs(20),
         Duration::from_millis(500),
-    ));
+    );
     let _ = manager.stop();
 
     assert!(
@@ -286,6 +304,7 @@ async fn four_raw_video_tracks_fail_the_flow_naming_the_video_encoder() {
 /// outputs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn four_encoded_video_tracks_reach_the_receiver() {
+    gst::init().expect("gstreamer init");
     if !common::plugins_available(REQUIRED) {
         return;
     }
