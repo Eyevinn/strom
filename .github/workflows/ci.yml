@@ -473,6 +473,14 @@ jobs:
     # image means bumping @playwright/test first.
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # Read-only token: the job only checks out and runs tests.
+    permissions:
+      contents: read
+    # This job does not use sccache (no RUSTC_WRAPPER). Blank the workflow-level
+    # cache keys so no step, including npm install scripts, can read them.
+    env:
+      AWS_ACCESS_KEY_ID: ""
+      AWS_SECRET_ACCESS_KEY: ""
     defaults:
       run:
         working-directory: backend/static/tests
