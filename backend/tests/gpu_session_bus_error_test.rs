@@ -70,8 +70,10 @@ fn an_error_from_another_element_is_ignored() {
 /// watch dispatches on the GLib main loop Strom starts with
 /// `start_glib_main_loop`. The process-wide tracker is replaced through the
 /// test seam, because the default one is `no_gpu` without an nvcodec encoder.
-#[test]
-fn an_error_on_the_flow_bus_is_recorded_through_the_registered_handler() {
+// Multi-thread runtime: building a `PipelineManager` expands blocks inside
+// `tokio::task::block_in_place`, which panics outside one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_on_the_flow_bus_is_recorded_through_the_registered_handler() {
     gst::init().unwrap();
     assert!(
         stand_in::register(),
@@ -129,7 +131,7 @@ fn an_error_on_the_flow_bus_is_recorded_through_the_registered_handler() {
         if std::time::Instant::now() >= deadline {
             break None;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
     };
     // The flow may already have ended on the error; this test is about the tracker.
     let _ = manager.stop();
