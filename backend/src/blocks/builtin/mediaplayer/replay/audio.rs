@@ -130,12 +130,15 @@ pub fn assemble(
     })
 }
 
+/// The decoded pieces of one track: `(TAI ns of the first sample, samples)`.
+pub type TrackPieces = Vec<(i64, Vec<f32>)>;
+
 /// A segment's clips, one per track that has audio: `tracks[k]` are the
 /// decoded pieces of the k-th audio track (see [`assemble`]). A track that
 /// leaves nothing gets no clip, and the others keep their track number.
 pub fn assemble_tracks(
     seg: i64,
-    tracks: &[Vec<(i64, Vec<f32>)>],
+    tracks: &[TrackPieces],
     lo_ns: i64,
     hi_ns: i64,
 ) -> Vec<AudioClip> {
@@ -348,7 +351,8 @@ impl Limiter {
     /// call. A sample that is not finite becomes silence.
     pub fn process(&mut self, buf: &mut [f32]) {
         let release = 1.0 - (-1.0 / (LIMITER_RELEASE_S * RATE as f64)).exp();
-        for frame in buf.chunks_exact_mut(CHANNELS) {
+        let (frames, _) = buf.as_chunks_mut::<CHANNELS>();
+        for frame in frames {
             let mut peak = 0.0f32;
             for v in frame.iter_mut() {
                 if !v.is_finite() {
@@ -794,7 +798,7 @@ mod tests {
 
     #[test]
     fn tracks_beyond_the_limit_are_not_assembled() {
-        let pieces: Vec<Vec<(i64, Vec<f32>)>> = (0..MAX_TRACKS + 2)
+        let pieces: Vec<TrackPieces> = (0..MAX_TRACKS + 2)
             .map(|_| vec![(0, vec![0.5; 100 * CHANNELS])])
             .collect();
         let clips = assemble_tracks(1, &pieces, -1_000_000, 1_000_000_000);

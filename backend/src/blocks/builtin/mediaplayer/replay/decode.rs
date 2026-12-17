@@ -26,6 +26,7 @@
 //! automatic choice in [`pick_decoder`] (diagnostics, A/B between decoders).
 //! It accepts any element, not only an H.264 decoder.
 
+use super::audio::TrackPieces;
 use super::grid::FrameGrid;
 use super::source::Segment;
 use crate::gst::SessionThreadConfig;
@@ -1172,6 +1173,9 @@ pub struct DemuxedAudio {
     pub tracks: Vec<Vec<CodedFrame>>,
     /// Audio pads beyond the limit, linked to a sink that drops them.
     pub discarded: usize,
+    /// Branches added beyond the first, which the pipeline description
+    /// builds: none for a source with one track.
+    pub extra_branches: usize,
 }
 
 /// Where the audio pads of a demuxer went (see [`demux_audio`]).
@@ -1322,26 +1326,25 @@ pub fn demux_audio(
                     p.first.get_or_insert(idx);
                     return;
                 }
+                let beyond = idx >= MAX_AUDIO_TRACKS;
+                let o: SharedOut = Arc::default();
+                if !beyond {
+                    // Registered before it is linked, so that the wait for end
+                    // of stream cannot miss it.
+                    p.extra.push((idx, Arc::clone(&o)));
+                }
+                // Not held while elements are added and linked.
+                drop(p);
                 let Some(pipeline) = weak.upgrade() else {
                     return;
                 };
-                if idx >= MAX_AUDIO_TRACKS {
-                    if p.discarded == 0 {
-                        debug!(
-                            "Replay: audio pad {} beyond {} tracks is dropped",
-                            pad.name(),
-                            MAX_AUDIO_TRACKS
-                        );
-                    }
+                if beyond {
                     if link_extra_audio(&pipeline, pad, None).is_ok() {
-                        p.discarded += 1;
+                        lock(&pads).discarded += 1;
                     }
-                    return;
-                }
-                let o: SharedOut = Arc::default();
-                match link_extra_audio(&pipeline, pad, Some(&o)) {
-                    Ok(()) => p.extra.push((idx, o)),
-                    Err(e) => debug!("Replay: audio pad {} not linked: {}", pad.name(), e),
+                } else if let Err(e) = link_extra_audio(&pipeline, pad, Some(&o)) {
+                    debug!("Replay: audio pad {} not linked: {}", pad.name(), e);
+                    lock(&pads).extra.retain(|(i, _)| *i != idx);
                 }
             });
             let done = Arc::clone(&no_more_pads);
@@ -1394,6 +1397,7 @@ pub fn demux_audio(
             let mut p = lock(&pads);
             (p.first, std::mem::take(&mut p.extra), p.discarded)
         };
+        let extra_branches = extra.len();
         let mut tracks: Vec<Vec<CodedFrame>> = Vec::new();
         let first_frames = to_frames(got);
         if let Some(i) = first {
@@ -1409,7 +1413,11 @@ pub fn demux_audio(
         while tracks.last().is_some_and(|t| t.is_empty()) {
             tracks.pop();
         }
-        Ok(DemuxedAudio { tracks, discarded })
+        Ok(DemuxedAudio {
+            tracks,
+            discarded,
+            extra_branches,
+        })
     })();
     if result.is_ok() {
         let _ = pipeline.set_state(gst::State::Null);
@@ -1433,7 +1441,7 @@ pub fn decode_audio(
     tracks: &[Vec<CodedFrame>],
     timeout: Duration,
     threads: &PipelineThreads,
-) -> Result<Vec<Vec<(i64, Vec<f32>)>>, DecodeError> {
+) -> Result<Vec<TrackPieces>, DecodeError> {
     let live: Vec<usize> = (0..tracks.len().min(MAX_AUDIO_TRACKS))
         .filter(|k| !tracks[*k].is_empty())
         .collect();
@@ -1468,7 +1476,7 @@ pub fn decode_audio(
         .map_err(|e| e.to_string())?
         .downcast::<gst::Pipeline>()
         .map_err(|_| "not a pipeline".to_string())?;
-    let result = (|| -> Result<Vec<Vec<(i64, Vec<f32>)>>, DecodeError> {
+    let result = (|| -> Result<Vec<TrackPieces>, DecodeError> {
         let errors = ErrorSlot::install(&pipeline, None)?;
         let mut branches = Vec::new();
         for (i, k) in live.iter().enumerate() {
@@ -2367,6 +2375,7 @@ pub(super) mod tests {
                 .unwrap_or_else(|e| panic!("{}: {:?}", mux, e));
                 assert_eq!(frames.tracks.len(), 1, "{}: one track", mux);
                 assert_eq!(frames.discarded, 0);
+                assert_eq!(frames.extra_branches, 0, "{}: no extra branch", mux);
                 let frames = &frames.tracks[0];
                 assert!(frames.len() > 20, "{}: {} AAC frames", mux, frames.len());
                 assert!(frames.windows(2).all(|w| w[0].pts <= w[1].pts));
@@ -2420,7 +2429,7 @@ pub(super) mod tests {
             &PipelineThreads::Outside,
         )
         .unwrap();
-        let pieces: Vec<Vec<(i64, Vec<f32>)>> = pieces
+        let pieces: Vec<TrackPieces> = pieces
             .into_iter()
             .map(|t| t.into_iter().map(|(p, d)| (p - origin, d)).collect())
             .collect();
@@ -2473,6 +2482,9 @@ pub(super) mod tests {
             let d = demux_ts(&obj);
             assert_eq!(d.tracks.len(), n);
             assert_eq!(d.discarded, 0);
+            // One track builds only the branch the pipeline description has;
+            // each further track adds one.
+            assert_eq!(d.extra_branches, n - 1, "{n} tracks");
             assert!(d.tracks.iter().all(|t| t.len() > 20), "{n} tracks");
         }
     }
@@ -2490,6 +2502,27 @@ pub(super) mod tests {
         assert_eq!(d.discarded, 2);
         assert!(d.tracks.iter().all(|t| t.len() > 20));
         assert_eq!(clips_of(&obj).len(), audio::MAX_TRACKS);
+    }
+
+    /// The k-th track is the k-th audio pad the muxer wrote: tracks of
+    /// rising level come out in rising order.
+    #[test]
+    fn the_k_th_track_is_the_k_th_audio_pad() {
+        let tracks = [(2, 440, 0.1), (2, 440, 0.2), (2, 440, 0.4), (2, 440, 0.8)];
+        let Some(obj) = ts_object(&tracks) else {
+            return;
+        };
+        let clips = clips_of(&obj);
+        assert_eq!(clips.len(), 4);
+        let peak = |c: &audio::AudioClip| c.data.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let peaks: Vec<f32> = clips.iter().map(peak).collect();
+        for (k, c) in clips.iter().enumerate() {
+            assert_eq!(c.track, k);
+        }
+        for k in 1..4 {
+            let ratio = peaks[k] / peaks[k - 1];
+            assert!((1.5..2.6).contains(&ratio), "track {k}: {peaks:?}");
+        }
     }
 
     /// Two and four tracks are decoded to a clip each, and what is heard is

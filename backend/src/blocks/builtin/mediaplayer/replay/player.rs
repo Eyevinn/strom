@@ -738,7 +738,7 @@ impl ReplayPlayer {
         let base = seg.first_sample_tai();
         // A little beyond the segment: its last AAC frame may end after it.
         const BEYOND: i64 = 25_000_000;
-        let pieces: Vec<Vec<(i64, Vec<f32>)>> = pieces
+        let pieces: Vec<audio::TrackPieces> = pieces
             .into_iter()
             .map(|track| {
                 track
