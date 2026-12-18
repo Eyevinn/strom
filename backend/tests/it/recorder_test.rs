@@ -185,7 +185,10 @@ mod wait_for_eos_report_test {
             "last ",
             "digraph",
         ] {
-            assert!(report.contains(needle), "report lacks {needle:?}:\n{report}");
+            assert!(
+                report.contains(needle),
+                "report lacks {needle:?}:\n{report}"
+            );
         }
     }
 }
