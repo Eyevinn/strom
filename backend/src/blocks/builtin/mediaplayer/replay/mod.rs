@@ -1366,10 +1366,14 @@ mod tests {
         for (k, (pts, tai)) in frames.iter().enumerate() {
             let k = k as u64;
             assert_eq!(*pts, k * 40_000_000, "PTS of frame {}", k);
+            // The second clip's in-point, TAI 2.500 s, is not on the 25p grid
+            // of the source (frames start at whole multiples of 40 ms): it
+            // is inside the frame that starts at 2.480 s, which is the
+            // picture the clip starts with and the first of the 25 after it.
             let from = if k < 25 {
                 1_800_000_001_000_000_000 + k * 40_000_000
             } else {
-                1_800_000_002_500_000_000 + (k - 25) * 40_000_000
+                1_800_000_002_480_000_000 + (k - 25) * 40_000_000
             };
             assert_eq!(*tai, from, "source frame of {}", k);
         }
@@ -1552,8 +1556,20 @@ mod tests {
         let venc = gst::ElementFactory::make("x264enc")
             .property_from_str("speed-preset", "ultrafast")
             .property("bframes", 2u32)
+            // Several GOPs, as a recording has: splitmuxsink releases a GOP
+            // when the next one starts.
+            .property("key-int-max", 25u32)
             .build()
             .unwrap();
+        // Pictures leaving the encoder, to tell an encoder that lost them
+        // from a recording that did.
+        let encoded = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = std::sync::Arc::clone(&encoded);
+        let venc_src = venc.static_pad("src").unwrap();
+        venc_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
         let chain: Vec<gst::Element> = ["audioconvert", "audioresample", "avenc_aac"]
             .iter()
             .map(|f| gst::ElementFactory::make(f).build().unwrap())
@@ -1639,13 +1655,18 @@ mod tests {
         };
         let (video, audio) = (sink("v"), sink("a"));
         play.set_state(gst::State::Playing).unwrap();
-        let mut frames = 0;
-        while video
-            .try_pull_sample(gst::ClockTime::from_seconds(10))
-            .is_some()
-        {
-            frames += 1;
-        }
+        // Both streams are drained at once: the demuxer feeds them from one
+        // thread, and one that is not read must not hold the other.
+        let video_reader = std::thread::spawn(move || {
+            let mut frames = 0;
+            while video
+                .try_pull_sample(gst::ClockTime::from_seconds(10))
+                .is_some()
+            {
+                frames += 1;
+            }
+            frames
+        });
         let mut audio_ns = 0u64;
         let mut sound = 0.0f64;
         while let Some(s) = audio.try_pull_sample(gst::ClockTime::from_seconds(10)) {
@@ -1660,7 +1681,15 @@ mod tests {
                 .map(|c| f32::from_le_bytes(*c).abs() as f64)
                 .sum::<f64>();
         }
+        let frames = video_reader.join().unwrap();
         play.set_state(gst::State::Null).unwrap();
+        eprintln!(
+            "pictures encoded {}, in the file {}; audio in the file {} ns; file {} bytes",
+            encoded.load(std::sync::atomic::Ordering::Relaxed),
+            frames,
+            audio_ns,
+            std::fs::metadata(&files[0]).map_or(0, |m| m.len())
+        );
         assert_eq!(frames, 70, "pictures in the file");
         assert!(
             audio_ns.abs_diff(2_800_000_000) <= 150_000_000,
