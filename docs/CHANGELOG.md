@@ -2,6 +2,14 @@
 
 All notable changes to the Strom GStreamer Flow Engine project.
 
+## [Unreleased]
+
+### Changed
+- Audio Mixer: the main limiter now sits after the master fader and mute, not before them, so a master fader above unity (up to +6 dB) can no longer push program audio past the limiter's ceiling. The main meter still reads after the fader and the limiter. The limiter is on by default (`main_limiter_enabled` defaults to `true`, was `false`) and its threshold default is the shared -3 dB. Before, a hot mix with the limiter off, or a raised fader with it on, clipped the main output
+
+### Upgrade notes
+- Audio Mixer: mixer flows that do not set `main_limiter_enabled` are now limited at -3 dB after the master fader. Their main output is at most about -3 dBFS and can sound different on a hot mix; set `main_limiter_enabled` to `false` to keep the old, unlimited main bus. A flow that sets `main_limiter_enabled` itself keeps its choice, but its limiter now acts after the master fader. The default `stromdsp` backend's limiter already looks ahead 5 ms while off, so it adds no latency; the `lsp-lv2` backend is not checked for that
+
 ## [0.9.0] - 2026-12-18
 
 ### Added

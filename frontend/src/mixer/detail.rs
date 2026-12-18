@@ -415,7 +415,7 @@ impl MixerEditor {
                     .on_hover_text("Reset")
                     .clicked()
                 {
-                    self.main_limiter_enabled = false;
+                    self.main_limiter_enabled = true;
                     self.main_limiter_threshold = DEFAULT_LIMITER_THRESHOLD;
                     self.bypass_throttle();
                     self.update_main_processing_param(ctx, "limiter", "enabled");

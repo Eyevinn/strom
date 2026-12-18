@@ -10,6 +10,7 @@ use strom_types::block::ExposedProperty;
 use strom_types::mixer::{
     DEFAULT_GATE_HOLD, DEFAULT_GATE_REDUCTION, DEFAULT_INTERNAL_BUS_LATENCY_MS,
     DEFAULT_LIMITER_ATTACK, DEFAULT_LIMITER_LOOKAHEAD, DEFAULT_LIMITER_RELEASE,
+    DEFAULT_LIMITER_THRESHOLD,
 };
 use strom_types::PropertyValue;
 
@@ -1855,4 +1856,163 @@ fn test_translate_stromdsp_properties() {
     let r = translate_property_for_element(&lim, "th", &PropertyValue::Float(0.1));
     assert_eq!(r[0].0, "threshold");
     assert!((float(&r[0].1) + 20.0).abs() < 1e-6);
+}
+
+// ---- Main limiter: after the master fader, on by default (#1023) ----
+
+/// The element a pad of `id` is linked to, without the instance prefix.
+fn main_bus_next(m: &Assembled, id: &str) -> String {
+    let peer = m
+        .element(id)
+        .static_pad("src")
+        .unwrap_or_else(|| panic!("{id} has no src pad"))
+        .peer()
+        .unwrap_or_else(|| panic!("{id} src is not linked"))
+        .parent_element()
+        .expect("peer pad has a parent element");
+    peer.name()
+        .trim_start_matches(&format!("{INSTANCE}:"))
+        .to_string()
+}
+
+#[test]
+fn test_main_bus_limiter_is_after_the_fader_and_before_the_meter() {
+    // Guards #1023: the limiter was linked before main_volume, so a master
+    // fader above unity pushed the output past the ceiling. Reverting the link
+    // order makes main_volume feed main_level and main_eq feed main_limiter.
+    let m = assemble(&small_mixer_props(&[]));
+    let chain = [
+        ("main_comp", "main_eq"),
+        ("main_eq", "main_volume"),
+        ("main_volume", "main_limiter"),
+        ("main_limiter", "main_level"),
+        ("main_level", "main_out_tee"),
+    ];
+    for (from, to) in chain {
+        assert_eq!(main_bus_next(&m, from), to, "{from} should feed {to}");
+    }
+}
+
+#[test]
+fn test_main_limiter_defaults_to_on_at_the_shared_threshold() {
+    // Guards #1023: the builder, the block definition and the GUI default to
+    // an enabled limiter. Reverting the builder default to `false` or the
+    // threshold literal to another value fails here.
+    let def = mixer_definition();
+    assert!(
+        matches!(
+            exposed(&def, "main_limiter_enabled").default_value,
+            Some(PropertyValue::Bool(true))
+        ),
+        "definition default is {:?}",
+        exposed(&def, "main_limiter_enabled").default_value
+    );
+    assert!(
+        matches!(
+            exposed(&def, "main_limiter_threshold").default_value,
+            Some(PropertyValue::Float(t)) if t == DEFAULT_LIMITER_THRESHOLD as f64
+        ),
+        "definition threshold default is {:?}",
+        exposed(&def, "main_limiter_threshold").default_value
+    );
+
+    // Neither property set: the builder's own defaults apply.
+    let m = assemble(&small_mixer_props(&[]));
+    let lim = m.element("main_limiter");
+    assert_eq!(type_name(lim), "StromDspLimiter");
+    assert!(lim.property::<bool>("enabled"), "limiter is off by default");
+    assert_eq!(lim.property::<f32>("threshold"), DEFAULT_LIMITER_THRESHOLD);
+
+    // An explicit choice still wins.
+    let off = assemble(&small_mixer_props(&[(
+        "main_limiter_enabled",
+        PropertyValue::Bool(false),
+    )]));
+    assert!(!off.element("main_limiter").property::<bool>("enabled"));
+}
+
+/// Loudest main output peak in dB, measured at `main_out_tee` while a full
+/// scale 440 Hz tone plays into channel 1. Measuring starts once the tone has
+/// arrived and half a second has passed, so the limiter has settled.
+fn main_peak_db(properties: &HashMap<String, PropertyValue>) -> f64 {
+    let m = assemble(properties);
+    tap(&m, "main_out_tee", "audio/x-raw", "tap_main");
+    let src = gst::ElementFactory::make("audiotestsrc")
+        .property("is-live", true)
+        .property("volume", 1.0f64)
+        .build()
+        .unwrap();
+    m.pipeline.add(&src).unwrap();
+    src.link_pads(None, m.element("convert_0"), Some("sink"))
+        .unwrap();
+    m.pipeline.set_state(gst::State::Playing).unwrap();
+
+    let bus = m.pipeline.bus().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut heard = false;
+    let mut settle = 0;
+    let mut peaks = Vec::new();
+    while peaks.len() < 10 {
+        assert!(Instant::now() < deadline, "no main level in time");
+        let Some(msg) = bus.timed_pop_filtered(
+            gst::ClockTime::from_mseconds(50),
+            &[gst::MessageType::Error, gst::MessageType::Element],
+        ) else {
+            continue;
+        };
+        if let gst::MessageView::Error(err) = msg.view() {
+            panic!("pipeline error: {err:?}");
+        }
+        let (Some(from), Some(structure)) = (msg.src(), msg.structure()) else {
+            continue;
+        };
+        if structure.name() != "level" || from.name() != "tap_main" {
+            continue;
+        }
+        let peak = extract_level_values(structure, "peak")
+            .into_iter()
+            .fold(f64::NEG_INFINITY, f64::max);
+        if !heard {
+            heard = peak > -40.0;
+        } else if settle < 10 {
+            settle += 1;
+        } else {
+            peaks.push(peak);
+        }
+    }
+    peaks.into_iter().fold(f64::NEG_INFINITY, f64::max)
+}
+
+#[test]
+fn test_main_fader_above_unity_stays_under_the_limiter_ceiling() {
+    // Guards #1023: a hot tone at +6 dB of master fader. With the limiter
+    // after the fader and on by default the main peak stays at the ceiling;
+    // before the change it was about +6 dB, or +3 dB with the limiter before
+    // the fader. The limiter is left at its defaults on purpose, so this also
+    // covers the default.
+    let tolerance_db = 1.0;
+    let ceiling = DEFAULT_LIMITER_THRESHOLD as f64;
+
+    let hot = small_mixer_props(&[("main_fader", PropertyValue::Float(2.0))]);
+    {
+        // StromDspLimiter, not the identity fallback, which would pass audio
+        // through and make the peak check below meaningless.
+        let m = assemble(&hot);
+        assert_eq!(type_name(m.element("main_limiter")), "StromDspLimiter");
+    }
+    let limited = main_peak_db(&hot);
+    assert!(
+        limited <= ceiling + tolerance_db,
+        "main peak {limited} dB is over the {ceiling} dB ceiling (+{tolerance_db} dB tolerance)"
+    );
+
+    // Control: the same signal is over the ceiling with the limiter off, so
+    // the check above is measuring the limiter and not a quiet input.
+    let mut unlimited = hot.clone();
+    unlimited.insert("main_limiter_enabled".to_string(), PropertyValue::Bool(false));
+    let raw = main_peak_db(&unlimited);
+    assert!(
+        raw > ceiling + tolerance_db,
+        "control: main peak {raw} dB with the limiter off is not over the ceiling"
+    );
 }
