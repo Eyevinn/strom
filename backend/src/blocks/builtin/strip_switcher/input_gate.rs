@@ -1,0 +1,283 @@
+//! The gate in front of each input: an input that nothing shows is not
+//! processed.
+//!
+//! An input is *shown* when it is on `program`, on `preview` (`buses` = 2) or a
+//! tile of the current strip set. With one strip set that is the first
+//! `strip_inputs` inputs; with more sets it is the inputs of `strip_set`. A
+//! hidden input's video buffers are dropped by a BUFFER probe on the sink pad of
+//! `input_<i>`, in front of the GPU-to-system download and the converter, so a
+//! hidden input costs a queue and a probe and no more. Events (stream-start,
+//! caps, segment, EOS, flush) are not touched: a caps change on a hidden input
+//! is handled when it happens, not at the moment of a cut.
+//!
+//! The probe is a BUFFER probe, not a `valve`: on GStreamer 1.22 a closed
+//! `valve` (`drop-mode` `forward-sticky-events`) also drops flush events and
+//! refuses serialized queries.
+//!
+//! The probe reads one `AtomicBool` and nothing else: no lock, no allocation,
+//! no formatting, and it holds no GStreamer object (the closure owns an
+//! `Arc<InputGates>` and an index). The state is per block instance: one
+//! [`InputGates`] is shared by the block's selectors and its strip mixer, which
+//! is how the live path (`set_program`, `set_strip_set`) finds it.
+//!
+//! A cut applies in two steps, so a gate is open before anything switches to its
+//! input and shut only when nothing uses the input any more:
+//! [`InputGates::open_for`] opens what the new state shows (on top of what the
+//! old state showed), the selectors switch, [`InputGates::commit`] shuts the
+//! rest.
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Marks "no input" for a bus the block does not have.
+const NONE: usize = usize::MAX;
+
+/// One live change of what is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Program(usize),
+    Preview(usize),
+    StripSet(usize),
+}
+
+pub struct InputGates {
+    open: Vec<AtomicBool>,
+    num_inputs: usize,
+    strip_inputs: usize,
+    sets: usize,
+    program: AtomicUsize,
+    preview: AtomicUsize,
+    strip_set: AtomicUsize,
+    /// Serializes live changes; the probe never takes it.
+    changes: Mutex<()>,
+}
+
+impl InputGates {
+    /// The gates of a block as it is built. `preview` is `None` with one bus.
+    pub fn new(
+        num_inputs: usize,
+        strip_inputs: usize,
+        sets: usize,
+        program: usize,
+        preview: Option<usize>,
+        strip_set: usize,
+    ) -> Arc<Self> {
+        let gates = Arc::new(InputGates {
+            open: (0..num_inputs).map(|_| AtomicBool::new(false)).collect(),
+            num_inputs,
+            strip_inputs: strip_inputs.max(1),
+            sets: sets.max(1),
+            program: AtomicUsize::new(program),
+            preview: AtomicUsize::new(preview.unwrap_or(NONE)),
+            strip_set: AtomicUsize::new(strip_set),
+            changes: Mutex::new(()),
+        });
+        gates.apply(gates.state(None), false);
+        gates
+    }
+
+    /// Whether input `i` is shown with program, preview and strip set as given.
+    fn shown(&self, i: usize, (program, preview, set): (usize, usize, usize)) -> bool {
+        if i == program || i == preview {
+            return true;
+        }
+        if self.sets <= 1 {
+            i < self.strip_inputs
+        } else {
+            i / self.strip_inputs == set && i < self.sets * self.strip_inputs
+        }
+    }
+
+    /// The current state, with `change` applied when given.
+    fn state(&self, change: Option<Change>) -> (usize, usize, usize) {
+        let mut s = (
+            self.program.load(Ordering::Relaxed),
+            self.preview.load(Ordering::Relaxed),
+            self.strip_set.load(Ordering::Relaxed),
+        );
+        match change {
+            Some(Change::Program(v)) => s.0 = v,
+            Some(Change::Preview(v)) => s.1 = v,
+            Some(Change::StripSet(v)) => s.2 = v,
+            None => {}
+        }
+        s
+    }
+
+    /// Set every gate to the state `s` shows; with `only_open` a gate that
+    /// `s` shows is opened and no gate is shut.
+    fn apply(&self, s: (usize, usize, usize), only_open: bool) {
+        for i in 0..self.num_inputs {
+            if self.shown(i, s) {
+                self.open[i].store(true, Ordering::Relaxed);
+            } else if !only_open {
+                self.open[i].store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Step one of a cut: open the gates of what `change` will show. Nothing
+    /// is shut yet. Call it before the selector switches.
+    pub fn open_for(&self, change: Change) {
+        let _g = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply(self.state(Some(change)), true);
+    }
+
+    /// Step two of a cut: record `change` and shut the gates of the inputs no
+    /// bus and no tile uses any more. Call it after the selector switched.
+    pub fn commit(&self, change: Change) {
+        let _g = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        match change {
+            Change::Program(v) => self.program.store(v, Ordering::Relaxed),
+            Change::Preview(v) => self.preview.store(v, Ordering::Relaxed),
+            Change::StripSet(v) => self.strip_set.store(v, Ordering::Relaxed),
+        }
+        self.apply(self.state(None), false);
+    }
+
+    /// Whether input `i`'s gate is open (for tests).
+    #[cfg(test)]
+    pub fn is_open(&self, i: usize) -> bool {
+        self.open
+            .get(i)
+            .map(|g| g.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    }
+
+    /// Watch `pad` (the sink pad of input `i`'s `input_<i>`) and drop its
+    /// buffers while the gate is shut.
+    ///
+    /// Per buffer, so: one relaxed atomic load, nothing else. Reason for a
+    /// BUFFER probe: a hidden input must not reach the download and the
+    /// converter, and `valve` is not safe on 1.22 (see the module header).
+    pub fn install(self: &Arc<Self>, pad: &gst::Pad, i: usize) {
+        let gates = Arc::clone(self);
+        pad.add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+            move |_, _| {
+                if gates.open[i].load(Ordering::Relaxed) {
+                    gst::PadProbeReturn::Ok
+                } else {
+                    gst::PadProbeReturn::Drop
+                }
+            },
+        );
+    }
+}
+
+/// Quark under which an element of the block keeps the block's gates.
+const GATES: &str = "strom-strip-switcher-gates";
+
+/// Let `element` (a selector or the strip mixer) find the block's gates.
+pub fn attach(element: &gst::Element, gates: &Arc<InputGates>) {
+    // SAFETY: the key is only ever used with `Arc<InputGates>` (see `of`).
+    unsafe { element.set_data(GATES, Arc::clone(gates)) }
+}
+
+/// The gates of the block `element` belongs to, if `attach` was called on it.
+pub fn of(element: &gst::Element) -> Option<Arc<InputGates>> {
+    // SAFETY: only `attach` stores under this key, always an `Arc<InputGates>`.
+    unsafe {
+        element
+            .data::<Arc<InputGates>>(GATES)
+            .map(|p| Arc::clone(p.as_ref()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_set(g: &InputGates) -> Vec<usize> {
+        (0..g.num_inputs).filter(|i| g.is_open(*i)).collect()
+    }
+
+    #[test]
+    fn one_set_shows_the_strip_inputs_and_the_buses() {
+        let g = InputGates::new(8, 3, 1, 0, None, 0);
+        assert_eq!(open_set(&g), [0, 1, 2]);
+        let g = InputGates::new(8, 3, 1, 5, Some(7), 0);
+        assert_eq!(open_set(&g), [0, 1, 2, 5, 7]);
+    }
+
+    #[test]
+    fn several_sets_show_the_current_set() {
+        let g = InputGates::new(8, 2, 3, 7, None, 1);
+        assert_eq!(open_set(&g), [2, 3, 7]);
+        // Input 6 and 7 are after the last set (3 sets of 2 = 6 inputs).
+        let g = InputGates::new(8, 2, 3, 0, Some(6), 2);
+        assert_eq!(open_set(&g), [0, 4, 5, 6]);
+    }
+
+    #[test]
+    fn a_cut_opens_before_it_closes() {
+        let g = InputGates::new(6, 2, 1, 0, Some(1), 0);
+        assert_eq!(open_set(&g), [0, 1]);
+        g.open_for(Change::Program(4));
+        // Nothing shut yet, the new one open.
+        assert_eq!(open_set(&g), [0, 1, 4]);
+        g.commit(Change::Program(4));
+        assert_eq!(open_set(&g), [0, 1, 4]);
+        g.open_for(Change::Program(5));
+        assert!(g.is_open(4) && g.is_open(5));
+        g.commit(Change::Program(5));
+        assert_eq!(open_set(&g), [0, 1, 5]);
+    }
+
+    #[test]
+    fn an_input_stays_open_while_a_bus_or_tile_uses_it() {
+        let g = InputGates::new(6, 2, 3, 2, Some(2), 1);
+        assert_eq!(open_set(&g), [2, 3]);
+        g.open_for(Change::Preview(4));
+        g.commit(Change::Preview(4));
+        // Program still has 2.
+        assert_eq!(open_set(&g), [2, 3, 4]);
+        g.open_for(Change::StripSet(0));
+        g.commit(Change::StripSet(0));
+        assert_eq!(open_set(&g), [0, 1, 2, 4]);
+    }
+
+    #[test]
+    fn the_probe_drops_buffers_while_shut_and_passes_events() {
+        gst::init().unwrap();
+        let g = InputGates::new(2, 1, 1, 0, None, 0);
+        let pipeline = gst::Pipeline::new();
+        let src = gst::ElementFactory::make("appsrc")
+            .property("format", gst::Format::Time)
+            .build()
+            .unwrap();
+        let id = gst::ElementFactory::make("identity").build().unwrap();
+        let sink = gst::ElementFactory::make("appsink")
+            .property("sync", false)
+            .build()
+            .unwrap();
+        pipeline.add_many([&src, &id, &sink]).unwrap();
+        gst::Element::link_many([&src, &id, &sink]).unwrap();
+        // Input 1 is hidden.
+        g.install(&id.static_pad("sink").unwrap(), 1);
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        sink.static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                c.fetch_add(1, Ordering::SeqCst);
+                gst::PadProbeReturn::Ok
+            });
+        let appsrc = src.clone().downcast::<gstreamer_app::AppSrc>().unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        for _ in 0..3 {
+            appsrc.push_buffer(gst::Buffer::from_slice([0u8; 4])).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(count.load(Ordering::SeqCst), 0, "shut: no buffer through");
+        g.open_for(Change::Program(1));
+        for _ in 0..3 {
+            appsrc.push_buffer(gst::Buffer::from_slice([0u8; 4])).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(count.load(Ordering::SeqCst), 3, "open: buffers through");
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
+}

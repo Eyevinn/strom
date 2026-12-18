@@ -44,6 +44,17 @@
 //! (see docs/UPSTREAM_NOTES.md, Switching). The queues in front of the sink
 //! pads are there as well.
 //!
+//! # Hidden inputs are not processed
+//!
+//! An input is *shown* when it is on `program`, on `preview`, or a tile of the
+//! current strip set (with one set: one of the first `strip_inputs` inputs). The
+//! video buffers of an input that is not shown are dropped at the sink pad of
+//! `input_<i>`, before the GPU-to-system download and `videoconvert_<i>`, so a
+//! hidden input costs no download and no conversion. Events still pass. The set
+//! of shown inputs is computed at build and on every `program`, `preview` and
+//! `strip_set` change; a gate opens before the selector switches to its input
+//! and shuts when no bus and no tile uses the input. See `input_gate`.
+//!
 //! The block exists so a monitor of many sources costs one encode, not one per
 //! source, and so the program and the strip are cut from the same frames.
 //! Labels, tally and anything else drawn over the strip belong to the client,
@@ -68,6 +79,7 @@
 
 mod builder;
 mod definition;
+mod input_gate;
 pub mod layout;
 
 pub use builder::{
