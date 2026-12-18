@@ -115,6 +115,9 @@ pub struct PlayerStats {
     pub has_audio: AtomicBool,
     /// Level of the audio pushed (tick thread writes).
     pub audio_levels: super::super::audio::AudioLevels,
+    /// The labels of the audio tracks the player found in its source, one per
+    /// track (`None` where the source gives none). The length is the count.
+    pub audio_track_labels: Mutex<Vec<Option<String>>>,
     pub config: PlayerConfig,
     /// TAI extent of the player's source, `[start, end)` (source time).
     pub start_tai: AtomicI64,
@@ -193,6 +196,13 @@ pub struct PlayerStats {
 }
 
 impl PlayerStats {
+    /// The player decoded a segment with `count` audio tracks. The labels
+    /// stay as they were for the tracks that were there, and are `None` for
+    /// new ones.
+    pub fn note_audio_tracks(&self, count: usize) {
+        lock(&self.audio_track_labels).resize(count, None);
+    }
+
     pub fn new(block_id: &str) -> Self {
         Self::with_config(block_id, PlayerConfig::default())
     }
@@ -208,6 +218,7 @@ impl PlayerStats {
             block_id: block_id.to_string(),
             has_audio: AtomicBool::new(false),
             audio_levels: Default::default(),
+            audio_track_labels: Mutex::new(Vec::new()),
             ident: Mutex::new(ident),
             offset_ns: AtomicI64::new(offset_ns),
             pending_source: Mutex::new(None),

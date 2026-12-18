@@ -60,7 +60,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Instant;
 use strom_types::replay::{
     ReplayCause, ReplayEvent, ReplayEventKind, ReplayJogGrid, ReplayLiveMarginSource, ReplayMark,
-    ReplayReady, ReplayTarget,
+    ReplayReady, ReplayTarget, MAX_AUDIO_TRACKS,
 };
 use strom_types::FlowId;
 use tracing::warn;
@@ -562,9 +562,12 @@ pub struct ReplayTimeline {
     slewing: AtomicBool,
     /// `follow_live` as a command set it for the run.
     follow_live_set: Mutex<Option<bool>>,
-    /// A command has been applied this run (`start_mode` only acts before).
     /// The audio switch (`audio` command), on by default.
     audio_on: AtomicBool,
+    /// The tracks the `audio` command chose (0-based, sorted, no repeats);
+    /// `None` = all.
+    audio_tracks: Mutex<Option<Vec<u32>>>,
+    /// A command has been applied this run (`start_mode` only acts before).
     commanded: AtomicBool,
     /// The group became ready with `start_mode: live`: the next look at the
     /// cursor takes it live.
@@ -666,6 +669,7 @@ impl ReplayTimeline {
             slewing: AtomicBool::new(false),
             follow_live_set: Mutex::new(None),
             audio_on: AtomicBool::new(true),
+            audio_tracks: Mutex::new(None),
             commanded: AtomicBool::new(false),
             start_live: AtomicBool::new(false),
             resume_live: AtomicBool::new(false),
@@ -731,6 +735,7 @@ impl ReplayTimeline {
             // one, and a group that follows refuses every other command.
             *lock(&self.follow) = None;
             self.audio_on.store(true, Ordering::Relaxed);
+            *lock(&self.audio_tracks) = None;
             self.commanded.store(false, Ordering::Relaxed);
             self.start_live.store(false, Ordering::Relaxed);
             self.resume_live.store(false, Ordering::Relaxed);
@@ -830,6 +835,39 @@ impl ReplayTimeline {
     /// The audio switch: off silences the audio outputs whatever the speed.
     pub fn audio_on(&self) -> bool {
         self.audio_on.load(Ordering::Relaxed)
+    }
+
+    /// The tracks the `audio` command chose, sorted; `None` = all.
+    pub fn audio_tracks(&self) -> Option<Vec<u32>> {
+        lock(&self.audio_tracks).clone()
+    }
+
+    /// The chosen tracks as a mask for the players' audio output (bit k =
+    /// track k).
+    pub fn audio_track_mask(&self) -> super::audio::TrackMask {
+        super::audio::TrackMask::of(lock(&self.audio_tracks).as_deref())
+    }
+
+    /// Take an `audio` command's track choice. Refuses, changing nothing,
+    /// an index at or above the cap.
+    pub(super) fn set_audio_tracks(&self, tracks: &Option<Vec<u32>>) -> Result<(), CommandError> {
+        let sel = match tracks {
+            None => None,
+            Some(t) => {
+                if let Some(bad) = t.iter().find(|k| **k as usize >= MAX_AUDIO_TRACKS) {
+                    return Err(CommandError::OutOfRange(format!(
+                        "audio: audio_tracks index {} is not below {}, the most tracks kept",
+                        bad, MAX_AUDIO_TRACKS
+                    )));
+                }
+                let mut v = t.clone();
+                v.sort_unstable();
+                v.dedup();
+                Some(v)
+            }
+        };
+        *lock(&self.audio_tracks) = sel;
+        Ok(())
     }
 
     /// The first player's start mode.

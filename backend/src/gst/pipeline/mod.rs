@@ -200,6 +200,9 @@ pub struct PipelineManager {
     element_setup_fns: Vec<crate::blocks::ElementSetupFn>,
     /// Stop drain functions from blocks (run when the pipeline is stopped)
     stop_drain_fns: Vec<crate::blocks::StopDrainFn>,
+    /// The absolute-timestamp clock warning `configure_clock` logged at the last
+    /// start, kept so a test can see the flow-start check ran.
+    absolute_pts_warning: Option<String>,
     /// Set when a stop begins. The bus handler then does not report an EOS
     /// as the flow ending on its own: a stop drain may cause one.
     stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -695,5 +698,70 @@ mod tests {
         // Should have only 2 original elements, no tee
         assert_eq!(manager.elements.len(), 2);
         assert!(!manager.elements.contains_key("auto_tee_src"));
+    }
+
+    /// A flow with one Reference Timestamp block (id `ts1`) and one plain
+    /// element, on `clock_type`, with `direct_media_timing` as given.
+    fn absolute_pts_flow(
+        clock_type: strom_types::flow::GStreamerClockType,
+        direct_media_timing: Option<bool>,
+    ) -> Flow {
+        let mut flow = Flow::new("abs-pts");
+        flow.properties.clock_type = clock_type;
+        flow.properties.direct_media_timing = direct_media_timing;
+        flow.blocks.push(BlockInstance {
+            id: "ts1".to_string(),
+            block_definition_id: "builtin.reference_timestamp".to_string(),
+            name: None,
+            properties: HashMap::new(),
+            position: strom_types::block::Position { x: 0.0, y: 0.0 },
+            runtime_data: None,
+            computed_external_pads: None,
+        });
+        flow
+    }
+
+    /// Build the flow and run `configure_clock`, as `start()` does, and return
+    /// the warning it recorded.
+    fn warning_after_configure_clock(flow: &Flow) -> Option<String> {
+        gst::init().unwrap();
+        let registry = BlockRegistry::new("test_blocks.json");
+        let mut manager = PipelineManager::new(
+            flow,
+            EventBroadcaster::default(),
+            &registry,
+            default_test_ice_servers(),
+            "all".to_string(),
+            None,
+            std::path::PathBuf::from("./media"),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(manager.absolute_pts_warning.is_none(), "set only at start");
+        manager.configure_clock().unwrap();
+        manager.absolute_pts_warning.clone()
+    }
+
+    /// Guards the call in `configure_clock`: removing it, or moving it into the
+    /// direct-media-timing branch, fails these tests. The Reference Timestamp
+    /// stamper is Strom's own element, so no plugin is needed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn configure_clock_warns_for_absolute_pts_on_monotonic_clock() {
+        use strom_types::flow::GStreamerClockType;
+        for direct in [None, Some(false), Some(true)] {
+            let flow = absolute_pts_flow(GStreamerClockType::Monotonic, direct);
+            let msg = warning_after_configure_clock(&flow)
+                .unwrap_or_else(|| panic!("no warning with direct_media_timing={direct:?}"));
+            assert!(msg.contains("ts1"), "{msg}");
+            assert!(msg.contains("Monotonic"), "{msg}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn configure_clock_does_not_warn_on_a_wall_clock() {
+        use strom_types::flow::GStreamerClockType;
+        let flow = absolute_pts_flow(GStreamerClockType::Realtime, None);
+        assert!(warning_after_configure_clock(&flow).is_none());
     }
 }

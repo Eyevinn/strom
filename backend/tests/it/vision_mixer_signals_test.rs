@@ -268,3 +268,142 @@ async fn unknown_transition_between_inputs_keeps_fade_to_black() {
     assert!(result.is_err(), "an unknown name must be refused");
     assert!(ftb, "a refused take must not cancel fade-to-black");
 }
+
+/// The next event on `rx` that `pick` accepts, or `None` after 10 s.
+async fn next_event(
+    rx: &mut tokio::sync::broadcast::Receiver<strom_types::StromEvent>,
+    pick: impl Fn(&strom_types::StromEvent) -> bool,
+) -> Option<strom_types::StromEvent> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await {
+            Ok(Ok(event)) if pick(&event) => return Some(event),
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Selecting a PiP for preview and changing a PiP's layout both go out as
+/// events (issue #993), from `AppState`, so REST and MCP callers alike are
+/// covered. The layout event carries the values after clamping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pip_preview_and_pip_config_are_broadcast() {
+    use strom_types::vision_mixer::{NormRect, Zone};
+    use strom_types::StromEvent;
+
+    let block_id = "vmsig_pip_events";
+    gstreamer::init().unwrap();
+    common::init_static_plugins();
+    strom::gpu::detect_gpu_capabilities();
+
+    let flow = build_flow(
+        block_id,
+        2,
+        2,
+        &[
+            ("num_pips", "1"),
+            ("initial_pgm_source", "input:0"),
+            ("initial_pvw_source", "input:1"),
+        ],
+    );
+    let flow_id = flow.id;
+    let state = common::state::new();
+    let mut events = state.events().subscribe();
+    state.upsert_flow(flow).await.expect("upsert_flow failed");
+    state.start_flow(&flow_id).await.expect("start_flow failed");
+
+    state
+        .select_vision_mixer_pip_for_preview(&flow_id, block_id, 0)
+        .await
+        .expect("select pip for preview");
+    let preview = next_event(&mut events, |e| match e {
+        StromEvent::VisionMixerStateChanged {
+            flow_id: id,
+            block_id: b,
+            preview_pip,
+            ..
+        } => *id == flow_id && b == block_id && *preview_pip == Some(0),
+        _ => false,
+    })
+    .await;
+
+    // A rect outside [0,1]: x is clamped up to 0, w to the room left (1.0).
+    let zone = Zone {
+        rect: Some(NormRect {
+            x: -0.5,
+            y: 0.0,
+            w: 2.0,
+            h: 0.5,
+        }),
+        capacity: None,
+        sources: vec![0],
+        border: None,
+    };
+    let mut crop = PipTransforms::new();
+    crop.insert(
+        0,
+        SourceCrop {
+            left: 0.25,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        },
+    );
+    state
+        .apply_vision_mixer_pip_config(&flow_id, block_id, 0, Some(1), vec![zone], crop)
+        .await
+        .expect("pip config");
+    let changed = next_event(&mut events, |e| match e {
+        StromEvent::VisionMixerPipChanged {
+            flow_id: id,
+            block_id: b,
+            ..
+        } => *id == flow_id && b == block_id,
+        _ => false,
+    })
+    .await;
+
+    let _ = state.stop_flow(&flow_id).await;
+    strom::blocks::builtin::vision_mixer::overlay::unregister_flow(&flow_id);
+
+    match preview.expect("selecting a PiP for preview broadcast no VisionMixerStateChanged") {
+        StromEvent::VisionMixerStateChanged {
+            preview_input,
+            preview_pip,
+            ..
+        } => {
+            assert_eq!(preview_pip, Some(0));
+            assert_eq!(preview_input, None, "preview is a PiP, not an input");
+        }
+        other => panic!("unexpected event: {:?}", other),
+    }
+
+    match changed.expect("a PiP config change broadcast no VisionMixerPipChanged") {
+        StromEvent::VisionMixerPipChanged {
+            pip_index,
+            bg,
+            zones,
+            transforms,
+            ..
+        } => {
+            assert_eq!(pip_index, 0);
+            assert_eq!(bg, Some(1));
+            assert_eq!(zones.len(), 1);
+            assert_eq!(
+                zones[0].rect,
+                Some(NormRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 0.5,
+                }),
+                "the event must carry the clamped rect, not the one sent"
+            );
+            assert_eq!(zones[0].sources, vec![0]);
+            assert_eq!(transforms.get(&0).map(|c| c.left), Some(0.25));
+        }
+        other => panic!("unexpected event: {:?}", other),
+    }
+}

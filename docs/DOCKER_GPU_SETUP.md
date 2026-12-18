@@ -184,7 +184,7 @@ GST_DEBUG=nvenc:3 gst-launch-1.0 \
 | Linux Native (X11) | Yes | Yes | Full support |
 | Linux Native (Headless) | Yes | Yes | Requires `egl-device` |
 | Docker `--gpus all` | Yes | Yes | Requires `egl-device` |
-| WSL2 | Yes | **No** | D3D layer blocks interop |
+| WSL2 | Yes | **No** (not verified on a host, [#1144](https://github.com/Eyevinn/strom/issues/1144)) | D3D layer blocks interop |
 | macOS | No | No | No NVIDIA support |
 
 ## Troubleshooting
@@ -220,7 +220,9 @@ ls -la /usr/local/nvidia/lib64/libEGL_nvidia.so*
 # CUDA call failed: CUDA_ERROR_OPERATING_SYSTEM
 
 # Causes:
-# 1. WSL2 - CUDA-GL interop is not supported, and Strom no longer falls back
+# 1. WSL2 (not verified on a host, see
+#    https://github.com/Eyevinn/strom/issues/1144) - CUDA-GL interop is not
+#    supported, and Strom no longer falls back
 #    on its own. It fails at the link where CUDA memory (e.g. from nvh264dec)
 #    meets a GL consumer (e.g. the GPU Vision Mixer): cudadownload hands GL
 #    memory across that link. On WSL2, feed GL consumers from a software

@@ -8,6 +8,7 @@ pub mod bus;
 pub mod download;
 pub mod latency;
 pub mod manager;
+pub mod media_player;
 pub mod state;
 
 use gstreamer as gst;

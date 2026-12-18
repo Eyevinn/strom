@@ -16,6 +16,7 @@
 - Always anonymize sensitive data (IP addresses, hostnames, credentials, internal server names) before including in commits, PRs, or documentation
 - Use `example.com`, `192.0.2.x`, or placeholder values instead of real infrastructure data
 - Never log, or show unasked in the GUI, a URI that can carry a secret as it is. SRT URIs go through `strom_types::srt_relay::redact_srt_uri` (logs) or `mask_srt_uri` / `strip_srt_uri_secrets` (GUI); RTMP locations through the RTMP block's `redact_location`. The SRT blocks once logged the relay passphrase at info level (SRT relay review on `feat/srt-relay`).
+- A new feature that brings its own credential or listener must be closed and safe with every setting at its default: an opt-in switch, a loopback bind, auth required for that feature. A setting an operator sets on purpose, such as a flag in an extra-flags variable, is theirs: do not add code that refuses it. At most, note the risk in the docs. This does not cover Strom's main API; whether its login is on by default is a separate question. Blocking an operator's flag protects nothing on a default install and only adds code and surprise (CEF debug port review, #879, #1235, #1246). Checked in review.
 
 ## Code Style
 - Do not add emojis to log macros (`info!`, `debug!`, `trace!`, `warn!`, `error!`)
@@ -50,7 +51,7 @@
 
 ## GStreamer Queues
 - Leave `queue`, `queue2`, and `multiqueue` elements with default property values unless there is a documented latency requirement that justifies overriding them.
-- Exceptions, each said and linked where the queue is created: a leaky queue (`leaky=downstream`) behind an `input-selector` source pad, to keep the selector's push lock out of a deadlock cycle (`docs/UPSTREAM_NOTES.md`, Switching); a leaky queue in front of a selector sink pad, so an input that is not selected, and so not read, cannot hold back the tee that feeds the other branches (on video it is short, three buffers, because it is only there to be dropped from; on audio it keeps the queue's default size, since a drop on the active path would be heard); and `flush-on-eos` on an input queue, as the `compositor` block does. None is a latency tool: do not use one to hide a slow consumer.
+- Exceptions, each said and linked where the queue is created: a leaky queue (`leaky=downstream`) behind an `input-selector` source pad, to keep the selector's push lock out of a deadlock cycle (`docs/UPSTREAM_NOTES.md`, Switching); a leaky queue in front of a selector sink pad, so an input that is not selected, and so not read, cannot hold back the tee that feeds the other branches (on video it is short, three buffers, because it is only there to be dropped from; on audio it keeps the queue's default size, since a drop on the active path would be heard); a leaky queue with a time bound taken from the pipeline latency in front of a clock-synced sink (`udpsink sync=true` in AES67 Output, the SRT callers), since the sink holds the pushing thread for the latency and the queue must hold that much without dropping (`docs/BLOCK_GUIDELINES.md`, "Sinks That Block"; #926); and `flush-on-eos` on an input queue, as the `compositor` block does. None is a latency tool: do not use one to hide a slow consumer.
 
 ## Block Guidelines
 @docs/BLOCK_GUIDELINES.md
@@ -83,6 +84,7 @@ The block contract (what a block emits and accepts, memory formats, output block
 ## API Contract
 - Every new endpoint must have a `#[utoipa::path(...)]` annotation AND be registered in `openapi.rs`. Both are required — an annotation without registration does not appear in the schema.
 - After changes to API types or endpoints, run the snapshot test (`cargo test --test it openapi_test`). If it fails, update `openapi.json` in the repo root intentionally — do not silently let the schema drift.
+- `GET /health` is liveness only: it answers 200 `"OK"` while the process serves requests, whatever the GPU, storage, PTP or any dependency is doing. A non-200 makes whatever probes it restart the process and drop every flow, including flows that need nothing that failed (#1335, decided by the maintainers). Capability and dependency state goes in `SystemInfo` (`GET /api/version`), as `gpu_session` does, or in a separate readiness endpoint. Checked by `backend/tests/it/gpu_session_health_test.rs`.
 
 ## WebSocket Contract
 - Any type referenced by a new `StromEvent` variant must have a `ToSchema` annotation (`#[cfg_attr(feature = "openapi", derive(ToSchema))]`). If the variant introduces new inner types, those need `ToSchema` too.

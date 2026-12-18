@@ -19,6 +19,7 @@ use strom_types::api::{
     UpdatePipConfigRequest, UpdatePipConfigResponse, UpdatePropertyRequest, VisionMixerState,
     WebRtcConnectionStats, WebRtcStats, WebRtcStatsResponse,
 };
+use strom_types::api::{GpuReprobe, GpuSessionFailure, GpuSessionInfo, GpuSessionState};
 use strom_types::audioprocessor::AudioProcessorGovernorState;
 use strom_types::auth::{LoginRequest, LoginResponse};
 use strom_types::block::{
@@ -54,6 +55,7 @@ use strom_types::ports::{
     AssignPortsRequest, CreateReservationRequest, PortEntry, PortInUse, PortPoolStatus,
     PortReservation, PortSpan, PortState, RenewReservationRequest,
 };
+use strom_types::process_threads::{ProcessThreadCpu, ProcessThreadStats};
 use strom_types::stats::{BlockStats, StatMetadata, StatValue, Statistic};
 use strom_types::whep::{IceServer, IceServersResponse, WhepStreamInfo, WhepStreamsResponse};
 use utoipa::openapi::schema::{Discriminator, Schema};
@@ -136,6 +138,7 @@ use utoipa::OpenApi;
         crate::api::version::get_version,
         crate::api::capabilities::get_capabilities,
         crate::api::system_clock::get_system_clock,
+        crate::api::system_threads::get_system_threads,
         crate::api::logging::get_log_level,
         crate::api::logging::set_log_level,
         crate::api::logging::get_gst_log_level,
@@ -271,7 +274,13 @@ use utoipa::OpenApi;
             ExternalPads,
             ExternalPad,
             SystemInfo,
+            GpuSessionInfo,
+            GpuSessionState,
+            GpuSessionFailure,
+            GpuReprobe,
             SystemClockInfo,
+            ProcessThreadStats,
+            ProcessThreadCpu,
             LogLevelResponse,
             SetLogLevelRequest,
             GstLogLevelResponse,

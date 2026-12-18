@@ -648,12 +648,15 @@ impl ReplayPlayer {
         // was evicted meanwhile.
         if picture_bytes > 0 {
             if let (Some(b), Some(o)) = (audio_bytes, origin) {
-                if let Some(c) = self.decode_audio_clip(lane, seg, b, container.as_deref(), o) {
+                let clips = self.decode_audio_clips(lane, seg, b, container.as_deref(), o);
+                if !clips.is_empty() {
                     let mut store = lock(&lane.decoded);
                     if let Some(d) = store.segments.get_mut(&seg.start_ns) {
-                        d.bytes += c.bytes();
+                        d.bytes += clips.iter().map(AudioClip::bytes).sum::<u64>();
                         let total = d.bytes;
-                        store.audio.insert(c);
+                        let found = clips.iter().map(|c| c.track + 1).max().unwrap_or(0);
+                        store.audio.replace_seg(seg.start_ns, clips);
+                        stats.note_audio_tracks(found);
                         if seg.duration_ns() > 0 {
                             store.bytes_per_s = total as f64 * 1e9 / seg.duration_ns() as f64;
                         }
@@ -671,18 +674,18 @@ impl ReplayPlayer {
         Ok(())
     }
 
-    /// The audio of `seg` as a clip on the timeline, decoded from the same
-    /// bytes as its picture, or `None` (no audio in the segment, or it did
-    /// not decode; the reason is logged at debug level). `origin` is the PTS
-    /// the segment's picture times start from.
-    fn decode_audio_clip(
+    /// The audio of `seg` as one clip per track on the timeline, decoded from
+    /// the same bytes as its picture; none when the segment has no audio or it
+    /// did not decode (the reason is logged at debug level). `origin` is the
+    /// PTS the segment's picture times start from.
+    fn decode_audio_clips(
         &self,
         lane: &Arc<Lane>,
         seg: &Segment,
         bytes: Arc<Vec<u8>>,
         container: Option<&str>,
         origin: u64,
-    ) -> Option<AudioClip> {
+    ) -> Vec<AudioClip> {
         let timeout = decode_timeout(seg.duration_ns());
         let fail = |e: DecodeError| {
             debug!(
@@ -690,14 +693,23 @@ impl ReplayPlayer {
                 self.block_id, seg.object_id, e
             );
         };
-        let frames = match super::decode::demux_audio(bytes, container, timeout, &self.threads) {
-            Ok(f) if !f.is_empty() => f,
-            Ok(_) => return None,
+        let demuxed = match super::decode::demux_audio(bytes, container, timeout, &self.threads) {
+            Ok(d) if !d.tracks.is_empty() => d,
+            Ok(_) => return Vec::new(),
             Err(e) => {
                 fail(e);
-                return None;
+                return Vec::new();
             }
         };
+        if demuxed.discarded > 0 && !lane.audio_discard_logged.swap(true, Ordering::Relaxed) {
+            info!(
+                "Replay {}: the source has more than {} audio tracks; the {} beyond are discarded",
+                self.block_id,
+                audio::MAX_TRACKS,
+                demuxed.discarded
+            );
+        }
+        let frames = demuxed.tracks;
         // The end of the segment before it, when it is at hand and ends
         // where this one starts: the decoder's overlap.
         let preroll = {
@@ -710,29 +722,49 @@ impl ReplayPlayer {
                 .max_by_key(|s| s.start_ns);
             prev.and_then(|p| store.bytes(p.start_ns))
                 .and_then(|b| super::decode::demux_audio(b, container, timeout, &self.threads).ok())
-                .map(|f| f[f.len().saturating_sub(AUDIO_PREROLL)..].to_vec())
+                .map(|d| {
+                    d.tracks
+                        .iter()
+                        .map(|f| f[f.len().saturating_sub(AUDIO_PREROLL)..].to_vec())
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default()
         };
         let pieces = match super::decode::decode_audio(&preroll, &frames, timeout, &self.threads) {
             Ok(p) => p,
             Err(e) => {
                 fail(e);
-                return None;
+                return Vec::new();
             }
         };
         let base = seg.first_sample_tai();
-        let pieces: Vec<(i64, Vec<f32>)> = pieces
-            .into_iter()
-            .map(|(pts, d)| (base.saturating_add(pts.saturating_sub(origin as i64)), d))
-            .collect();
         // A little beyond the segment: its last AAC frame may end after it.
         const BEYOND: i64 = 25_000_000;
-        audio::assemble(
+        let pieces: Vec<audio::TrackPieces> = pieces
+            .into_iter()
+            .map(|track| {
+                track
+                    .into_iter()
+                    .map(|(pts, d)| (base.saturating_add(pts.saturating_sub(origin as i64)), d))
+                    .collect()
+            })
+            .collect();
+        let clips = audio::assemble_tracks(
             seg.start_ns,
             &pieces,
             seg.start_ns - BEYOND,
             seg.end_ns + BEYOND,
-        )
+        );
+        for c in &clips {
+            debug!(
+                "Replay {}: segment {} audio track {}: {} bytes",
+                self.block_id,
+                seg.object_id,
+                c.track,
+                c.bytes()
+            );
+        }
+        clips
     }
 
     fn scheduler(self: Arc<Self>, tx: mpsc::Sender<DecodeJob>) {
@@ -1096,6 +1128,7 @@ impl ReplayPlayer {
                             Want {
                                 source_ns: want,
                                 active,
+                                tracks: self.timeline.audio_track_mask(),
                             },
                         )
                     };

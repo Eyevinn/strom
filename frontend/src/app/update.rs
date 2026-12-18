@@ -1158,7 +1158,7 @@ impl eframe::App for StromApp {
                         }
                     }
 
-                    self.system_info = Some(system_info);
+                    self.system_info = Some(*system_info);
                 }
                 AppMessage::AuthStatusLoaded(status) => {
                     tracing::info!(
@@ -1191,6 +1191,7 @@ impl eframe::App for StromApp {
                     // For native mode, reset state and recheck auth
                     #[cfg(not(target_arch = "wasm32"))]
                     {
+                        self.ws_client = None;
                         self.flows.clear();
                         self.connection_state = ConnectionState::Disconnected;
                         self.check_auth_status(ui.ctx().clone());
@@ -1213,6 +1214,7 @@ impl eframe::App for StromApp {
                     // For native mode, just reset state and recheck auth
                     #[cfg(not(target_arch = "wasm32"))]
                     {
+                        self.ws_client = None;
                         self.flows.clear();
                         self.connection_state = ConnectionState::Disconnected;
                         self.check_auth_status(ui.ctx().clone());

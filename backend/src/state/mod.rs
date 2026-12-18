@@ -9,6 +9,7 @@ use crate::discovery::DiscoveryService;
 use crate::events::EventBroadcaster;
 use crate::gst::{ElementDiscovery, PipelineError, PipelineManager};
 use crate::ports::{PortPool, PortReservationStore};
+use crate::process_threads::{ProcessThreadSampler, MIN_WINDOW};
 use crate::ptp_monitor::PtpMonitor;
 use crate::sharing::ChannelRegistry;
 use crate::storage::{JsonFileStorage, Storage};
@@ -90,6 +91,8 @@ struct AppStateInner {
     affinity_manager: AffinityManager,
     /// Thread CPU sampler for measuring per-thread CPU usage
     thread_cpu_sampler: parking_lot::Mutex<ThreadCpuSampler>,
+    /// Sampler for the CPU use of every thread in the process (`/api/system/threads`)
+    process_thread_sampler: parking_lot::Mutex<ProcessThreadSampler>,
     /// Channel registry for inter-pipeline sharing
     channel_registry: ChannelRegistry,
     /// AES67 stream discovery service (SAP/mDNS)
@@ -187,6 +190,7 @@ impl AppState {
                 thread_registry: ThreadRegistry::new(),
                 affinity_manager,
                 thread_cpu_sampler: parking_lot::Mutex::new(ThreadCpuSampler::new()),
+                process_thread_sampler: parking_lot::Mutex::new(ProcessThreadSampler::new()),
                 channel_registry: ChannelRegistry::new(),
                 discovery: DiscoveryService::new(events, sap_multicast_addresses.clone()),
                 ptp_monitor: PtpMonitor::new(),
@@ -399,6 +403,25 @@ impl AppState {
     pub fn get_thread_stats(&self) -> strom_types::ThreadStats {
         let mut sampler = self.inner.thread_cpu_sampler.lock();
         sampler.sample(&self.inner.thread_registry)
+    }
+
+    /// Get CPU use of the process and of every thread in it.
+    ///
+    /// Samples on the request path, at most once per second. The first call
+    /// after start takes a baseline and waits one second for a window to
+    /// measure; later calls answer at once. Returns `None` when the platform
+    /// cannot be read.
+    pub async fn get_process_thread_stats(&self) -> Option<strom_types::ProcessThreadStats> {
+        if let Some(stats) = self.refresh_process_threads() {
+            return Some(stats);
+        }
+        tokio::time::sleep(MIN_WINDOW + std::time::Duration::from_millis(50)).await;
+        self.refresh_process_threads()
+    }
+
+    fn refresh_process_threads(&self) -> Option<strom_types::ProcessThreadStats> {
+        let mut sampler = self.inner.process_thread_sampler.lock();
+        sampler.refresh(&self.inner.thread_registry)
     }
 
     /// Start background services (SAP discovery, etc).
@@ -2987,6 +3010,23 @@ impl AppState {
             PipelineError::InvalidFlow(format!("Pipeline not running for flow: {}", flow_id))
         })?;
         manager.select_vision_mixer_pip_for_preview(block_instance_id, pip_idx)?;
+        drop(pipelines);
+
+        // PVW is a PiP now. The overlay keeps the PiP's bg in `pvw_input`, the event says None.
+        let overlay = crate::blocks::builtin::vision_mixer::overlay::get_overlay_state(
+            flow_id,
+            block_instance_id,
+        );
+        self.inner
+            .events
+            .broadcast(StromEvent::VisionMixerStateChanged {
+                flow_id: *flow_id,
+                block_id: block_instance_id.to_string(),
+                preview_input: None,
+                program_input: overlay.as_ref().and_then(|s| s.pgm_input()),
+                preview_pip: overlay.as_ref().and_then(|s| s.pvw_pip()),
+                program_pip: overlay.as_ref().and_then(|s| s.pgm_pip()),
+            });
         Ok(())
     }
 
@@ -3005,6 +3045,24 @@ impl AppState {
             PipelineError::InvalidFlow(format!("Pipeline not running for flow: {}", flow_id))
         })?;
         manager.apply_vision_mixer_pip_config(block_instance_id, pip_idx, bg, zones, transforms)?;
+        drop(pipelines);
+
+        // Broadcast what is now in effect (rects and crops are clamped on the way in).
+        if let Some(s) = crate::blocks::builtin::vision_mixer::overlay::get_overlay_state(
+            flow_id,
+            block_instance_id,
+        ) {
+            self.inner
+                .events
+                .broadcast(StromEvent::VisionMixerPipChanged {
+                    flow_id: *flow_id,
+                    block_id: block_instance_id.to_string(),
+                    pip_index: pip_idx,
+                    bg: s.pip_bg_input(pip_idx),
+                    zones: s.pip_zones(pip_idx),
+                    transforms: s.pip_transforms(pip_idx),
+                });
+        }
         Ok(())
     }
 
