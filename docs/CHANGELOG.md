@@ -2,7 +2,7 @@
 
 All notable changes to the Strom GStreamer Flow Engine project.
 
-## [Unreleased]
+## [0.9.0] - 2026-12-18
 
 ### Added
 - Replay still: `GET /api/flows/{flow_id}/replay-still/{source_id}?t=<ns>` (or `?utc=`) returns one JPEG, about 320 px wide, of a TAMS source at a time on the group's axis, for example a clip's thumbnail. A running flow with a replay player on a TAMS source gives the store, its credentials and the source's offset. Strom downloads the one segment that covers the time, decodes it on the CPU in a temporary pipeline that is not a flow, and stores nothing. One still is made at a time on the server; another request is refused at once with 429 `busy`. New feature string `still`; `api_version` stays 2. Additive: no existing route or field changes. See [REPLAY_API.md](REPLAY_API.md)
