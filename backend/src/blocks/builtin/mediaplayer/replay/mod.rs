@@ -1652,9 +1652,9 @@ mod tests {
         assert_eq!(files.len(), 1, "one file expected, got {:?}", files);
         let play = gst::parse::launch(&format!(
             "filesrc location=\"{}\" ! {} name=d \
-             d.video_0 ! h264parse ! appsink name=v sync=false \
+             d.video_0 ! h264parse ! appsink name=v sync=false async=false \
              d.audio_0 ! aacparse ! avdec_aac ! audioconvert ! \
-             audio/x-raw,format=F32LE ! appsink name=a sync=false",
+             audio/x-raw,format=F32LE ! appsink name=a sync=false async=false",
             files[0].display(),
             demux
         ))
@@ -1670,7 +1670,13 @@ mod tests {
         let (video, audio) = (sink("v"), sink("a"));
         play.set_state(gst::State::Playing).unwrap();
         // Both streams are drained at once: the demuxer feeds them from one
-        // thread, and one that is not read must not hold the other.
+        // thread, and one that is not read must not hold the other. The sinks
+        // are `async=false` for the same reason: an appsink that prerolls
+        // parks that thread until the pipeline is PLAYING, which needs the
+        // other sink's preroll, and that one's data is behind it. Left async,
+        // the read-back got the one preroll picture and then waited out its
+        // timeout (the first CI result: 1 picture and no audio in the MP4,
+        // none in the MKV, with all 70 pictures in the file).
         let video_reader = std::thread::spawn(move || {
             let mut frames = 0;
             while video
