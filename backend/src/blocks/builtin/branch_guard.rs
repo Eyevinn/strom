@@ -30,11 +30,20 @@
 //!
 //! Reused by Recorder, and through `build_ts_passthrough` by Live Recorder's TS
 //! mode. TAMS Output builds on the same call.
+//!
+//! The Vision Mixer uses it at its video inputs, so a failure inside the mixer
+//! stops neither the source that feeds an input nor that source's recording.
+//! Its guards come from [`branch_guard_input_reporting`], which also posts one
+//! GStreamer warning on the bus when the guard latches, once, never on the OK
+//! path. The bus handler turns it into a `PipelineWarning` whose source is the
+//! guard's element name. The other users keep the log line only.
 
 use crate::blocks::BlockBuildError;
 use gst::glib;
+use gst::glib::subclass::prelude::ObjectSubclassIsExt;
 use gst::prelude::*;
 use gstreamer as gst;
+use std::sync::atomic::Ordering;
 
 glib::wrapper! {
     pub struct BranchGuard(ObjectSubclass<imp::BranchGuard>)
@@ -60,6 +69,20 @@ pub(crate) fn branch_guard_input(name: &str) -> Result<gst::Element, BlockBuildE
     Ok(guard.upcast())
 }
 
+/// [`branch_guard_input`], and when the guard latches it also posts one warning
+/// on the bus, from the element named `name`. The text says the input was
+/// contained and stays off until the flow restarts. The element name is the
+/// event's `source`, so it starts with the block instance id.
+pub(crate) fn branch_guard_input_reporting(name: &str) -> Result<gst::Element, BlockBuildError> {
+    let guard: BranchGuard = glib::Object::builder().property("name", name).build();
+    guard.imp().report.store(true, Ordering::Relaxed);
+    Ok(guard.upcast())
+}
+
+/// What the warning of a reporting guard says.
+const CONTAINED_TEXT: &str =
+    "The input was contained after a failure in the block and stays off until the flow restarts";
+
 mod imp {
     use super::*;
     use gst::subclass::prelude::*;
@@ -72,9 +95,23 @@ mod imp {
         srcpad: gst::Pad,
         /// Set once the branch has failed. The buffers after it are dropped.
         failed: AtomicBool,
+        /// Post a bus warning when the branch fails. Set once, at build time.
+        pub(super) report: AtomicBool,
     }
 
     impl BranchGuard {
+        /// Tell the bus, once, that this input is contained. Runs on the
+        /// streaming thread at the latch only.
+        fn post_contained(&self, err: gst::FlowError) {
+            let element = self.obj().upcast_ref::<gst::Element>().clone();
+            gst::element_warning!(
+                element,
+                gst::StreamError::Failed,
+                ("{}", CONTAINED_TEXT),
+                ["the branch returned {:?}", err]
+            );
+        }
+
         fn chain(&self, buffer: gst::Buffer) -> Result<gst::FlowSuccess, gst::FlowError> {
             if self.failed.load(Ordering::Relaxed) {
                 return Ok(gst::FlowSuccess::Ok);
@@ -84,11 +121,15 @@ mod imp {
                 Err(gst::FlowError::Flushing) => Err(gst::FlowError::Flushing),
                 Err(err) => {
                     if !self.failed.swap(true, Ordering::SeqCst) {
-                        warn!(
-                            "{}: recording branch returned {:?}; its input is dropped from now on and the source keeps running",
-                            self.obj().name(),
-                            err
-                        );
+                        if self.report.load(Ordering::Relaxed) {
+                            self.post_contained(err);
+                        } else {
+                            warn!(
+                                "{}: recording branch returned {:?}; its input is dropped from now on and the source keeps running",
+                                self.obj().name(),
+                                err
+                            );
+                        }
                     }
                     Ok(gst::FlowSuccess::Ok)
                 }
@@ -126,6 +167,7 @@ mod imp {
                 sinkpad,
                 srcpad,
                 failed: AtomicBool::new(false),
+                report: AtomicBool::new(false),
             }
         }
     }
@@ -206,12 +248,31 @@ mod tests {
         branch_answer: Arc<AtomicU8>,
         /// How many buffers reached the branch.
         reached_branch: Arc<AtomicUsize>,
+        /// Where the guard's warnings go.
+        bus: gst::Bus,
+        name: String,
     }
 
     impl Harness {
         fn new(name: &str) -> Self {
+            Self::build(name, false)
+        }
+
+        /// A guard from [`branch_guard_input_reporting`].
+        fn reporting(name: &str) -> Self {
+            Self::build(name, true)
+        }
+
+        fn build(name: &str, report: bool) -> Self {
             gst::init().unwrap();
-            let guard = branch_guard_input(name).expect("guard builds");
+            let guard = if report {
+                branch_guard_input_reporting(name)
+            } else {
+                branch_guard_input(name)
+            }
+            .expect("guard builds");
+            let bus = gst::Bus::new();
+            guard.set_bus(Some(&bus));
 
             let branch_answer = Arc::new(AtomicU8::new(ANSWER_OK));
             let reached_branch = Arc::new(AtomicUsize::new(0));
@@ -248,7 +309,21 @@ mod tests {
                 _branch: branch,
                 branch_answer,
                 reached_branch,
+                bus,
+                name: name.to_string(),
             }
+        }
+
+        /// The warnings the guard posted so far, as (source name, text).
+        fn warnings(&self) -> Vec<(String, String)> {
+            let mut out = Vec::new();
+            while let Some(msg) = self.bus.pop_filtered(&[gst::MessageType::Warning]) {
+                if let gst::MessageView::Warning(w) = msg.view() {
+                    let src = msg.src().map(|s| s.name().to_string()).unwrap_or_default();
+                    out.push((src, w.error().to_string()));
+                }
+            }
+            out
         }
 
         fn set_branch_answer(&self, code: u8) {
@@ -336,5 +411,69 @@ mod tests {
         h.set_branch_answer(ANSWER_OK);
         assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
         assert_eq!(h.reached_branch(), 3);
+    }
+
+    /// A reporting guard posts exactly one warning per latch, from itself, and
+    /// says the input stays off until the flow restarts. Pushes after the latch
+    /// post no more, and neither does the branch recovering.
+    #[test]
+    fn a_reporting_guard_posts_one_warning_per_latch() {
+        for (label, code) in [
+            ("error", ANSWER_ERROR),
+            ("not_negotiated", ANSWER_NOT_NEGOTIATED),
+            ("not_supported", ANSWER_NOT_SUPPORTED),
+            ("eos", ANSWER_EOS),
+            ("not_linked", ANSWER_NOT_LINKED),
+        ] {
+            let h = Harness::reporting(&format!("report_{label}"));
+            h.set_branch_answer(code);
+            for _ in 0..5 {
+                assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
+            }
+            h.set_branch_answer(ANSWER_OK);
+            assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
+            let warnings = h.warnings();
+            assert_eq!(warnings.len(), 1, "{label}: {warnings:?}");
+            assert_eq!(warnings[0].0, h.name, "{label}: the source is the guard");
+            assert!(
+                warnings[0].1.contains("stays off until the flow restarts"),
+                "{label}: {warnings:?}"
+            );
+        }
+    }
+
+    /// Nothing is posted while the branch answers `OK`.
+    #[test]
+    fn a_reporting_guard_posts_nothing_on_ok() {
+        let h = Harness::reporting("report_ok");
+        for _ in 0..10 {
+            assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
+        }
+        assert!(h.warnings().is_empty());
+    }
+
+    /// `FLUSHING` is not a failure, so it posts nothing, and the guard still
+    /// reports a real failure after it.
+    #[test]
+    fn a_reporting_guard_posts_nothing_on_flushing() {
+        let h = Harness::reporting("report_flushing");
+        h.set_branch_answer(ANSWER_FLUSHING);
+        for _ in 0..3 {
+            assert_eq!(h.push(), Err(gst::FlowError::Flushing));
+        }
+        assert!(h.warnings().is_empty());
+        h.set_branch_answer(ANSWER_ERROR);
+        assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
+        assert_eq!(h.warnings().len(), 1);
+    }
+
+    /// The other users of the guard keep today's behaviour: no bus message.
+    #[test]
+    fn a_plain_guard_posts_nothing_when_it_latches() {
+        let h = Harness::new("report_plain");
+        h.set_branch_answer(ANSWER_ERROR);
+        assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
+        assert_eq!(h.reached_branch(), 1);
+        assert!(h.warnings().is_empty());
     }
 }
