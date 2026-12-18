@@ -448,6 +448,8 @@ fn encode_jpeg(frame: &gst::Buffer, caps: &gst::Caps) -> Result<Vec<u8>, StillEr
         .map_err(|e| fail(&e.to_string()))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| fail("not a pipeline"))?;
+    #[cfg(test)]
+    super::decode::track_pipeline(&pipeline);
     let pipeline = NullOnDrop(pipeline);
     let p = &pipeline.0;
     let src = p
@@ -583,6 +585,184 @@ mod tests {
         assert_eq!(at(24, 39_000_000).frame_tai_ns, BASE + 24 * FRAME);
         // 640x360 becomes 320x180.
         assert_eq!(jpeg_size(&ten.jpeg), (REPLAY_STILL_WIDTH, 180));
+    }
+
+    /// One second at 25 fps, 320x240, H.264 in MPEG-TS with B-frames, where
+    /// frame `k` is a flat picture of luma `16 + 8 * k`: the frame index can
+    /// be read back from a picture's mean luma. B-frames are fixed on
+    /// (`bframes=2`, `b-adapt=false`, no `tune=zerolatency`).
+    fn level_ts() -> Vec<u8> {
+        gst::init().unwrap();
+        let (w, h) = (320usize, 240usize);
+        let p = gst::parse::launch(
+            "appsrc name=src format=time caps=video/x-raw,format=I420,width=320,height=240,\
+             framerate=25/1 ! x264enc bframes=2 b-adapt=false key-int-max=25 ! h264parse ! \
+             mpegtsmux ! appsink name=sink sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let src = p
+            .by_name("src")
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let sink = p
+            .by_name("sink")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        for k in 0..25u8 {
+            let mut data = vec![16 + 8 * k; w * h];
+            data.resize(w * h + w * h / 2, 128);
+            let mut b = gst::Buffer::from_slice(data);
+            {
+                let m = b.get_mut().unwrap();
+                m.set_pts(gst::ClockTime::from_nseconds(k as u64 * FRAME as u64));
+                m.set_duration(gst::ClockTime::from_nseconds(FRAME as u64));
+            }
+            src.push_buffer(b).unwrap();
+        }
+        src.end_of_stream().unwrap();
+        let mut out = Vec::new();
+        while let Ok(s) = sink.pull_sample() {
+            out.extend_from_slice(&s.buffer().unwrap().map_readable().unwrap());
+        }
+        p.set_state(gst::State::Null).unwrap();
+        out
+    }
+
+    /// Mean of the first `w * h` bytes: the luma plane of an NV12 or I420
+    /// frame whose rows are `w` bytes long.
+    fn mean_luma(buffer: &gst::BufferRef, w: usize, h: usize) -> f64 {
+        let map = buffer.map_readable().unwrap();
+        let y = &map.as_slice()[..w * h];
+        y.iter().map(|v| f64::from(*v)).sum::<f64>() / (w * h) as f64
+    }
+
+    /// The mean luma of a JPEG, decoded with `jpegdec` to I420.
+    fn jpeg_luma(jpeg: &[u8]) -> f64 {
+        let p = gst::parse::launch(
+            "appsrc name=src caps=image/jpeg ! jpegdec ! videoconvert ! \
+             video/x-raw,format=I420 ! appsink name=sink sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let src = p
+            .by_name("src")
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let sink = p
+            .by_name("sink")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        src.push_buffer(gst::Buffer::from_slice(jpeg.to_vec())).unwrap();
+        src.end_of_stream().unwrap();
+        let sample = sink
+            .try_pull_sample(gst::ClockTime::from_seconds(10))
+            .expect("the JPEG did not decode");
+        let s = sample.caps().unwrap().structure(0).unwrap().to_owned();
+        let w = s.get::<i32>("width").unwrap() as usize;
+        let h = s.get::<i32>("height").unwrap() as usize;
+        let luma = mean_luma(sample.buffer().unwrap(), w, h);
+        p.set_state(gst::State::Null).unwrap();
+        luma
+    }
+
+    /// The picture is the one the replay player's path has at that time.
+    /// The source's frame `k` is a flat picture of its own luma, with
+    /// B-frames. The test decodes the segment as the player does
+    /// (`decode_bytes`, `map_to_grid`), takes the frame the player shows at
+    /// each time, then reads the frame back from the still's JPEG (by the
+    /// nearest luma among the player path's frames) and wants the same
+    /// frame, within two.
+    #[test]
+    fn the_picture_is_the_one_the_player_path_has() {
+        let ts = level_ts();
+        let decoded = decode_bytes(
+            Arc::new(ts.clone()),
+            Some("video/mp2t"),
+            cpu_decoder().unwrap(),
+            decode_timeout(seg().duration_ns()),
+            &PipelineThreads::Outside,
+        )
+        .unwrap();
+        let size = decoded.caps.structure(0).unwrap().to_owned();
+        let w = size.get::<i32>("width").unwrap() as usize;
+        let h = size.get::<i32>("height").unwrap() as usize;
+        let grid = FrameGrid::new(25, 1, seg().first_sample_tai()).unwrap();
+        let player = map_to_grid(&seg(), &grid, decoded.frames, decoded.first_pts);
+        assert_eq!(player.len(), 25);
+        let lumas: Vec<f64> = player.iter().map(|(_, b)| mean_luma(b, w, h)).collect();
+        // Each frame reads back as its own level, in time order.
+        assert!(
+            lumas.windows(2).all(|p| p[1] > p[0] + 4.0),
+            "the player path's frames are not in level order: {:?}",
+            lumas
+        );
+        for (k, plus) in [(0, 0), (3, 17_000_000), (12, 0), (19, 39_000_000), (24, 5)] {
+            let t = BASE + k * FRAME + plus;
+            let want = player.partition_point(|(f, _)| *f <= t).saturating_sub(1);
+            let still = still_at(&ts, t).unwrap();
+            assert_eq!(still.frame_tai_ns, player[want].0, "time of the frame");
+            let shown = jpeg_luma(&still.jpeg);
+            let got = lumas
+                .iter()
+                .enumerate()
+                .min_by(|a, b| (a.1 - shown).abs().total_cmp(&(b.1 - shown).abs()))
+                .map(|(i, _)| i)
+                .unwrap();
+            assert!(
+                got.abs_diff(want) <= 2,
+                "t = frame {}+{} ns: the player path shows frame {}, the JPEG is frame {} \
+                 (luma {:.1}, the frames' {:?})",
+                k,
+                plus,
+                want,
+                got,
+                shown,
+                lumas
+            );
+        }
+    }
+
+    /// Wait up to five seconds for every pipeline to be freed: a failed
+    /// decode is torn down on a thread of its own.
+    fn all_freed(pipelines: &[gst::glib::WeakRef<gst::Pipeline>]) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if pipelines.iter().all(|p| p.upgrade().is_none()) {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// A still, made or failed, leaves none of its pipelines alive: the
+    /// decode's and the encode's are both gone (a `WeakRef` to each no
+    /// longer upgrades).
+    #[test]
+    fn nothing_is_left_after_a_still_or_a_failed_decode() {
+        let ts = ball_ts(320, 240);
+        let _ = super::super::decode::take_tracked();
+        still_at(&ts, BASE + 3 * FRAME).unwrap();
+        let made = super::super::decode::take_tracked();
+        assert_eq!(made.len(), 2, "one decode pipeline and one encode pipeline");
+        assert!(all_freed(&made), "a pipeline of a still is still alive");
+
+        let bad: Vec<u8> = (0..188 * 200u32).map(|i| (i * 7919 % 251) as u8).collect();
+        assert!(still_at(&bad, BASE).is_err());
+        let made = super::super::decode::take_tracked();
+        assert!(!made.is_empty(), "the failed decode made no pipeline");
+        assert!(all_freed(&made), "a pipeline of a failed decode is alive");
     }
 
     /// A segment that does not decode is an error, not a hang.
