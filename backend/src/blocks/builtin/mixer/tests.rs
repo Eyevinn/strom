@@ -2009,7 +2009,10 @@ fn test_main_fader_above_unity_stays_under_the_limiter_ceiling() {
     // Control: the same signal is over the ceiling with the limiter off, so
     // the check above is measuring the limiter and not a quiet input.
     let mut unlimited = hot.clone();
-    unlimited.insert("main_limiter_enabled".to_string(), PropertyValue::Bool(false));
+    unlimited.insert(
+        "main_limiter_enabled".to_string(),
+        PropertyValue::Bool(false),
+    );
     let raw = main_peak_db(&unlimited);
     assert!(
         raw > ceiling + tolerance_db,
