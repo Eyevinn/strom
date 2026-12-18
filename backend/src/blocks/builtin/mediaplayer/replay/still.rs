@@ -429,7 +429,9 @@ fn encode_jpeg(frame: &gst::Buffer, caps: &gst::Caps) -> Result<Vec<u8>, StillEr
     let fail = |m: &str| StillError::Decode(format!("encoding the still: {}", m));
     // A width alone leaves videoscale free to keep the source's height, so
     // the height follows the source's aspect, to an even number.
-    let size = caps.structure(0).ok_or_else(|| fail("the frame has no caps"))?;
+    let size = caps
+        .structure(0)
+        .ok_or_else(|| fail("the frame has no caps"))?;
     let src_w = i64::from(size.get::<i32>("width").unwrap_or(0));
     let src_h = i64::from(size.get::<i32>("height").unwrap_or(0));
     if src_w <= 0 || src_h <= 0 {
