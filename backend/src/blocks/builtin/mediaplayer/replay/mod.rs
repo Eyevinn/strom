@@ -1501,12 +1501,25 @@ mod tests {
     /// source. The multiple of real time is logged.
     #[test]
     fn three_clips_render_into_one_mp4_with_sound() {
+        export_through_recorder("mp4", "qtdemux", "mp4");
+    }
+
+    /// The same export into Matroska: the control that tells a fault of the
+    /// MP4 file (its reserved header) from one of the export.
+    #[test]
+    fn three_clips_render_into_one_mkv_with_sound() {
+        export_through_recorder("mkv", "matroskademux", "mkv");
+    }
+
+    fn export_through_recorder(container: &str, demux: &str, ext: &str) {
         use crate::blocks::BlockBuilder;
         gst::init().unwrap();
         let missing = [
             "splitmuxsink",
             "mp4mux",
+            "matroskamux",
             "qtdemux",
+            "matroskademux",
             "x264enc",
             "h264parse",
             "avenc_aac",
@@ -1539,7 +1552,7 @@ mod tests {
         let player = build("e2e", &player_props, SessionThreadConfig::new()).unwrap();
         let ctx = crate::blocks::BlockBuildContext::new(Vec::new(), "all".to_string());
         let recorder_props = props(&[
-            ("container", st("mp4")),
+            ("container", st(container)),
             ("num_video_tracks", PropertyValue::UInt(1)),
             ("num_audio_tracks", PropertyValue::UInt(1)),
             ("output_dir", st("recordings")),
@@ -1634,15 +1647,16 @@ mod tests {
         let files: Vec<_> = std::fs::read_dir(root.path().join("recordings"))
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "mp4"))
+            .filter(|p| p.extension().is_some_and(|x| x == ext))
             .collect();
         assert_eq!(files.len(), 1, "one file expected, got {:?}", files);
         let play = gst::parse::launch(&format!(
-            "filesrc location=\"{}\" ! qtdemux name=d \
+            "filesrc location=\"{}\" ! {} name=d \
              d.video_0 ! h264parse ! appsink name=v sync=false \
              d.audio_0 ! aacparse ! avdec_aac ! audioconvert ! \
              audio/x-raw,format=F32LE ! appsink name=a sync=false",
-            files[0].display()
+            files[0].display(),
+            demux
         ))
         .unwrap()
         .downcast::<gst::Pipeline>()
@@ -1684,7 +1698,8 @@ mod tests {
         let frames = video_reader.join().unwrap();
         play.set_state(gst::State::Null).unwrap();
         eprintln!(
-            "pictures encoded {}, in the file {}; audio in the file {} ns; file {} bytes",
+            "{}: pictures encoded {}, in the file {}; audio in the file {} ns; file {} bytes",
+            container,
             encoded.load(std::sync::atomic::Ordering::Relaxed),
             frames,
             audio_ns,
