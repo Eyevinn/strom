@@ -563,8 +563,14 @@ fn run_live_recorder_track_refusing(instance_id: &str, track: Track, refusal: gs
         ("num_video_tracks", PropertyValue::UInt(num_video)),
         ("num_audio_tracks", PropertyValue::UInt(num_audio)),
         ("output_dir", PropertyValue::String("recordings".into())),
-        ("filename_prefix", PropertyValue::String(instance_id.to_string())),
-        ("_media_path", PropertyValue::String(tmp.path().to_string_lossy().to_string())),
+        (
+            "filename_prefix",
+            PropertyValue::String(instance_id.to_string()),
+        ),
+        (
+            "_media_path",
+            PropertyValue::String(tmp.path().to_string_lossy().to_string()),
+        ),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -597,15 +603,15 @@ fn run_live_recorder_track_refusing(instance_id: &str, track: Track, refusal: gs
     // Test-only, so the probe may count with SeqCst.
     let calls = Arc::new(AtomicU64::new(0));
     let seen = Arc::clone(&calls);
-    queue
-        .static_pad("sink")
-        .expect("queue sink pad")
-        .add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
+    queue.static_pad("sink").expect("queue sink pad").add_probe(
+        gst::PadProbeType::BUFFER,
+        move |_pad, info| {
             seen.fetch_add(1, Ordering::SeqCst);
             let _ = info.data.take();
             info.flow_res = Err(refusal);
             gst::PadProbeReturn::Handled
-        });
+        },
+    );
 
     let running = Running(pipeline.clone());
     pipeline
