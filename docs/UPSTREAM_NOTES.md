@@ -178,7 +178,7 @@ workaround can go once we move past that version.
   Which call never completes underneath is not known.
 - **Tests:** `whep_output_level_change_test`.
 - **Upstream:** not searched.
-- **Found in:** #747.
+- **Found in:** [#747](https://github.com/Eyevinn/strom/pull/747).
 
 ### `vtenc`: ABR rate control ignores the bitrate target
 - **Seen on:** GStreamer 1.28 on Apple Silicon (720p30, 5 Mbit/s target).

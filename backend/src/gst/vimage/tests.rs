@@ -1092,3 +1092,55 @@ fn cosited_yuv_input_stays_close_to_videoconvert() {
         );
     }
 }
+
+/// A convert front asks the converter's sink pad what it takes, and the pad
+/// answers from the converter's own caps transform. The planner must reach the
+/// same decision from either converter, whatever memory is on either side.
+#[test]
+fn the_planner_decides_the_same_for_either_converter() {
+    use crate::gst::video_adapt::{self, Adapter, Consumer, VIDEO_CONVERT_FACTORY};
+    use std::str::FromStr;
+
+    init();
+    let caps = |s: &str| gst::Caps::from_str(s).expect("valid caps");
+    let decide = |factory: &str, downstream: &str, producer: &str| {
+        let convert = gst::ElementFactory::make(factory)
+            .build()
+            .expect("converter");
+        let filter = gst::ElementFactory::make("capsfilter")
+            .property("caps", caps(downstream))
+            .build()
+            .expect("capsfilter");
+        convert.link(&filter).expect("link");
+        let takes = convert.static_pad("sink").expect("sink").query_caps(None);
+        video_adapt::decide(&caps(producer), Consumer::Exactly(&takes), |_| true)
+    };
+
+    let downstream = [
+        "video/x-raw",
+        "video/x-raw, format=NV12",
+        "video/x-raw(memory:GLMemory), format=NV12",
+        "video/x-raw(memory:GLMemory), format=NV12; video/x-raw, format=NV12",
+    ];
+    let producers = [
+        "video/x-raw, format=RGBA",
+        "video/x-raw, format=NV12",
+        "video/x-raw(memory:GLMemory), format=NV12",
+        "video/x-raw(memory:CUDAMemory), format=NV12",
+        "video/x-raw(memory:D3D11Memory), format=NV12",
+    ];
+    let mut downloads = 0;
+    for downstream in downstream {
+        for producer in producers {
+            let ours = decide(super::ELEMENT_NAME, downstream, producer);
+            assert_eq!(
+                ours,
+                decide(VIDEO_CONVERT_FACTORY, downstream, producer),
+                "{producer} into a converter feeding {downstream}"
+            );
+            downloads +=
+                usize::from(matches!(&ours, Ok(chain) if chain.contains(&Adapter::GlDownload)));
+        }
+    }
+    assert!(downloads > 0, "no case called for a download");
+}

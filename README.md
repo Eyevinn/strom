@@ -119,7 +119,7 @@ Configure via CLI arguments, environment variables, or a config file (highest pr
 
 Copy `.strom.toml.example` to `.strom.toml` for all options. Key topics have dedicated guides: [storage](docs/POSTGRESQL.md), [authentication](docs/AUTHENTICATION.md), [media library](docs/MEDIA_LIBRARY.md), and HTTPS/TLS (built-in `--tls-cert`/`--tls-key` with hot-reload, or a reverse proxy). `strom --help` lists every CLI option; [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) covers the common ones.
 
-On macOS, video format conversion in some blocks runs on Accelerate/vImage. Set `STROM_DISABLE_VIMAGE=1` to use GStreamer's `videoconvert` instead.
+On macOS, video format conversion in some blocks runs on Accelerate/vImage. Set the environment variable `STROM_DISABLE_VIMAGE=1` to use GStreamer's `videoconvert` instead; unset, empty, `0` and `false` keep vImage.
 
 ## API & MCP
 

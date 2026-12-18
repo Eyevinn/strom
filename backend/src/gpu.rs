@@ -378,14 +378,16 @@ fn sysctl_string(name: &str) -> Option<String> {
 ///
 /// On macOS this is `stromvimageconvert` (Accelerate/vImage on the format pairs
 /// it covers, `GstVideoConverter` on the rest) unless it fails to register or
-/// `STROM_DISABLE_VIMAGE` is set, which exists so the two can be benchmarked
-/// against each other from one binary. Elsewhere it is `videoconvert`.
+/// `STROM_DISABLE_VIMAGE` turns it off (see [`vimage_disabled`]), which exists
+/// so the two can be benchmarked against each other from one binary. Elsewhere
+/// it is `videoconvert`.
 pub fn video_convert_factory() -> &'static str {
     #[cfg(target_os = "macos")]
     {
         static FACTORY: OnceLock<&'static str> = OnceLock::new();
         FACTORY.get_or_init(|| {
-            if std::env::var_os("STROM_DISABLE_VIMAGE").is_some() {
+            let setting = strom_types::env::var_opt("STROM_DISABLE_VIMAGE");
+            if vimage_disabled(setting.as_deref()) {
                 "videoconvert"
             } else if crate::gst::vimage::register() {
                 crate::gst::vimage::ELEMENT_NAME
@@ -402,6 +404,15 @@ pub fn video_convert_factory() -> &'static str {
     {
         "videoconvert"
     }
+}
+
+/// Whether a `STROM_DISABLE_VIMAGE` value turns vImage off: any value but a
+/// blank one, `0` or `false`.
+#[cfg(any(target_os = "macos", test))]
+fn vimage_disabled(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
 }
 
 /// Apply tuning properties to a freshly created video conversion or scaling
@@ -581,6 +592,23 @@ mod tests {
 
     /// The override is the escape hatch for a machine wider than this one, so
     /// it must beat the sanity bound — and must not be trusted blindly.
+    #[test]
+    fn disable_vimage_is_read_as_a_value() {
+        for off in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some("false"),
+            Some(" False "),
+        ] {
+            assert!(!vimage_disabled(off), "{off:?} must keep vImage");
+        }
+        for on in ["1", "true", "yes"] {
+            assert!(vimage_disabled(Some(on)), "{on:?} must disable vImage");
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn thread_count_override_bypasses_the_bound() {
