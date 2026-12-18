@@ -135,6 +135,10 @@ pub struct SourceInfo {
     /// Whether the index times are real TAI (a clock on the wall), so they
     /// convert to UTC. False for material on an arbitrary TAI base.
     pub absolute_time: bool,
+    /// How the audio tracks are told apart by the PID of their demuxer pad,
+    /// when the source says (a TAMS multi flow of MPEG-TS with a
+    /// `flow_collection`). `None`: tracks are numbered by pad order.
+    pub audio_ids: Option<std::sync::Arc<super::track_ids::TrackIds>>,
 }
 
 /// An index of media on the TAI timeline, and access to its bytes.

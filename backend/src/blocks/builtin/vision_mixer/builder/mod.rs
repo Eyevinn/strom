@@ -10,12 +10,14 @@ use super::elements::CompositorBackend;
 use super::layout;
 use super::overlay::{self, OverlayRenderer, VisionMixerOverlayState};
 use super::properties;
+use crate::blocks::builtin::branch_guard::branch_guard_input_reporting;
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use gstreamer as gst;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use strom_types::element::ElementPadRef;
 use strom_types::vision_mixer;
 use strom_types::{
     block::{ExternalPad, ExternalPads},
@@ -43,7 +45,7 @@ impl BlockBuilder for VisionMixerBuilder {
                     format!("video_in_{}", i),
                     format!("V{}", i),
                     MediaType::Video,
-                    format!("queue_{}", i),
+                    format!("guard_{}", i),
                     "sink",
                 )
             })
@@ -54,7 +56,7 @@ impl BlockBuilder for VisionMixerBuilder {
                 strom_types::stinger::STINGER_INPUT_PAD,
                 "Stinger",
                 MediaType::Video,
-                "queue_stinger",
+                "guard_stinger",
                 "sink",
             ));
         }
@@ -65,7 +67,7 @@ impl BlockBuilder for VisionMixerBuilder {
                 format!("dsk_in_{}", i),
                 format!("DSK{}", i + 1),
                 MediaType::Video,
-                format!("queue_dsk_{}", i),
+                format!("guard_dsk_{}", i),
                 "sink",
             ));
         }
@@ -265,6 +267,30 @@ impl PipelineParams<'_> {
 }
 
 impl<'a> PipelineParams<'a> {
+    /// Put a guard named `guard_name` in front of the input queue `queue_id`.
+    ///
+    /// The external video input pad maps to the guard, so a failure inside the
+    /// mixer stops at it and does not travel back up to the tee that splits the
+    /// source between the mixer and, for example, a recording. The guard
+    /// reports its first failure on the bus (see `branch_guard`). The queue
+    /// keeps its own sink pad for the GL input front.
+    pub(super) fn add_input_guard(
+        &self,
+        guard_name: &str,
+        queue_id: &str,
+        elems: &mut Vec<(String, gst::Element)>,
+        links: &mut Vec<(ElementPadRef, ElementPadRef)>,
+    ) -> Result<(), BlockBuildError> {
+        let guard_id = self.id(guard_name);
+        let guard = branch_guard_input_reporting(&guard_id)?;
+        links.push((
+            ElementPadRef::pad(&guard_id, "src"),
+            ElementPadRef::pad(queue_id, "sink"),
+        ));
+        elems.push((guard_id, guard));
+        Ok(())
+    }
+
     /// Create a namespaced element ID.
     pub(super) fn id(&self, name: &str) -> String {
         format!("{}:{}", self.instance_id, name)

@@ -158,6 +158,7 @@ pub(super) fn build_cpu_pipeline(
         let front_id = front.front_id.clone();
         let front_link = front.link();
 
+        p.add_input_guard(&format!("guard_dsk_{}", i), &q_id, &mut elems, &mut links)?;
         elems.push((q_id.clone(), queue));
         elems.push((front_id.clone(), front.front));
         elems.push((vc_id_dsk.clone(), front.convert));
@@ -186,6 +187,7 @@ pub(super) fn build_cpu_pipeline(
         let front = input_front(p, strom_types::stinger::STINGER_INPUT_PAD, &vc_id)?;
         let front_id = front.front_id.clone();
         let front_link = front.link();
+        p.add_input_guard("guard_stinger", &q_id, &mut elems, &mut links)?;
         elems.push((q_id.clone(), elements::make_queue(&q_id)?));
         elems.push((front_id.clone(), front.front));
         elems.push((vc_id.clone(), front.convert));
@@ -367,6 +369,7 @@ pub(super) fn build_cpu_pipeline(
         let front_link = front.link();
         let tee = elements::make_tee(&tee_id)?;
 
+        p.add_input_guard(&format!("guard_{}", i), &q_id, &mut elems, &mut links)?;
         elems.push((q_id.clone(), queue));
         elems.push((front_id.clone(), front.front));
         elems.push((vc_in_id.clone(), front.convert));

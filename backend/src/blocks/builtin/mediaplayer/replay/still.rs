@@ -938,6 +938,7 @@ mod tests {
                 container: Some("video/mp2t".into()),
                 codec: None,
                 absolute_time: true,
+                audio_ids: None,
             })
         }
         async fn list(&self, start_ns: i64, end_ns: i64) -> anyhow::Result<Vec<Segment>> {

@@ -29,6 +29,7 @@
 use super::audio::TrackPieces;
 use super::grid::FrameGrid;
 use super::source::Segment;
+use super::track_ids::{free_index, pid_from_pad_name, TrackIds};
 use crate::gst::SessionThreadConfig;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -1198,6 +1199,10 @@ pub struct DemuxedAudio {
     /// Branches added beyond the first, which the pipeline description
     /// builds: none for a source with one track.
     pub extra_branches: usize,
+    /// Audio pads that [`TrackIds`] could not place (no PID in the name, or a
+    /// PID no member has); they were numbered by pad order after the others.
+    /// Zero without `TrackIds`.
+    pub unmatched: usize,
 }
 
 /// Where the audio pads of a demuxer went (see [`demux_audio`]).
@@ -1211,6 +1216,10 @@ struct AudioPads {
     /// The sinks added for the other tracks, by track.
     extra: Vec<(usize, SharedOut)>,
     discarded: usize,
+    /// Track numbers taken so far (with `TrackIds`).
+    used: Vec<usize>,
+    /// Pads `TrackIds` could not place.
+    unmatched: usize,
 }
 
 /// Add `aacparse ! capsfilter ! appsink` (or a `fakesink` for a track that
@@ -1292,11 +1301,17 @@ fn link_extra_audio(
 /// `aacparse ! appsink` as they appear, up to [`MAX_AUDIO_TRACKS`]; any
 /// beyond are linked to a `fakesink` (counted in `discarded`) so that their
 /// demuxer pad is not left unlinked.
+///
+/// With `ids`, the track of a pad is the one that `ids` gives its PID (read
+/// from the pad's name, which `tsdemux` makes of it), not its place in the pad
+/// order. A pad that `ids` cannot place is numbered by pad order among the
+/// numbers no member claims, and counted in `unmatched`.
 pub fn demux_audio(
     bytes: Arc<Vec<u8>>,
     container: Option<&str>,
     timeout: Duration,
     threads: &PipelineThreads,
+    ids: Option<Arc<TrackIds>>,
 ) -> Result<DemuxedAudio, DecodeError> {
     let (demux, src_caps) = demux_for(container).map_err(DecodeError::Unsupported)?;
     let desc = format!(
@@ -1342,7 +1357,20 @@ pub fn demux_audio(
                 }
                 seen.store(true, Ordering::SeqCst);
                 let mut p = lock(&pads);
-                let idx = p.seen;
+                let idx = match &ids {
+                    None => p.seen,
+                    Some(ids) => {
+                        let by_pid = pid_from_pad_name(pad.name().as_str())
+                            .and_then(|pid| ids.track_of_pid(pid))
+                            .filter(|k| !p.used.contains(k));
+                        let k = by_pid.unwrap_or_else(|| free_index(ids, &p.used));
+                        if by_pid.is_none() {
+                            p.unmatched += 1;
+                        }
+                        p.used.push(k);
+                        k
+                    }
+                };
                 p.seen += 1;
                 if pad.is_linked() {
                     p.first.get_or_insert(idx);
@@ -1415,9 +1443,14 @@ pub fn demux_audio(
                 })
                 .collect()
         };
-        let (first, extra, discarded) = {
+        let (first, extra, discarded, unmatched) = {
             let mut p = lock(&pads);
-            (p.first, std::mem::take(&mut p.extra), p.discarded)
+            (
+                p.first,
+                std::mem::take(&mut p.extra),
+                p.discarded,
+                p.unmatched,
+            )
         };
         let extra_branches = extra.len();
         let mut tracks: Vec<Vec<CodedFrame>> = Vec::new();
@@ -1439,6 +1472,7 @@ pub fn demux_audio(
             tracks,
             discarded,
             extra_branches,
+            unmatched,
         })
     })();
     if result.is_ok() {
@@ -2336,6 +2370,13 @@ pub(super) mod tests {
     /// Like [`av_object`] with one AAC track per `(channels, Hz, volume)`,
     /// added to the muxer in that order.
     fn av_tracks(mux: &str, tracks: &[(i32, u32, f32)]) -> Option<Vec<u8>> {
+        av_tracks_on(mux, tracks, false)
+    }
+
+    /// As [`av_tracks`]; with `fixed_pids` on `mpegtsmux`, the video is on PID
+    /// 0x41 and track `k` on `0x42 + k` (as TAMS Output writes them), not
+    /// whatever the muxer picks.
+    fn av_tracks_on(mux: &str, tracks: &[(i32, u32, f32)], fixed_pids: bool) -> Option<Vec<u8>> {
         gst::init().unwrap();
         for e in ["x264enc", "h264parse", "avenc_aac", "aacparse"] {
             gst::ElementFactory::find(e)?;
@@ -2343,16 +2384,27 @@ pub(super) mod tests {
         gst::ElementFactory::find(mux.split(' ').next()?)?;
         let a: String = tracks
             .iter()
-            .map(|(ch, hz, vol)| {
+            .enumerate()
+            .map(|(k, (ch, hz, vol))| {
+                let pad = if fixed_pids {
+                    format!("m.sink_{}", 0x42 + k)
+                } else {
+                    "m.".to_string()
+                };
                 format!(
                     "audiotestsrc num-buffers=47 samplesperbuffer=1024 freq={hz} volume={vol} ! \
-                     audio/x-raw,rate=48000,channels={ch} ! avenc_aac ! aacparse ! m. "
+                     audio/x-raw,rate=48000,channels={ch} ! avenc_aac ! aacparse ! {pad} "
                 )
             })
             .collect();
+        let into_mux = if fixed_pids {
+            format!("m.sink_65 {mux} name=m")
+        } else {
+            format!("{mux} name=m")
+        };
         let desc = format!(
             "videotestsrc num-buffers=25 ! video/x-raw,width=320,height=240,framerate=25/1 ! \
-             x264enc tune=zerolatency key-int-max=25 ! h264parse ! {mux} name=m ! \
+             x264enc tune=zerolatency key-int-max=25 ! h264parse ! {into_mux} ! \
              appsink name=sink sync=false {a}"
         );
         let p = gst::parse::launch(&desc)
@@ -2393,6 +2445,7 @@ pub(super) mod tests {
                     Some(container),
                     Duration::from_secs(10),
                     &PipelineThreads::Outside,
+                    None,
                 )
                 .unwrap_or_else(|e| panic!("{}: {:?}", mux, e));
                 assert_eq!(frames.tracks.len(), 1, "{}: one track", mux);
@@ -2409,6 +2462,7 @@ pub(super) mod tests {
                 Some(container),
                 Duration::from_secs(10),
                 &PipelineThreads::Outside,
+                None,
             )
             .unwrap_or_else(|e| panic!("{} without audio: {:?}", mux, e));
             assert!(
@@ -2429,11 +2483,16 @@ pub(super) mod tests {
     const TS_CONTAINER: &str = "video/mp2t";
 
     fn demux_ts(bytes: &[u8]) -> DemuxedAudio {
+        demux_ts_with(bytes, None)
+    }
+
+    fn demux_ts_with(bytes: &[u8], ids: Option<Arc<TrackIds>>) -> DemuxedAudio {
         demux_audio(
             Arc::new(bytes.to_vec()),
             Some(TS_CONTAINER),
             Duration::from_secs(20),
             &PipelineThreads::Outside,
+            ids,
         )
         .unwrap()
     }
@@ -2442,7 +2501,10 @@ pub(super) mod tests {
     /// steps: demux, decode every track, assemble by time), with the first
     /// sample of the object's audio at the origin.
     fn clips_of(bytes: &[u8]) -> Vec<audio::AudioClip> {
-        let d = demux_ts(bytes);
+        clips_of_demuxed(demux_ts(bytes))
+    }
+
+    fn clips_of_demuxed(d: DemuxedAudio) -> Vec<audio::AudioClip> {
         let origin = d.tracks.iter().flatten().map(|f| f.pts).min().unwrap() as i64;
         let pieces = decode_audio(
             &[],
@@ -2546,6 +2608,77 @@ pub(super) mod tests {
             let ratio = w[1] / w[0];
             assert!((1.5..2.6).contains(&ratio), "{peaks:?}");
         }
+    }
+
+    /// Tracks of rising level written on PIDs 0x42..0x45, with members that
+    /// number them in the opposite order: track `k` is the pad that carries
+    /// the PID of its member, not the k-th pad. Without members the same
+    /// object comes out in pad order.
+    #[test]
+    fn a_track_is_the_pad_that_carries_the_pid_of_its_member() {
+        use super::super::track_ids::AudioMember;
+        let tracks = [(2, 440, 0.1), (2, 440, 0.2), (2, 440, 0.4), (2, 440, 0.8)];
+        let Some(obj) = av_tracks_on(TS, &tracks, true) else {
+            crate::blocks::builtin::mediaplayer::replay::skip_for_missing_elements(
+                "mpegtsmux or the AAC elements",
+            );
+            return;
+        };
+        let peaks = |clips: &[audio::AudioClip]| -> Vec<f32> {
+            let mut by_track = vec![0.0f32; clips.len()];
+            for c in clips {
+                by_track[c.track] = c.data.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            }
+            by_track
+        };
+        let member = |pid: u32, k: usize, role: &str| AudioMember {
+            role: role.to_string(),
+            pid: Some(pid),
+            format_track_index: Some(k),
+        };
+        let ids = TrackIds::from_members(&[
+            member(0x42, 3, "audio-3"),
+            member(0x43, 2, "audio-2"),
+            member(0x44, 1, "Second"),
+            member(0x45, 0, "audio-0"),
+        ])
+        .map(Arc::new);
+        let d = demux_ts_with(&obj, ids);
+        assert_eq!(d.unmatched, 0);
+        assert_eq!(d.tracks.len(), 4);
+        let reversed = peaks(&clips_of_demuxed(d));
+        assert_eq!(reversed.len(), 4);
+        for w in reversed.windows(2) {
+            assert!(w[0] > w[1] * 1.5, "falling levels by track: {reversed:?}");
+        }
+        let in_order = peaks(&clips_of(&obj));
+        for w in in_order.windows(2) {
+            assert!(w[1] > w[0] * 1.5, "rising levels by pad: {in_order:?}");
+        }
+    }
+
+    /// A pad whose PID no member has takes a number no member claims, and is
+    /// counted.
+    #[test]
+    fn a_pad_no_member_has_the_pid_of_is_counted_and_numbered_after() {
+        use super::super::track_ids::AudioMember;
+        let tracks = [(2, 440, 0.1), (2, 440, 0.2)];
+        let Some(obj) = av_tracks_on(TS, &tracks, true) else {
+            crate::blocks::builtin::mediaplayer::replay::skip_for_missing_elements(
+                "mpegtsmux or the AAC elements",
+            );
+            return;
+        };
+        let ids = TrackIds::from_members(&[AudioMember {
+            role: "audio-0".into(),
+            pid: Some(0x42),
+            format_track_index: Some(0),
+        }])
+        .map(Arc::new);
+        let d = demux_ts_with(&obj, ids);
+        assert_eq!(d.unmatched, 1);
+        assert_eq!(d.tracks.len(), 2);
+        assert!(d.tracks.iter().all(|t| t.len() > 20));
     }
 
     /// Two and four tracks are decoded to a clip each, and what is heard is

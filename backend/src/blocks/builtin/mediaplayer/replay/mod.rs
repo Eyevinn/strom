@@ -41,6 +41,7 @@ pub mod source;
 pub mod source_offsets;
 pub mod still;
 pub mod timeline;
+pub mod track_ids;
 
 use super::bridge::NetworkBuffer;
 use crate::blocks::{
