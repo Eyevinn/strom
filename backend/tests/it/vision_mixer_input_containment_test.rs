@@ -61,9 +61,9 @@ struct Seen {
 fn drain(rx: &mut tokio::sync::broadcast::Receiver<StromEvent>, seen: &mut Seen) {
     loop {
         match rx.try_recv() {
-            Ok(StromEvent::PipelineWarning { warning, source, .. }) => {
-                seen.warnings.push((source.unwrap_or_default(), warning))
-            }
+            Ok(StromEvent::PipelineWarning {
+                warning, source, ..
+            }) => seen.warnings.push((source.unwrap_or_default(), warning)),
             Ok(StromEvent::PipelineError { error, source, .. }) => {
                 seen.errors.push(format!("{} (from {:?})", error, source))
             }
@@ -232,7 +232,9 @@ fn run(block_id: &str, backend: Backend) {
     );
     assert_eq!(from_mixer[0].0, guard_name);
     assert!(
-        from_mixer[0].1.contains("stays off until the flow restarts"),
+        from_mixer[0]
+            .1
+            .contains("stays off until the flow restarts"),
         "the warning does not say the input stays off: {:?}",
         from_mixer[0].1
     );
