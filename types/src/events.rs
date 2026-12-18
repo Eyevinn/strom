@@ -300,7 +300,13 @@ pub enum StromEvent {
         #[cfg_attr(feature = "openapi", schema(value_type = String, format = Uuid))]
         flow_id: FlowId,
         block_instance_id: String,
+        /// Input the take left (0-based). On a vision mixer this is what was
+        /// on PGM, not the index in the request. A PiP has no input index, so
+        /// when PGM held or received one, both fields carry the request's
+        /// indices if it sent both, and otherwise the bus's inputs with `0`
+        /// for the PiP. `VisionMixerStateChanged` names PiPs.
         from_input: usize,
+        /// Input the take landed on (0-based). Same PiP rule as `from_input`.
         to_input: usize,
         transition_type: String,
         duration_ms: u64,
