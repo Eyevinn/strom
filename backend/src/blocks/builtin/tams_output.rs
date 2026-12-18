@@ -20,7 +20,6 @@
 //! Only pre-encoded material is accepted — raw video/audio is rejected (add an
 //! encoder block upstream). See `docs/archive/TAMS_INTEGRATION_PLAN.md`.
 
-use super::branch_guard::branch_guard_input;
 use super::refusal::{accept_input, audio_refusal, refuse_input, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use crate::tams::auth::TamsAuth;
@@ -963,7 +962,11 @@ fn build_flow_chain(
         // The branch guard keeps a failure of this branch (a muxer or segmenter
         // refusing a buffer) from going back through the source's tee and stopping
         // the source and the other branches (#1354, #962).
-        let input = branch_guard_input(&input_id)?;
+        // REVERT CHECK (throwaway): the boundary is replaced by a plain identity.
+        let input = gst::ElementFactory::make("identity")
+            .name(&input_id)
+            .build()
+            .map_err(|e| BlockBuildError::ElementCreation(format!("identity: {}", e)))?;
         let src_pad = input.static_pad("src").ok_or_else(|| {
             BlockBuildError::ElementCreation("branch guard has no src pad".into())
         })?;
