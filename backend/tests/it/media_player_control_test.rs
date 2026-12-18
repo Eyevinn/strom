@@ -124,10 +124,18 @@ async fn a_storm_of_jumps_and_pauses_never_hangs_the_player() {
 
     // A deadlocked GStreamer thread can keep the process alive after the test
     // fails, and teardown can block on it. Whatever happens, end the process.
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(300));
-        eprintln!("media player storm test still running after 300 s, aborting");
-        std::process::exit(101);
+    // It must be cancelled when the test ends: this test shares the `it` binary,
+    // and an uncancelled watchdog kills every later test (#1422). `_watchdog`
+    // lives to the end of the function; dropping it (also on panic) disconnects
+    // the channel and ends the thread.
+    let (_watchdog, watchdog_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            watchdog_rx.recv_timeout(Duration::from_secs(300))
+        {
+            eprintln!("media player storm test still running after 300 s, aborting");
+            std::process::exit(101);
+        }
     });
 
     let dir = tempfile::tempdir().unwrap();

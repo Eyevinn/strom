@@ -97,6 +97,7 @@ The block contract (what a block emits and accepts, memory formats, output block
 - A test that requires a GStreamer element must be able to run in CI. Tests that skip on a missing element pass green and guard nothing, so check the package lists of the CI images (`.github/ci-images/`) and the build jobs in `.github/workflows/ci.yml` before relying on one, and add the missing package in the same PR.
 - Exception to the rule above: an element CI cannot have (NDI SDK, a DeckLink card, ASIO) does not hold a fix back. Test the block's own logic with a stand-in, such as its input adaptation into a `fakesink` in place of the hardware sink, and say in the PR body that CI does not run the real element (#969).
 - A test of code that reads or rewrites video timestamps feeds it video with B-frames. x264enc with `tune=zerolatency` or `speed-preset=ultrafast` makes none, and PTS that never step back hid a bug in the MPEG-TS arrival retiming: B-frames went out at the wrong time and video drifted behind audio (#1265).
+- A watchdog that ends the process in a test in the shared `it` binary must be cancelled when the test ends; an uncancelled one kills every later test (#1422).
 - State in the PR body which tests you actually ran, and which were skipped or not run. "CI is green" is not the same as "the new test executed".
 - Write the PR body from `.github/PULL_REQUEST_TEMPLATE.md`. `gh pr create --body` and `--body-file` skip the template, so read it first.
 
