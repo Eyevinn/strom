@@ -101,6 +101,7 @@ pub mod stinger_bench;
 pub mod stinger_clip_test;
 pub mod stinger_prores_test;
 pub mod stinger_test;
+pub mod strip_switcher_hidden_inputs_test;
 pub mod tams_output_test;
 pub mod test_layout_test;
 pub mod thread_port_lifetime_test;
