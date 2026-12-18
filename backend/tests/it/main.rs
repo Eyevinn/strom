@@ -87,6 +87,7 @@ pub mod recorder_branch_failure_test;
 pub mod recorder_stall_test;
 pub mod recorder_test;
 pub mod replay_source_offsets_test;
+pub mod replay_still_test;
 pub mod rtmp_output_test;
 pub mod rtp_hdrext_aggregation_test;
 pub mod shader_validation_test;

@@ -34,6 +34,7 @@ pub const REPLAY_FEATURES: &[&str] = &[
     "audio",
     "audio_levels",
     "audio_tracks",
+    "still",
 ];
 
 /// Largest time offset of a source (or a player), ms: 24 h either way.
@@ -964,6 +965,24 @@ pub struct ReplaySourceOffsetsPatch {
     pub offsets_ms: std::collections::BTreeMap<String, Option<i64>>,
 }
 
+/// The query of `GET /api/flows/{id}/replay-still/{source_id}`: the time of
+/// the frame, on the group's time axis. Exactly one of the two.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayStillQuery {
+    /// Group time, integer nanoseconds as a decimal string (as `t` in a
+    /// [`ReplayTarget`]).
+    #[serde(default)]
+    pub t: Option<String>,
+    /// RFC 3339 UTC (as `utc` in a [`ReplayTarget`]); the source's media is
+    /// taken as real TAI.
+    #[serde(default)]
+    pub utc: Option<String>,
+}
+
+/// Width of a replay still, in pixels; the height follows the picture's
+/// aspect.
+pub const REPLAY_STILL_WIDTH: u32 = 320;
+
 /// The replay groups of the server (or of a flow).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -1027,6 +1046,7 @@ mod tests {
         )
         .is_err());
         assert!(REPLAY_FEATURES.contains(&"audio_tracks"));
+        assert!(REPLAY_FEATURES.contains(&"still"));
     }
 
     #[test]

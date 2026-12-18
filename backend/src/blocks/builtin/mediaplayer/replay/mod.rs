@@ -14,6 +14,9 @@
 //!   edge; each player shows its latest frame at or before the cursor;
 //! - `player`: decode scheduling, frame store and the output tick; a source
 //!   switch at runtime (`cue {source}`, `source`) without a rebuild;
+//! - `still`: one JPEG frame of a TAMS source at a time (`GET
+//!   /api/flows/{id}/replay-still/{source_id}`), decoded in a temporary
+//!   pipeline that is not a player and not a flow;
 //! - `audio`: with `audio=true` the player also decodes the source's AAC from
 //!   the same segments (`decode`), keeps it beside the frames on the same
 //!   timeline and outputs one audio buffer per tick on `audio_out`: heard at
@@ -36,6 +39,7 @@ pub mod grid;
 pub mod player;
 pub mod source;
 pub mod source_offsets;
+pub mod still;
 pub mod timeline;
 
 use super::bridge::NetworkBuffer;

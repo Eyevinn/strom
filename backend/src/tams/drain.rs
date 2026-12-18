@@ -1422,6 +1422,29 @@ mod tests {
         Box::leak(Box::new(v))
     }
 
+    /// Set the modification time of a directory.
+    ///
+    /// Windows refuses `File::open` on a directory, and a handle needs
+    /// `FILE_WRITE_ATTRIBUTES` to change a time, so the open there asks for both.
+    fn set_dir_modified(dir: &Path, t: SystemTime) {
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // winnt.h: the right to change a file's attributes, times included.
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            // winbase.h: needed to open a directory handle at all.
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(dir)
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        let file = std::fs::File::open(dir).unwrap();
+        file.set_modified(t).unwrap();
+    }
+
     fn parking(root: &Path, max_total_bytes: u64) -> &'static Parking {
         leak(Parking::new(
             root.to_path_buf(),
@@ -2511,10 +2534,7 @@ mod tests {
         .unwrap();
         // Old enough to be trusted as unchanged next time.
         let old = SystemTime::now() - Duration::from_secs(60);
-        std::fs::File::open(root.join("fa"))
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        set_dir_modified(&root.join("fa"), old);
 
         let mut unchanged = HashMap::new();
         let events = EventBroadcaster::default();
@@ -2525,17 +2545,11 @@ mod tests {
 
         // Unchanged: not read, so a deletion that kept the time is not seen.
         std::fs::remove_file(&b).unwrap();
-        std::fs::File::open(root.join("fa"))
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        set_dir_modified(&root.join("fa"), old);
         sync(p, &events, &mut unchanged).await;
         assert!(p.contains(&b));
         // Changed: read again.
-        std::fs::File::open(root.join("fa"))
-            .unwrap()
-            .set_modified(SystemTime::now())
-            .unwrap();
+        set_dir_modified(&root.join("fa"), SystemTime::now());
         sync(p, &events, &mut unchanged).await;
         assert!(!p.contains(&b));
     }
