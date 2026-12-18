@@ -417,8 +417,8 @@ fn shared_pipeline_entry_with(
 ) -> (PipelineTaiMapping, Arc<SharedStamps>) {
     let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = reg.get_mut(&flow_id) {
-        let same_clock = entry.clock.upgrade().as_ref() == Some(clock);
-        if entry.base_time_ns == base_time_ns && same_clock {
+        let _same_clock = entry.clock.upgrade().as_ref() == Some(clock);
+        if entry.base_time_ns == base_time_ns {
             entry.last_used = Instant::now();
             if entry.mapping.domain == ClockDomain::Other {
                 let (clock_ns, tai_ns) = sample();
