@@ -383,9 +383,9 @@ pub(super) fn mixer_definition() -> BlockDefinition {
     exposed_properties.push(ExposedProperty {
         name: "main_limiter_enabled".to_string(),
         label: "Main Limiter".to_string(),
-        description: "Enable limiter on main bus".to_string(),
+        description: "Enable limiter on main bus (after the master fader)".to_string(),
         property_type: PropertyType::Bool,
-        default_value: Some(PropertyValue::Bool(false)),
+        default_value: Some(PropertyValue::Bool(true)),
         mapping: PropertyMapping {
             element_id: "main_limiter".to_string(),
             property_name: "enabled".to_string(),
