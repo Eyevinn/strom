@@ -353,6 +353,12 @@ fn av_recorder(
 /// come back in the same file.
 #[test]
 fn an_audio_stall_holds_nothing_up_and_audio_returns_in_the_same_file() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -407,6 +413,12 @@ fn an_audio_stall_holds_nothing_up_and_audio_returns_in_the_same_file() {
 /// The keepalive's GAPs let it write the audio anyway, so the file keeps growing.
 #[test]
 fn a_video_stall_keeps_the_audio_written_to_disk() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -547,6 +559,12 @@ fn a_connected_track_that_never_carries_data_does_not_block_the_recording() {
 /// plays on its own.
 #[test]
 fn split_files_each_play_on_their_own() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -596,6 +614,12 @@ fn split_files_each_play_on_their_own() {
 /// probes, not the keepalive thread, not the sink's file callback.
 #[test]
 fn a_stopped_pipeline_is_freed() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -768,6 +792,12 @@ mod fragment_sink {
 /// fragment in progress then; the stop must have it written, not drop it.
 #[test]
 fn a_stop_without_eos_still_writes_the_last_fragment() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -806,6 +836,12 @@ fn a_stop_without_eos_still_writes_the_last_fragment() {
 /// The stop drain must not fire on a pause: the file goes on after PLAYING.
 #[test]
 fn a_pause_does_not_end_the_file() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -1160,6 +1196,12 @@ fn video_keyframes(path: &Path) -> Vec<(gst::ClockTime, bool)> {
 /// the recorder asks the encoder for one rather than wait out a 10 s GOP.
 #[test]
 fn a_video_that_comes_back_resumes_on_a_keyframe_without_waiting_a_gop() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -1288,6 +1330,12 @@ fn lagging_video_source(pipeline: &gst::Pipeline) -> gst::Element {
 /// had two frames, then no picture for 56 s while its audio recorded.
 #[test]
 fn a_lagging_video_comes_back_after_a_short_stall() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -1378,16 +1426,32 @@ fn restart_timestamps(element: &gst::Element, start: Instant, at: Duration) {
 /// must not be dropped as lying behind the GAPs sent in the old segment.
 #[test]
 fn a_video_that_restarts_its_timestamps_after_a_stall_is_recorded() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
-    let (_rec, venc, _aenc) = av_recorder(&pipeline, "rec", dir.path(), &[]);
+    let (rec, venc, _aenc) = av_recorder(&pipeline, "rec", dir.path(), &[]);
+    let intake = count_mux_intake(&rec.mux());
     let start = Instant::now();
     stall(&venc, start, Duration::from_secs(2), Duration::from_secs(4));
     restart_timestamps(&venc, start, Duration::from_secs(4));
 
     pipeline.set_state(gst::State::Playing).unwrap();
-    std::thread::sleep(Duration::from_secs(8));
+    // Sample the video buffers the muxer has taken before the stall, after the
+    // restart and at the end, so a failure shows whether anything got through
+    // after the restart (issue #1447: the file stopped at the stall once).
+    let sample_at = |t: Duration| {
+        std::thread::sleep(t.saturating_sub(start.elapsed()));
+        intake[0].load(Ordering::Relaxed)
+    };
+    let before_stall = sample_at(Duration::from_millis(1900));
+    let after_restart = sample_at(Duration::from_millis(5500));
+    let at_end = sample_at(Duration::from_secs(8));
     no_errors(&pipeline);
     finish(&pipeline);
 
@@ -1398,8 +1462,132 @@ fn a_video_that_restarts_its_timestamps_after_a_stall_is_recorded() {
     let last = video.last().copied().unwrap_or(gst::ClockTime::ZERO);
     assert!(
         last >= gst::ClockTime::from_seconds(6),
-        "the video never came back after restarting its timestamps: last frame at {}, {} frames",
+        "the video never came back after restarting its timestamps: last frame at {}, {} frames; \
+         video buffers into the muxer: {} by 1.9 s, {} by 5.5 s, {} at 8 s",
         last,
-        video.len()
+        video.len(),
+        before_stall,
+        after_restart,
+        at_end
     );
+}
+
+/// An unbounded queue then a `clocksync` after `from`. At `at` the clocksync
+/// starts holding every buffer `step` longer, for good: the data stops for
+/// `step`, then flows on with the same timestamps, `step` further behind the
+/// pipeline's running time. A program does this when a mixer stalls on a
+/// new input and resumes where it stopped.
+fn lag_step(
+    pipeline: &gst::Pipeline,
+    from: &gst::Element,
+    at: Duration,
+    step: Duration,
+) -> gst::Element {
+    let queue = gst::ElementFactory::make("queue")
+        .property("max-size-buffers", 0u32)
+        .property("max-size-bytes", 0u32)
+        .property("max-size-time", 0u64)
+        .build()
+        .unwrap();
+    let sync = gst::ElementFactory::make("clocksync").build().unwrap();
+    pipeline.add_many([&queue, &sync]).unwrap();
+    gst::Element::link_many([from, &queue, &sync]).unwrap();
+    let weak = sync.downgrade();
+    std::thread::spawn(move || {
+        std::thread::sleep(at);
+        if let Some(sync) = weak.upgrade() {
+            sync.set_property("ts-offset", step.as_nanos() as i64);
+        }
+    });
+    sync
+}
+
+/// Raw 320x240@30 video through a lag step, then H.264 with a 2 s GOP, as a
+/// program behind a vision mixer and its encoder.
+fn video_with_lag_step(pipeline: &gst::Pipeline, at: Duration, step: Duration) -> gst::Element {
+    let src = gst::ElementFactory::make("videotestsrc")
+        .property("is-live", true)
+        .build()
+        .unwrap();
+    let caps = gst::ElementFactory::make("capsfilter")
+        .property(
+            "caps",
+            gst::Caps::builder("video/x-raw")
+                .field("width", 320i32)
+                .field("height", 240i32)
+                .field("framerate", gst::Fraction::new(30, 1))
+                .build(),
+        )
+        .build()
+        .unwrap();
+    pipeline.add_many([&src, &caps]).unwrap();
+    src.link(&caps).unwrap();
+    let delayed = lag_step(pipeline, &caps, at, step);
+    // B-frames: the recorder reads DTS and PTS, which only differ with them.
+    let enc = gst::ElementFactory::make("x264enc")
+        .property("key-int-max", 60u32)
+        .property("bframes", 2u32)
+        .property("rc-lookahead", 5i32)
+        .property("sync-lookahead", 0i32)
+        .property_from_str("speed-preset", "veryfast")
+        .build()
+        .unwrap();
+    pipeline.add(&enc).unwrap();
+    delayed.link(&enc).unwrap();
+    enc
+}
+
+/// Records audio and video that both fall `step` behind for good at `at`, and
+/// returns the largest hole in each track of the file.
+fn record_through_lag_step(at: Duration, step: Duration) -> (gst::ClockTime, gst::ClockTime) {
+    init();
+    let dir = tempfile::tempdir().unwrap();
+    let pipeline = gst::Pipeline::new();
+    let rec = add_live_recorder(
+        &pipeline,
+        "rec",
+        dir.path(),
+        &[
+            ("num_video_tracks", PropertyValue::UInt(1)),
+            ("num_audio_tracks", PropertyValue::UInt(1)),
+        ],
+    );
+    let video = video_with_lag_step(&pipeline, at, step);
+    let aenc = recorder::audio_source(&pipeline, -1, true);
+    let audio = lag_step(&pipeline, &aenc, at, step);
+    video.link(&rec.input("video_input_0")).unwrap();
+    audio.link(&rec.input("audio_input_0")).unwrap();
+    rec.run_setups();
+
+    pipeline.set_state(gst::State::Playing).unwrap();
+    std::thread::sleep(at + Duration::from_secs(10));
+    no_errors(&pipeline);
+    finish(&pipeline);
+
+    let files = recorder::recordings(dir.path(), "rec");
+    assert_eq!(files.len(), 1, "{:?}", files);
+    let samples = demux(&files[0]);
+    let (video_gap, _) = largest_gap(&samples["video/x-h264"]);
+    let (audio_gap, _) = largest_gap(&samples["audio/mpeg"]);
+    (video_gap, audio_gap)
+}
+
+/// When the program falls a second further behind for good, as when a camera
+/// joins the vision mixer, the video comes back after about that second. The
+/// lag estimate holds the old, smaller lag for 5-10 s, and GAPs sized from it
+/// must not declare the returning frames' time empty.
+#[test]
+fn a_lasting_lag_step_costs_the_video_only_the_stall() {
+    // Two moments: where the step lands in the lag windows sets how long a
+    // stale estimate lasts.
+    for at in [Duration::from_millis(5000), Duration::from_millis(6500)] {
+        let (video_gap, audio_gap) = record_through_lag_step(at, Duration::from_secs(1));
+        eprintln!("lag step at {at:?}: video hole {video_gap}, audio hole {audio_gap}");
+        assert!(
+            video_gap < gst::ClockTime::from_mseconds(2500),
+            "a 1 s lag step at {:?} left a {} hole in the video",
+            at,
+            video_gap
+        );
+    }
 }

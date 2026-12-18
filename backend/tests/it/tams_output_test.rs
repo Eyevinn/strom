@@ -307,6 +307,31 @@ fn bus_error(pipeline: &gst::Pipeline) -> Option<String> {
     None
 }
 
+/// A pipeline that reads `path` with a `filesrc` named `src` and continues with `tail`.
+///
+/// The location is set as a property, never put in the launch string: a Windows
+/// path (backslashes, a drive colon) does not survive the launch-string parser.
+fn file_pipeline(path: &Path, tail: &str) -> gst::Pipeline {
+    let pipeline = gst::parse::launch(&format!("filesrc name=src ! {tail}"))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+    pipeline
+        .by_name("src")
+        .unwrap()
+        .set_property("location", path.to_str().unwrap());
+    pipeline
+}
+
+/// Set `pipeline` to Playing. If that fails, stop it and panic with the bus error.
+fn play_or_panic(pipeline: &gst::Pipeline) {
+    if pipeline.set_state(gst::State::Playing).is_err() {
+        let cause = bus_error(pipeline).unwrap_or_else(|| "no error on the bus".to_string());
+        let _ = pipeline.set_state(gst::State::Null);
+        panic!("pipeline did not reach Playing: {}", cause);
+    }
+}
+
 /// x264 with a GOP of 25 and B-frames (two per GOP gap, always used), at low
 /// latency otherwise: the segmenter routes buffers and takes where media
 /// ends from PTS, which B-frames reorder (see the repo rule on tests that
@@ -1083,7 +1108,9 @@ mod last_segment {
         ranges.sort_by_key(|tr| timerange_start_ns(tr));
         assert!(ranges.len() >= 2, "too few segments: {:?}", ranges);
         // The segments cover the frames exactly: from the first frame to the
-        // end of the last one, with the last segment shorter than 1 s.
+        // end of the last one, with the last segment no longer than 1 s. Cuts
+        // follow the wall clock, so it is exactly 1 s when the next cut falls
+        // where the input ends.
         let first = timerange_start_ns(&ranges[0]);
         let last = ranges.last().unwrap();
         assert_eq!(
@@ -1093,23 +1120,21 @@ mod last_segment {
             ranges
         );
         assert!(
-            timerange_end_ns(last) - timerange_start_ns(last) < 1_000_000_000,
-            "last segment claims a full second: {}",
+            timerange_end_ns(last) - timerange_start_ns(last) <= 1_000_000_000,
+            "last segment claims more than a second: {}",
             last
         );
     }
 
     /// Frames a decoder gets out of an MPEG-TS segment.
     pub(super) fn decoded_frames(ts: &[u8]) -> u64 {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), ts).unwrap();
-        let pipeline = gst::parse::launch(&format!(
-            "filesrc location=\"{}\" ! tsdemux ! h264parse ! avdec_h264 ! fakesink name=out",
-            file.path().display()
-        ))
-        .unwrap()
-        .downcast::<gst::Pipeline>()
-        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("segment.ts");
+        std::fs::write(&path, ts).unwrap();
+        let pipeline = file_pipeline(
+            &path,
+            "tsdemux ! h264parse ! avdec_h264 ! fakesink name=out",
+        );
         let frames = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let counted = frames.clone();
         let sink = pipeline.by_name("out").unwrap();
@@ -1119,7 +1144,7 @@ mod last_segment {
                 counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 gst::PadProbeReturn::Ok
             });
-        pipeline.set_state(gst::State::Playing).unwrap();
+        play_or_panic(&pipeline);
         let ended = wait_for_eos(&pipeline, Duration::from_secs(10));
         pipeline.set_state(gst::State::Null).unwrap();
         assert!(ended, "decoding a segment never reached EOS");
@@ -1528,15 +1553,13 @@ mod close_at_boundary {
             assert_eq!(end_ns(&pair[0].0), timerange_start_ns(&pair[1].0));
         }
         for (tr, age, bytes) in segs.iter().skip(2) {
-            let file = tempfile::NamedTempFile::new().unwrap();
-            std::fs::write(file.path(), bytes).unwrap();
-            let pipeline = gst::parse::launch(&format!(
-                "filesrc location=\"{}\" ! qtdemux ! h264parse ! avdec_h264 ! fakesink name=out sync=false",
-                file.path().display()
-            ))
-            .unwrap()
-            .downcast::<gst::Pipeline>()
-            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("segment.mp4");
+            std::fs::write(&path, bytes).unwrap();
+            let pipeline = file_pipeline(
+                &path,
+                "qtdemux ! h264parse ! avdec_h264 ! fakesink name=out sync=false",
+            );
             let frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let counted = frames.clone();
             pipeline
@@ -1548,7 +1571,7 @@ mod close_at_boundary {
                     counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     gst::PadProbeReturn::Ok
                 });
-            pipeline.set_state(gst::State::Playing).unwrap();
+            play_or_panic(&pipeline);
             let ended = wait_for_eos(&pipeline, Duration::from_secs(10));
             pipeline.set_state(gst::State::Null).unwrap();
             assert!(ended, "reading segment {} never reached EOS", tr);

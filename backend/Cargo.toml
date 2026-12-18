@@ -162,6 +162,19 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSProcessInfo",
     "NSString",
 ] }
+# Keeps headless Strom out of the Dock: see backend/src/macos_dock.rs. Also
+# already in the tree via eframe/winit.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSResponder",
+    "NSRunningApplication",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFRunLoop",
+] }
 
 [target.'cfg(windows)'.dependencies]
 # Intel graphics driver version via DXGI (gst::demote_qsv_plugin, #1163).
@@ -231,6 +244,12 @@ path = "tests/isobmff_plugin_test.rs"
 [[test]]
 name = "media_player_fd_test"
 path = "tests/media_player_fd_test.rs"
+
+# Ends the process with a watchdog if the player hangs (#963, #1422): in the shared `it` binary
+# that would take every other test down with it.
+[[test]]
+name = "media_player_control_test"
+path = "tests/media_player_control_test.rs"
 
 # Sets GST_TRACERS=leaks, which GStreamer reads once in gst::init() for the whole process.
 [[test]]

@@ -1684,6 +1684,7 @@ mod tests {
                 container: None,
                 codec: None,
                 absolute_time: true,
+                audio_ids: None,
             })
         }
         async fn list(&self, start: i64, end: i64) -> anyhow::Result<Vec<Segment>> {

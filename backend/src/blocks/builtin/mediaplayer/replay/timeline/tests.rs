@@ -1634,6 +1634,27 @@ fn the_state_reports_track_count_and_labels_per_player() {
 }
 
 #[test]
+fn audio_track_labels_come_from_the_source_members() {
+    use crate::blocks::builtin::mediaplayer::replay::track_ids::{AudioMember, TrackIds};
+    let (tl, p) = one_player(INGEST, TimeDomain::Tai);
+    p.has_audio.store(true, Ordering::Relaxed);
+    let member = |role: &str, pid: u32, k: usize| AudioMember {
+        role: role.to_string(),
+        pid: Some(pid),
+        format_track_index: Some(k),
+    };
+    let ids = TrackIds::from_members(&[member("Commentary", 0x43, 1), member("audio-0", 0x42, 0)])
+        .unwrap();
+    p.note_audio_tracks(3);
+    p.note_audio_labels(&ids);
+    let v = serde_json::to_value(tl.state()).unwrap();
+    assert_eq!(
+        v["audio_track_info"][p.block_id.as_str()],
+        serde_json::json!({"count": 3, "labels": [null, "Commentary", null]})
+    );
+}
+
+#[test]
 fn an_older_state_without_the_new_fields_still_deserializes() {
     let (tl, _p) = one_player(INGEST, TimeDomain::Tai);
     let mut v = serde_json::to_value(tl.state()).unwrap();

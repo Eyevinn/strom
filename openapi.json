@@ -10,7 +10,7 @@
     "license": {
       "name": "MIT OR Apache-2.0"
     },
-    "version": "0.8.4"
+    "version": "0.9.0"
   },
   "paths": {
     "/api/auth/status": {
@@ -3976,6 +3976,122 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/flows/{id}/replay-still/{source_id}": {
+      "get": {
+        "tags": [
+          "replay"
+        ],
+        "summary": "One JPEG still of a TAMS source at a time, for a running replay flow.",
+        "description": "The flow gives the store, its credentials and the source's time offset\n(`source_offsets_ms`, else the offset of the flow's player on that\nsource). The time is on the group's axis, `t` (ns) or `utc`, and has the\noffset taken off. The frame is the one a player shows at that time, about\n320 px wide. It is decoded on the CPU from the one segment that covers the\ntime, in a temporary pipeline that is not a flow. One still is made at a\ntime on the server: another request is refused with 429 `busy`.",
+        "operationId": "replay_still",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Flow ID (UUID) of a running replay flow",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "description": "TAMS flow id (UUID) of the source",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "t",
+            "in": "query",
+            "description": "Group time in nanoseconds, a decimal string; give this or `utc`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "utc",
+            "in": "query",
+            "description": "RFC 3339 UTC; give this or `t`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "JPEG still",
+            "content": {
+              "image/jpeg": {}
+            }
+          },
+          "400": {
+            "description": "invalid: no time, both times, or a value that does not parse",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Flow not found; unknown_source; gap: no segment at the time; out_of_range: before or after the media; gone: the segment is no longer in the store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not_running: the flow has no running replay player; no_tams_source: it has none on a TAMS source",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "unsupported: not H.264 in MPEG-TS or MP4; decode_failed: the segment did not decode",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "busy: another still is being made, try again shortly",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "store_error: the TAMS store could not be read",
             "content": {
               "application/json": {
                 "schema": {
