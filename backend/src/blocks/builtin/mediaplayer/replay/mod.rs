@@ -1298,8 +1298,10 @@ mod tests {
                 let b = s.buffer().unwrap();
                 let map = b.map_readable().unwrap();
                 let sum: f64 = map
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs() as f64)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c).abs() as f64)
                     .sum();
                 out.push((
                     b.pts().unwrap().nseconds(),
@@ -1652,8 +1654,10 @@ mod tests {
             sound += b
                 .map_readable()
                 .unwrap()
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs() as f64)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c).abs() as f64)
                 .sum::<f64>();
         }
         play.set_state(gst::State::Null).unwrap();
