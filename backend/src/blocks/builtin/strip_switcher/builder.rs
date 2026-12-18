@@ -5,6 +5,7 @@ use super::definition::{
     DEFAULT_FRAMERATE, DEFAULT_INPUTS, DEFAULT_LATENCY_MS, DEFAULT_PGM_RESOLUTION,
     DEFAULT_TILE_HEIGHT, DEFAULT_TILE_WIDTH, MAX_BUSES, MAX_INPUTS,
 };
+use super::input_gate::{self, Change, InputGates};
 use super::layout::{self, StripLayout, StripParams};
 use crate::blocks::builtin::vision_mixer::properties::{parse_framerate, parse_resolution};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
@@ -469,6 +470,21 @@ impl BlockBuilder for StripSwitcherBuilder {
             }
         }
 
+        // Which inputs are shown (see `input_gate`): the gate in front of each
+        // `input_<i>` drops the buffers of an input nothing shows.
+        let gates = InputGates::new(
+            settings.num_inputs,
+            strip_inputs,
+            sets,
+            settings.program,
+            (settings.buses == 2).then_some(settings.preview),
+            settings.strip_set,
+        );
+        input_gate::attach(&strip_mixer, &gates);
+        for (_, selector, _) in &bus_selectors {
+            input_gate::attach(selector, &gates);
+        }
+
         for i in 0..settings.num_inputs {
             let queue_id = id(&format!("queue_{}", i));
             let input_id = id(&format!("input_{}", i));
@@ -488,6 +504,9 @@ impl BlockBuilder for StripSwitcherBuilder {
                 .property("silent", true)
                 .build()
                 .map_err(|e| BlockBuildError::ElementCreation(format!("input_{}: {}", i, e)))?;
+            if let Some(sink) = input.static_pad("sink") {
+                gates.install(&sink, i);
+            }
             let convert = make("videoconvert", &convert_id)?;
             let convert_sink = convert.static_pad("sink").ok_or_else(|| {
                 BlockBuildError::ElementCreation(format!("videoconvert_{} has no sink pad", i))
@@ -837,6 +856,17 @@ pub fn set_program(
     let pad = element.static_pad(&format!("sink_{}", input));
     Some(match pad {
         Some(pad) => {
+            // The input's gate opens before the selector switches to it, and
+            // the old input's gate shuts after, if nothing else shows it.
+            let change = if label == "preview" {
+                Change::Preview(input)
+            } else {
+                Change::Program(input)
+            };
+            let gates = input_gate::of(element);
+            if let Some(gates) = &gates {
+                gates.open_for(change);
+            }
             element.set_property("active-pad", &pad);
             remember(element, input);
             // The audio follows the video cut.
@@ -844,6 +874,9 @@ pub fn set_program(
                 if let Some(pad) = audio.static_pad(&format!("sink_{}", input)) {
                     audio.set_property("active-pad", &pad);
                 }
+            }
+            if let Some(gates) = &gates {
+                gates.commit(change);
             }
             Ok(())
         }
@@ -887,12 +920,19 @@ fn set_strip_set(strip_mixer: &gst::Element, value: &PropertyValue) -> Result<()
             sets - 1
         ));
     }
+    let gates = input_gate::of(strip_mixer);
+    if let Some(gates) = &gates {
+        gates.open_for(Change::StripSet(set));
+    }
     for selector in &selectors {
         if let Some(pad) = selector.static_pad(&format!("sink_{}", set)) {
             selector.set_property("active-pad", &pad);
         }
     }
     remember(strip_mixer, set);
+    if let Some(gates) = &gates {
+        gates.commit(Change::StripSet(set));
+    }
     Ok(())
 }
 
@@ -1780,6 +1820,53 @@ mod tests {
             program_of(mixer, STRIP_SET_PROPERTY),
             Some(PropertyValue::UInt(0))
         ));
+    }
+
+    #[test]
+    fn the_gates_follow_program_preview_and_strip_set() {
+        let r = built(&[
+            ("num_inputs", PropertyValue::UInt(6)),
+            ("strip_inputs", PropertyValue::UInt(2)),
+            ("strip_sets", PropertyValue::UInt(3)),
+            ("buses", PropertyValue::UInt(2)),
+            ("preview", PropertyValue::UInt(1)),
+        ])
+        .unwrap();
+        // The tile selectors are found through the block's bin.
+        let pipeline = gst::Pipeline::new();
+        for (_, e) in &r.elements {
+            pipeline.add(e).unwrap();
+        }
+        let find = |id: &str| pipeline.by_name(id).unwrap();
+        let pgm = find("t:selector");
+        let prv = find("t:selector_prv");
+        let mixer = find("t:strip_mixer");
+        let gates = input_gate::of(&pgm).unwrap();
+        let open = || -> Vec<usize> { (0..6).filter(|i| gates.is_open(*i)).collect() };
+        assert_eq!(open(), [0, 1], "as built: program 0, preview 1, set 0");
+        set_program(&pgm, ACTIVE_INPUT_PROPERTY, &PropertyValue::UInt(4))
+            .unwrap()
+            .unwrap();
+        assert_eq!(open(), [0, 1, 4]);
+        set_program(&mixer, STRIP_SET_PROPERTY, &PropertyValue::UInt(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            open(),
+            [1, 2, 3, 4],
+            "set 1 shows 2 and 3; 0 is shown by nothing"
+        );
+        set_program(&prv, ACTIVE_INPUT_PROPERTY, &PropertyValue::UInt(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(open(), [2, 3, 4, 5]);
+        // A refused cut changes no gate.
+        assert!(
+            set_program(&pgm, ACTIVE_INPUT_PROPERTY, &PropertyValue::UInt(6))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(open(), [2, 3, 4, 5]);
     }
 
     /// One PATCH with program, preview and strip_set applies them in a fixed
