@@ -1,6 +1,16 @@
 name: Sync OSC Fork
 
 on:
+  # Called by release.yml once a stable release is published. A release created
+  # by the workflow's own GITHUB_TOKEN does not start other workflows, so a
+  # `release: published` trigger here would never fire.
+  workflow_call:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: false
+        default: "prod"
+        type: string
   workflow_dispatch:
     inputs:
       environment:
@@ -17,7 +27,7 @@ jobs:
   sync-fork:
     name: Sync fork (${{ inputs.environment }})
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 30
     steps:
       - name: Install OSC CLI
         run: npm install -g @osaas/cli@4.35.0
@@ -26,4 +36,4 @@ jobs:
         env:
           OSC_ACCESS_TOKEN: unused
           OSC_API_KEY: ${{ secrets.OSC_API_KEY }}
-        run: osc --env ${{ inputs.environment }} admin sync-fork --repository-url https://github.com/Eyevinn/strom
+        run: osc --env ${{ inputs.environment }} admin sync-fork --repository-url https://github.com/Eyevinn/strom --wait

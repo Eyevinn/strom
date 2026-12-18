@@ -206,6 +206,11 @@ path = "tests/api_tests.rs"
 name = "bus_signal_watch_balance_test"
 path = "tests/bus_signal_watch_balance_test.rs"
 
+# Registers a cudadownload stand-in under the real name.
+[[test]]
+name = "gpu_session_bus_error_test"
+path = "tests/gpu_session_bus_error_test.rs"
+
 # The GStreamer floor job (check-floor) builds and runs only this one.
 [[test]]
 name = "gst_floor_smoke_test"
@@ -221,6 +226,17 @@ path = "tests/ice_preflight_test.rs"
 name = "isobmff_plugin_test"
 path = "tests/isobmff_plugin_test.rs"
 
+# Counts the open file descriptors of the whole process, which other tests in a shared
+# process open and close while it counts (#1044).
+[[test]]
+name = "media_player_fd_test"
+path = "tests/media_player_fd_test.rs"
+
+# Sets GST_TRACERS=leaks, which GStreamer reads once in gst::init() for the whole process.
+[[test]]
+name = "media_player_stream_leak_test"
+path = "tests/media_player_stream_leak_test.rs"
+
 # Registers stand-ins under the real ndisrc and ndisrcdemux names.
 [[test]]
 name = "ndi_input_native_video_test"
@@ -230,12 +246,6 @@ path = "tests/ndi_input_native_video_test.rs"
 [[test]]
 name = "ndi_output_input_memory_test"
 path = "tests/ndi_output_input_memory_test.rs"
-
-# Its raw-video refusal never fires in the shared process (Windows 3/3, Linux
-# 2/4), though it passes on its own. The cause is not found: #1254.
-[[test]]
-name = "mpegtssrt_multi_video_test"
-path = "tests/mpegtssrt_multi_video_test.rs"
 
 # Counts every GStreamer critical in the process.
 [[test]]
@@ -307,6 +317,12 @@ path = "tests/whep_fanout_bench.rs"
 [[test]]
 name = "whep_output_repeated_ice_complete_test"
 path = "tests/whep_output_repeated_ice_complete_test.rs"
+
+# Aborts the process if its guard regresses (#1289); an abort would end every
+# test in its binary and not name this one.
+[[test]]
+name = "whip_input_repeated_ice_complete_test"
+path = "tests/whip_input_repeated_ice_complete_test.rs"
 
 # Re-ranks a factory to NONE and counts every GStreamer critical in the process.
 [[test]]

@@ -1,5 +1,6 @@
 use super::warning_gate::{mask_digits, WarningGate, WARNING_REPEAT_INTERVAL};
 use super::PipelineManager;
+use crate::gst::flow_error::identify_first_flow_error;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
@@ -137,6 +138,15 @@ impl PipelineManager {
                         "Pipeline error in flow '{}': {} (debug: {:?}, source: {:?})",
                         flow_name, error_msg, debug_info, source
                     );
+
+                    // The posting element may only have passed on an error an
+                    // element below it returned without posting one (#1413).
+                    if let Some(first) = err.src().and_then(identify_first_flow_error) {
+                        error!(
+                            "Pipeline error in flow '{}': first fatal flow return was {:?} from element {} (pad {} pushed into it)",
+                            flow_name, first.flow, first.element_path, first.pad_name
+                        );
+                    }
 
                     events.broadcast(StromEvent::PipelineError {
                         flow_id,
@@ -308,6 +318,21 @@ impl PipelineManager {
 
         // Store main handler ID (we'll disconnect it when stopping)
         self.block_message_handlers.push(main_handler_id);
+
+        // Records an ERROR from an nvcodec element as a GPU session failure
+        // (ADR-021, #1335). A separate handler, not part of the main one's
+        // ERROR arm. It captures only the flow id (Copy), no GStreamer object;
+        // the element is read from the message. It runs on the bus thread, so
+        // it only classifies and records; any re-probe runs on its own thread.
+        // Disconnected with the others in remove_bus_watch.
+        let gpu_handler_id = bus.connect_message(None, move |_bus, msg| {
+            if let gst::MessageView::Error(err) = msg.view() {
+                if let Some(element) = err.src().and_then(|s| s.downcast_ref::<gst::Element>()) {
+                    crate::gpu::note_element_error(flow_id, element, &err.error().to_string());
+                }
+            }
+        });
+        self.block_message_handlers.push(gpu_handler_id);
         debug!("Bus message handlers set up for flow: {}", self.flow_name);
     }
 

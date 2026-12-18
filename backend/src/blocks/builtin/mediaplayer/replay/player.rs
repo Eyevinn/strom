@@ -25,15 +25,29 @@
 //!   cursor, then shows the new source.
 
 use super::super::bridge::NetworkBuffer;
+use super::audio::{self, AudioClip, AudioOut, AudioStore, Want};
 use super::backoff::{worth_warning, Backoff};
 #[cfg(test)]
 use super::cache::Hold;
 use super::cache::{by_urgency, within_budget, Fetcher, SegmentStore};
 use super::decode::{
-    caps_frame_rate, choose_memory, decode_timeout, map_to_grid, pick_decoder, DecodeError,
-    FrameMemory, PipelineThreads, SegmentDecoder,
+    caps_frame_rate, choose_memory, decode_timeout, map_to_grid, origin_pts, pick_decoder,
+    DecodeError, FrameMemory, PipelineThreads, SegmentDecoder, AUDIO_PREROLL,
 };
 use super::source::{Segment, SourceIndex};
+
+/// How much of a looping cue's start stays decoded (source time).
+const LOOP_HEAD_NS: i64 = 2 * S;
+
+/// Add the segments at a loop's start to the wanted set (once each), so
+/// they are not evicted while play runs towards the loop's end.
+fn pin_loop_head(wanted: &mut Vec<Arc<Segment>>, head: Vec<Arc<Segment>>) {
+    for s in head {
+        if !wanted.iter().any(|w| w.start_ns == s.start_ns) {
+            wanted.push(s);
+        }
+    }
+}
 use super::timeline::{
     tick_rt, Clip, DecodeRecord, OpenedSource, PlayerConfig, PlayerStats, ReplayTimeline,
     SourceControl, SourceIdent,
@@ -92,9 +106,14 @@ struct DecodedSegment {
 struct FrameStore {
     frames: BTreeMap<i64, gst::Buffer>,
     segments: HashMap<i64, DecodedSegment>,
+    /// The layout each decoded segment came out in, by segment start.
+    layouts: HashMap<i64, gst::Caps>,
     /// Decoded bytes per second of media, from the latest decode: the size
     /// estimate of a segment not decoded yet.
     bytes_per_s: f64,
+    /// The segments' audio, on the same timeline, kept and evicted with
+    /// their frames (its bytes count in the segment's).
+    audio: AudioStore,
 }
 
 impl FrameStore {
@@ -110,6 +129,8 @@ impl FrameStore {
             .map(|(_, d)| *d)
             .collect();
         self.segments.retain(|k, _| keep.contains(k));
+        self.layouts.retain(|k, _| keep.contains(k));
+        self.audio.evict_except(keep);
         let kept: Vec<(i64, i64)> = self.segments.values().map(|d| (d.first, d.last)).collect();
         let mut doomed = Vec::new();
         for d in evict {
@@ -122,6 +143,14 @@ impl FrameStore {
             doomed.extend(frames.iter().filter_map(|f| self.frames.remove(f)));
         }
         doomed
+    }
+
+    /// The layout of the decoded segment that holds the frame at `ts`.
+    fn caps_at(&self, ts: i64) -> Option<gst::Caps> {
+        self.segments
+            .iter()
+            .find(|(_, d)| d.first <= ts && ts <= d.last)
+            .and_then(|(k, _)| self.layouts.get(k).cloned())
     }
 
     /// Decoded size of a segment, or an estimate.
@@ -168,6 +197,10 @@ pub struct Output {
     /// The `source` property as given, and how to open another source; a
     /// player without it cannot switch source.
     pub switching: Option<(String, Arc<OpenSource>)>,
+    /// The source may change layout over time (`layout_changes`): the output
+    /// follows the frame shown. Off: a segment in another layout than the
+    /// output's is refused.
+    pub layout_changes: bool,
 }
 
 pub struct ReplayPlayer {
@@ -177,9 +210,14 @@ pub struct ReplayPlayer {
     /// Lock order: `lanes` before any lock of a lane.
     lanes: Mutex<Lanes>,
     switching: Option<Arc<OpenSource>>,
+    /// See `Output::layout_changes`.
+    layout_changes: bool,
     /// Seconds of coded bytes a fetcher reads ahead.
     prefetch_s: u64,
     appsrc: gst::glib::WeakRef<gst_app::AppSrc>,
+    /// The audio output (`attach_audio`), when the block has one: the
+    /// segments' audio is decoded and an audio buffer goes out per tick.
+    audio_appsrc: OnceLock<gst::glib::WeakRef<gst_app::AppSrc>>,
     caps: Mutex<Option<gst::Caps>>,
     decoder: &'static str,
     /// The memory frames are decoded into, chosen once for all workers.
@@ -225,6 +263,7 @@ impl ReplayPlayer {
             clip,
             config,
             switching,
+            layout_changes,
         } = output;
         let ident = SourceIdent {
             source: config.source.clone(),
@@ -264,10 +303,12 @@ impl ReplayPlayer {
                 pending: None,
             }),
             switching,
+            layout_changes,
             prefetch_s,
             timeline,
             stats,
             appsrc: appsrc.downgrade(),
+            audio_appsrc: OnceLock::new(),
             caps: Mutex::new(None),
             decoder,
             memory: OnceLock::new(),
@@ -293,6 +334,22 @@ impl ReplayPlayer {
             player.stats.set_control(control);
         }
         player
+    }
+
+    /// Give the player an audio output: before `start`. Without one the
+    /// players decodes video only, as it always did. Real-time output only.
+    pub fn attach_audio(&self, appsrc: &gst_app::AppSrc) {
+        if self.clip.is_none() {
+            self.stats.has_audio.store(true, Ordering::Relaxed);
+        }
+        if self.clip.is_none() && super::decode::audio_available() {
+            let _ = self.audio_appsrc.set(appsrc.downgrade());
+        } else if self.clip.is_none() {
+            warn!(
+                "Replay {}: no AAC decoder (avdec_aac, aacparse): the audio output stays silent",
+                self.block_id
+            );
+        }
     }
 
     /// Start the threads, once, when the flow starts.
@@ -448,6 +505,7 @@ impl ReplayPlayer {
         let stats = lane.stats();
         let container = lane.store().info().and_then(|i| i.container);
         let started = Instant::now();
+        let audio_bytes = self.audio_appsrc.get().map(|_| Arc::clone(&bytes));
         let result = decoder.decode(
             bytes,
             container.as_deref(),
@@ -499,6 +557,7 @@ impl ReplayPlayer {
         };
         stats.frame_rate_missing.store(false, Ordering::Relaxed);
         let n_decoded = decoded.frames.len();
+        let origin = origin_pts(&decoded.frames, decoded.first_pts);
         let frames = map_to_grid(seg, &grid, decoded.frames, decoded.first_pts);
         if frames.is_empty() {
             return Err(format!(
@@ -529,11 +588,20 @@ impl ReplayPlayer {
             self.block_id, seg.object_id, ms
         );
         {
-            // The output caps are those of the first decoded segment; a
-            // segment in another layout would go out under the wrong caps.
+            // A source may change layout over time (a flow written scaled,
+            // then at its own size): each segment keeps the layout it decoded
+            // to, and the output follows the frame shown (see `run_output`).
+            let mut lane_caps = lock(&lane.caps);
+            if lane_caps.is_none() {
+                *lane_caps = Some(decoded.caps.clone());
+            }
+            // The output starts in the first layout decoded.
             let mut caps = lock(&self.caps);
             match caps.as_ref() {
-                Some(out) if !same_layout(out, &decoded.caps) => {
+                // Without `layout_changes` the output caps are those of the
+                // first decoded segment, and a segment in another layout would
+                // go out under the wrong caps.
+                Some(out) if refuses_layout(self.layout_changes, out, &decoded.caps) => {
                     let e = format!(
                         "decoded as {}, the output is {}; not shown",
                         decoded.caps, out
@@ -542,31 +610,59 @@ impl ReplayPlayer {
                     // gives up, instead of holding the last picture until
                     // it times out.
                     drop(caps);
+                    drop(lane_caps);
                     if !self.is_current(lane) {
                         *lock(&lane.error) = Some(e.clone());
                     }
                     return Err(e);
                 }
                 Some(_) => {}
-                None => *caps = Some(decoded.caps),
+                None => *caps = Some(decoded.caps.clone()),
             }
         }
+        // The picture first: it is stored and announced before any audio is
+        // decoded, so audio that is slow or hangs (each of its steps may take
+        // up to the decode timeout) delays no picture.
+        let mut picture_bytes = 0u64;
         if let (Some(lo), Some(hi)) = (frames.first().map(|f| f.0), frames.last().map(|f| f.0)) {
-            let bytes: u64 = frames.iter().map(|(_, b)| b.size() as u64).sum();
+            picture_bytes = frames.iter().map(|(_, b)| b.size() as u64).sum::<u64>();
             let mut store = lock(&lane.decoded);
             if seg.duration_ns() > 0 {
-                store.bytes_per_s = bytes as f64 * 1e9 / seg.duration_ns() as f64;
+                store.bytes_per_s = picture_bytes as f64 * 1e9 / seg.duration_ns() as f64;
             }
             store.segments.insert(
                 seg.start_ns,
                 DecodedSegment {
                     first: lo,
                     last: hi,
-                    bytes,
+                    bytes: picture_bytes,
                 },
             );
+            store.layouts.insert(seg.start_ns, decoded.caps.clone());
             store.frames.extend(frames);
             lane.frame_ready.notify_all();
+        }
+        // The audio of the same segment, after the picture: audio that cannot
+        // be decoded leaves the segment without sound, never without its
+        // picture. It joins the segment's bytes, and is dropped if the segment
+        // was evicted meanwhile.
+        if picture_bytes > 0 {
+            if let (Some(b), Some(o)) = (audio_bytes, origin) {
+                let clips = self.decode_audio_clips(lane, seg, b, container.as_deref(), o);
+                if !clips.is_empty() {
+                    let mut store = lock(&lane.decoded);
+                    if let Some(d) = store.segments.get_mut(&seg.start_ns) {
+                        d.bytes += clips.iter().map(AudioClip::bytes).sum::<u64>();
+                        let total = d.bytes;
+                        let found = clips.iter().map(|c| c.track + 1).max().unwrap_or(0);
+                        store.audio.replace_seg(seg.start_ns, clips);
+                        stats.note_audio_tracks(found);
+                        if seg.duration_ns() > 0 {
+                            store.bytes_per_s = total as f64 * 1e9 / seg.duration_ns() as f64;
+                        }
+                    }
+                }
+            }
         }
         stats.note_decode(DecodeRecord {
             start_ns: seg.start_ns,
@@ -576,6 +672,99 @@ impl ReplayPlayer {
             error: None,
         });
         Ok(())
+    }
+
+    /// The audio of `seg` as one clip per track on the timeline, decoded from
+    /// the same bytes as its picture; none when the segment has no audio or it
+    /// did not decode (the reason is logged at debug level). `origin` is the
+    /// PTS the segment's picture times start from.
+    fn decode_audio_clips(
+        &self,
+        lane: &Arc<Lane>,
+        seg: &Segment,
+        bytes: Arc<Vec<u8>>,
+        container: Option<&str>,
+        origin: u64,
+    ) -> Vec<AudioClip> {
+        let timeout = decode_timeout(seg.duration_ns());
+        let fail = |e: DecodeError| {
+            debug!(
+                "Replay {}: segment {} has no audio: {}",
+                self.block_id, seg.object_id, e
+            );
+        };
+        let demuxed = match super::decode::demux_audio(bytes, container, timeout, &self.threads) {
+            Ok(d) if !d.tracks.is_empty() => d,
+            Ok(_) => return Vec::new(),
+            Err(e) => {
+                fail(e);
+                return Vec::new();
+            }
+        };
+        if demuxed.discarded > 0 && !lane.audio_discard_logged.swap(true, Ordering::Relaxed) {
+            info!(
+                "Replay {}: the source has more than {} audio tracks; the {} beyond are discarded",
+                self.block_id,
+                audio::MAX_TRACKS,
+                demuxed.discarded
+            );
+        }
+        let frames = demuxed.tracks;
+        // The end of the segment before it, when it is at hand and ends
+        // where this one starts: the decoder's overlap.
+        let preroll = {
+            const SLACK: i64 = 100_000_000;
+            let store = lane.store();
+            let prev = store
+                .segments_in(seg.start_ns - SLACK, seg.start_ns)
+                .into_iter()
+                .filter(|s| s.start_ns < seg.start_ns && (s.end_ns - seg.start_ns).abs() <= SLACK)
+                .max_by_key(|s| s.start_ns);
+            prev.and_then(|p| store.bytes(p.start_ns))
+                .and_then(|b| super::decode::demux_audio(b, container, timeout, &self.threads).ok())
+                .map(|d| {
+                    d.tracks
+                        .iter()
+                        .map(|f| f[f.len().saturating_sub(AUDIO_PREROLL)..].to_vec())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let pieces = match super::decode::decode_audio(&preroll, &frames, timeout, &self.threads) {
+            Ok(p) => p,
+            Err(e) => {
+                fail(e);
+                return Vec::new();
+            }
+        };
+        let base = seg.first_sample_tai();
+        // A little beyond the segment: its last AAC frame may end after it.
+        const BEYOND: i64 = 25_000_000;
+        let pieces: Vec<audio::TrackPieces> = pieces
+            .into_iter()
+            .map(|track| {
+                track
+                    .into_iter()
+                    .map(|(pts, d)| (base.saturating_add(pts.saturating_sub(origin as i64)), d))
+                    .collect()
+            })
+            .collect();
+        let clips = audio::assemble_tracks(
+            seg.start_ns,
+            &pieces,
+            seg.start_ns - BEYOND,
+            seg.end_ns + BEYOND,
+        );
+        for c in &clips {
+            debug!(
+                "Replay {}: segment {} audio track {}: {} bytes",
+                self.block_id,
+                seg.object_id,
+                c.track,
+                c.bytes()
+            );
+        }
+        clips
     }
 
     fn scheduler(self: Arc<Self>, tx: mpsc::Sender<DecodeJob>) {
@@ -636,10 +825,20 @@ impl ReplayPlayer {
             near.insert(0, h.seg);
         }
         // The most urgent segments whose frames fit the memory budget.
-        let wanted = {
+        let mut wanted = {
             let decoded = lock(&lane.decoded);
             within_budget(&near, |s| decoded.size_of(s), budget, MIN_DECODED_SEGMENTS)
         };
+        // A looping cue wraps to its In point: keep the segments there
+        // decoded, so the wrap does not wait for a decode.
+        if let Some(r) = self
+            .timeline
+            .cue()
+            .filter(|r| r.end_action == super::timeline::EndAction::Loop)
+        {
+            let head = r.start.saturating_sub(stats.offset_ns());
+            pin_loop_head(&mut wanted, store.segments_in(head, head + LOOP_HEAD_NS));
+        }
         {
             let decoded = lock(&lane.decoded);
             let mut inflight = lock(&lane.inflight);
@@ -746,8 +945,9 @@ impl ReplayPlayer {
         let mut caps = lock(&self.caps).clone().expect("caps checked above");
         caps.make_mut()
             .set("framerate", gst::Fraction::new(on as i32, od_ as i32));
-        let video_info = gst_video::VideoInfo::from_caps(&caps).ok();
+        let mut video_info = gst_video::VideoInfo::from_caps(&caps).ok();
         appsrc.set_caps(Some(&caps));
+        let mut out_caps = caps.clone();
         info!(
             "Replay {}: output running, source {}/{} fps, caps {}",
             self.block_id, grid.fps_n, grid.fps_d, caps
@@ -755,6 +955,19 @@ impl ReplayPlayer {
         let weak = appsrc.downgrade();
         drop(appsrc);
         let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
+        // The audio output, if the block has one: one buffer per tick.
+        let mut audio_out = self.audio_appsrc.get().and_then(|w| w.upgrade()).map(|a| {
+            a.set_caps(Some(
+                &gst::Caps::builder("audio/x-raw")
+                    .field("format", "F32LE")
+                    .field("layout", "interleaved")
+                    .field("rate", audio::RATE as i32)
+                    .field("channels", audio::CHANNELS as i32)
+                    .field("channel-mask", gst::Bitmask::new(0x3))
+                    .build(),
+            ));
+            (a.downgrade(), AudioOut::new())
+        });
 
         // Output tick period.
         let fd = 1e9 * od_ as f64 / on as f64;
@@ -763,6 +976,8 @@ impl ReplayPlayer {
         let mut k = ((now_rt(base) as f64 / fd).ceil() as i64).max(0);
         // Shown TAI and buffer of the last picture.
         let mut last: Option<(i64, gst::Buffer)> = None;
+        // The layout of that picture's source.
+        let mut last_caps: Option<gst::Caps> = None;
         let mut last_hit: Option<i64> = None;
         let mut period_ns = grid.frame_ns().ceil() as i64;
 
@@ -819,10 +1034,10 @@ impl ReplayPlayer {
 
             // The group's time at this tick, and this angle's frame for it.
             // And the queued clip that plays then (0: none).
-            let (want_group, item) = self
+            let (want_group, item, speed) = self
                 .timeline
-                .cursor_item(rt)
-                .map_or((None, 0), |(t, i)| (Some(t), i));
+                .cursor_item_speed(rt)
+                .map_or((None, 0, 0.0), |(t, i, s)| (Some(t), i, s));
             if let Some(t) = want_group {
                 self.stats.wanted_tai.store(t, Ordering::Relaxed);
             }
@@ -880,6 +1095,10 @@ impl ReplayPlayer {
                     }
                     last_hit = Some(f);
                     last = Some((ft, b));
+                    let cur = self.current();
+                    last_caps = lock(&cur.decoded)
+                        .caps_at(ft)
+                        .or_else(|| lock(&cur.caps).clone());
                     self.stats.shown_frame.store(f, Ordering::Relaxed);
                     self.stats.shown_tai.store(ft, Ordering::Relaxed);
                     Some(t)
@@ -891,7 +1110,62 @@ impl ReplayPlayer {
                     None
                 }
             };
+            if let Some((aw, ao)) = audio_out.as_mut() {
+                // Heard: the group's audio switch is on, forward at exactly
+                // 1x, and this player shows its own source (not mid-switch).
+                let active = self.timeline.audio_on()
+                    && !switching
+                    && (speed - 1.0).abs() < 1e-9
+                    && want.is_some();
+                if let Some(a) = aw.upgrade() {
+                    let chunk = {
+                        let cur = self.current();
+                        let d = lock(&cur.decoded);
+                        ao.chunk(
+                            &d.audio,
+                            rt,
+                            fd as i64,
+                            Want {
+                                source_ns: want,
+                                active,
+                                tracks: self.timeline.audio_track_mask(),
+                            },
+                        )
+                    };
+                    self.stats
+                        .audio_levels
+                        .update(chunk.as_ref().map(|c| &c.samples[..]), fd as i64);
+                    if let Some(c) = chunk {
+                        let bytes: Vec<u8> =
+                            c.samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        let mut buf = gst::Buffer::from_mut_slice(bytes);
+                        if let Some(m) = buf.get_mut() {
+                            m.set_pts(gst::ClockTime::from_nseconds(c.pts_ns.max(0) as u64));
+                            m.set_duration(gst::ClockTime::from_nseconds(c.duration_ns as u64));
+                        }
+                        // A refusal of the audio never stops the picture.
+                        if let Err(e) = a.push_buffer(buf) {
+                            debug!("Replay {}: audio push: {:?}", self.block_id, e);
+                        }
+                    }
+                }
+            }
             if let Some((shown_tai, b)) = &last {
+                // The source shown is of another size than the output so far
+                // (a switch between cameras of different sizes): the output
+                // goes on in the new layout from this picture.
+                if let Some(lc) = last_caps.as_ref().filter(|lc| !same_layout(&out_caps, lc)) {
+                    let mut next = lc.clone();
+                    next.make_mut()
+                        .set("framerate", gst::Fraction::new(on as i32, od_ as i32));
+                    info!(
+                        "Replay {}: output changes layout, {} -> {}",
+                        self.block_id, out_caps, next
+                    );
+                    appsrc.set_caps(Some(&next));
+                    video_info = gst_video::VideoInfo::from_caps(&next).ok();
+                    out_caps = next;
+                }
                 let out = out_buffer(b, rt, fd as i64, *shown_tai, &grid, &tai_caps);
                 let pushed = appsrc.push_buffer(out);
                 if let Some(t) = hit {
@@ -1174,6 +1448,12 @@ fn pick_decodes(
 /// A segment for a decode worker, and the lane it is from.
 type DecodeJob = (Arc<Lane>, Arc<Segment>);
 
+/// Whether a segment decoded as `decoded` is refused because the output so far
+/// is `out`: only without `layout_changes`, and only for another layout.
+fn refuses_layout(layout_changes: bool, out: &gst::Caps, decoded: &gst::Caps) -> bool {
+    !layout_changes && !same_layout(out, decoded)
+}
+
 /// Whether frames in caps `b` can go out under caps `a`: same memory,
 /// format, size and interlacing (frame rate and colorimetry aside).
 fn same_layout(a: &gst::Caps, b: &gst::Caps) -> bool {
@@ -1304,6 +1584,37 @@ mod tests {
     }
 
     #[test]
+    fn a_source_that_changes_size_is_followed_per_segment() {
+        gst::init().unwrap();
+        let caps = |h: i32| {
+            gst::Caps::builder("video/x-raw")
+                .field("format", "NV12")
+                .field("width", 1280)
+                .field("height", h)
+                .field("framerate", gst::Fraction::new(25, 1))
+                .build()
+        };
+        let mut store = FrameStore::default();
+        for (start, first, last, h) in [(0, 0, 9, 720), (10, 10, 19, 534)] {
+            store.segments.insert(
+                start,
+                DecodedSegment {
+                    first,
+                    last,
+                    bytes: 1,
+                },
+            );
+            store.layouts.insert(start, caps(h));
+        }
+        assert_eq!(store.caps_at(5), Some(caps(720)));
+        assert_eq!(store.caps_at(15), Some(caps(534)));
+        assert_eq!(store.caps_at(25), None);
+        store.evict_except(&HashSet::from([10]));
+        assert_eq!(store.caps_at(5), None);
+        assert_eq!(store.caps_at(15), Some(caps(534)));
+    }
+
+    #[test]
     fn segments_in_another_layout_are_told_apart() {
         gst::init().unwrap();
         let caps = |w: i32, rate: i32| {
@@ -1322,6 +1633,33 @@ mod tests {
             .set_features(0, Some(gst::CapsFeatures::new(["memory:CUDAMemory"])));
         assert!(!same_layout(&caps(1280, 50), &cuda));
         assert!(same_layout(&cuda, &cuda.clone()));
+    }
+
+    /// The gate: without `layout_changes` a segment in another layout is
+    /// refused, as on main; with it, it is not. The same layout is never.
+    #[test]
+    fn a_segment_in_another_layout_is_refused_only_without_layout_changes() {
+        gst::init().unwrap();
+        let caps = |w: i32| {
+            gst::Caps::builder("video/x-raw")
+                .field("format", "NV12")
+                .field("width", w)
+                .field("height", 720)
+                .field("framerate", gst::Fraction::new(50, 1))
+                .build()
+        };
+        assert!(refuses_layout(false, &caps(1280), &caps(1920)));
+        assert!(!refuses_layout(true, &caps(1280), &caps(1920)));
+        assert!(!refuses_layout(false, &caps(1280), &caps(1280)));
+        assert!(!refuses_layout(true, &caps(1280), &caps(1280)));
+    }
+
+    #[test]
+    fn a_loop_head_is_pinned_once() {
+        let mut wanted: Vec<_> = (5..8).map(seg).collect();
+        pin_loop_head(&mut wanted, vec![seg(0), seg(1), seg(5)]);
+        let keys: Vec<_> = wanted.iter().map(|s| s.start_ns / S).collect();
+        assert_eq!(keys, vec![5, 6, 7, 0, 1]);
     }
 
     #[test]

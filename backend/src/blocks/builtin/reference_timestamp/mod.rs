@@ -146,6 +146,12 @@ impl BlockBuilder for ReferenceTimestampBuilder {
     ) -> Option<ExternalPads> {
         Some(external_pads(burn_in_enabled(properties)))
     }
+
+    /// The stamp is the pipeline clock's time as wall-clock time, so it is only
+    /// meaningful on a clock that carries wall-clock PTS. Always declared.
+    fn uses_absolute_timestamps(&self, _properties: &HashMap<String, PropertyValue>) -> bool {
+        true
+    }
 }
 
 fn external_pads(burn_in: bool) -> ExternalPads {

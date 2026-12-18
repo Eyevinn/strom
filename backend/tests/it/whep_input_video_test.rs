@@ -246,6 +246,81 @@ fn elements_named(pipeline: &gst::Pipeline, part: &str) -> Vec<gst::Element> {
         .collect()
 }
 
+/// The sticky caps event on `pad`, as text.
+fn sticky_caps_text(pad: &gst::Pad) -> String {
+    match pad.sticky_event::<gst::event::Caps>(0) {
+        Some(event) => format!("sticky caps = {}", event.caps()),
+        None => "no sticky caps event".to_string(),
+    }
+}
+
+/// What a failed wait for decoded video needs to be told apart, as text:
+/// for #1338 (typefind: "Could not determine type of stream"), whether the
+/// video decodebin's sink pad holds a caps event, what each stream identity's
+/// src pad is linked to, and the bus error, if one was collected. Reads pad
+/// state only, with no probe and no reference kept past the call. A missing
+/// element or pad is reported in the text; this never panics, so the caller's
+/// own panic message is never lost to it.
+fn video_out_diagnostic(
+    pipeline: &gst::Pipeline,
+    bus_error: Option<&common::bus::BusError>,
+) -> String {
+    let mut lines = Vec::new();
+
+    let decodebins = elements_named(pipeline, "video_decodebin");
+    if decodebins.is_empty() {
+        lines.push("no video_decodebin in the pipeline".to_string());
+    }
+    for decodebin in &decodebins {
+        let sink = match decodebin.static_pad("sink") {
+            Some(pad) => sticky_caps_text(&pad),
+            None => "has no sink pad".to_string(),
+        };
+        lines.push(format!("{} sink pad: {}", decodebin.name(), sink));
+        if let Ok(bin) = decodebin.clone().downcast::<gst::Bin>() {
+            let typefinds = bin
+                .iterate_recurse()
+                .into_iter()
+                .flatten()
+                .filter(|e| e.factory().is_some_and(|f| f.name().as_str() == "typefind"));
+            for typefind in typefinds {
+                let sink = match typefind.static_pad("sink") {
+                    Some(pad) => sticky_caps_text(&pad),
+                    None => "has no sink pad".to_string(),
+                };
+                lines.push(format!("{} sink pad: {}", typefind.name(), sink));
+            }
+        }
+    }
+
+    let identities = elements_named(pipeline, "stream_identity");
+    if identities.is_empty() {
+        lines.push("no stream_identity in the pipeline".to_string());
+    }
+    for identity in &identities {
+        let peer = match identity.static_pad("src") {
+            None => "has no src pad".to_string(),
+            Some(src) => match src.peer() {
+                None => "unlinked".to_string(),
+                Some(peer) => format!(
+                    "linked to {}:{}",
+                    peer.parent()
+                        .map(|p| p.name().to_string())
+                        .unwrap_or_else(|| "(no parent)".to_string()),
+                    peer.name()
+                ),
+            },
+        };
+        lines.push(format!("{} src pad: {}", identity.name(), peer));
+    }
+
+    match bus_error {
+        Some(error) => lines.push(format!("bus error: {}", error)),
+        None => lines.push("bus error: none collected".to_string()),
+    }
+    lines.join("; ")
+}
+
 fn linked_video_out_receives_decoded_frames(implementation: &str, endpoint: &str) {
     let server = start_server(endpoint);
     let (client, appsink) = build_client(&server.url, implementation, true);
@@ -254,13 +329,14 @@ fn linked_video_out_receives_decoded_frames(implementation: &str, endpoint: &str
     let sample = appsink
         .try_pull_sample(gst::ClockTime::from_seconds(30))
         .unwrap_or_else(|| {
+            let error = client
+                .pipeline
+                .bus()
+                .and_then(|bus| common::bus::first_error(&bus, Duration::from_millis(100)));
             panic!(
-                "no decoded video reached video_out within 30 s ({}): {:?}",
+                "no decoded video reached video_out within 30 s ({}): {}",
                 implementation,
-                common::bus::first_error(
-                    &client.pipeline.bus().unwrap(),
-                    Duration::from_millis(100)
-                )
+                video_out_diagnostic(&client.pipeline, error.as_ref())
             )
         });
     let caps = sample.caps().expect("sample has caps");
@@ -319,6 +395,60 @@ fn whepclientsrc_linked_video_out_receives_decoded_frames() {
     linked_video_out_receives_decoded_frames("whepclientsrc", "whep-in-video-b");
 }
 
+/// The diagnostic that a failed wait prints (#1338) must run on a live WHEP
+/// Input and say what it reports: the decodebin's sink caps and the peer of
+/// the stream identity. The flake itself does not happen in CI, so this proves
+/// the path, not the cause.
+#[test]
+fn video_out_diagnostic_reports_caps_and_peer() {
+    if !available() {
+        return;
+    }
+    let server = start_server("whep-in-video-d");
+    let (client, appsink) = build_client(&server.url, "whepclientsrc", true);
+    let appsink = appsink.expect("video_out linked");
+    appsink
+        .try_pull_sample(gst::ClockTime::from_seconds(30))
+        .expect("decoded video reaches video_out");
+
+    let text = video_out_diagnostic(&client.pipeline, None);
+    assert!(
+        text.contains("video_decodebin") && text.contains("sink pad: sticky caps = "),
+        "decodebin sink caps missing from the diagnostic: {}",
+        text
+    );
+    // The audio stream has an identity too; one of them feeds the decodebin.
+    assert!(
+        text.split("; ").any(|line| {
+            line.contains("stream_identity")
+                && line.contains("src pad: linked to ")
+                && line.contains(":video_decodebin_")
+        }),
+        "no identity is reported as feeding the decodebin: {}",
+        text
+    );
+    assert!(
+        text.contains("bus error: none collected"),
+        "no bus error was passed: {}",
+        text
+    );
+
+    let error = common::bus::BusError {
+        source: "probe".to_string(),
+        message: "synthetic".to_string(),
+        debug: None,
+    };
+    let with_error = video_out_diagnostic(&client.pipeline, Some(&error));
+    assert!(
+        with_error.contains("bus error: probe: synthetic"),
+        "bus error missing from the diagnostic: {}",
+        with_error
+    );
+
+    drop(client);
+    drop(server);
+}
+
 /// A declared but unlinked `video_out` keeps today's behaviour: the video
 /// track reaches a fakesink and nothing decodes it.
 #[test]
@@ -364,10 +494,129 @@ fn unlinked_video_out_is_discarded_undecoded() {
         "an unlinked video_out must not create a video decoder"
     );
     assert!(
+        video_out_diagnostic(&client.pipeline, None).contains("no video_decodebin in the pipeline"),
+        "the diagnostic must say when there is no decodebin"
+    );
+    assert!(
         client.by_id["cli:video_selector_0"].sink_pads().is_empty(),
         "nothing should feed the unlinked video_out"
     );
 
     drop(client);
     drop(server);
+}
+
+/// Wiring guard for #953: the WHEP Input built with `whepclientsrc` must drive
+/// a WebRTC session it removes from itself above NULL down to NULL, and must
+/// leave every other removed child alone (`strom::gst::orphan_guard`).
+///
+/// webrtcsrc's own task removes each session bin from a thread of its own, a race
+/// this test cannot force. It checks the wiring instead, on the real block and
+/// without starting a pipeline or touching the network: a plain bin holding a
+/// `webrtcbin`, the shape webrtcsrc removes, is taken to READY and removed from
+/// the `whepclientsrc` bin, and must end at NULL. Without the
+/// `orphan_guard::install_for_webrtc_sessions` call in `build_whepclientsrc` it
+/// stays at READY. A `fakesink` removed the same way is not a session and must be
+/// left as it was: the guard that failed in #1320 acted on every removed child.
+///
+/// The NULL transition runs on another thread by design, so the test polls for
+/// it. The whole test runs under a watchdog: it fails with a message, and never
+/// hangs the `it` binary.
+#[test]
+fn whepclientsrc_bin_drives_a_removed_session_to_null() {
+    if !available() || !common::plugins_available(&["webrtcbin"]) {
+        return;
+    }
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        removed_session_is_driven_to_null();
+        let _ = done_tx.send(());
+    });
+    match done_rx.recv_timeout(Duration::from_secs(60)) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("removed-session test did not finish within 60 s: a state change is stuck")
+        }
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => worker
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+    }
+}
+
+fn removed_session_is_driven_to_null() {
+    let props: HashMap<String, PropertyValue> = [
+        (
+            "whep_endpoint".to_string(),
+            PropertyValue::String("http://192.0.2.1:9/whep/endpoint".to_string()),
+        ),
+        (
+            "implementation".to_string(),
+            PropertyValue::String("whepclientsrc".to_string()),
+        ),
+    ]
+    .into();
+    let ctx = common::block::context();
+    let built = get_builder("builtin.whep_input")
+        .expect("whep_input builder")
+        .build("cli", &props, &ctx)
+        .expect("WHEP Input builds");
+    let bin = built
+        .elements
+        .iter()
+        .find(|(id, _)| id == "cli:whepclientsrc")
+        .map(|(_, e)| e.clone())
+        .expect("the block has a whepclientsrc")
+        .downcast::<gst::Bin>()
+        .expect("whepclientsrc is a bin");
+
+    // A session as webrtcsrc builds it: a plain bin holding a webrtcbin.
+    let session = gst::Bin::builder().name("orphan-guard-session").build();
+    let webrtcbin = gst::ElementFactory::make("webrtcbin")
+        .build()
+        .expect("webrtcbin is part of the WebRTC plugins");
+    session.add(&webrtcbin).unwrap();
+    // Not a session: no webrtcbin inside.
+    let other = gst::Bin::builder().name("orphan-guard-other").build();
+    let sink = gst::ElementFactory::make("fakesink")
+        .build()
+        .expect("fakesink is part of gstreamer core");
+    other.add(&sink).unwrap();
+
+    for child in [&session, &other] {
+        bin.add(child).unwrap();
+        child
+            .set_state(gst::State::Ready)
+            .expect("child reaches READY");
+        assert_eq!(child.current_state(), gst::State::Ready);
+        bin.remove(child).unwrap();
+    }
+
+    // The lock is taken on the removing thread, so these do not wait.
+    assert!(
+        session.is_locked_state(),
+        "removed session was not caught: orphan_guard::install_for_webrtc_sessions \
+         is missing from build_whepclientsrc"
+    );
+    assert!(
+        !other.is_locked_state(),
+        "a removed child that is not a WebRTC session was locked by the guard"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while session.current_state() != gst::State::Null {
+        assert!(
+            Instant::now() < deadline,
+            "removed session left in {:?}, not driven to NULL within 20 s",
+            session.current_state()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        other.current_state(),
+        gst::State::Ready,
+        "a removed child that is not a WebRTC session was moved by the guard"
+    );
+
+    let _ = other.set_state(gst::State::Null);
+    let _ = session.set_state(gst::State::Null);
 }

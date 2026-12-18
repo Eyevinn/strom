@@ -1889,6 +1889,32 @@ fn profile_options_carry_their_codec_condition() {
     assert!(!offered("h265").contains(&"high".to_string()));
 }
 
+/// The live `parameters-string` is chosen by SVT-AV1 version: 1 hierarchical
+/// level from 4.0 (2 deadlocks 4.2 under load), 2 below that, which 3.x and
+/// older require, and whenever the version is unknown (#1252).
+#[test]
+fn test_svtav1_live_parameters_follow_the_library_version() {
+    assert_eq!(
+        svtav1_live_parameters(Some((2, 3, 0))),
+        SVTAV1_LIVE_PARAMETERS
+    );
+    assert_eq!(
+        svtav1_live_parameters(Some((3, 9, 9))),
+        SVTAV1_LIVE_PARAMETERS
+    );
+    assert_eq!(
+        svtav1_live_parameters(Some((4, 0, 0))),
+        SVTAV1_LIVE_PARAMETERS_V4
+    );
+    assert_eq!(
+        svtav1_live_parameters(Some((4, 2, 0))),
+        SVTAV1_LIVE_PARAMETERS_V4
+    );
+    assert_eq!(svtav1_live_parameters(None), SVTAV1_LIVE_PARAMETERS);
+    assert!(SVTAV1_LIVE_PARAMETERS.ends_with("hierarchical-levels=2"));
+    assert!(SVTAV1_LIVE_PARAMETERS_V4.ends_with("hierarchical-levels=1"));
+}
+
 /// svtav1enc takes the keyframe interval as `intra-period-length`, the frames
 /// between two keyframes. The generic keyframe property names miss it.
 #[test]
@@ -1924,11 +1950,17 @@ fn test_av1_software_encoders_get_keyframe_interval_and_live_settings() {
         )
         .expect("svtav1enc properties");
         assert_eq!(encoder.property::<i32>("intra-period-length"), 59);
+        // The setting follows the library the plugin loaded: 1 hierarchical
+        // level on SVT-AV1 4.x, 2 below that and when the version is unknown.
+        let expected = match svtav1_library_version(&encoder) {
+            Some((major, _, _)) if major >= 4 => SVTAV1_LIVE_PARAMETERS_V4,
+            _ => SVTAV1_LIVE_PARAMETERS,
+        };
         assert_eq!(
             encoder
                 .property::<Option<String>>("parameters-string")
                 .as_deref(),
-            Some(SVTAV1_LIVE_PARAMETERS)
+            Some(expected)
         );
 
         // Not live: the encoder keeps its own structure.
@@ -2329,4 +2361,29 @@ fn every_offered_codec_states_whether_it_has_a_profile() {
             .is_none_or(|cond| cond.is_met(&props, &def.exposed_properties));
         assert_eq!(visible, with, "profile visibility for {c}");
     }
+}
+
+#[test]
+fn the_environment_default_only_changes_auto() {
+    use super::{with_default_preference, EncoderPreference::*};
+    assert_eq!(with_default_preference(Auto, None), Auto);
+    assert_eq!(
+        with_default_preference(Auto, Some("software")),
+        SoftwareOnly
+    );
+    assert_eq!(
+        with_default_preference(Auto, Some("hardware")),
+        HardwareOnly
+    );
+    assert_eq!(with_default_preference(Auto, Some("auto")), Auto);
+    assert_eq!(with_default_preference(Auto, Some("nonsense")), Auto);
+    // A block that asks for one keeps it.
+    assert_eq!(
+        with_default_preference(HardwareOnly, Some("software")),
+        HardwareOnly
+    );
+    assert_eq!(
+        with_default_preference(SoftwareOnly, Some("hardware")),
+        SoftwareOnly
+    );
 }
