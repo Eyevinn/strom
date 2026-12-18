@@ -486,7 +486,7 @@ fn vision_mixer_definition() -> BlockDefinition {
                             format!("video_in_{}", i),
                             format!("V{}", i),
                             MediaType::Video,
-                            format!("queue_{}", i),
+                            format!("guard_{}", i),
                             "sink".to_string(),
                         )
                     })
