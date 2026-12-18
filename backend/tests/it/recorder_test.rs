@@ -14,11 +14,13 @@
 //!   PLAYING must not pull the pipeline back to PAUSED.
 //! - `splitmux_threading`: one upstream streaming task feeding every track must
 //!   not deadlock `splitmuxsink`.
+//! - `wait_for_eos_report_test`: a timeout of the EOS wait reports the state of
+//!   the pipeline (#1439).
 
 use crate::common;
 use crate::recorder;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::recorder::{RecorderBuilder, SPLITMUXSINK_SUFFIX};
@@ -50,27 +52,142 @@ fn feed_nothing(pipeline: &gst::Pipeline, target: &gst::Element) {
     src.link(target).expect("link silent source into recorder");
 }
 
+/// How many of the last bus messages a timeout report keeps.
+const RECENT_MESSAGES: usize = 40;
+
+/// One line per bus message, short enough to read forty of them in a CI log.
+fn describe_message(msg: &gst::Message) -> String {
+    let src = msg
+        .src()
+        .map(|s| s.path_string().to_string())
+        .unwrap_or_else(|| "<no source>".to_string());
+    match msg.view() {
+        gst::MessageView::StateChanged(sc) => format!(
+            "{src}: state-changed {:?} -> {:?} (pending {:?})",
+            sc.old(),
+            sc.current(),
+            sc.pending()
+        ),
+        _ => format!("{src}: {:?}", msg.type_()),
+    }
+}
+
+/// What a stuck pipeline looks like: the state of every element, the last bus
+/// messages, and the graph as dot data (paste it into a Graphviz viewer).
+/// Taken by the caller before the pipeline goes to Null, which erases it.
+fn timeout_report(pipeline: &gst::Pipeline, recent: &VecDeque<String>) -> String {
+    let mut report = String::new();
+    let (_, current, pending) = pipeline.state(gst::ClockTime::ZERO);
+    report.push_str(&format!(
+        "pipeline {}: {current:?} (pending {pending:?})\n",
+        pipeline.name()
+    ));
+    for element in pipeline.iterate_recurse().into_iter().flatten() {
+        let (_, current, pending) = element.state(gst::ClockTime::ZERO);
+        report.push_str(&format!(
+            "  {}: {current:?} (pending {pending:?})\n",
+            element.name()
+        ));
+    }
+    report.push_str(&format!(
+        "last {} bus messages, oldest first:\n",
+        recent.len()
+    ));
+    for line in recent {
+        report.push_str(&format!("  {line}\n"));
+    }
+    report.push_str("pipeline graph (dot):\n");
+    report.push_str(&gst::debug_bin_to_dot_data(
+        pipeline,
+        gst::DebugGraphDetails::all(),
+    ));
+    report
+}
+
 /// Wait up to `timeout` for EOS on the pipeline bus. Panics on a pipeline
-/// error; returns false if the time runs out first.
-fn wait_for_eos(pipeline: &gst::Pipeline, timeout: Duration) -> bool {
+/// error. If the time runs out first, returns the state of the pipeline at that
+/// moment (see `timeout_report`) instead of throwing it away.
+fn wait_for_eos_report(pipeline: &gst::Pipeline, timeout: Duration) -> Result<(), String> {
     let bus = pipeline.bus().expect("pipeline has a bus");
     let deadline = Instant::now() + timeout;
+    let mut recent: VecDeque<String> = VecDeque::with_capacity(RECENT_MESSAGES);
     while Instant::now() < deadline {
         let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) else {
             continue;
         };
         match msg.view() {
-            gst::MessageView::Eos(_) => return true,
+            gst::MessageView::Eos(_) => return Ok(()),
             gst::MessageView::Error(err) => panic!(
                 "pipeline error from {:?}: {} ({:?})",
                 err.src().map(|s| s.path_string()),
                 err.error(),
                 err.debug()
             ),
-            _ => {}
+            _ => {
+                if recent.len() == RECENT_MESSAGES {
+                    recent.pop_front();
+                }
+                recent.push_back(describe_message(&msg));
+            }
         }
     }
-    false
+    Err(timeout_report(pipeline, &recent))
+}
+
+/// Wait up to `timeout` for EOS on the pipeline bus. Panics on a pipeline
+/// error; returns false if the time runs out first, after printing the state
+/// of the pipeline to stderr. The report is taken here, before the caller can
+/// set the pipeline to Null (#1439).
+fn wait_for_eos(pipeline: &gst::Pipeline, timeout: Duration) -> bool {
+    match wait_for_eos_report(pipeline, timeout) {
+        Ok(()) => true,
+        Err(report) => {
+            eprintln!("timed out waiting for EOS after {timeout:?}\n{report}");
+            false
+        }
+    }
+}
+
+/// The timeout report has to carry what #1439 needs, and has to be built
+/// without a recorder or a media file: a pipeline that never sends EOS stands
+/// in for the stuck one.
+mod wait_for_eos_report_test {
+    use super::*;
+
+    #[test]
+    fn a_timeout_reports_element_states_and_recent_messages() {
+        gst::init().expect("gst init");
+
+        let pipeline = gst::Pipeline::new();
+        let src = gst::ElementFactory::make("appsrc")
+            .name("never_eos_src")
+            .property("is-live", true)
+            .build()
+            .expect("appsrc");
+        let sink = gst::ElementFactory::make("fakesink")
+            .name("never_eos_sink")
+            .build()
+            .expect("fakesink");
+        pipeline.add_many([&src, &sink]).unwrap();
+        src.link(&sink).unwrap();
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline accepts PLAYING");
+        let result = wait_for_eos_report(&pipeline, Duration::from_secs(1));
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        let report = result.expect_err("a pipeline that never ends must time out");
+        for needle in [
+            "never_eos_src",
+            "never_eos_sink",
+            "state-changed",
+            "last ",
+            "digraph",
+        ] {
+            assert!(report.contains(needle), "report lacks {needle:?}:\n{report}");
+        }
+    }
 }
 
 /// Run a pipeline holding recorders with data and without: it must reach
