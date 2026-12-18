@@ -159,6 +159,17 @@ fn built_element_policy(
         .find(|(id, _)| id.ends_with(element_suffix))
         .unwrap_or_else(|| panic!("{} has no {} element", block_id, element_suffix));
 
+    // WHEP Input exposes a stable bin under the whepsrc id and keeps the
+    // session whepsrc inside it, so the policy is read off that child.
+    let element = match element.downcast_ref::<gstreamer::Bin>() {
+        Some(bin) if !element.has_property("ice-transport-policy") => bin
+            .children()
+            .into_iter()
+            .find(|child| child.has_property("ice-transport-policy"))
+            .unwrap_or_else(|| panic!("{} holds no element with a policy", block_id)),
+        _ => element.clone(),
+    };
+
     element
         .property_value("ice-transport-policy")
         .serialize()
