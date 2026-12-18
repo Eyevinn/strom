@@ -1129,7 +1129,10 @@ mod last_segment {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("segment.ts");
         std::fs::write(&path, ts).unwrap();
-        let pipeline = file_pipeline(&path, "tsdemux ! h264parse ! avdec_h264 ! fakesink name=out");
+        let pipeline = file_pipeline(
+            &path,
+            "tsdemux ! h264parse ! avdec_h264 ! fakesink name=out",
+        );
         let frames = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let counted = frames.clone();
         let sink = pipeline.by_name("out").unwrap();
