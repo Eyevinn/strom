@@ -2,7 +2,7 @@
 
 All notable changes to the Strom GStreamer Flow Engine project.
 
-## [Unreleased]
+## [0.9.0] - 2026-12-18
 
 ### Added
 - Replay still: `GET /api/flows/{flow_id}/replay-still/{source_id}?t=<ns>` (or `?utc=`) returns one JPEG, about 320 px wide, of a TAMS source at a time on the group's axis, for example a clip's thumbnail. A running flow with a replay player on a TAMS source gives the store, its credentials and the source's offset. Strom downloads the one segment that covers the time, decodes it on the CPU in a temporary pipeline that is not a flow, and stores nothing. One still is made at a time on the server; another request is refused at once with 429 `busy`. New feature string `still`; `api_version` stays 2. Additive: no existing route or field changes. See [REPLAY_API.md](REPLAY_API.md)
@@ -50,6 +50,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 - Replay page: the timeline window keeps the playhead in its right half. Near live the window ends at the live edge; further behind, the playhead stays in the middle and a LIVE tab at the right edge shows how far live is past the scale (click to go live). A finished recording ends the window at its last frame
 
 ### Fixed
+- TAMS Output: a failure in its own branch (a muxer or segmenter answering an error) stays in that branch. The input drops its buffers from then on, and the source and the other branches on the same tee keep running. Before, the error went back through the tee and stopped them (#962, #1354). Reporting the failure to the user is not part of this change
 - WHIP Input: a second "ICE gathering complete" on a publisher's WebRTC session no longer aborts Strom. The WHIP server in `whipserversrc` panics on it inside a GStreamer callback (gst-plugin-webrtc 0.15.4), which ends the process and every flow in it. The block now lets the first one through and drops later ones, with a warning (#1289, see UPSTREAM_NOTES.md)
 - Replay audio: an object with no audio (a video-only source with `audio` on) gives no audio, not a data stream error for every segment; an audio pad is recognised by its name when its caps are not set yet.
 - Replay: ending a `follow` (a leader that is gone, or `unfollow`) ends only the follow it looked at, so a `follow` applied in between is not wiped; `unfollow` answers 409 when the follow changed meanwhile.

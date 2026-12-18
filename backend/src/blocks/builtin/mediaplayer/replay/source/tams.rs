@@ -1,11 +1,13 @@
 //! TAMS flow as a replay source: `GET /flows/{id}/segments` for the index and
 //! the segments' `get_urls` for the bytes.
 
+use super::super::track_ids::{audio_members, TrackIds};
 use super::{is_gone, read_newest, Gone, Location, Segment, Since, SourceIndex, SourceInfo};
 use crate::client_auth::AuthMethod;
 use crate::tams::client::{ListedSegment, NextPage, SegmentQuery, TamsClient};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
+use std::sync::Arc;
 use strom_types::tams::format_timestamp;
 use tracing::warn;
 
@@ -94,9 +96,11 @@ impl SourceIndex for TamsIndex {
             (Some(n), d) if n > 0 => Some((n as u32, d.filter(|d| *d > 0).unwrap_or(1) as u32)),
             _ => None,
         };
+        let container = flow["container"].as_str().map(str::to_string);
         Ok(SourceInfo {
             frame_rate,
-            container: flow["container"].as_str().map(str::to_string),
+            audio_ids: audio_ids(&flow, container.as_deref()),
+            container,
             codec: video_codec(&flow),
             // TAMS timeranges are TAI by definition.
             absolute_time: true,
@@ -207,6 +211,18 @@ impl SourceIndex for TamsIndex {
     }
 }
 
+/// The audio tracks of an MPEG-TS flow by the PID of the members of its
+/// `flow_collection`, read from the flow `info` already has (one read per
+/// source, not per segment). `None` for another container (an MP4 recording
+/// is a flow per essence, and has no members to read), and for a flow without
+/// a collection or a PID: the tracks are then numbered by pad order.
+fn audio_ids(flow: &serde_json::Value, container: Option<&str>) -> Option<Arc<TrackIds>> {
+    if !container.is_some_and(|c| c.contains("mp2t")) {
+        return None;
+    }
+    TrackIds::from_members(&audio_members(flow)).map(Arc::new)
+}
+
 /// The flow's video codec, if it names one. A multi-essence flow (TAMS
 /// Output's muxed mode) carries its container in `codec` (`video/mp2t`), not
 /// the video inside, so it names none: replay then tries H.264, as for a
@@ -222,6 +238,120 @@ fn video_codec(flow: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A gateway on a local port that answers every request with `flow` and
+    /// counts the requests.
+    async fn gateway_with(flow: serde_json::Value) -> (String, Arc<std::sync::atomic::AtomicU32>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let n = hits.clone();
+        let body = flow.to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(answer.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{}", addr), hits)
+    }
+
+    fn member(role: &str, pid: u32, k: u32) -> serde_json::Value {
+        serde_json::json!({
+            "id": format!("member-{}", role),
+            "role": role,
+            "container_mapping": {
+                "format_track_index": k,
+                "mp2ts_container": { "pid": pid },
+            },
+        })
+    }
+
+    fn multi(container: &str, members: Vec<serde_json::Value>) -> serde_json::Value {
+        serde_json::json!({
+            "format": "urn:x-nmos:format:multi",
+            "codec": container,
+            "container": container,
+            "flow_collection": members,
+        })
+    }
+
+    /// PIDs whose order is not the order of the tracks, and a label: one read
+    /// of the flow gives the track of each PID and the labels.
+    #[tokio::test]
+    async fn an_mpeg_ts_flow_names_its_tracks_by_the_pids_of_its_members() {
+        let flow = multi(
+            "video/mp2t",
+            vec![
+                serde_json::json!({
+                    "id": "v", "role": "video",
+                    "container_mapping": {
+                        "format_track_index": 0,
+                        "mp2ts_container": { "pid": 0x41 },
+                    },
+                }),
+                member("Commentary", 0x44, 1),
+                member("audio-0", 0x43, 0),
+            ],
+        );
+        let (gateway, hits) = gateway_with(flow).await;
+        let index = TamsIndex::new(&gateway, "f", AuthMethod::None).unwrap();
+        let info = index.info().await.unwrap();
+        let ids = info.audio_ids.expect("members with PIDs");
+        assert_eq!(ids.track_of_pid(0x43), Some(0));
+        assert_eq!(ids.track_of_pid(0x44), Some(1));
+        assert_eq!(ids.track_of_pid(0x41), None, "the video is no audio track");
+        assert_eq!(ids.label(0), None);
+        assert_eq!(ids.label(1), Some("Commentary"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// No `flow_collection`, or members without a PID: pad order.
+    #[tokio::test]
+    async fn a_flow_without_a_collection_or_a_pid_falls_back_to_pad_order() {
+        let mut bare = multi("video/mp2t", vec![]);
+        bare.as_object_mut().unwrap().remove("flow_collection");
+        let no_pid = multi(
+            "video/mp2t",
+            vec![serde_json::json!({
+                "id": "a", "role": "audio-0",
+                "container_mapping": { "format_track_index": 0 },
+            })],
+        );
+        for flow in [bare, no_pid] {
+            let (gateway, _) = gateway_with(flow).await;
+            let index = TamsIndex::new(&gateway, "f", AuthMethod::None).unwrap();
+            let info = index.info().await.unwrap();
+            assert!(info.audio_ids.is_none());
+            assert_eq!(info.container.as_deref(), Some("video/mp2t"));
+        }
+    }
+
+    /// An MP4 recording is a flow per essence: out of scope, pad order as
+    /// before, even where a collection is there.
+    #[tokio::test]
+    async fn an_mp4_flow_keeps_pad_order() {
+        let flow = multi("video/mp4", vec![member("audio-0", 0x43, 0)]);
+        let (gateway, _) = gateway_with(flow).await;
+        let index = TamsIndex::new(&gateway, "f", AuthMethod::None).unwrap();
+        assert!(index.info().await.unwrap().audio_ids.is_none());
+    }
 
     #[test]
     fn a_multi_flow_names_no_video_codec() {

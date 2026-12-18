@@ -43,3 +43,33 @@ fn every_test_file_is_built() {
          Add `pub mod <name>;` for each."
     );
 }
+
+/// A test in the shared `it` binary that ends the process takes every other
+/// test down with it, even after it has passed (#1422). Such a test needs its
+/// own `[[test]]` target.
+#[test]
+fn no_test_in_the_shared_binary_ends_the_process() {
+    let needles = [concat!("process::", "exit"), concat!("process::", "abort")];
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it");
+    let mut offenders = Vec::new();
+    let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+    for entry in entries {
+        let path = entry.expect("directory entry").path();
+        let is_rs = path.extension().is_some_and(|ext| ext == "rs");
+        if !is_rs || path.ends_with("test_layout_test.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        for needle in needles {
+            if text.contains(needle) {
+                offenders.push(format!("{} contains `{needle}`", path.display()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "tests/it/ is one binary shared by every integration test; a test that ends the process \
+         kills the rest. Give it its own [[test]] target in backend/Cargo.toml: {offenders:?}"
+    );
+}
