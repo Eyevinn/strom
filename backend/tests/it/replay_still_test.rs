@@ -161,10 +161,8 @@ async fn a_still_over_rest() {
     let addr = gateway(ball_ts()).await;
     let state = common::state::new().app();
     let mut flow = Flow::new("still");
-    flow.blocks.push(player(format!(
-        "tams+http://{}/flows/{}",
-        addr, SOURCE
-    )));
+    flow.blocks
+        .push(player(format!("tams+http://{}/flows/{}", addr, SOURCE)));
     flow.properties.source_offsets_ms = BTreeMap::from([(SOURCE.to_string(), OFFSET_MS)]);
     let id = flow.id;
     state.upsert_flow(flow).await.unwrap();
@@ -196,7 +194,12 @@ async fn a_still_over_rest() {
     assert_ne!(jpeg_of(&state, id, t + FRAME).await, three);
     // The first and the last frame of the segment.
     jpeg_of(&state, id, BASE + OFFSET_MS * 1_000_000).await;
-    jpeg_of(&state, id, BASE + OFFSET_MS * 1_000_000 + 24 * FRAME + 39_000_000).await;
+    jpeg_of(
+        &state,
+        id,
+        BASE + OFFSET_MS * 1_000_000 + 24 * FRAME + 39_000_000,
+    )
+    .await;
 
     // The same instant without the offset is before the media.
     assert_eq!(

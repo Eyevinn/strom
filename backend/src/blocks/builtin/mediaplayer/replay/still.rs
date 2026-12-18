@@ -208,7 +208,11 @@ pub fn access(flow_id: FlowId, flow: &Flow, source_id: &str) -> Result<Access, S
             flow_id: shown,
         }) = super::source::parse_source(uri, "")
         {
-            let shown = shown.split(['?', '#']).next().unwrap_or_default().to_string();
+            let shown = shown
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .to_string();
             players.push((b, uri.as_str(), gateway, shown));
         }
     }
@@ -282,7 +286,10 @@ pub async fn make_still(
         if is_gone(&e) {
             StillError::Gone
         } else {
-            warn!("Replay still: fetching segment {} failed: {:#}", seg.object_id, e);
+            warn!(
+                "Replay still: fetching segment {} failed: {:#}",
+                seg.object_id, e
+            );
             StillError::Store
         }
     })?;
@@ -389,7 +396,9 @@ pub fn decode_still(
 /// The frame the player shows at `tai_ns`: the latest at or before it, else
 /// the first. `frames` is in time order.
 fn frame_at<T>(frames: Vec<(i64, T)>, tai_ns: i64) -> Option<(i64, T)> {
-    let at = frames.partition_point(|(k, _)| *k <= tai_ns).saturating_sub(1);
+    let at = frames
+        .partition_point(|(k, _)| *k <= tai_ns)
+        .saturating_sub(1);
     frames.into_iter().nth(at)
 }
 
@@ -453,7 +462,9 @@ fn encode_jpeg(frame: &gst::Buffer, caps: &gst::Caps) -> Result<Vec<u8>, StillEr
         .map_err(|e| fail(&format!("{:?}", e)))?;
     let _ = src.end_of_stream();
     let Some(sample) = sink.try_pull_sample(ENCODE_TIMEOUT) else {
-        return Err(fail(&bus_error(p).unwrap_or_else(|| "no picture".to_string())));
+        return Err(fail(
+            &bus_error(p).unwrap_or_else(|| "no picture".to_string()),
+        ));
     };
     let out = sample.buffer().ok_or_else(|| fail("no buffer"))?;
     let map = out.map_readable().map_err(|_| fail("unreadable buffer"))?;
@@ -622,8 +633,14 @@ mod tests {
         for bad in [q(None, None), q(Some("1"), Some("2026-11-24T13:21:56Z"))] {
             assert_eq!(group_time(&bad).unwrap_err().code(), "invalid");
         }
-        assert_eq!(group_time(&q(Some("x"), None)).unwrap_err().code(), "invalid");
-        assert_eq!(group_time(&q(None, Some("x"))).unwrap_err().code(), "invalid");
+        assert_eq!(
+            group_time(&q(Some("x"), None)).unwrap_err().code(),
+            "invalid"
+        );
+        assert_eq!(
+            group_time(&q(None, Some("x"))).unwrap_err().code(),
+            "invalid"
+        );
         // The group's time is the source's plus the offset.
         assert_eq!(source_time(1_200, 200), 1_000);
         assert_eq!(source_time(1_000, -200), 1_200);
