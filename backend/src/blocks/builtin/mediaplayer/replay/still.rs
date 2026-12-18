@@ -427,10 +427,20 @@ fn bus_error(pipeline: &gst::Pipeline) -> Option<String> {
 /// element, and the pipeline is `Null` on return.
 fn encode_jpeg(frame: &gst::Buffer, caps: &gst::Caps) -> Result<Vec<u8>, StillError> {
     let fail = |m: &str| StillError::Decode(format!("encoding the still: {}", m));
+    // A width alone leaves videoscale free to keep the source's height, so
+    // the height follows the source's aspect, to an even number.
+    let size = caps.structure(0).ok_or_else(|| fail("the frame has no caps"))?;
+    let src_w = i64::from(size.get::<i32>("width").unwrap_or(0));
+    let src_h = i64::from(size.get::<i32>("height").unwrap_or(0));
+    if src_w <= 0 || src_h <= 0 {
+        return Err(fail("the frame has no size"));
+    }
+    let scaled = (src_h * i64::from(REPLAY_STILL_WIDTH) + src_w / 2) / src_w;
+    let height = (scaled / 2 * 2).max(2);
     let desc = format!(
         "appsrc name=src format=time ! videoconvert ! videoscale ! \
-         video/x-raw,width={} ! jpegenc ! appsink name=sink sync=false",
-        REPLAY_STILL_WIDTH
+         video/x-raw,width={},height={} ! jpegenc ! appsink name=sink sync=false",
+        REPLAY_STILL_WIDTH, height
     );
     let pipeline = gst::parse::launch(&desc)
         .map_err(|e| fail(&e.to_string()))?
@@ -446,7 +456,7 @@ fn encode_jpeg(frame: &gst::Buffer, caps: &gst::Caps) -> Result<Vec<u8>, StillEr
         .by_name("sink")
         .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
         .ok_or_else(|| fail("no appsink"))?;
-    PipelineThreads::Outside.install(p);
+    crate::gst::thread_priority::reset_streaming_threads(p);
     src.set_caps(Some(caps));
     // The frame's memory is shared; its time is the stream's start.
     let mut buffer = frame.copy();
