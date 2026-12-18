@@ -55,6 +55,11 @@ pub const MAX_LAG_NS: u64 = 1_000_000_000;
 /// stalled, and held buffers go to the open fragment.
 pub const MAX_HOLD_NS: u64 = 5_000_000_000;
 
+/// How long the reference may stay without data, measured on the running
+/// time of the other essences' buffers held for it, before the segmenter
+/// reports it (#937). No timer thread: the span is what the media itself shows.
+pub const REFERENCE_WAIT_NS: u64 = MAX_HOLD_NS;
+
 /// Most buffers held per essence.
 const MAX_HELD: usize = 1000;
 
@@ -95,6 +100,10 @@ pub struct MuxStream {
     /// ISO 639 language code, sent as a `language-code` tag (MPEG-TS writes
     /// it as the stream's ISO 639 language descriptor).
     pub language: Option<String>,
+    /// Name of the block input this essence comes in on (e.g. `video_in_0`),
+    /// for the warning when the reference carries no data. `None`: the
+    /// essence's index is named instead.
+    pub input: Option<String>,
 }
 
 pub type OpenFn = Box<dyn FnMut(OpenRequest<'_>) -> OpenDecision + Send>;
@@ -144,6 +153,14 @@ struct Inner {
     /// Held buffers at or past a split written to the fragment before it,
     /// because the reference lagged more than [`MAX_HOLD_NS`].
     late_flushes: u64,
+    /// The reference has delivered a buffer (a keyframe or not).
+    reference_seen: bool,
+    /// Running time of the first non-reference buffer that arrived while the
+    /// reference had delivered nothing: where the bounded wait began.
+    wait_from: Option<u64>,
+    /// The "reference has no data" warning was posted and the reference has
+    /// not started recording since.
+    empty_reference_warned: bool,
     on_open: OpenFn,
 }
 
@@ -240,6 +257,9 @@ impl Segmenter {
                 next_fragment_id: 0,
                 stopped: false,
                 late_flushes: 0,
+                reference_seen: false,
+                wait_from: None,
+                empty_reference_warned: false,
                 reorder: VecDeque::new(),
                 ref_end: None,
                 on_open,
@@ -270,10 +290,44 @@ impl Segmenter {
             return;
         };
         if idx == g.reference {
+            g.reference_seen = true;
             self.push_reference(&mut g, sample, rt, element);
         } else {
+            self.warn_if_reference_empty(&mut g, rt, element);
             self.push_other(&mut g, idx, sample, rt);
         }
+    }
+
+    /// The reference has delivered nothing while another essence's media
+    /// spans [`REFERENCE_WAIT_NS`]: post one element warning naming the
+    /// reference input (the flow keeps running, nothing is recorded), and log
+    /// it. Recording starts by itself when the reference does (see
+    /// `push_reference`).
+    fn warn_if_reference_empty(&self, g: &mut Inner, rt: u64, element: &gst::Element) {
+        if g.reference_seen || g.eos[g.reference] || g.empty_reference_warned {
+            return;
+        }
+        let from = *g.wait_from.get_or_insert(rt);
+        if rt.saturating_sub(from) < REFERENCE_WAIT_NS {
+            return;
+        }
+        g.empty_reference_warned = true;
+        let name = self.input_name(g.reference);
+        let message = format!(
+            "{} has no data, nothing is being recorded. Other inputs keep running; \
+             recording starts when {} gets data.",
+            name, name
+        );
+        warn!("TAMS {}: {}", self.label, message);
+        gst::element_warning!(element.clone(), gst::StreamError::Failed, ("{}", message));
+    }
+
+    /// The block input name of essence `idx`, for messages.
+    fn input_name(&self, idx: usize) -> String {
+        self.mux_streams
+            .get(idx)
+            .and_then(|m| m.input.clone())
+            .unwrap_or_else(|| format!("input {}", idx))
     }
 
     fn push_reference(&self, g: &mut Inner, sample: gst::Sample, rt: u64, element: &gst::Element) {
@@ -335,6 +389,14 @@ impl Segmenter {
             // Held buffers from the split on start the new fragment; at the
             // first fragment, earlier ones are dropped. Those at or past the
             // new fragment's own split stay held for the fragment after it.
+            if g.empty_reference_warned {
+                g.empty_reference_warned = false;
+                tracing::info!(
+                    "TAMS {}: {} has data now, recording starts from here",
+                    self.label,
+                    self.input_name(g.reference)
+                );
+            }
             let start = rt;
             let next = g.pending_split;
             for idx in 0..g.held.len() {
