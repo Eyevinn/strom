@@ -28,6 +28,12 @@
 //! boundary removed (the TAMS input built as a plain `identity` instead of
 //! `branch_guard_input`).
 //!
+//! Live Recorder is guarded the same way (#1355):
+//! `a_live_recorder_track_failure_does_not_stop_the_source_*` build it through
+//! the real `LiveRecorderBuilder` and refuse at a track's own `queue`. They fail
+//! with the boundary removed (`build_track` making the track input a plain
+//! `identity` instead of `branch_guard_input`).
+//!
 //! `a_buffer_without_pts_into_mp4_does_not_stop_the_source` is the exception:
 //! the recorder's muxer-intake probe already drops a buffer without PTS, so it
 //! passes with or without the boundary and guards the end-to-end claim only.
@@ -43,6 +49,7 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use strom::blocks::builtin::live_recorder::LiveRecorderBuilder;
 use strom::blocks::builtin::tams_output::{segment_dir, TamsOutputBuilder};
 use strom::blocks::BlockBuilder;
 use strom_types::PropertyValue;
@@ -508,4 +515,142 @@ fn an_error_from_the_tams_branch_does_not_stop_the_source() {
         "the TAMS branch kept receiving buffers after it had failed"
     );
     drop(running);
+}
+
+/// Elements the Live Recorder case needs. The block's muxer is a static plugin,
+/// so this is checked after `block::context()` has registered them. Missing
+/// elements fail the test, as in `live_recorder_test`: a skip would let the
+/// guard go untested on an image that lacks them.
+const LIVE_RECORDER_REQUIRED: &[&str] = &[
+    "isofmp4mux",
+    "x264enc",
+    "h264parse",
+    "avenc_aac",
+    "aacparse",
+    "videotestsrc",
+    "audiotestsrc",
+    "audioconvert",
+    "audioresample",
+    "queue",
+    "tee",
+    "appsink",
+    "capsfilter",
+];
+
+/// Live Recorder: the branch behind a track's input answers `refusal`.
+///
+/// The block is built through the real `LiveRecorderBuilder` (mp4, one track of
+/// the kind under test) and fed from a live encoder through a `tee`, with the
+/// counting `appsink` on the other leg. The failure is injected at the sink pad
+/// of the track's own `queue`, in front of the muxer: the refusal goes back
+/// through the parser to the track input, as a muxer's would on its way back
+/// through the queue.
+///
+/// With the track input a plain `identity` (the boundary removed) the refusal
+/// goes straight to the tee and stops the source, or the buffers keep going
+/// into the failed branch: the counting leg falls short, or the branch-dropped
+/// count keeps growing.
+fn run_live_recorder_track_refusing(instance_id: &str, track: Track, refusal: gst::FlowError) {
+    let ctx = crate::common::block::context();
+    crate::common::require_elements(LIVE_RECORDER_REQUIRED);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (num_video, num_audio, input_id, queue_id) = match track {
+        Track::Video => (1u64, 0u64, "video_input_0", "video_0_queue"),
+        Track::Audio => (0u64, 1u64, "audio_input_0", "audio_0_queue"),
+    };
+    let properties: HashMap<String, PropertyValue> = [
+        ("num_video_tracks", PropertyValue::UInt(num_video)),
+        ("num_audio_tracks", PropertyValue::UInt(num_audio)),
+        ("output_dir", PropertyValue::String("recordings".into())),
+        ("filename_prefix", PropertyValue::String(instance_id.to_string())),
+        ("_media_path", PropertyValue::String(tmp.path().to_string_lossy().to_string())),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+
+    let pipeline = gst::Pipeline::new();
+    let built = LiveRecorderBuilder
+        .build(instance_id, &properties, &ctx)
+        .expect("Live Recorder builds");
+    let elements = crate::common::block::install(&pipeline, &built);
+    let input = elements
+        .get(&format!("{instance_id}:{input_id}"))
+        .expect("Live Recorder has the track input")
+        .clone();
+    let queue = elements
+        .get(&format!("{instance_id}:{queue_id}"))
+        .expect("Live Recorder has the track queue")
+        .clone();
+
+    let source = match track {
+        Track::Video => video_source(&pipeline, -1, true),
+        Track::Audio => audio_source(&pipeline, -1, true),
+    };
+    let (tee, counter) = counting_leg(&pipeline, &source);
+    tee.link(&input).expect("link tee to Live Recorder");
+    crate::common::block::run_setups(&ctx);
+
+    // The BUFFER probe takes the buffer and answers `Handled` with `refusal`:
+    // the push into the queue fails as if the branch itself had refused it.
+    // Test-only, so the probe may count with SeqCst.
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&calls);
+    queue
+        .static_pad("sink")
+        .expect("queue sink pad")
+        .add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let _ = info.data.take();
+            info.flow_res = Err(refusal);
+            gst::PadProbeReturn::Handled
+        });
+
+    let running = Running(pipeline.clone());
+    pipeline
+        .set_state(gst::State::Playing)
+        .expect("pipeline accepts PLAYING");
+    wait_until("the Live Recorder branch to refuse a buffer", || {
+        calls.load(Ordering::SeqCst) >= 1
+    });
+
+    // Let anything already in flight in the failed branch settle, then count.
+    std::thread::sleep(Duration::from_millis(300));
+    let settled = calls.load(Ordering::SeqCst);
+
+    assert_source_kept_running(&pipeline, &counter, instance_id);
+
+    // After the first refusal the guard drops its input, so nothing more
+    // reaches the failed branch. A plain `identity` forwards every buffer.
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        settled,
+        "the Live Recorder {instance_id} branch kept receiving buffers after it had failed"
+    );
+    drop(running);
+}
+
+/// The video track's branch answers `ERROR`, as a muxer refusing a buffer does.
+#[test]
+fn a_live_recorder_track_failure_does_not_stop_the_source_error() {
+    run_live_recorder_track_refusing("lrec_guard_error", Track::Video, gst::FlowError::Error);
+}
+
+/// The video track's branch answers `NOT_NEGOTIATED`.
+#[test]
+fn a_live_recorder_track_failure_does_not_stop_the_source_not_negotiated() {
+    run_live_recorder_track_refusing(
+        "lrec_guard_nonneg",
+        Track::Video,
+        gst::FlowError::NotNegotiated,
+    );
+}
+
+/// The audio track's branch answers `ERROR`. The parser in front of the queue
+/// can keep the source alive without the boundary, so the branch-dropped check
+/// is what pins the call site here.
+#[test]
+fn a_live_recorder_audio_track_failure_does_not_stop_the_source() {
+    run_live_recorder_track_refusing("lrec_guard_audio", Track::Audio, gst::FlowError::Error);
 }
