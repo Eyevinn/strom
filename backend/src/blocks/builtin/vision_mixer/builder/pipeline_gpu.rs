@@ -141,6 +141,7 @@ pub(super) fn build_gpu_pipeline(
         let glcolorconvert = elements::make_element("glcolorconvert", &cc_id)?;
         install_input_front(&queue, &glupload, &p.id(&format!("dsk_in_{}", i)));
 
+        p.add_input_guard(&format!("guard_dsk_{}", i), &q_id, &mut elems, &mut links)?;
         elems.push((q_id.clone(), queue));
         elems.push((up_id.clone(), glupload));
         elems.push((cc_id.clone(), glcolorconvert));
@@ -190,6 +191,7 @@ pub(super) fn build_gpu_pipeline(
         // reaches the mixer as it is, and its own alpha becomes the matte.
         crate::gst::shaders::request_passthrough(&matte, false);
 
+        p.add_input_guard("guard_stinger", &q_id, &mut elems, &mut links)?;
         elems.push((q_id.clone(), queue));
         // Passes through what glupload takes and converts the rest: clips
         // decode to whatever their codec gives (10-bit 4:4:4 with alpha for
@@ -377,6 +379,7 @@ pub(super) fn build_gpu_pipeline(
         let tee = elements::make_tee(&tee_id)?;
         install_input_front(&queue, &glupload, &p.id(&format!("video_in_{}", i)));
 
+        p.add_input_guard(&format!("guard_{}", i), &q_id, &mut elems, &mut links)?;
         elems.push((q_id.clone(), queue));
         elems.push((up_id.clone(), glupload));
         elems.push((cc_id.clone(), glcolorconvert));
