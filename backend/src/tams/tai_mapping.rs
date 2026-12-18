@@ -950,15 +950,24 @@ mod tests {
         let (b, stamps_b) = shared_pipeline_stamps(flow, &clock, 1_000, &tai);
         assert_eq!(a, b);
         assert_eq!(a.tai_ns(1_000, 40_000_000), b.tai_ns(1_000, 40_000_000));
-        assert!(Arc::ptr_eq(&stamps_a, &stamps_b), "same run must reuse the entry");
+        assert!(
+            Arc::ptr_eq(&stamps_a, &stamps_b),
+            "same run must reuse the entry"
+        );
 
         // A restart has a new base time: a new entry.
         let (_c, stamps_c) = shared_pipeline_stamps(flow, &clock, 2_000, &tai);
-        assert!(!Arc::ptr_eq(&stamps_a, &stamps_c), "restart must get a new entry");
+        assert!(
+            !Arc::ptr_eq(&stamps_a, &stamps_c),
+            "restart must get a new entry"
+        );
         // Another clock instance (pipeline rebuilt) also gets a new entry.
         let other = system_clock(gst::ClockType::Monotonic);
         let (_d, stamps_d) = shared_pipeline_stamps(flow, &other, 2_000, &tai);
-        assert!(!Arc::ptr_eq(&stamps_c, &stamps_d), "a new clock must get a new entry");
+        assert!(
+            !Arc::ptr_eq(&stamps_c, &stamps_d),
+            "a new clock must get a new entry"
+        );
     }
 
     /// The pipeline clock stops while the Mac sleeps (16 h here) and host TAI goes
