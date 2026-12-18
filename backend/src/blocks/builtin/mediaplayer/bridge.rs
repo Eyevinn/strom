@@ -2270,6 +2270,72 @@ mod tests {
         main.set_state(gst::State::Null).unwrap();
     }
 
+    /// The first load of a player that has not had the flow's clock yet: the
+    /// bridge chain the source brings up on its way to PAUSED needs it then,
+    /// not only once the pipeline is told to play.
+    #[test]
+    fn a_first_load_gives_the_bridge_chain_the_flow_clock() {
+        let _ = gst::init();
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("a.wav");
+        let writer = gst::parse::launch(
+            "audiotestsrc num-buffers=50 ! audio/x-raw,rate=48000 ! wavenc ! filesink name=out",
+        )
+        .unwrap();
+        writer
+            .downcast_ref::<gst::Bin>()
+            .unwrap()
+            .by_name("out")
+            .unwrap()
+            .set_property("location", &clip);
+        writer.set_state(gst::State::Playing).unwrap();
+        writer
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(gst::ClockTime::from_seconds(10), &[gst::MessageType::Eos])
+            .expect("writing the clip finishes");
+        writer.set_state(gst::State::Null).unwrap();
+
+        let main = gst::Pipeline::new();
+        main.set_state(gst::State::Playing).unwrap();
+        main.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+        let mut state = Arc::into_inner(test_state()).unwrap();
+        state.audio_appsrcs = vec![gst_app::AppSrc::builder().build()];
+        state.audio_slots = MediaPlayerState::free_slots(1);
+        let state = Arc::new(state);
+        state.main_pipeline.set(Some(&main));
+        let internal = create_decode_pipeline(
+            "first-load",
+            &state,
+            None,
+            Decoder::Decodebin3,
+            NetworkBuffer::default(),
+        )
+        .unwrap();
+        *state.internal_pipeline.write().unwrap() = Some(internal.clone());
+
+        // Read as the element is added: a later `set_clock` on the pipeline
+        // would reach it too.
+        let (tx, rx) = std::sync::mpsc::channel();
+        internal.connect_element_added(move |_, element| {
+            if element.factory().is_some_and(|f| f.name() == "clocksync") {
+                let _ = tx.send((element.clock().is_some(), element.base_time()));
+            }
+        });
+        state.set_playlist(vec![gst::glib::filename_to_uri(&clip, None)
+            .unwrap()
+            .to_string()]);
+        state.goto(0).unwrap();
+
+        let (has_clock, base_time) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the bridge chain was built");
+        assert!(has_clock, "the clocksync was added without a clock");
+        assert_eq!(base_time, main.base_time());
+        state.shutdown();
+        main.set_state(gst::State::Null).unwrap();
+    }
+
     /// A pipeline that gains a sink while playing loses its state, and a pause
     /// sent then only changes its target.
     #[test]
