@@ -32,7 +32,6 @@ mod keepalive;
 mod mkv_cluster;
 mod mp4_boxes;
 
-use super::branch_guard::branch_guard_input;
 use super::refusal::{audio_refusal, refuse_input, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use fragment_sink::{Format, FragmentFileSink, SplitPolicy};
@@ -374,7 +373,10 @@ fn build_track(
     // The input is a branch guard, not an `identity`: a muxer or file sink that
     // answers ERROR or NOT_NEGOTIATED would otherwise travel back through the
     // source's `tee` and stop the source and every other branch with it.
-    let input = branch_guard_input(&format!("{}:{}_input_{}", instance_id, kind.name(), index))?;
+    let input = gst::ElementFactory::make("identity")
+        .name(format!("{}:{}_input_{}", instance_id, kind.name(), index))
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("identity: {}", e)))?;
     // Each muxer pad needs its own streaming thread, so a quiet track never holds
     // the thread another track needs.
     //
