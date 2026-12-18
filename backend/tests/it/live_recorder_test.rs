@@ -1435,13 +1435,23 @@ fn a_video_that_restarts_its_timestamps_after_a_stall_is_recorded() {
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
-    let (_rec, venc, _aenc) = av_recorder(&pipeline, "rec", dir.path(), &[]);
+    let (rec, venc, _aenc) = av_recorder(&pipeline, "rec", dir.path(), &[]);
+    let intake = count_mux_intake(&rec.mux());
     let start = Instant::now();
     stall(&venc, start, Duration::from_secs(2), Duration::from_secs(4));
     restart_timestamps(&venc, start, Duration::from_secs(4));
 
     pipeline.set_state(gst::State::Playing).unwrap();
-    std::thread::sleep(Duration::from_secs(8));
+    // Sample the video buffers the muxer has taken before the stall, after the
+    // restart and at the end, so a failure shows whether anything got through
+    // after the restart (issue #1447: the file stopped at the stall once).
+    let sample_at = |t: Duration| {
+        std::thread::sleep(t.saturating_sub(start.elapsed()));
+        intake[0].load(Ordering::Relaxed)
+    };
+    let before_stall = sample_at(Duration::from_millis(1900));
+    let after_restart = sample_at(Duration::from_millis(5500));
+    let at_end = sample_at(Duration::from_secs(8));
     no_errors(&pipeline);
     finish(&pipeline);
 
@@ -1452,8 +1462,12 @@ fn a_video_that_restarts_its_timestamps_after_a_stall_is_recorded() {
     let last = video.last().copied().unwrap_or(gst::ClockTime::ZERO);
     assert!(
         last >= gst::ClockTime::from_seconds(6),
-        "the video never came back after restarting its timestamps: last frame at {}, {} frames",
+        "the video never came back after restarting its timestamps: last frame at {}, {} frames; \
+         video buffers into the muxer: {} by 1.9 s, {} by 5.5 s, {} at 8 s",
         last,
-        video.len()
+        video.len(),
+        before_stall,
+        after_restart,
+        at_end
     );
 }
