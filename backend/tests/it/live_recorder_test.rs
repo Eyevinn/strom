@@ -353,6 +353,12 @@ fn av_recorder(
 /// come back in the same file.
 #[test]
 fn an_audio_stall_holds_nothing_up_and_audio_returns_in_the_same_file() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -407,6 +413,12 @@ fn an_audio_stall_holds_nothing_up_and_audio_returns_in_the_same_file() {
 /// The keepalive's GAPs let it write the audio anyway, so the file keeps growing.
 #[test]
 fn a_video_stall_keeps_the_audio_written_to_disk() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -547,6 +559,12 @@ fn a_connected_track_that_never_carries_data_does_not_block_the_recording() {
 /// plays on its own.
 #[test]
 fn split_files_each_play_on_their_own() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -596,6 +614,12 @@ fn split_files_each_play_on_their_own() {
 /// probes, not the keepalive thread, not the sink's file callback.
 #[test]
 fn a_stopped_pipeline_is_freed() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -768,6 +792,12 @@ mod fragment_sink {
 /// fragment in progress then; the stop must have it written, not drop it.
 #[test]
 fn a_stop_without_eos_still_writes_the_last_fragment() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -806,6 +836,12 @@ fn a_stop_without_eos_still_writes_the_last_fragment() {
 /// The stop drain must not fire on a pause: the file goes on after PLAYING.
 #[test]
 fn a_pause_does_not_end_the_file() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -1160,6 +1196,12 @@ fn video_keyframes(path: &Path) -> Vec<(gst::ClockTime, bool)> {
 /// the recorder asks the encoder for one rather than wait out a 10 s GOP.
 #[test]
 fn a_video_that_comes_back_resumes_on_a_keyframe_without_waiting_a_gop() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -1288,6 +1330,12 @@ fn lagging_video_source(pipeline: &gst::Pipeline) -> gst::Element {
 /// had two frames, then no picture for 56 s while its audio recorded.
 #[test]
 fn a_lagging_video_comes_back_after_a_short_stall() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
@@ -1378,6 +1426,12 @@ fn restart_timestamps(element: &gst::Element, start: Instant, at: Duration) {
 /// must not be dropped as lying behind the GAPs sent in the old segment.
 #[test]
 fn a_video_that_restarts_its_timestamps_after_a_stall_is_recorded() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     init();
     let dir = tempfile::tempdir().unwrap();
     let pipeline = gst::Pipeline::new();
