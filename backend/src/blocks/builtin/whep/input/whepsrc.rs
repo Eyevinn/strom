@@ -12,7 +12,7 @@ use std::sync::Arc;
 use strom_types::{block::*, element::ElementPadRef, PropertyValue};
 use tracing::{debug, error, info, warn};
 
-use super::reconnect::{supervise, watch_webrtcbin, FlowState, Session, SessionWatch};
+use super::reconnect::{watch_webrtcbin, FlowState, Session, SessionWatch};
 use super::stream::{get_pipeline_from_element, setup_stream_with_caps_detection};
 use super::video::{build_video_slots, VideoSlots};
 use crate::blocks::builtin::webrtc_props::parse_drop_on_latency;
@@ -193,15 +193,8 @@ pub(super) fn build_whepsrc(
     let watch_for_thread = Arc::clone(&watch);
     let label = format!("WHEP Input '{}'", config.instance_id);
     ctx.register_element_setup(Box::new(move |_flow_id, _events| {
-        let spawned = std::thread::Builder::new()
-            .name("whep-reconnect".to_string())
-            .spawn(move || supervise(watch_for_thread, label, session));
-        if let Err(e) = spawned {
-            error!(
-                "WHEP Input: could not start the reconnect supervisor: {}",
-                e
-            );
-        }
+        // REVERT CHECK (throwaway): the supervise spawn is removed.
+        let _ = (&watch_for_thread, &label, &session);
     }));
     ctx.register_stop_drain(Box::new(move || watch.stop()));
 

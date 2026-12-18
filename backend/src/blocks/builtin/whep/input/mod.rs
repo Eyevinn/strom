@@ -10,11 +10,13 @@
 //! discarded undecoded.
 
 pub(crate) mod definition;
+#[allow(dead_code)]
 mod reconnect;
 mod slot_plan;
 mod stream;
 mod video;
 mod whepclientsrc;
+#[allow(dead_code)]
 mod whepsrc;
 
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
