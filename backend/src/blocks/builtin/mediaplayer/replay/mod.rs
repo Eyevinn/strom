@@ -22,12 +22,18 @@
 //!   timeline and outputs one audio buffer per tick on `audio_out`: heard at
 //!   exactly 1x forward with the group's audio switch on, silence otherwise.
 //!
-//! `pacing=offline` exports a clip (`clip_in`, `clip_out`, `clip_speed`):
+//! `pacing=offline` exports a clip (`clip_in`, `clip_out`, `clip_speed`) or a
+//! list of clips (`clips`, instead of those three):
 //! the same player on a frame counter instead of the flow clock, with a
-//! non-live, blocking appsrc, ending the stream at the out point. Follow it
-//! with an encoder, a muxer and a sink with `sync=false` (e.g. `filesink`).
-//! The clip starts with the frame that covers `clip_in`, the frame the player
-//! shows at that instant.
+//! non-live, blocking appsrc, ending the stream at the out point of the last
+//! clip. Follow it with an encoder, a muxer and a sink with `sync=false` (e.g.
+//! `filesink`). The clips play back to back as one stream: the frame counter
+//! and the audio sample clock go on across them. A clip starts with the frame
+//! that covers its in point, the frame the player shows at that instant. With
+//! `audio=true` the player has an `audio_out` offline too: the clip's audio
+//! (its `audio_tracks`, absent = all) is heard at 1x and silent at any other
+//! speed, always as buffers in step with the frames. Reverse is not
+//! supported offline.
 //! An offline player always has a group of its own (`group` must be empty):
 //! export each angle with its own player over the same clip in and out.
 
@@ -57,11 +63,12 @@ use gstreamer_app as gst_app;
 use std::collections::HashMap;
 use strom_types::element::ElementPadRef;
 use strom_types::mediaplayer::{
-    timeline_group, AUDIO_PROPERTY, CLIP_IN_PROPERTY, CLIP_OUT_PROPERTY, CLIP_SPEED_PROPERTY,
-    DECODED_AHEAD_PROPERTY, DEFAULT_DECODED_AHEAD_S, FOLLOW_LIVE_PROPERTY, GROUP_PROPERTY,
-    JOG_GRID_PROPERTY, LAYOUT_CHANGES_PROPERTY, LIVE_MARGIN_PROPERTY, OFFSET_MS_PROPERTY,
-    OUTPUT_FRAMERATE_PROPERTY, PACING_OFFLINE, PACING_PROPERTY, PACING_REALTIME,
-    PRIVATE_GROUP_PREFIX, READ_AHEAD_PROPERTY, SOURCE_PROPERTY, START_MODE_PROPERTY,
+    timeline_group, AUDIO_PROPERTY, CLIPS_PROPERTY, CLIP_IN_PROPERTY, CLIP_OUT_PROPERTY,
+    CLIP_SPEED_PROPERTY, DECODED_AHEAD_PROPERTY, DEFAULT_DECODED_AHEAD_S, FOLLOW_LIVE_PROPERTY,
+    GROUP_PROPERTY, JOG_GRID_PROPERTY, LAYOUT_CHANGES_PROPERTY, LIVE_MARGIN_PROPERTY,
+    OFFSET_MS_PROPERTY, OUTPUT_FRAMERATE_PROPERTY, PACING_OFFLINE, PACING_PROPERTY,
+    PACING_REALTIME, PRIVATE_GROUP_PREFIX, READ_AHEAD_PROPERTY, SOURCE_PROPERTY,
+    START_MODE_PROPERTY,
 };
 use strom_types::replay::{ReplayJogGrid, ReplayTarget, MAX_LIVE_MARGIN_SET_MS};
 use strom_types::{FlowId, PropertyValue};
@@ -292,22 +299,116 @@ fn source_opener(
     })
 }
 
-/// The clip of an offline player, from its properties; `None` when the
+/// One item of the `clips` property.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClipItem {
+    #[serde(rename = "in")]
+    in_point: String,
+    out: String,
+    speed: Option<f64>,
+    audio_tracks: Option<Vec<u32>>,
+}
+
+/// A time reference as an instant, with whether it was given as UTC: two
+/// references are only ordered against each other when both are of one kind
+/// (a TAI of test material does not convert to a real UTC).
+fn time_ns(r: &ReplayTarget) -> Option<(bool, i64)> {
+    if let Some(u) = &r.utc {
+        return strom_types::tai::parse_utc(u).map(|ns| (true, ns));
+    }
+    r.t.as_deref()?.parse::<i64>().ok().map(|ns| (false, ns))
+}
+
+/// One validated clip of an export: in before out, speed in (0, 8], at most
+/// [`audio::MAX_TRACKS`] audio tracks.
+fn validated_clip(
+    clip_in: &str,
+    clip_out: &str,
+    speed: f64,
+    audio_tracks: Option<Vec<u32>>,
+) -> Result<player::ExportClip, String> {
+    if !(speed > 0.0 && speed <= timeline::MAX_SPEED) {
+        return Err(format!(
+            "speed {} is not in (0, {}]",
+            speed,
+            timeline::MAX_SPEED
+        ));
+    }
+    let in_point = parse_time_ref(clip_in)?;
+    let out = parse_time_ref(clip_out)?;
+    if let (Some((a_utc, a)), Some((b_utc, b))) = (time_ns(&in_point), time_ns(&out)) {
+        if a_utc == b_utc && b <= a {
+            return Err(format!("out '{}' is not after in '{}'", clip_out, clip_in));
+        }
+    }
+    if let Some(tracks) = &audio_tracks {
+        if tracks.len() > audio::MAX_TRACKS {
+            return Err(format!(
+                "audio_tracks names {} tracks, at most {}",
+                tracks.len(),
+                audio::MAX_TRACKS
+            ));
+        }
+        if let Some(bad) = tracks.iter().find(|k| **k as usize >= audio::MAX_TRACKS) {
+            return Err(format!(
+                "audio_tracks index {} is not below {}",
+                bad,
+                audio::MAX_TRACKS
+            ));
+        }
+    }
+    Ok(player::ExportClip {
+        clip: timeline::Clip {
+            in_point,
+            out,
+            speed,
+        },
+        audio_tracks,
+    })
+}
+
+/// The `clips` property: a JSON list of [`ClipItem`].
+fn clips_from_json(json: &str) -> Result<Vec<player::ExportClip>, String> {
+    let items: Vec<ClipItem> =
+        serde_json::from_str(json).map_err(|e| format!("bad {}: {}", CLIPS_PROPERTY, e))?;
+    if items.is_empty() {
+        return Err(format!("{} is an empty list", CLIPS_PROPERTY));
+    }
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(n, i)| {
+            validated_clip(&i.in_point, &i.out, i.speed.unwrap_or(1.0), i.audio_tracks)
+                .map_err(|e| format!("{} item {}: {}", CLIPS_PROPERTY, n, e))
+        })
+        .collect()
+}
+
+/// The clips of an offline player, from its properties: the `clips` list, or
+/// `clip_in`, `clip_out` and `clip_speed` as a list of one. Empty when the
 /// player is paced in real time.
-fn clip_of(properties: &HashMap<String, PropertyValue>) -> Result<Option<timeline::Clip>, String> {
+fn clips_of(
+    properties: &HashMap<String, PropertyValue>,
+) -> Result<Vec<player::ExportClip>, String> {
     let pacing = prop_str(properties, PACING_PROPERTY).unwrap_or_else(|| PACING_REALTIME.into());
     let clip_in = prop_str(properties, CLIP_IN_PROPERTY);
     let clip_out = prop_str(properties, CLIP_OUT_PROPERTY);
+    let clips = prop_str(properties, CLIPS_PROPERTY);
     match pacing.as_str() {
         PACING_REALTIME => {
-            if clip_in.is_some() || clip_out.is_some() {
+            if clip_in.is_some() || clip_out.is_some() || clips.is_some() {
                 return Err(format!(
-                    "{} and {} need {}={} (in real time, play a clip with the cue and \
+                    "{}, {} and {} need {}={} (in real time, play a clip with the cue and \
                      play commands)",
-                    CLIP_IN_PROPERTY, CLIP_OUT_PROPERTY, PACING_PROPERTY, PACING_OFFLINE
+                    CLIP_IN_PROPERTY,
+                    CLIP_OUT_PROPERTY,
+                    CLIPS_PROPERTY,
+                    PACING_PROPERTY,
+                    PACING_OFFLINE
                 ));
             }
-            Ok(None)
+            Ok(Vec::new())
         }
         PACING_OFFLINE => {
             // The frame counter, the clip's anchor and its end are group
@@ -322,10 +423,23 @@ fn clip_of(properties: &HashMap<String, PropertyValue>) -> Result<Option<timelin
                     PACING_PROPERTY, PACING_OFFLINE, GROUP_PROPERTY
                 ));
             }
+            if let Some(json) = clips {
+                if clip_in.is_some() || clip_out.is_some() {
+                    return Err(format!(
+                        "give {} or {} and {}, not both",
+                        CLIPS_PROPERTY, CLIP_IN_PROPERTY, CLIP_OUT_PROPERTY
+                    ));
+                }
+                return clips_from_json(&json);
+            }
             let (Some(i), Some(o)) = (clip_in, clip_out) else {
                 return Err(format!(
-                    "{}={} needs {} and {}",
-                    PACING_PROPERTY, PACING_OFFLINE, CLIP_IN_PROPERTY, CLIP_OUT_PROPERTY
+                    "{}={} needs {} and {}, or {}",
+                    PACING_PROPERTY,
+                    PACING_OFFLINE,
+                    CLIP_IN_PROPERTY,
+                    CLIP_OUT_PROPERTY,
+                    CLIPS_PROPERTY
                 ));
             };
             let speed = match properties.get(CLIP_SPEED_PROPERTY) {
@@ -340,19 +454,8 @@ fn clip_of(properties: &HashMap<String, PropertyValue>) -> Result<Option<timelin
                     .map_err(|_| format!("bad {} '{}'", CLIP_SPEED_PROPERTY, s))?,
                 Some(v) => return Err(format!("bad {} {:?}", CLIP_SPEED_PROPERTY, v)),
             };
-            if !(speed > 0.0 && speed <= timeline::MAX_SPEED) {
-                return Err(format!(
-                    "{} {} is not in (0, {}]",
-                    CLIP_SPEED_PROPERTY,
-                    speed,
-                    timeline::MAX_SPEED
-                ));
-            }
-            Ok(Some(timeline::Clip {
-                in_point: parse_time_ref(&i)?,
-                out: parse_time_ref(&o)?,
-                speed,
-            }))
+            // The single clip plays all audio tracks.
+            Ok(vec![validated_clip(&i, &o, speed, None)?])
         }
         other => Err(format!(
             "bad {} '{}', want {} or {}",
@@ -368,15 +471,15 @@ fn prop_str(properties: &HashMap<String, PropertyValue>, key: &str) -> Option<St
     }
 }
 
-/// Whether a timeline player has an audio output: `audio` is on, and the
-/// player is real-time (an export has no audio output).
+/// Whether a timeline player has an audio output: `audio` is on (offline
+/// too, where the audio follows the clips).
 pub fn audio_wanted(properties: &HashMap<String, PropertyValue>) -> bool {
     let on = match properties.get(AUDIO_PROPERTY) {
         Some(PropertyValue::Bool(b)) => *b,
         Some(PropertyValue::String(s)) => s.trim() == "true",
         _ => false,
     };
-    on && prop_str(properties, PACING_PROPERTY).as_deref() != Some(PACING_OFFLINE)
+    on
 }
 
 /// Whether `layout_changes` is on (default off).
@@ -386,6 +489,18 @@ pub fn layout_changes_wanted(properties: &HashMap<String, PropertyValue>) -> boo
         Some(PropertyValue::String(s)) => s.trim() == "true",
         _ => false,
     }
+}
+
+/// The appsrc of an offline player: not live, a full queue blocks the push.
+fn offline_appsrc(name: &str, max_bytes: u64) -> gst_app::AppSrc {
+    gst_app::AppSrc::builder()
+        .name(name)
+        .format(gst::Format::Time)
+        .is_live(false)
+        .block(true)
+        .automatic_eos(false)
+        .max_bytes(max_bytes)
+        .build()
 }
 
 /// Build a timeline player. `properties` are current names (migrated).
@@ -442,7 +557,8 @@ pub fn build(
     let output_rate =
         parse_frame_rate(&prop_str(properties, OUTPUT_FRAMERATE_PROPERTY).unwrap_or_default())
             .map_err(invalid)?;
-    let clip = clip_of(properties).map_err(invalid)?;
+    let clips = clips_of(properties).map_err(invalid)?;
+    let offline = !clips.is_empty();
     let spec = source::parse_source(&source, &media_path).map_err(invalid)?;
     let config = player_config(properties, &source, &spec).map_err(invalid)?;
     // Gateway auth is checked against the gateway it goes to (env token and
@@ -464,22 +580,16 @@ pub fn build(
     let appsrc_id = format!("{}:appsrc_video", instance_id);
     let queue_id = format!("{}:queue_video", instance_id);
     let out_id = format!("{}:video_out", instance_id);
-    let appsrc = match clip {
-        // Live: a full queue drops the newest picture, the tick never waits.
-        None => live_bridge_appsrc(APPSRC_MAX_BYTES_VIDEO)
-            .name(&appsrc_id)
-            .leaky_type(gst_app::AppLeakyType::Upstream)
-            .build(),
+    let appsrc = if offline {
         // Offline: not live (the flow prerolls and nothing syncs to the
         // clock), and a full queue blocks the push: backpressure.
-        Some(_) => gst_app::AppSrc::builder()
+        offline_appsrc(&appsrc_id, APPSRC_MAX_BYTES_VIDEO)
+    } else {
+        // Live: a full queue drops the newest picture, the tick never waits.
+        live_bridge_appsrc(APPSRC_MAX_BYTES_VIDEO)
             .name(&appsrc_id)
-            .format(gst::Format::Time)
-            .is_live(false)
-            .block(true)
-            .automatic_eos(false)
-            .max_bytes(APPSRC_MAX_BYTES_VIDEO)
-            .build(),
+            .leaky_type(gst_app::AppLeakyType::Upstream)
+            .build()
     };
     let queue = gst::ElementFactory::make("queue")
         .name(&queue_id)
@@ -495,12 +605,17 @@ pub fn build(
 
     // The audio output: one more appsrc, fed by the player in step with the
     // pictures.
-    let audio = if audio_wanted(properties) && clip.is_none() {
+    let audio = if audio_wanted(properties) {
         let id = format!("{}:appsrc_audio", instance_id);
-        let appsrc = live_bridge_appsrc(APPSRC_MAX_BYTES_AUDIO)
-            .name(&id)
-            .leaky_type(gst_app::AppLeakyType::Upstream)
-            .build();
+        // Offline the audio blocks like the picture: it is never dropped.
+        let appsrc = if offline {
+            offline_appsrc(&id, APPSRC_MAX_BYTES_AUDIO)
+        } else {
+            live_bridge_appsrc(APPSRC_MAX_BYTES_AUDIO)
+                .name(&id)
+                .leaky_type(gst_app::AppLeakyType::Upstream)
+                .build()
+        };
         let queue_id = format!("{}:queue_audio", instance_id);
         let queue = gst::ElementFactory::make("queue")
             .name(&queue_id)
@@ -527,7 +642,7 @@ pub fn build(
         read_ahead_s,
         player::Output {
             rate: output_rate,
-            clip,
+            clips,
             config,
             layout_changes: layout_changes_wanted(properties),
             switching: Some((
@@ -716,30 +831,32 @@ mod tests {
 
     #[test]
     fn clips_parse_from_properties() {
-        assert_eq!(clip_of(&props(&[])), Ok(None));
-        let c = clip_of(&props(&[
+        assert_eq!(clips_of(&props(&[])), Ok(Vec::new()));
+        let c = clips_of(&props(&[
             (PACING_PROPERTY, st("offline")),
             (CLIP_IN_PROPERTY, st("2026-11-26T10:00:00.000Z")),
             (CLIP_OUT_PROPERTY, st("1795600000:500000000")),
             (CLIP_SPEED_PROPERTY, PropertyValue::Float(0.5)),
         ]))
-        .unwrap()
         .unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].audio_tracks, None);
+        let c = &c[0].clip;
         assert_eq!(c.in_point.utc.as_deref(), Some("2026-11-26T10:00:00.000Z"));
         assert_eq!(c.out.t.as_deref(), Some("1795600000500000000"));
         assert_eq!(c.speed, 0.5);
         // Offline needs both ends; real time takes no clip.
-        assert!(clip_of(&props(&[(PACING_PROPERTY, st("offline"))])).is_err());
-        assert!(clip_of(&props(&[(CLIP_IN_PROPERTY, st("1:0"))])).is_err());
+        assert!(clips_of(&props(&[(PACING_PROPERTY, st("offline"))])).is_err());
+        assert!(clips_of(&props(&[(CLIP_IN_PROPERTY, st("1:0"))])).is_err());
         let bad_speed = props(&[
             (PACING_PROPERTY, st("offline")),
             (CLIP_IN_PROPERTY, st("1:0")),
             (CLIP_OUT_PROPERTY, st("2:0")),
             (CLIP_SPEED_PROPERTY, PropertyValue::Float(-1.0)),
         ]);
-        assert!(clip_of(&bad_speed).is_err());
+        assert!(clips_of(&bad_speed).is_err());
         assert!(parse_time_ref("yesterday").is_err());
-        assert!(clip_of(&props(&[(PACING_PROPERTY, st("fast"))])).is_err());
+        assert!(clips_of(&props(&[(PACING_PROPERTY, st("fast"))])).is_err());
     }
 
     #[test]
@@ -753,14 +870,17 @@ mod tests {
             (GROUP_PROPERTY, st("angles")),
             (SOURCE_PROPERTY, st("segs")),
         ]);
-        let err = clip_of(&grouped).unwrap_err();
+        let err = clips_of(&grouped).unwrap_err();
         assert!(err.contains(GROUP_PROPERTY), "{}", err);
         let err = build("offline_grouped", &grouped, SessionThreadConfig::new())
             .err()
             .unwrap();
         assert!(err.to_string().contains(GROUP_PROPERTY), "{}", err);
         // Real time still shares a group.
-        assert_eq!(clip_of(&props(&[(GROUP_PROPERTY, st("angles"))])), Ok(None));
+        assert_eq!(
+            clips_of(&props(&[(GROUP_PROPERTY, st("angles"))])),
+            Ok(Vec::new())
+        );
     }
 
     /// The same under `root/dir`, of videotestsrc `pattern`; `absolute`:
@@ -1043,6 +1163,507 @@ mod tests {
         let frames = export_clip(&utc, "1800000002:0", 1.0, true);
         assert_eq!(frames[0].1, 1_800_000_001_000_000_000);
         assert_eq!(frames.len(), 25);
+    }
+
+    /// The `clips` list: each item's in, out, speed and audio tracks.
+    #[test]
+    fn a_clips_list_parses_and_is_validated() {
+        let offline = |clips: &str| {
+            clips_of(&props(&[
+                (PACING_PROPERTY, st("offline")),
+                (CLIPS_PROPERTY, st(clips)),
+            ]))
+        };
+        let list = offline(
+            r#"[{"in": "1:0", "out": "2:0"},
+                {"in": "3:0", "out": "4:0", "speed": 0.5, "audio_tracks": [1, 0]},
+                {"in": "5:0", "out": "6:0", "audio_tracks": []}]"#,
+        )
+        .unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].clip.speed, 1.0);
+        assert_eq!(list[0].audio_tracks, None);
+        assert_eq!(list[1].clip.speed, 0.5);
+        assert_eq!(list[1].audio_tracks, Some(vec![1, 0]));
+        assert_eq!(list[2].audio_tracks, Some(vec![]));
+        // Refused, each with a message that names the cause.
+        let bad = |clips: &str, what: &str| {
+            let err = offline(clips).unwrap_err();
+            assert!(err.contains(what), "{}: {}", clips, err);
+        };
+        bad("[]", "empty");
+        bad("not json", CLIPS_PROPERTY);
+        bad(r#"[{"in": "2:0", "out": "1:0"}]"#, "not after");
+        bad(r#"[{"in": "1:0", "out": "1:0"}]"#, "not after");
+        bad(
+            r#"[{"in": "2026-11-26T10:00:01Z", "out": "2026-11-26T10:00:00Z"}]"#,
+            "not after",
+        );
+        bad(r#"[{"in": "1:0", "out": "2:0", "speed": 0}]"#, "speed");
+        bad(r#"[{"in": "1:0", "out": "2:0", "speed": 9}]"#, "speed");
+        bad(r#"[{"in": "1:0", "out": "2:0", "speed": -1}]"#, "speed");
+        bad(
+            r#"[{"in": "1:0", "out": "2:0", "audio_tracks": [0,1,2,3,4,5,6,7,8]}]"#,
+            "at most",
+        );
+        bad(
+            r#"[{"in": "1:0", "out": "2:0", "audio_tracks": [8]}]"#,
+            "not below",
+        );
+        bad(r#"[{"in": "1:0"}]"#, CLIPS_PROPERTY);
+        bad(
+            r#"[{"in": "1:0", "out": "2:0", "reverse": true}]"#,
+            "reverse",
+        );
+        // The list and the single-clip form are not mixed, and a list needs
+        // the offline pacing.
+        let both = props(&[
+            (PACING_PROPERTY, st("offline")),
+            (CLIPS_PROPERTY, st(r#"[{"in": "1:0", "out": "2:0"}]"#)),
+            (CLIP_IN_PROPERTY, st("1:0")),
+            (CLIP_OUT_PROPERTY, st("2:0")),
+        ]);
+        let err = clips_of(&both).unwrap_err();
+        assert!(err.contains("not both"), "{}", err);
+        let realtime = props(&[(CLIPS_PROPERTY, st(r#"[{"in": "1:0", "out": "2:0"}]"#))]);
+        assert!(clips_of(&realtime).is_err());
+        // The single-clip form is a list of one, and its out must follow its in.
+        let single = props(&[
+            (PACING_PROPERTY, st("offline")),
+            (CLIP_IN_PROPERTY, st("2:0")),
+            (CLIP_OUT_PROPERTY, st("1:0")),
+        ]);
+        assert!(clips_of(&single).unwrap_err().contains("not after"));
+    }
+
+    /// What an export with audio put out: the pictures' (PTS, source TAI),
+    /// and the audio buffers' (PTS, duration, sum of absolute sample values).
+    type AvOut = (Vec<(u64, u64)>, Vec<(u64, u64, f64)>);
+
+    /// Run an offline player with audio over four seconds of AAC and
+    /// B-frame H.264 to end of stream, with `extra` properties.
+    fn export_av(id: &str, extra: &[(&str, PropertyValue)]) -> AvOut {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        if write_av_segments(root.path(), "av").is_none() {
+            skip_for_missing_elements("the AAC elements");
+            return Default::default();
+        }
+        let flow_id = Uuid::new_v4().to_string();
+        let mut list = vec![
+            ("_flow_id", st(&flow_id)),
+            ("_media_path", st(root.path().to_str().unwrap())),
+            (SOURCE_PROPERTY, st("av")),
+            (PACING_PROPERTY, st("offline")),
+            (AUDIO_PROPERTY, PropertyValue::Bool(true)),
+        ];
+        list.extend(extra.iter().cloned());
+        let built = build(id, &props(&list), SessionThreadConfig::new()).unwrap();
+        let pipeline = gst::Pipeline::new();
+        let mut elements = HashMap::new();
+        for (eid, e) in &built.elements {
+            pipeline.add(e).unwrap();
+            elements.insert(eid.clone(), e.clone());
+        }
+        for (a, b) in &built.internal_links {
+            elements[&a.element_id]
+                .link_pads(
+                    a.pad_name.as_deref(),
+                    &elements[&b.element_id],
+                    b.pad_name.as_deref(),
+                )
+                .unwrap();
+        }
+        let video_sink = gst_app::AppSink::builder().sync(false).build();
+        let audio_sink = gst_app::AppSink::builder().sync(false).build();
+        pipeline.add(&video_sink).unwrap();
+        pipeline.add(&audio_sink).unwrap();
+        elements[&format!("{}:video_out", id)]
+            .link(&video_sink)
+            .unwrap();
+        elements[&format!("{}:audio_out", id)]
+            .link(&audio_sink)
+            .unwrap();
+        let bus = pipeline.bus().unwrap();
+        let handler = (built.bus_message_handler.unwrap())(
+            &bus,
+            Uuid::nil(),
+            crate::events::EventBroadcaster::default(),
+        );
+        pipeline.set_state(gst::State::Playing).unwrap();
+        // Both outputs are drained at once: each blocks when its queue is full.
+        let audio_reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            while let Some(s) = audio_sink.try_pull_sample(gst::ClockTime::from_seconds(20)) {
+                let b = s.buffer().unwrap();
+                let map = b.map_readable().unwrap();
+                let sum: f64 = map
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs() as f64)
+                    .sum();
+                out.push((
+                    b.pts().unwrap().nseconds(),
+                    b.duration().unwrap().nseconds(),
+                    sum,
+                ));
+            }
+            assert!(audio_sink.is_eos(), "the audio ended without end of stream");
+            out
+        });
+        let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
+        let mut frames = Vec::new();
+        while let Some(s) = video_sink.try_pull_sample(gst::ClockTime::from_seconds(20)) {
+            let b = s.buffer().unwrap();
+            let tai = b
+                .iter_meta::<gst::ReferenceTimestampMeta>()
+                .find(|m| m.reference().can_intersect(&tai_caps))
+                .map(|m| m.timestamp().nseconds())
+                .unwrap();
+            frames.push((b.pts().unwrap().nseconds(), tai));
+        }
+        assert!(
+            video_sink.is_eos(),
+            "the export ended without end of stream"
+        );
+        let audio = audio_reader.join().unwrap();
+        pipeline.set_state(gst::State::Null).unwrap();
+        bus.disconnect(handler);
+        (frames, audio)
+    }
+
+    /// The audio's total length and whether its buffers follow each other
+    /// with no gap and no overlap.
+    fn audio_span(audio: &[(u64, u64, f64)]) -> (u64, bool) {
+        let mut next = 0;
+        let mut contiguous = true;
+        for (pts, dur, _) in audio {
+            contiguous &= *pts == next;
+            next = pts + dur;
+        }
+        (next, contiguous)
+    }
+
+    /// Two clips are one stream: the pictures' PTS count on across the join
+    /// (strictly increasing, no restart at 0), each picture comes from the
+    /// right source frame, and the audio is as long as the pictures, in
+    /// buffers with no gap, and has sound.
+    #[test]
+    fn two_clips_are_one_stream_with_audio_of_the_same_length() {
+        let (frames, audio) = export_av(
+            "two_clips",
+            &[(
+                CLIPS_PROPERTY,
+                st(r#"[{"in": "1800000001:0", "out": "1800000002:0"},
+                       {"in": "1800000002:500000000", "out": "1800000003:500000000"}]"#),
+            )],
+        );
+        if frames.is_empty() {
+            return;
+        }
+        assert_eq!(frames.len(), 50);
+        for (k, (pts, tai)) in frames.iter().enumerate() {
+            let k = k as u64;
+            assert_eq!(*pts, k * 40_000_000, "PTS of frame {}", k);
+            let from = if k < 25 {
+                1_800_000_001_000_000_000 + k * 40_000_000
+            } else {
+                1_800_000_002_500_000_000 + (k - 25) * 40_000_000
+            };
+            assert_eq!(*tai, from, "source frame of {}", k);
+        }
+        let (len, contiguous) = audio_span(&audio);
+        assert!(contiguous, "audio buffers are not back to back");
+        assert!(
+            len.abs_diff(2_000_000_000) <= 1_000_000,
+            "audio is {} ns, the pictures 2 s",
+            len
+        );
+        let sound: f64 = audio.iter().map(|a| a.2).sum();
+        assert!(sound > 100.0, "no sound in the export ({})", sound);
+    }
+
+    /// A clip at 0.5x between two clips at 1x is silent, and the audio after
+    /// it is still in step with the pictures: the audio is as long as the
+    /// pictures and the sound is back where the third clip starts.
+    #[test]
+    fn a_slow_clip_between_two_clips_keeps_the_audio_aligned() {
+        let (frames, audio) = export_av(
+            "slow_between",
+            &[(
+                CLIPS_PROPERTY,
+                st(r#"[{"in": "1800000001:0", "out": "1800000002:0"},
+                       {"in": "1800000002:0", "out": "1800000002:400000000", "speed": 0.5},
+                       {"in": "1800000002:500000000", "out": "1800000003:500000000"}]"#),
+            )],
+        );
+        if frames.is_empty() {
+            return;
+        }
+        // 25 frames, 10 source frames twice, 25 frames: 2.8 s.
+        assert_eq!(frames.len(), 70);
+        assert!(frames.windows(2).all(|w| w[0].0 < w[1].0));
+        let (len, contiguous) = audio_span(&audio);
+        assert!(contiguous, "audio buffers are not back to back");
+        assert!(
+            len.abs_diff(2_800_000_000) <= 1_000_000,
+            "audio is {} ns, the pictures 2.8 s",
+            len
+        );
+        let heard = |from: u64, to: u64| -> f64 {
+            audio
+                .iter()
+                .filter(|(pts, dur, _)| *pts >= from && pts + dur <= to)
+                .map(|a| a.2)
+                .sum()
+        };
+        // A tick (40 ms) of margin around each join for the fades.
+        assert!(heard(100_000_000, 960_000_000) > 100.0, "first clip silent");
+        assert_eq!(heard(1_040_000_000, 1_760_000_000), 0.0, "slow clip heard");
+        assert!(
+            heard(1_880_000_000, 2_760_000_000) > 100.0,
+            "third clip silent: the audio is out of step"
+        );
+    }
+
+    /// An empty `audio_tracks` is silence, delivered as audio of the clip's
+    /// length.
+    #[test]
+    fn a_clip_with_no_audio_tracks_is_silent_but_as_long_as_its_pictures() {
+        let (frames, audio) = export_av(
+            "no_tracks",
+            &[(
+                CLIPS_PROPERTY,
+                st(r#"[{"in": "1800000001:0", "out": "1800000002:0", "audio_tracks": []}]"#),
+            )],
+        );
+        if frames.is_empty() {
+            return;
+        }
+        assert_eq!(frames.len(), 25);
+        let (len, contiguous) = audio_span(&audio);
+        assert!(contiguous);
+        assert!(len.abs_diff(1_000_000_000) <= 1_000_000, "{} ns", len);
+        assert_eq!(audio.iter().map(|a| a.2).sum::<f64>(), 0.0);
+    }
+
+    /// The single-clip form still works, and now has sound.
+    #[test]
+    fn the_single_clip_form_still_works_with_audio() {
+        let (frames, audio) = export_av(
+            "single_form",
+            &[
+                (CLIP_IN_PROPERTY, st("1800000001:0")),
+                (CLIP_OUT_PROPERTY, st("1800000002:0")),
+            ],
+        );
+        if frames.is_empty() {
+            return;
+        }
+        assert_eq!(frames.len(), 25);
+        let (len, contiguous) = audio_span(&audio);
+        assert!(contiguous);
+        assert!(len.abs_diff(1_000_000_000) <= 1_000_000, "{} ns", len);
+        assert!(audio.iter().map(|a| a.2).sum::<f64>() > 100.0);
+    }
+
+    /// The block's own elements added to `pipeline` and linked as the
+    /// pipeline manager does, by id.
+    fn install_block(
+        pipeline: &gst::Pipeline,
+        built: &BlockBuildResult,
+    ) -> HashMap<String, gst::Element> {
+        let mut elements = HashMap::new();
+        for (id, e) in &built.elements {
+            pipeline.add(e).unwrap();
+            elements.insert(id.clone(), e.clone());
+        }
+        for (a, b) in &built.internal_links {
+            elements[&a.element_id]
+                .link_pads(
+                    a.pad_name.as_deref(),
+                    &elements[&b.element_id],
+                    b.pad_name.as_deref(),
+                )
+                .unwrap();
+        }
+        elements
+    }
+
+    /// The whole export: three clips (one at 0.5x) from the offline player,
+    /// through an H.264 encoder and an AAC encoder, into the real Recorder
+    /// block: one MP4 with sound. The Recorder is fed by a blocking, non-live
+    /// source. The multiple of real time is logged.
+    #[test]
+    fn three_clips_render_into_one_mp4_with_sound() {
+        use crate::blocks::BlockBuilder;
+        gst::init().unwrap();
+        let missing = [
+            "splitmuxsink",
+            "mp4mux",
+            "qtdemux",
+            "x264enc",
+            "h264parse",
+            "avenc_aac",
+            "avdec_aac",
+            "aacparse",
+            "audioconvert",
+            "audioresample",
+        ]
+        .iter()
+        .any(|e| gst::ElementFactory::find(e).is_none());
+        let root = tempfile::tempdir().unwrap();
+        if missing || write_av_segments(root.path(), "av").is_none() {
+            skip_for_missing_elements("the AAC, x264 and MP4 elements");
+            return;
+        }
+        let flow_id = Uuid::new_v4().to_string();
+        let player_props = props(&[
+            ("_flow_id", st(&flow_id)),
+            ("_media_path", st(root.path().to_str().unwrap())),
+            (SOURCE_PROPERTY, st("av")),
+            (PACING_PROPERTY, st("offline")),
+            (AUDIO_PROPERTY, PropertyValue::Bool(true)),
+            (
+                CLIPS_PROPERTY,
+                st(r#"[{"in": "1800000001:0", "out": "1800000002:0"},
+                       {"in": "1800000002:0", "out": "1800000002:400000000", "speed": 0.5},
+                       {"in": "1800000002:500000000", "out": "1800000003:500000000"}]"#),
+            ),
+        ]);
+        let player = build("e2e", &player_props, SessionThreadConfig::new()).unwrap();
+        let ctx = crate::blocks::BlockBuildContext::new(Vec::new(), "all".to_string());
+        let recorder_props = props(&[
+            ("container", st("mp4")),
+            ("num_video_tracks", PropertyValue::UInt(1)),
+            ("num_audio_tracks", PropertyValue::UInt(1)),
+            ("output_dir", st("recordings")),
+            ("filename_prefix", st("export")),
+            ("_media_path", st(root.path().to_str().unwrap())),
+        ]);
+        let recorder = crate::blocks::builtin::recorder::RecorderBuilder
+            .build("rec", &recorder_props, &ctx)
+            .unwrap();
+
+        let pipeline = gst::Pipeline::new();
+        let player_els = install_block(&pipeline, &player);
+        let recorder_els = install_block(&pipeline, &recorder);
+        let venc = gst::ElementFactory::make("x264enc")
+            .property_from_str("speed-preset", "ultrafast")
+            .property("bframes", 2u32)
+            .build()
+            .unwrap();
+        let chain: Vec<gst::Element> = ["audioconvert", "audioresample", "avenc_aac"]
+            .iter()
+            .map(|f| gst::ElementFactory::make(f).build().unwrap())
+            .collect();
+        let vconv = gst::ElementFactory::make("videoconvert").build().unwrap();
+        pipeline.add_many([&vconv, &venc]).unwrap();
+        pipeline.add_many(&chain).unwrap();
+        player_els["e2e:video_out"].link(&vconv).unwrap();
+        vconv.link(&venc).unwrap();
+        venc.link(&recorder_els["rec:video_input_0"]).unwrap();
+        player_els["e2e:audio_out"].link(&chain[0]).unwrap();
+        gst::Element::link_many(&chain).unwrap();
+        chain[2].link(&recorder_els["rec:audio_input_0"]).unwrap();
+        for setup in ctx.take_element_setups() {
+            setup(
+                Uuid::new_v4(),
+                crate::events::EventBroadcaster::with_capacity(16),
+            );
+        }
+
+        let bus = pipeline.bus().unwrap();
+        let handler = (player.bus_message_handler.unwrap())(
+            &bus,
+            Uuid::nil(),
+            crate::events::EventBroadcaster::default(),
+        );
+        let started = std::time::Instant::now();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let mut eos = false;
+        let mut error = None;
+        let deadline = started + std::time::Duration::from_secs(90);
+        while std::time::Instant::now() < deadline && !eos && error.is_none() {
+            if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) {
+                match msg.view() {
+                    gst::MessageView::Eos(_) => eos = true,
+                    gst::MessageView::Error(e) => {
+                        error = Some(format!(
+                            "{:?}: {} ({:?})",
+                            e.src().map(|s| s.path_string()),
+                            e.error(),
+                            e.debug()
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let wall = started.elapsed().as_secs_f64();
+        pipeline.set_state(gst::State::Null).unwrap();
+        bus.disconnect(handler);
+        assert!(error.is_none(), "the export failed: {:?}", error);
+        assert!(eos, "the export did not reach end of stream");
+        // 25 + 20 + 25 frames of 25p.
+        const MEDIA_S: f64 = 2.8;
+        eprintln!(
+            "export of {} s of media in {:.2} s: {:.1}x real time",
+            MEDIA_S,
+            wall,
+            MEDIA_S / wall
+        );
+
+        let files: Vec<_> = std::fs::read_dir(root.path().join("recordings"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "mp4"))
+            .collect();
+        assert_eq!(files.len(), 1, "one file expected, got {:?}", files);
+        let play = gst::parse::launch(&format!(
+            "filesrc location=\"{}\" ! qtdemux name=d \
+             d.video_0 ! h264parse ! appsink name=v sync=false \
+             d.audio_0 ! aacparse ! avdec_aac ! audioconvert ! \
+             audio/x-raw,format=F32LE ! appsink name=a sync=false",
+            files[0].display()
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let sink = |n: &str| {
+            play.by_name(n)
+                .unwrap()
+                .downcast::<gst_app::AppSink>()
+                .unwrap()
+        };
+        let (video, audio) = (sink("v"), sink("a"));
+        play.set_state(gst::State::Playing).unwrap();
+        let mut frames = 0;
+        while video
+            .try_pull_sample(gst::ClockTime::from_seconds(10))
+            .is_some()
+        {
+            frames += 1;
+        }
+        let mut audio_ns = 0u64;
+        let mut sound = 0.0f64;
+        while let Some(s) = audio.try_pull_sample(gst::ClockTime::from_seconds(10)) {
+            let b = s.buffer().unwrap();
+            audio_ns += b.duration().map_or(0, |d| d.nseconds());
+            sound += b
+                .map_readable()
+                .unwrap()
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs() as f64)
+                .sum::<f64>();
+        }
+        play.set_state(gst::State::Null).unwrap();
+        assert_eq!(frames, 70, "pictures in the file");
+        assert!(
+            audio_ns.abs_diff(2_800_000_000) <= 150_000_000,
+            "audio in the file is {} ns, the pictures 2.8 s",
+            audio_ns
+        );
+        assert!(sound > 100.0, "no sound in the file ({})", sound);
     }
 
     /// A switch stays in the player's store: a TAMS player does not take a

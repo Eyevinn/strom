@@ -12,13 +12,15 @@
 //!   carrying its TAI as a reference timestamp. Pause repeats a frame, slow
 //!   motion repeats frames, reverse walks backwards: the output never stops,
 //!   flushes or seeks, and never waits on the network.
-//! - Offline (a [`Clip`] to export), the player's own group (never shared)
+//! - Offline (a list of [`ExportClip`]s to export), the player's own group (never shared)
 //!   runs on a frame counter instead
 //!   ([`super::timeline::TimeSource::Counter`]): the tick is output
 //!   frame `k`, running time `k * period`. It waits for the frame to be
 //!   decoded instead of repeating the last one, pushes with backpressure
 //!   (a blocking, non-live appsrc), and ends the stream at the clip's out
-//!   point. Same timeline, same frames, as fast as downstream goes.
+//!   point of the last clip (the clips play back to back, the frame counter and
+//!   the audio clock go on across them). Same timeline, same frames, as fast
+//!   as downstream goes.
 //! - A source switch (`lane`) puts a second index, fetcher and frame store
 //!   beside the first, behind the same decoders and output: no rebuild. The
 //!   tick holds the last picture until the new source has the one for the
@@ -106,6 +108,9 @@ struct DecodedSegment {
 struct FrameStore {
     frames: BTreeMap<i64, gst::Buffer>,
     segments: HashMap<i64, DecodedSegment>,
+    /// The segments whose audio decode has finished (with audio or without),
+    /// so an offline export knows its audio is complete (`wait_audio`).
+    audio_done: HashSet<i64>,
     /// The layout each decoded segment came out in, by segment start.
     layouts: HashMap<i64, gst::Caps>,
     /// Decoded bytes per second of media, from the latest decode: the size
@@ -130,6 +135,7 @@ impl FrameStore {
             .collect();
         self.segments.retain(|k, _| keep.contains(k));
         self.layouts.retain(|k, _| keep.contains(k));
+        self.audio_done.retain(|k| keep.contains(k));
         self.audio.evict_except(keep);
         let kept: Vec<(i64, i64)> = self.segments.values().map(|d| (d.first, d.last)).collect();
         let mut doomed = Vec::new();
@@ -184,14 +190,22 @@ fn held_in(store: &FrameStore, seg: &Segment) -> Option<TaiFrame> {
 /// `source` property takes it, with the block's auth and media path.
 pub type OpenSource = dyn Fn(&str) -> Result<OpenedSource, String> + Send + Sync;
 
+/// A clip of an export and which of the source's audio tracks it plays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportClip {
+    pub clip: Clip,
+    /// The tracks heard (0-based): `None` = all, empty = silence.
+    pub audio_tracks: Option<Vec<u32>>,
+}
+
 /// What a player outputs: at which rate, and paced how.
 #[derive(Clone, Default)]
 pub struct Output {
     /// Output frame rate; `None` = the source's own rate.
     pub rate: Option<(u32, u32)>,
-    /// Offline: the clip to play once, on the frame counter. `None` = live,
-    /// on the flow clock.
-    pub clip: Option<Clip>,
+    /// Offline: the clips to play back to back, once, on the frame counter.
+    /// Empty = live, on the flow clock.
+    pub clips: Vec<ExportClip>,
     /// The player's replay properties and identity.
     pub config: PlayerConfig,
     /// The `source` property as given, and how to open another source; a
@@ -232,9 +246,9 @@ pub struct ReplayPlayer {
     decoded_budget: u64,
     /// Output frame rate; `None` = the source's own rate.
     output_rate: Option<(u32, u32)>,
-    /// Offline: the clip to play once, on the frame counter. `None` = live,
-    /// on the flow clock.
-    clip: Option<Clip>,
+    /// Offline: the clips to play back to back, once, on the frame counter.
+    /// Empty = live, on the flow clock.
+    clips: Vec<ExportClip>,
     /// Diagnostics only (STROM_REPLAY_BITSTRIP=1): read the spike test
     /// material's bitstrip and the burned-in time of pushed frames, see
     /// [`ReplayPlayer::check_picture`].
@@ -260,7 +274,7 @@ impl ReplayPlayer {
     ) -> Arc<Self> {
         let Output {
             rate: output_rate,
-            clip,
+            clips,
             config,
             switching,
             layout_changes,
@@ -275,7 +289,7 @@ impl ReplayPlayer {
             stats.set_output_rate(n, d);
         }
         timeline.register_player(&stats);
-        if clip.is_some() {
+        if !clips.is_empty() {
             timeline.use_counter();
         }
         let decoder = pick_decoder();
@@ -292,8 +306,8 @@ impl ReplayPlayer {
             prefetch_s,
         );
         let (uri, switching) = match switching {
-            // An export plays one clip from one source.
-            Some((uri, open)) if clip.is_none() => (Some(uri), Some(open)),
+            // An export plays its clips from one source.
+            Some((uri, open)) if clips.is_empty() => (Some(uri), Some(open)),
             _ => (None, None),
         };
         let player = Arc::new(Self {
@@ -322,7 +336,7 @@ impl ReplayPlayer {
                 .unwrap_or(DEFAULT_DECODED_BUDGET_MB)
                 .saturating_mul(1 << 20),
             output_rate,
-            clip,
+            clips,
             read_strip: strom_types::env::var_opt("STROM_REPLAY_BITSTRIP")
                 .is_some_and(|v| v == "1" || v == "true"),
             started: AtomicBool::new(false),
@@ -337,14 +351,12 @@ impl ReplayPlayer {
     }
 
     /// Give the player an audio output: before `start`. Without one the
-    /// players decodes video only, as it always did. Real-time output only.
+    /// players decodes video only, as it always did.
     pub fn attach_audio(&self, appsrc: &gst_app::AppSrc) {
-        if self.clip.is_none() {
-            self.stats.has_audio.store(true, Ordering::Relaxed);
-        }
-        if self.clip.is_none() && super::decode::audio_available() {
+        self.stats.has_audio.store(true, Ordering::Relaxed);
+        if super::decode::audio_available() {
             let _ = self.audio_appsrc.set(appsrc.downgrade());
-        } else if self.clip.is_none() {
+        } else {
             warn!(
                 "Replay {}: no AAC decoder (avdec_aac, aacparse): the audio output stays silent",
                 self.block_id
@@ -376,9 +388,12 @@ impl ReplayPlayer {
         let me = Arc::clone(self);
         std::thread::Builder::new()
             .name(format!("replay-tick-{}", self.block_id))
-            .spawn(move || match me.clip.clone() {
-                Some(clip) => me.offline_loop(clip),
-                None => me.tick_loop(),
+            .spawn(move || {
+                if me.clips.is_empty() {
+                    me.tick_loop()
+                } else {
+                    me.offline_loop()
+                }
             })
             .ok();
     }
@@ -508,6 +523,7 @@ impl ReplayPlayer {
         let audio_ids = info.and_then(|i| i.audio_ids);
         let started = Instant::now();
         let audio_bytes = self.audio_appsrc.get().map(|_| Arc::clone(&bytes));
+        let has_audio_output = audio_bytes.is_some();
         let result = decoder.decode(
             bytes,
             container.as_deref(),
@@ -673,6 +689,15 @@ impl ReplayPlayer {
                             store.bytes_per_s = total as f64 * 1e9 / seg.duration_ns() as f64;
                         }
                     }
+                }
+            }
+            // The audio of this segment is as complete as it will get: an
+            // offline export waits for this before it cuts audio from it.
+            if has_audio_output {
+                let mut store = lock(&lane.decoded);
+                if store.segments.contains_key(&seg.start_ns) {
+                    store.audio_done.insert(seg.start_ns);
+                    lane.frame_ready.notify_all();
                 }
             }
         }
@@ -993,15 +1018,7 @@ impl ReplayPlayer {
         let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
         // The audio output, if the block has one: one buffer per tick.
         let mut audio_out = self.audio_appsrc.get().and_then(|w| w.upgrade()).map(|a| {
-            a.set_caps(Some(
-                &gst::Caps::builder("audio/x-raw")
-                    .field("format", "F32LE")
-                    .field("layout", "interleaved")
-                    .field("rate", audio::RATE as i32)
-                    .field("channels", audio::CHANNELS as i32)
-                    .field("channel-mask", gst::Bitmask::new(0x3))
-                    .build(),
-            ));
+            a.set_caps(Some(&audio_caps()));
             (a.downgrade(), AudioOut::new())
         });
 
@@ -1172,15 +1189,8 @@ impl ReplayPlayer {
                         .audio_levels
                         .update(chunk.as_ref().map(|c| &c.samples[..]), fd as i64);
                     if let Some(c) = chunk {
-                        let bytes: Vec<u8> =
-                            c.samples.iter().flat_map(|v| v.to_le_bytes()).collect();
-                        let mut buf = gst::Buffer::from_mut_slice(bytes);
-                        if let Some(m) = buf.get_mut() {
-                            m.set_pts(gst::ClockTime::from_nseconds(c.pts_ns.max(0) as u64));
-                            m.set_duration(gst::ClockTime::from_nseconds(c.duration_ns as u64));
-                        }
                         // A refusal of the audio never stops the picture.
-                        if let Err(e) = a.push_buffer(buf) {
+                        if let Err(e) = a.push_buffer(audio_buffer(&c)) {
                             debug!("Replay {}: audio push: {:?}", self.block_id, e);
                         }
                     }
@@ -1218,14 +1228,15 @@ impl ReplayPlayer {
         self.halt();
     }
 
-    /// The offline output: the clip on the frame counter. Tick `k` is the
+    /// The offline output: the clips on the frame counter. Tick `k` is the
     /// output frame at running time `k * period`; it waits for its frame to
     /// be decoded (no repeat on a miss), pushes it with backpressure, and
-    /// ends the stream when play reaches the out point. Nothing waits on the
-    /// clock, so it runs as fast as fetching, decoding and downstream allow.
-    fn offline_loop(self: Arc<Self>, clip: Clip) {
+    /// ends the stream when play reaches the last clip's out point. Nothing
+    /// waits on the clock, so it runs as fast as fetching, decoding and
+    /// downstream allow.
+    fn offline_loop(self: Arc<Self>) {
         let started = Instant::now();
-        let result = self.run_offline(&clip);
+        let result = self.run_offline();
         // Held only for the end: a strong ref across the run would keep the
         // element alive after its flow is torn down.
         let Some(appsrc) = self.appsrc.upgrade() else {
@@ -1240,13 +1251,19 @@ impl ReplayPlayer {
                     .output_rate()
                     .map_or(0.0, |(n, d)| frames as f64 * d as f64 / n as f64);
                 info!(
-                    "Replay {}: clip done, {} frames ({:.2} s) in {:.2} s, {:.1}x real time",
+                    "Replay {}: export done, {} clips, {} frames ({:.2} s) in {:.2} s, \
+                     {:.1}x real time",
                     self.block_id,
+                    self.clips.len(),
                     frames,
                     media,
                     wall,
                     if wall > 0.0 { media / wall } else { 0.0 }
                 );
+                // Held only for the end, as the picture's.
+                if let Some(a) = self.audio_appsrc.get().and_then(|w| w.upgrade()) {
+                    let _ = a.end_of_stream();
+                }
                 let _ = appsrc.end_of_stream();
             }
             Err(None) => debug!("Replay {}: offline output stopped", self.block_id),
@@ -1263,7 +1280,7 @@ impl ReplayPlayer {
 
     /// The body of [`Self::offline_loop`]: the number of frames pushed, or
     /// why it stopped (`None`: the flow stopped).
-    fn run_offline(&self, clip: &Clip) -> Result<u64, Option<String>> {
+    fn run_offline(&self) -> Result<u64, Option<String>> {
         // Media, frame rate and caps: the first decode.
         let deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
         let appsrc = || self.appsrc.upgrade().ok_or(None);
@@ -1301,51 +1318,138 @@ impl ReplayPlayer {
             .set("framerate", gst::Fraction::new(on as i32, od as i32));
         let video_info = gst_video::VideoInfo::from_caps(&caps).ok();
         appsrc()?.set_caps(Some(&caps));
-        self.timeline.set_counter(0);
-        let applied = self
-            .timeline
-            .start_clip(clip, 0)
-            .map_err(|e| Some(format!("clip: {}", e)))?;
-        info!(
-            "Replay {}: offline clip from {} at {}x, output {}/{} fps, caps {}",
-            self.block_id, applied.tai, applied.speed, on, od, caps
-        );
+        // The audio output, if the block has one: one buffer per tick, the
+        // sample clock running on across the clips.
+        let mut audio_out = self.audio_appsrc.get().and_then(|w| w.upgrade()).map(|a| {
+            a.set_caps(Some(&audio_caps()));
+            (a.downgrade(), AudioOut::new())
+        });
         let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
         let period_ns = grid.frame_ns().ceil() as i64;
         let mut last_frame: Option<i64> = None;
+        // The output frame counter goes on across the clips: no gap, no
+        // restart at 0.
         let mut k: i64 = 0;
-        loop {
-            let rt = tick_rt(k, on, od);
-            self.timeline.set_counter(rt);
-            let Some(t_group) = self.timeline.playing_at(rt) else {
-                return Ok(k as u64);
-            };
-            self.stats.wanted_tai.store(t_group, Ordering::Relaxed);
-            let t = t_group.saturating_sub(self.stats.offset_ns());
-            let (ft, b, gap) = self.wait_frame(t, period_ns)?;
-            self.stats.set_gap(gap);
-            if self.read_strip && gap.is_none() && last_frame != Some(ft) {
-                if let Some(info) = &video_info {
-                    self.check_picture(&b, info, &grid, ft, t);
+        for (n, item) in self.clips.iter().enumerate() {
+            let start_rt = tick_rt(k, on, od);
+            self.timeline.set_counter(start_rt);
+            let applied = self
+                .timeline
+                .start_clip(&item.clip, start_rt)
+                .map_err(|e| Some(format!("clip {}: {}", n, e)))?;
+            info!(
+                "Replay {}: offline clip {} of {} from {} at {}x, output {}/{} fps, caps {}",
+                self.block_id,
+                n + 1,
+                self.clips.len(),
+                applied.tai,
+                applied.speed,
+                on,
+                od,
+                caps
+            );
+            let tracks = audio::TrackMask::of(item.audio_tracks.as_deref());
+            // As in playback: heard at exactly 1x, silent at any other speed.
+            let heard = (applied.speed - 1.0).abs() < 1e-9;
+            loop {
+                let rt = tick_rt(k, on, od);
+                self.timeline.set_counter(rt);
+                let Some(t_group) = self.timeline.playing_at(rt) else {
+                    break;
+                };
+                self.stats.wanted_tai.store(t_group, Ordering::Relaxed);
+                let t = t_group.saturating_sub(self.stats.offset_ns());
+                let (ft, b, gap) = self.wait_frame(t, period_ns)?;
+                self.stats.set_gap(gap);
+                if self.read_strip && gap.is_none() && last_frame != Some(ft) {
+                    if let Some(info) = &video_info {
+                        self.check_picture(&b, info, &grid, ft, t);
+                    }
                 }
+                last_frame = Some(ft);
+                self.stats
+                    .shown_frame
+                    .store(grid.nearest_frame(ft), Ordering::Relaxed);
+                self.stats.shown_tai.store(ft, Ordering::Relaxed);
+                let duration = tick_rt(k + 1, on, od) - rt;
+                if let Some((aw, ao)) = audio_out.as_mut() {
+                    // Silence is delivered too, so the audio stays in step
+                    // with the pictures across a clip that is not heard.
+                    if heard {
+                        self.wait_audio(ft);
+                    }
+                    let chunk = {
+                        let cur = self.current();
+                        let d = lock(&cur.decoded);
+                        ao.chunk(
+                            &d.audio,
+                            rt,
+                            duration,
+                            Want {
+                                source_ns: Some(t),
+                                active: heard,
+                                tracks,
+                            },
+                        )
+                    };
+                    self.stats
+                        .audio_levels
+                        .update(chunk.as_ref().map(|c| &c.samples[..]), duration);
+                    if let (Some(c), Some(a)) = (chunk, aw.upgrade()) {
+                        // Blocks while downstream is full, as the picture.
+                        a.push_buffer(audio_buffer(&c)).map_err(|e| {
+                            debug!("Replay {}: audio push stopped: {:?}", self.block_id, e);
+                            None
+                        })?;
+                    }
+                }
+                // Blocks while downstream is full: the backpressure that
+                // paces the export.
+                appsrc()?
+                    .push_buffer(out_buffer(&b, rt, duration, ft, &grid, &tai_caps))
+                    .map_err(|e| {
+                        debug!("Replay {}: push stopped: {:?}", self.block_id, e);
+                        None
+                    })?;
+                self.stats.note_tick(true, Some(t));
+                self.timeline.note_pushed(rt, t_group);
+                k += 1;
             }
-            last_frame = Some(ft);
-            self.stats
-                .shown_frame
-                .store(grid.nearest_frame(ft), Ordering::Relaxed);
-            self.stats.shown_tai.store(ft, Ordering::Relaxed);
-            let duration = tick_rt(k + 1, on, od) - rt;
-            // Blocks while downstream is full: the backpressure that paces
-            // the export.
-            appsrc()?
-                .push_buffer(out_buffer(&b, rt, duration, ft, &grid, &tai_caps))
-                .map_err(|e| {
-                    debug!("Replay {}: push stopped: {:?}", self.block_id, e);
-                    None
-                })?;
-            self.stats.note_tick(true, Some(t));
-            self.timeline.note_pushed(rt, t_group);
-            k += 1;
+        }
+        Ok(k as u64)
+    }
+
+    /// Offline: wait until the audio of the segment that holds the picture
+    /// `ft` is decoded (the picture is stored first), so the audio cut for
+    /// this tick is not silence only because it is late. Gives up after
+    /// [`OFFLINE_FRAME_TIMEOUT`]: the audio then goes out silent.
+    fn wait_audio(&self, ft: i64) {
+        let deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
+        let lane = self.current();
+        let mut store = lock(&lane.decoded);
+        loop {
+            let pending = store
+                .segments
+                .iter()
+                .any(|(k, d)| d.first <= ft && ft <= d.last && !store.audio_done.contains(k));
+            if !pending || !self.alive() {
+                return;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                warn!(
+                    "Replay {}: the audio at TAI {} was not decoded within {:?}; it goes out silent",
+                    self.block_id,
+                    super::timeline::tai_string(ft),
+                    OFFLINE_FRAME_TIMEOUT
+                );
+                return;
+            }
+            store = lane
+                .frame_ready
+                .wait_timeout(store, (deadline - now).min(Duration::from_millis(50)))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
         }
     }
 
@@ -1426,6 +1530,28 @@ impl ReplayPlayer {
             }
         }
     }
+}
+
+/// The caps of the audio output.
+fn audio_caps() -> gst::Caps {
+    gst::Caps::builder("audio/x-raw")
+        .field("format", "F32LE")
+        .field("layout", "interleaved")
+        .field("rate", audio::RATE as i32)
+        .field("channels", audio::CHANNELS as i32)
+        .field("channel-mask", gst::Bitmask::new(0x3))
+        .build()
+}
+
+/// The buffer for one tick's audio, on running time.
+fn audio_buffer(c: &audio::Chunk) -> gst::Buffer {
+    let bytes: Vec<u8> = c.samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut buf = gst::Buffer::from_mut_slice(bytes);
+    if let Some(m) = buf.get_mut() {
+        m.set_pts(gst::ClockTime::from_nseconds(c.pts_ns.max(0) as u64));
+        m.set_duration(gst::ClockTime::from_nseconds(c.duration_ns as u64));
+    }
+    buf
 }
 
 /// The output buffer for a tick at running time `rt`: the decoded frame,
