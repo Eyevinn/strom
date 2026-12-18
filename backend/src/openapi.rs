@@ -205,6 +205,7 @@ use utoipa::OpenApi;
         crate::api::replay::replay_diagnostics,
         crate::api::replay::get_source_offsets,
         crate::api::replay::patch_source_offsets,
+        crate::api::replay::replay_still,
         crate::api::mediaplayer::seek_player,
         crate::api::mediaplayer::goto_file,
         // Probe endpoints

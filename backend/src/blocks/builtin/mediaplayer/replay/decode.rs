@@ -361,7 +361,7 @@ impl PipelineThreads {
     }
 
     /// Hand `pipeline`'s streaming threads their settings. Before it starts.
-    fn install(&self, pipeline: &gst::Pipeline) {
+    pub(super) fn install(&self, pipeline: &gst::Pipeline) {
         match self {
             Self::Outside => crate::gst::thread_priority::reset_streaming_threads(pipeline),
             Self::Block { config, block_id } => {
