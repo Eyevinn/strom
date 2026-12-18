@@ -257,7 +257,7 @@ fn feed_audio(pipeline: &gst::Pipeline, target: &gst::Element, num_buffers: i32)
 
 /// An input that stays connected but never carries data, like an Audio
 /// Encoder behind an empty mixer channel's direct out.
-fn feed_nothing(pipeline: &gst::Pipeline, target: &gst::Element) {
+fn feed_nothing(pipeline: &gst::Pipeline, target: &gst::Element) -> gst::Element {
     let src = gst::ElementFactory::make("appsrc")
         .property("is-live", true)
         .property_from_str("format", "time")
@@ -266,6 +266,7 @@ fn feed_nothing(pipeline: &gst::Pipeline, target: &gst::Element) {
     pipeline.add(&src).unwrap();
     src.link(target)
         .expect("link silent source into TAMS Output");
+    src
 }
 
 /// Wait up to `timeout` for EOS on the pipeline bus. Panics on a pipeline
@@ -644,8 +645,8 @@ mod idle_input {
     }
 
     /// A TAMS Output with one video and one audio track (1 s segments), the
-    /// audio live and the video input connected to nothing.
-    fn video_and_audio_output(pipeline: &gst::Pipeline, name: &str) -> TamsOutput {
+    /// audio live and the video input fed by a silent source, which is returned.
+    fn video_and_audio_output(pipeline: &gst::Pipeline, name: &str) -> (TamsOutput, gst::Element) {
         let out = add_tams_output_props(
             pipeline,
             name,
@@ -661,17 +662,13 @@ mod idle_input {
             ],
         );
         feed_audio(pipeline, &out.input("audio_input_0"), -1);
-        feed_nothing(pipeline, &out.input("video_input_0"));
-        out
+        let silent = feed_nothing(pipeline, &out.input("video_input_0"));
+        (out, silent)
     }
 
     /// Poll the bus until a warning naming the video input has arrived or
     /// `timeout` has passed.
-    fn wait_for_reference_warning(
-        pipeline: &gst::Pipeline,
-        seen: &mut BusSeen,
-        timeout: Duration,
-    ) {
+    fn wait_for_reference_warning(pipeline: &gst::Pipeline, seen: &mut BusSeen, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             drain_bus(pipeline, seen);
@@ -692,7 +689,7 @@ mod idle_input {
         }
         let runtime = runtime();
         let pipeline = gst::Pipeline::new();
-        let out = video_and_audio_output(&pipeline, "tams_empty_video");
+        let (out, _silent) = video_and_audio_output(&pipeline, "tams_empty_video");
         out.run_setups(&runtime);
 
         pipeline
@@ -710,7 +707,11 @@ mod idle_input {
             .expect("pipeline to NULL");
         runtime.shutdown_background();
 
-        assert_eq!(seen.errors, Vec::<String>::new(), "the pipeline posted an error");
+        assert_eq!(
+            seen.errors,
+            Vec::<String>::new(),
+            "the pipeline posted an error"
+        );
         assert_eq!(
             seen.reference_warnings.len(),
             1,
@@ -731,7 +732,7 @@ mod idle_input {
         }
         let runtime = runtime();
         let pipeline = gst::Pipeline::new();
-        let out = video_and_audio_output(&pipeline, "tams_late_video");
+        let (out, silent) = video_and_audio_output(&pipeline, "tams_late_video");
         out.run_setups(&runtime);
 
         pipeline
@@ -759,6 +760,10 @@ mod idle_input {
             .build()
             .unwrap();
         let enc = x264_with_bframes();
+        // The silent source leaves the input the camera takes over.
+        silent.unlink(&out.input("video_input_0"));
+        silent.set_state(gst::State::Null).unwrap();
+        pipeline.remove(&silent).unwrap();
         let chain = [&src, &caps, &enc];
         pipeline.add_many(chain).unwrap();
         gst::Element::link_many(chain).unwrap();
@@ -786,7 +791,11 @@ mod idle_input {
 
         assert!(warned, "no warning naming video_in_0 within 30 s");
         assert_eq!(bytes_before, 0, "something was written without a reference");
-        assert_eq!(seen.errors, Vec::<String>::new(), "the pipeline posted an error");
+        assert_eq!(
+            seen.errors,
+            Vec::<String>::new(),
+            "the pipeline posted an error"
+        );
         assert!(
             bytes > 0,
             "recording did not start when the video came ({:?})",
