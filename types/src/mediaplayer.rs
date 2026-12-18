@@ -122,6 +122,11 @@ pub const PACING_OFFLINE: &str = "offline";
 pub const CLIP_IN_PROPERTY: &str = "clip_in";
 pub const CLIP_OUT_PROPERTY: &str = "clip_out";
 pub const CLIP_SPEED_PROPERTY: &str = "clip_speed";
+/// Timeline mode, offline: a JSON list of clips played back to back as one
+/// stream, `[{"in": .., "out": .., "speed": 1.0, "audio_tracks": [0, 1]}, ..]`
+/// (`speed` and `audio_tracks` optional). Instead of `clip_in`, `clip_out`
+/// and `clip_speed`, never together with them.
+pub const CLIPS_PROPERTY: &str = "clips";
 /// Timeline mode, replay group: distance behind the live edge when live, ms
 /// (empty = computed from the live edge's steps).
 pub const LIVE_MARGIN_PROPERTY: &str = "live_margin_ms";
