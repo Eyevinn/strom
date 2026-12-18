@@ -18,12 +18,13 @@
 //! or a new run replaced the group. A client reconnects to follow the next run.
 
 use crate::blocks::builtin::mediaplayer::replay::source_offsets;
+use crate::blocks::builtin::mediaplayer::replay::still::{self, StillError};
 use crate::blocks::builtin::mediaplayer::replay::timeline::{self, CommandError};
 use crate::json_rejection::JsonBody;
 use crate::state::AppState;
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Json;
 use futures::{SinkExt, StreamExt};
@@ -34,7 +35,7 @@ use strom_types::api::ErrorResponse;
 use strom_types::replay::{
     ReplayAck, ReplayCommandResult, ReplayDiagnostics, ReplayErrorCode, ReplayEvent,
     ReplayGroupInfo, ReplayIndex, ReplayRequest, ReplaySourceOffsets, ReplaySourceOffsetsPatch,
-    ReplayState, ReplayWsError, ReplayWsMessage, MAX_STATE_MS, MIN_STATE_MS,
+    ReplayState, ReplayStillQuery, ReplayWsError, ReplayWsMessage, MAX_STATE_MS, MIN_STATE_MS,
 };
 use strom_types::FlowId;
 
@@ -264,6 +265,85 @@ pub async fn patch_source_offsets(
         })?
         .ok_or_else(flow_not_found)?;
     Ok(Json(ReplaySourceOffsets { offsets_ms }))
+}
+
+/// A refused still: the code as `error`, the reason as `details`.
+fn still_error(e: StillError) -> ApiError {
+    let status = match e {
+        StillError::Invalid(_) => StatusCode::BAD_REQUEST,
+        StillError::NoTamsSource => StatusCode::CONFLICT,
+        StillError::Busy => StatusCode::TOO_MANY_REQUESTS,
+        StillError::UnknownSource | StillError::Gap | StillError::OutOfRange | StillError::Gone => {
+            StatusCode::NOT_FOUND
+        }
+        StillError::Store => StatusCode::BAD_GATEWAY,
+        StillError::Unsupported(_) | StillError::Decode(_) => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    (
+        status,
+        Json(ErrorResponse::with_details(e.code(), e.to_string())),
+    )
+}
+
+/// One JPEG still of a TAMS source at a time, for a running replay flow.
+///
+/// The flow gives the store, its credentials and the source's time offset
+/// (`source_offsets_ms`, else the offset of the flow's player on that
+/// source). The time is on the group's axis, `t` (ns) or `utc`, and has the
+/// offset taken off. The frame is the one a player shows at that time, about
+/// 320 px wide. It is decoded on the CPU from the one segment that covers the
+/// time, in a temporary pipeline that is not a flow. One still is made at a
+/// time on the server: another request is refused with 429 `busy`.
+#[utoipa::path(
+    get,
+    path = "/api/flows/{id}/replay-still/{source_id}",
+    tag = "replay",
+    params(
+        ("id" = String, Path, description = "Flow ID (UUID) of a running replay flow"),
+        ("source_id" = String, Path, description = "TAMS flow id (UUID) of the source"),
+        ("t" = Option<String>, Query, description = "Group time in nanoseconds, a decimal string; give this or `utc`"),
+        ("utc" = Option<String>, Query, description = "RFC 3339 UTC; give this or `t`")
+    ),
+    responses(
+        (status = 200, description = "JPEG still", content_type = "image/jpeg"),
+        (status = 400, description = "invalid: no time, both times, or a value that does not parse", body = ErrorResponse),
+        (status = 404, description = "Flow not found; unknown_source; gap: no segment at the time; out_of_range: before or after the media; gone: the segment is no longer in the store", body = ErrorResponse),
+        (status = 409, description = "not_running: the flow has no running replay player; no_tams_source: it has none on a TAMS source", body = ErrorResponse),
+        (status = 422, description = "unsupported: not H.264 in MPEG-TS or MP4; decode_failed: the segment did not decode", body = ErrorResponse),
+        (status = 429, description = "busy: another still is being made, try again shortly", body = ErrorResponse),
+        (status = 502, description = "store_error: the TAMS store could not be read", body = ErrorResponse)
+    )
+)]
+pub async fn replay_still(
+    State(state): State<AppState>,
+    Path((id, source_id)): Path<(FlowId, String)>,
+    Query(query): Query<ReplayStillQuery>,
+) -> Result<Response, ApiError> {
+    let flow = state.get_flow(&id).await.ok_or_else(flow_not_found)?;
+    let group_t = still::group_time(&query).map_err(still_error)?;
+    if timeline::running(Some(id)).is_empty() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse::with_details(
+                "not_running",
+                "the flow has no running replay player",
+            )),
+        ));
+    }
+    let access = still::access(id, &flow, &source_id).map_err(still_error)?;
+    let tai = still::source_time(group_t, access.offset_ns);
+    let made = still::make_still(&still::LIMIT, access.index, tai)
+        .await
+        .map_err(still_error)?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        made.jpeg,
+    )
+        .into_response())
 }
 
 const REPLAY_HTML: &str = include_str!("../../static/replay.html");
