@@ -577,4 +577,22 @@ fn whep_smoke() {
         "no thread used CPU in the loaded window: {:?}",
         outcome.loaded.threads
     );
+
+    let groups = group_threads(&outcome);
+    assert!(
+        !groups.is_empty(),
+        "the thread grouping is empty: {:?}",
+        outcome.loaded.threads
+    );
+    let group_names: Vec<&String> = groups.keys().collect();
+    let with_element = outcome
+        .loaded
+        .threads
+        .iter()
+        .any(|t| t.element_name.is_some());
+    assert!(
+        with_element,
+        "no thread sampled under load has an element from the thread registry; groups: {:?}, threads: {:?}",
+        group_names, outcome.loaded.threads
+    );
 }
