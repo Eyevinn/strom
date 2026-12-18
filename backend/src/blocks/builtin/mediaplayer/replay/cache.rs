@@ -1176,7 +1176,9 @@ impl Fetcher {
                         // A panicked task frees its slot and counts as a failure.
                         let (id, r, took) = match done {
                             Some(Ok((id, (r, took)))) => (id, r, took),
-                            Some(Err(_)) => continue,
+                            Some(Err(e)) => {
+                                (e.id(), Err(anyhow::anyhow!("fetch task: {}", e)), Duration::ZERO)
+                            }
                             None => break,
                         };
                         let Some(seg) = tasks.remove(&id) else { continue };
