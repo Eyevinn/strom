@@ -10,7 +10,6 @@ use super::elements::CompositorBackend;
 use super::layout;
 use super::overlay::{self, OverlayRenderer, VisionMixerOverlayState};
 use super::properties;
-use crate::blocks::builtin::branch_guard::branch_guard_input_reporting;
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use gstreamer as gst;
 use gstreamer_app as gst_app;
@@ -282,7 +281,10 @@ impl<'a> PipelineParams<'a> {
         links: &mut Vec<(ElementPadRef, ElementPadRef)>,
     ) -> Result<(), BlockBuildError> {
         let guard_id = self.id(guard_name);
-        let guard = branch_guard_input_reporting(&guard_id)?;
+        let guard = gst::ElementFactory::make("identity")
+            .name(&guard_id)
+            .build()
+            .map_err(|e| BlockBuildError::ElementCreation(format!("identity: {}", e)))?;
         links.push((
             ElementPadRef::pad(&guard_id, "src"),
             ElementPadRef::pad(queue_id, "sink"),
