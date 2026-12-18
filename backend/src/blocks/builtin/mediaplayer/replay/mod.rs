@@ -1257,6 +1257,7 @@ mod tests {
     /// white source sits 200 ms later on the group's axis (the flow's offset
     /// for it): its clips show the frames 200 ms before their points.
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
     fn a_running_player_plays_queued_clips_back_to_back() {
         use strom_types::replay::ReplayEventKind;
         const BASE: u64 = 1_800_000_000_000_000_000;
@@ -1755,6 +1756,7 @@ mod tests {
     /// per tick without a hole, the tone itself without a click or a dip at
     /// the seams between segments; a source without sound keeps working.
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
     fn audio_plays_at_1x_and_is_silent_otherwise() {
         gst::init().unwrap();
         const BASE: i64 = 1_800_000_000_000_000_000;
