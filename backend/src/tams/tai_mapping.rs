@@ -935,27 +935,39 @@ mod tests {
     }
 
     /// Two blocks of one pipeline that ask for the mapping at different times get
-    /// the same one; a restart (new base time) gets a new sample.
+    /// the same one; a restart (new base time) or a new clock gets a new registry
+    /// entry. Entries are told apart by the `SharedStamps` each owns, not by the
+    /// sampled offset: two samples a few milliseconds apart can come out equal
+    /// (#1421).
     #[test]
     fn mapping_is_shared_per_pipeline_run() {
         gst::init().unwrap();
         let tai = HostTai::new();
         let clock = system_clock(gst::ClockType::Monotonic);
         let flow = uuid::Uuid::new_v4();
-        let a = shared_pipeline_mapping(flow, &clock, 1_000, &tai);
+        let (a, stamps_a) = shared_pipeline_stamps(flow, &clock, 1_000, &tai);
         std::thread::sleep(std::time::Duration::from_millis(30));
-        let b = shared_pipeline_mapping(flow, &clock, 1_000, &tai);
+        let (b, stamps_b) = shared_pipeline_stamps(flow, &clock, 1_000, &tai);
         assert_eq!(a, b);
         assert_eq!(a.tai_ns(1_000, 40_000_000), b.tai_ns(1_000, 40_000_000));
+        assert!(
+            Arc::ptr_eq(&stamps_a, &stamps_b),
+            "same run must reuse the entry"
+        );
 
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let c = shared_pipeline_mapping(flow, &clock, 2_000, &tai);
-        assert_ne!(a.offset_ns, c.offset_ns, "restart must resample");
-        // Another clock instance (pipeline rebuilt) also resamples.
+        // A restart has a new base time: a new entry.
+        let (_c, stamps_c) = shared_pipeline_stamps(flow, &clock, 2_000, &tai);
+        assert!(
+            !Arc::ptr_eq(&stamps_a, &stamps_c),
+            "restart must get a new entry"
+        );
+        // Another clock instance (pipeline rebuilt) also gets a new entry.
         let other = system_clock(gst::ClockType::Monotonic);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let d = shared_pipeline_mapping(flow, &other, 2_000, &tai);
-        assert_ne!(c.offset_ns, d.offset_ns);
+        let (_d, stamps_d) = shared_pipeline_stamps(flow, &other, 2_000, &tai);
+        assert!(
+            !Arc::ptr_eq(&stamps_c, &stamps_d),
+            "a new clock must get a new entry"
+        );
     }
 
     /// The pipeline clock stops while the Mac sleeps (16 h here) and host TAI goes

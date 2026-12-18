@@ -41,6 +41,7 @@ pub mod gui;
 pub mod json_rejection;
 pub mod layout;
 pub mod macos_app_nap;
+pub mod macos_dock;
 pub mod mcp;
 pub mod media_download;
 pub mod network;
@@ -186,6 +187,10 @@ pub async fn create_app_with_config(
         .route(
             "/flows/{id}/source-offsets",
             get(api::replay::get_source_offsets).patch(api::replay::patch_source_offsets),
+        )
+        .route(
+            "/flows/{id}/replay-still/{source_id}",
+            get(api::replay::replay_still),
         )
         .route(
             "/flows/{id}/webrtc-stats",
