@@ -336,10 +336,7 @@ fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
                 _ => {}
             }
         }
-        let reached_now: Vec<usize> = reached
-            .iter()
-            .map(|c| c.load(Ordering::SeqCst))
-            .collect();
+        let reached_now: Vec<usize> = reached.iter().map(|c| c.load(Ordering::SeqCst)).collect();
         let made: Vec<usize> = sources
             .iter()
             .map(|s| s.made.lock().unwrap().len())
