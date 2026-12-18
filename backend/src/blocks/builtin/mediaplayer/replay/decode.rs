@@ -2140,7 +2140,6 @@ pub(super) mod tests {
                     pick_decoder(),
                     Duration::from_secs(10),
                     &PipelineThreads::Outside,
-                    None,
                 )
                 .unwrap()
             })
