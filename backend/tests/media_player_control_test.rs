@@ -5,7 +5,7 @@
 //! (issue #963): a call never returned, and stopping the flow then never
 //! returned either.
 
-use crate::common;
+pub mod common;
 
 use std::collections::HashMap;
 use std::sync::mpsc;

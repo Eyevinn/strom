@@ -60,7 +60,6 @@ pub mod local_output_test;
 pub mod macos_app_nap_test;
 pub mod mcp_endpoint_test;
 pub mod media_download_test;
-pub mod media_player_control_test;
 pub mod media_player_error_event_test;
 pub mod media_player_hls_test;
 pub mod media_player_unwired_output_test;
