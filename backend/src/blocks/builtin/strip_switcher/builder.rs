@@ -1851,15 +1851,21 @@ mod tests {
         set_program(&mixer, STRIP_SET_PROPERTY, &PropertyValue::UInt(1))
             .unwrap()
             .unwrap();
-        assert_eq!(open(), [1, 2, 3, 4], "set 1 shows 2 and 3; 0 is shown by nothing");
+        assert_eq!(
+            open(),
+            [1, 2, 3, 4],
+            "set 1 shows 2 and 3; 0 is shown by nothing"
+        );
         set_program(&prv, ACTIVE_INPUT_PROPERTY, &PropertyValue::UInt(5))
             .unwrap()
             .unwrap();
         assert_eq!(open(), [2, 3, 4, 5]);
         // A refused cut changes no gate.
-        assert!(set_program(&pgm, ACTIVE_INPUT_PROPERTY, &PropertyValue::UInt(6))
-            .unwrap()
-            .is_err());
+        assert!(
+            set_program(&pgm, ACTIVE_INPUT_PROPERTY, &PropertyValue::UInt(6))
+                .unwrap()
+                .is_err()
+        );
         assert_eq!(open(), [2, 3, 4, 5]);
     }
 

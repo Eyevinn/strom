@@ -268,13 +268,17 @@ mod tests {
         let appsrc = src.clone().downcast::<gstreamer_app::AppSrc>().unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();
         for _ in 0..3 {
-            appsrc.push_buffer(gst::Buffer::from_slice([0u8; 4])).unwrap();
+            appsrc
+                .push_buffer(gst::Buffer::from_slice([0u8; 4]))
+                .unwrap();
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert_eq!(count.load(Ordering::SeqCst), 0, "shut: no buffer through");
         g.open_for(Change::Program(1));
         for _ in 0..3 {
-            appsrc.push_buffer(gst::Buffer::from_slice([0u8; 4])).unwrap();
+            appsrc
+                .push_buffer(gst::Buffer::from_slice([0u8; 4]))
+                .unwrap();
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert_eq!(count.load(Ordering::SeqCst), 3, "open: buffers through");

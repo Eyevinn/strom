@@ -103,7 +103,9 @@ fn tap(
         .build()
         .unwrap();
     let sink = gst_app::AppSink::builder().sync(false).build();
-    pipeline.add_many([&convert, &caps, sink.upcast_ref()]).unwrap();
+    pipeline
+        .add_many([&convert, &caps, sink.upcast_ref()])
+        .unwrap();
     gst::Element::link_many([&convert, &caps, sink.upcast_ref()]).unwrap();
     pad_of(pipeline, from, "src")
         .link(&convert.static_pad("sink").unwrap())
@@ -239,13 +241,21 @@ fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
     let pipeline = gst::Pipeline::new();
     let properties = props();
     let built = StripSwitcherBuilder
-        .build("t", &properties, &BlockBuildContext::new(vec![], "all".into()))
+        .build(
+            "t",
+            &properties,
+            &BlockBuildContext::new(vec![], "all".into()),
+        )
         .unwrap();
     for (_, e) in &built.elements {
         pipeline.add(e).unwrap();
     }
     for (from, to) in &built.internal_links {
-        let f = pad_of(&pipeline, &from.element_id, from.pad_name.as_deref().unwrap());
+        let f = pad_of(
+            &pipeline,
+            &from.element_id,
+            from.pad_name.as_deref().unwrap(),
+        );
         let t = pad_of(&pipeline, &to.element_id, to.pad_name.as_deref().unwrap());
         f.link(&t)
             .unwrap_or_else(|e| panic!("{:?} -> {:?}: {:?}", from, to, e));
@@ -293,12 +303,56 @@ fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut seen = (false, false, false);
     while Instant::now() < deadline && !(seen.0 && seen.1 && seen.2) {
-        seen.0 |= pgm.try_iter().any(|(_, v)| decode(v).map(|d| d.0) == Some(0));
-        seen.1 |= prv.try_iter().any(|(_, v)| decode(v).map(|d| d.0) == Some(1));
-        seen.2 |= strip.try_iter().any(|(_, v)| decode(v).map(|d| d.0) == Some(0));
+        seen.0 |= pgm
+            .try_iter()
+            .any(|(_, v)| decode(v).map(|d| d.0) == Some(0));
+        seen.1 |= prv
+            .try_iter()
+            .any(|(_, v)| decode(v).map(|d| d.0) == Some(1));
+        seen.2 |= strip
+            .try_iter()
+            .any(|(_, v)| decode(v).map(|d| d.0) == Some(0));
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(seen.0 && seen.1 && seen.2, "no frames on the outputs: {:?}", seen);
+    if !(seen.0 && seen.1 && seen.2) {
+        // Say why: the pipeline state, what reached each input and what the
+        // bus reported.
+        let bus = pipeline.bus().unwrap();
+        let mut messages = Vec::new();
+        while let Some(m) = bus.pop() {
+            match m.view() {
+                gst::MessageView::Error(e) => messages.push(format!(
+                    "error from {:?}: {} ({:?})",
+                    m.src().map(|s| s.path_string()),
+                    e.error(),
+                    e.debug()
+                )),
+                gst::MessageView::Warning(w) => messages.push(format!(
+                    "warning from {:?}: {} ({:?})",
+                    m.src().map(|s| s.path_string()),
+                    w.error(),
+                    w.debug()
+                )),
+                _ => {}
+            }
+        }
+        let reached_now: Vec<usize> = reached
+            .iter()
+            .map(|c| c.load(Ordering::SeqCst))
+            .collect();
+        let made: Vec<usize> = sources
+            .iter()
+            .map(|s| s.made.lock().unwrap().len())
+            .collect();
+        panic!(
+            "no frames on the outputs: {:?}; state {:?}; made per input {:?}; reached input_i {:?}; bus: {:#?}",
+            seen,
+            pipeline.current_state(),
+            made,
+            reached_now,
+            messages
+        );
+    }
 
     // Criterion 1. Inputs 2 and 3 are hidden (program 0, preview 1, set 0):
     // nothing of theirs reaches the input element, but their caps reach the
@@ -376,12 +430,8 @@ fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
         rx.try_iter().for_each(drop);
         let asked = Instant::now();
         let result = match *cut {
-            Cut::Program(i) => {
-                set_program(&pgm_sel, ACTIVE_INPUT_PROPERTY, &PV::UInt(i as u64))
-            }
-            Cut::Preview(i) => {
-                set_program(&prv_sel, ACTIVE_INPUT_PROPERTY, &PV::UInt(i as u64))
-            }
+            Cut::Program(i) => set_program(&pgm_sel, ACTIVE_INPUT_PROPERTY, &PV::UInt(i as u64)),
+            Cut::Preview(i) => set_program(&prv_sel, ACTIVE_INPUT_PROPERTY, &PV::UInt(i as u64)),
             Cut::StripSet(s) => set_program(&mixer, STRIP_SET_PROPERTY, &PV::UInt(s as u64)),
         };
         assert_eq!(result, Some(Ok(())), "cut {} {:?}", n, cut);
