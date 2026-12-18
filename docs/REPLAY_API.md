@@ -26,6 +26,7 @@ The diagnostics page `/player/replay-diagnostics/{flow_id}/{group}` shows the st
 | `GET` (WebSocket) | `/api/replay/{flow_id}/{group}/ws` | commands | state, events, acks, errors |
 | `GET` | `/api/flows/{flow_id}/source-offsets` | | the flow's offset per source (see [Source offsets](#source-offsets)) |
 | `PATCH` | `/api/flows/{flow_id}/source-offsets` | offsets to set or remove | the flow's offsets after the change |
+| `GET` | `/api/flows/{flow_id}/replay-still/{source_id}?t=` or `?utc=` | | one JPEG frame of a TAMS source (see [Stills](#stills)); feature `still` |
 
 The schema is in the OpenAPI spec under the `replay` tag. Every WebSocket message is one `ReplayWsMessage`, tagged by `type`.
 
@@ -34,7 +35,7 @@ The schema is in the OpenAPI spec under the `replay` tag. Every WebSocket messag
 ```json
 {
   "api_version": 2,
-  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels", "audio_tracks"],
+  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels", "audio_tracks", "still"],
   "groups": [
     {
       "flow_id": "...", "group": "r1", "time_domain": "tai", "ready": "ready",
@@ -201,6 +202,17 @@ A time offset belongs to the source (the camera), not to the player that shows i
 - The value is ms, within ±86400000 (a day), positive later on the group's axis, as `offset_ms`.
 - `PATCH /api/flows/{flow_id}/source-offsets` with `{"offsets_ms": {"<source>": 2500, "<other>": null}}` sets the named sources and removes those given `null`; the others stay. An empty source or a value out of range refuses the whole change (400 `invalid`). The flow is saved, and a running flow's players move at once (the state's `offset_ms` per angle shows the offset in use). `GET` returns `{"offsets_ms": {...}}`.
 - Saving the whole flow (`PUT /api/flows/{flow_id}`) with offsets in its body sets them too; there, an entry out of range is left out with a warning. A body without any keeps the stored ones, and `PATCH /api/flows/{flow_id}/properties` always keeps them: a client that does not know them cannot move the players back. Remove them through `source-offsets`.
+
+### Stills
+
+`GET /api/flows/{flow_id}/replay-still/{source_id}?t=<ns>` (or `?utc=<RFC 3339>`) returns one JPEG, `image/jpeg`, about 320 px wide (the height follows the picture), of a camera at a time in TAMS. A client asks for it by the feature `still` in `features`. It is for a thumbnail of a clip's In point.
+
+- `{flow_id}` is a running flow with a replay player (Media Player, mode `timeline`) on a TAMS source. The store, its credentials and the source's time offset come from the flow; the route takes no credentials of its own. With a flow that does not run, 409 `not_running`; with none on a TAMS source, 409 `no_tams_source`; with an unknown flow, 404.
+- `{source_id}` is the TAMS flow id (a UUID) of the camera. The flow does not have to list it: any source in the store of the flow's player works, and the player's own `offset_ms` applies when it is the source that player shows. An id the store does not know is 404 `unknown_source`.
+- The time is on the group's axis, as in a command: `t` is integer nanoseconds as a decimal string, `utc` is RFC 3339 and needs media on real TAI. Give exactly one (400 `invalid` otherwise). The source's offset (the flow's `source_offsets_ms`, see [Source offsets](#source-offsets)) is taken off, and the frame is the one a player shows at that time: the latest source frame at or before it. A few frames off is accepted.
+- Strom lists the one segment that covers the time, downloads it, decodes it on the CPU in a temporary pipeline that is not a flow (it has no id, is not saved and is not in the flow list) and encodes the JPEG. It stores nothing. Segments of H.264 in MPEG-TS or MP4 only (422 `unsupported` otherwise); a segment that does not decode is 422 `decode_failed`.
+- No segment at the time is 404 `gap` (a hole in the media) or 404 `out_of_range` (before the first or after the last segment); a segment the store lists but no longer has is 404 `gone`; a store that cannot be read is 502 `store_error`.
+- One still is made at a time on the server, whatever the flow. Another request that arrives meanwhile is refused at once with 429 `busy`; ask again shortly. The refusal keeps the CPU and memory use bounded and needs no queue; a client that wants many stills sends them one after the other.
 
 ### Going live by itself
 

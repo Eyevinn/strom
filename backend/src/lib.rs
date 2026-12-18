@@ -188,6 +188,10 @@ pub async fn create_app_with_config(
             get(api::replay::get_source_offsets).patch(api::replay::patch_source_offsets),
         )
         .route(
+            "/flows/{id}/replay-still/{source_id}",
+            get(api::replay::replay_still),
+        )
+        .route(
             "/flows/{id}/webrtc-stats",
             get(api::flows::get_webrtc_stats),
         )

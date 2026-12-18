@@ -705,6 +705,26 @@ fn unsupported_stream(streams: &[String]) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The short-lived pipelines made on this thread, for a test that
+    /// checks none is left alive (test builds only).
+    static MADE: std::cell::RefCell<Vec<gst::glib::WeakRef<gst::Pipeline>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Note a short-lived pipeline made on this thread (test builds only).
+#[cfg(test)]
+pub(super) fn track_pipeline(pipeline: &gst::Pipeline) {
+    MADE.with(|m| m.borrow_mut().push(pipeline.downgrade()));
+}
+
+/// The pipelines noted on this thread since the last call (test builds only).
+#[cfg(test)]
+pub(super) fn take_tracked() -> Vec<gst::glib::WeakRef<gst::Pipeline>> {
+    MADE.with(|m| std::mem::take(&mut *m.borrow_mut()))
+}
+
 /// Run a short-lived `appsrc ! … ! appsink` pipeline over one object, to its
 /// end of stream: what reached the appsink, and the earliest parsed PTS.
 fn run_once(
@@ -718,6 +738,8 @@ fn run_once(
         .map_err(|e| e.to_string())?
         .downcast::<gst::Pipeline>()
         .map_err(|_| "not a pipeline".to_string())?;
+    #[cfg(test)]
+    track_pipeline(&pipeline);
     let result = (|| -> Result<_, DecodeError> {
         let sink = pipeline
             .by_name("sink")
