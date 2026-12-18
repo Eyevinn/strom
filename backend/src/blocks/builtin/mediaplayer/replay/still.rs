@@ -661,7 +661,8 @@ mod tests {
             .downcast::<gst_app::AppSink>()
             .unwrap();
         p.set_state(gst::State::Playing).unwrap();
-        src.push_buffer(gst::Buffer::from_slice(jpeg.to_vec())).unwrap();
+        src.push_buffer(gst::Buffer::from_slice(jpeg.to_vec()))
+            .unwrap();
         src.end_of_stream().unwrap();
         let sample = sink
             .try_pull_sample(gst::ClockTime::from_seconds(10))
