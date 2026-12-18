@@ -15,7 +15,7 @@
 //! The leak of failed attempts against a server that is down is measured in
 //! `tests/whep_input_failed_attempts_test.rs`, its own test binary.
 
-use crate::common;
+pub mod common;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

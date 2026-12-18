@@ -119,7 +119,6 @@ pub mod vision_mixer_source_resize_test;
 pub mod vision_mixer_underlay_upload_test;
 pub mod vision_mixer_videoformat_input_test;
 pub mod volume_ramp_test;
-pub mod whep_input_reconnect_test;
 pub mod whep_input_video_test;
 pub mod whep_output_latency_test;
 pub mod whep_output_level_change_test;
