@@ -103,6 +103,11 @@ fn tap(
         .build()
         .unwrap();
     let sink = gst_app::AppSink::builder().sync(false).build();
+    // Not `async`: the sink does not hold the pipeline in PAUSED until it has
+    // a buffer. `videorate` keeps the first frame until the next one arrives,
+    // and live sources send nothing while the pipeline is PAUSED, so a sink
+    // that waits for its preroll buffer waits for ever.
+    sink.set_property("async", false);
     pipeline
         .add_many([&convert, &caps, sink.upcast_ref()])
         .unwrap();
@@ -342,9 +347,9 @@ fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
             .map(|s| s.made.lock().unwrap().len())
             .collect();
         panic!(
-            "no frames on the outputs: {:?}; state {:?}; made per input {:?}; reached input_i {:?}; bus: {:#?}",
+            "no frames on the outputs: {:?}; state {:?} (result, current, pending); made per input {:?}; reached input_i {:?}; bus: {:#?}",
             seen,
-            pipeline.current_state(),
+            pipeline.state(gst::ClockTime::ZERO),
             made,
             reached_now,
             messages
@@ -357,9 +362,9 @@ fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
     std::thread::sleep(Duration::from_millis(400));
     assert!(reached[0].load(Ordering::SeqCst) > 5, "shown input 0 flows");
     assert!(reached[1].load(Ordering::SeqCst) > 5, "shown input 1 flows");
-    for i in 2..INPUTS {
+    for (i, count) in reached.iter().enumerate().skip(2) {
         assert_eq!(
-            reached[i].load(Ordering::SeqCst),
+            count.load(Ordering::SeqCst),
             0,
             "a buffer of hidden input {} reached input_{}",
             i,
