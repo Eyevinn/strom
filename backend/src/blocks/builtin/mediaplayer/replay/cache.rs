@@ -1775,6 +1775,18 @@ mod tests {
     /// Run a fetcher on `mock` (prefetch 2 s) for `run`, after seeking the
     /// group to `seek_s` seconds TAI once the source is known.
     fn run_fetcher(mock: Arc<Mock>, seek_s: Option<i64>, run: Duration) {
+        run_fetcher_until(mock, seek_s, run, || false);
+    }
+
+    /// Like `run_fetcher`, but returns as soon as `done()` holds (polled every
+    /// 5 ms) and otherwise after `limit`. For waiting on an event whose timing
+    /// depends on the host (backoff plus a loaded CI runner).
+    fn run_fetcher_until(
+        mock: Arc<Mock>,
+        seek_s: Option<i64>,
+        limit: Duration,
+        done: impl Fn() -> bool,
+    ) {
         let timeline = super::super::timeline::get_or_create(uuid::Uuid::new_v4(), "g");
         let stats = Arc::new(PlayerStats::new("p"));
         timeline.register_player(&stats);
@@ -1802,7 +1814,10 @@ mod tests {
                 )
                 .unwrap();
         }
-        std::thread::sleep(run);
+        let t0 = Instant::now();
+        while !done() && t0.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         stop.store(true, Ordering::Relaxed);
     }
 
@@ -1982,8 +1997,12 @@ mod tests {
             fetch_panics: true,
             ..Mock::build(10, 1, false, false)
         });
-        run_fetcher(Arc::clone(&mock), None, Duration::from_millis(1200));
-        // The slot is freed and the segment retried after its backoff.
+        // The slot is freed and the segment retried after its backoff. Wait for
+        // the retry up to a generous deadline instead of a fixed run time: it
+        // fails only if the count stays at 1 until the deadline.
+        run_fetcher_until(Arc::clone(&mock), None, Duration::from_secs(10), || {
+            mock.fetches_of(100) >= 2
+        });
         assert!(mock.fetches_of(100) >= 2);
     }
 
