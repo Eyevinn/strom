@@ -207,11 +207,8 @@ impl PlayerStats {
     /// [`TrackIds::label`](super::super::track_ids::TrackIds::label)), for
     /// the tracks found. A track the source names no label for keeps its.
     pub fn note_audio_labels(&self, ids: &super::super::track_ids::TrackIds) {
-        for (k, slot) in lock(&self.audio_track_labels).iter_mut().enumerate() {
-            if let Some(l) = ids.label(k) {
-                *slot = Some(l.to_string());
-            }
-        }
+        // REVERT CHECK (throwaway): labels are not set.
+        let _ = ids;
     }
 
     pub fn new(block_id: &str) -> Self {

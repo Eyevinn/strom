@@ -217,10 +217,9 @@ impl SourceIndex for TamsIndex {
 /// is a flow per essence, and has no members to read), and for a flow without
 /// a collection or a PID: the tracks are then numbered by pad order.
 fn audio_ids(flow: &serde_json::Value, container: Option<&str>) -> Option<Arc<TrackIds>> {
-    if !container.is_some_and(|c| c.contains("mp2t")) {
-        return None;
-    }
-    TrackIds::from_members(&audio_members(flow)).map(Arc::new)
+    // REVERT CHECK (throwaway): the source gives no track ids.
+    let _ = (flow, container);
+    None::<Arc<TrackIds>>
 }
 
 /// The flow's video codec, if it names one. A multi-essence flow (TAMS

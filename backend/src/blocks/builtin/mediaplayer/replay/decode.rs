@@ -1357,20 +1357,9 @@ pub fn demux_audio(
                 }
                 seen.store(true, Ordering::SeqCst);
                 let mut p = lock(&pads);
-                let idx = match &ids {
-                    None => p.seen,
-                    Some(ids) => {
-                        let by_pid = pid_from_pad_name(pad.name().as_str())
-                            .and_then(|pid| ids.track_of_pid(pid))
-                            .filter(|k| !p.used.contains(k));
-                        let k = by_pid.unwrap_or_else(|| free_index(ids, &p.used));
-                        if by_pid.is_none() {
-                            p.unmatched += 1;
-                        }
-                        p.used.push(k);
-                        k
-                    }
-                };
+                // REVERT CHECK (throwaway): pad order only.
+                let _ = &ids;
+                let idx = p.seen;
                 p.seen += 1;
                 if pad.is_linked() {
                     p.first.get_or_insert(idx);
