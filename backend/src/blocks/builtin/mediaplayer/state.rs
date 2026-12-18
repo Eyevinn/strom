@@ -278,7 +278,12 @@ impl MediaPlayerState {
         internal.use_clock(Some(&clock));
         internal.set_start_time(gst::ClockTime::NONE);
         internal.set_base_time(base);
-        let _ = internal.set_clock(Some(&clock));
+        if internal.set_clock(Some(&clock)).is_err() {
+            warn!(
+                "Media Player {}: an element refused the flow clock, it may not pace its buffers",
+                self.block_id
+            );
+        }
         true
     }
 
@@ -716,7 +721,8 @@ impl MediaPlayerState {
         };
         if is_stopped(pipeline) {
             // Before the source starts, so the bridge chains it brings up
-            // pace their first buffers too.
+            // pace their first buffers too. False only means the flow is not
+            // playing yet, which the second call below handles.
             self.follow_main_clock(pipeline);
             self.expect_source();
             self.up_from_ready(pipeline, gst::State::Paused)
@@ -806,7 +812,14 @@ impl MediaPlayerState {
                     .flatten()
                     .filter(|e| e.is::<gst_app::AppSink>())
                 {
-                    let _ = sink.set_state(gst::State::Paused);
+                    if let Err(e) = sink.set_state(gst::State::Paused) {
+                        warn!(
+                            "Media Player {}: failed to pause {}, it may keep sending: {}",
+                            self.block_id,
+                            sink.name(),
+                            e
+                        );
+                    }
                 }
             })
         };

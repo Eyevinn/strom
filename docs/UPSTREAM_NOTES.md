@@ -35,8 +35,10 @@ workaround can go once we move past that version.
   PLAYING: data keeps flowing with the pipeline reporting its target as PAUSED. The player
   pauses its appsinks itself.
 - **Repro:** not possible with `gst-launch-1.0`; the two tests below.
-- **Hint:** read in `gstelement.c`, not traced: `gst_element_set_state_func` only updates the
-  target and pending state while a change is under way.
+- **Hint:** read in `gstelement.c` at 1.28.8, not traced: while a change is under way,
+  `gst_element_set_state_func` returns after updating the target and pending state (`was_busy`)
+  if the pending state is at or below the requested one, or the next state is already the
+  requested one. A pause after a sink was added while playing is the first case.
 - **Tests:** `media_player_stop_test::stop_right_after_a_load_stops_both_streams` and
   `bridge::tests::a_pause_after_a_late_link_reaches_every_appsink`.
 - **Upstream:** not searched.
