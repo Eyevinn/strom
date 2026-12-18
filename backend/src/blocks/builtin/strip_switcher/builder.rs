@@ -1822,8 +1822,6 @@ mod tests {
         ));
     }
 
-    /// One PATCH with program, preview and strip_set applies them in a fixed
-    /// order whatever the order of the request's keys.
     #[test]
     fn the_gates_follow_program_preview_and_strip_set() {
         let r = built(&[
@@ -1865,6 +1863,8 @@ mod tests {
         assert_eq!(open(), [2, 3, 4, 5]);
     }
 
+    /// One PATCH with program, preview and strip_set applies them in a fixed
+    /// order whatever the order of the request's keys.
     #[test]
     fn a_patch_applies_program_then_preview_then_strip_set() {
         // The function the state's PATCH path calls; a demonstration of the
