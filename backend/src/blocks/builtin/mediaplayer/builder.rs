@@ -1114,7 +1114,7 @@ mod tests {
             ("num_audio_tracks", PropertyValue::UInt(2)),
         ]);
         assert_eq!(names(&timeline), ["video_out"]);
-        // `audio` adds the audio output; an export has none.
+        // `audio` adds the audio output, an export too.
         let with_audio = |extra: &[(&str, PropertyValue)]| {
             let mut v = vec![mode("timeline"), ("audio", PropertyValue::Bool(true))];
             v.extend(extra.iter().cloned());
@@ -1123,7 +1123,7 @@ mod tests {
         assert_eq!(with_audio(&[]), ["video_out", "audio_out"]);
         assert_eq!(
             with_audio(&[("pacing", PropertyValue::String("offline".to_string()))]),
-            ["video_out"]
+            ["video_out", "audio_out"]
         );
         // So does a player that only the legacy properties put in timeline mode.
         let legacy = props_of(&[("replay_group", PropertyValue::String("g".to_string()))]);
