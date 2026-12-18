@@ -267,17 +267,24 @@ fn failed_attempts_against_a_down_server_do_not_grow_threads_or_fds() {
         "an attempt built a new whepsrc although the server was down"
     );
 
-    eprintln!("attempt  rss_kb (change)  threads (change)  fds (change)");
+    let mut report = String::new();
+    report.push_str(&format!(
+        "EVIDENCE #1356 (deliberate panic): failed attempts against a closed port, {} measured \
+         attempts after {} warm-up attempts, process-wide counts read from /proc/self.\n",
+        samples.len(),
+        WARM_UP
+    ));
+    report.push_str("attempt  rss_kb (change)  threads (change)  fds (change)\n");
     let mut previous: Option<Sample> = None;
     for (n, s) in &samples {
         let (dr, dt, df) = match previous {
             Some(p) => (s.rss_kb - p.rss_kb, s.threads - p.threads, s.fds - p.fds),
             None => (0, 0, 0),
         };
-        eprintln!(
-            "{:>7}  {:>8} ({:>+5})  {:>7} ({:>+3})  {:>4} ({:>+3})",
+        report.push_str(&format!(
+            "{:>7}  {:>8} ({:>+5})  {:>7} ({:>+3})  {:>4} ({:>+3})\n",
             n, s.rss_kb, dr, s.threads, dt, s.fds, df
-        );
+        ));
         previous = Some(*s);
     }
     let rss: Vec<i64> = samples.iter().map(|(_, s)| s.rss_kb).collect();
@@ -285,24 +292,23 @@ fn failed_attempts_against_a_down_server_do_not_grow_threads_or_fds() {
     let fds: Vec<i64> = samples.iter().map(|(_, s)| s.fds).collect();
     let steps = (samples.len() - 1) as i64;
     let rss_per_attempt = (rss.last().unwrap() - rss.first().unwrap()) / steps;
-    eprintln!(
-        "over {} attempts: rss {:+} kB per attempt, {:+} kB over 3,000 attempts (a day of 30 s \
-         retries); threads {:+}; fds {:+}",
-        samples.len(),
+    report.push_str(&format!(
+        "summary: first attempt {} rss {} kB, threads {}, fds {}; last attempt {} rss {} kB, \
+         threads {}, fds {}; growth per attempt: rss {:+} kB, threads {:+}, fds {:+}; threads \
+         grow monotonically: {}, fds grow monotonically: {}\n",
+        samples.first().unwrap().0,
+        rss.first().unwrap(),
+        threads.first().unwrap(),
+        fds.first().unwrap(),
+        samples.last().unwrap().0,
+        rss.last().unwrap(),
+        threads.last().unwrap(),
+        fds.last().unwrap(),
         rss_per_attempt,
-        rss_per_attempt * 3000,
-        threads.last().unwrap() - threads.first().unwrap(),
-        fds.last().unwrap() - fds.first().unwrap()
-    );
-
-    assert!(
-        !grows_monotonically(&threads),
-        "threads grow with every failed attempt: {:?}",
-        threads
-    );
-    assert!(
-        !grows_monotonically(&fds),
-        "open file descriptors grow with every failed attempt: {:?}",
-        fds
-    );
+        (threads.last().unwrap() - threads.first().unwrap()) / steps,
+        (fds.last().unwrap() - fds.first().unwrap()) / steps,
+        grows_monotonically(&threads),
+        grows_monotonically(&fds)
+    ));
+    panic!("{}", report);
 }

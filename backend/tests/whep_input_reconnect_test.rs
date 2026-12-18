@@ -19,7 +19,7 @@ pub mod common;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -27,6 +27,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_webrtc::WebRTCPeerConnectionState;
 use strom::blocks::builtin::get_builder;
+use strom::blocks::builtin::whep::input::attempts_for_test;
 use strom_types::PropertyValue;
 
 /// Elements this test needs on top of the statically linked WebRTC plugins;
@@ -383,11 +384,36 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
     client.wait_for_first_media((25, 5), Duration::from_secs(30));
     client.assert_alive("after the first media");
 
-    for restart in 1..=2 {
+    // Per restart: (restart, server stop to first new reconnect attempt, if one was
+    // seen, server stop to media back).
+    let mut figures: Vec<(u32, Option<Duration>, Duration)> = Vec::new();
+
+    for restart in 1..=2u32 {
         let old_whepsrc = client.whepsrc();
 
         // The server goes away: the client has no session until it notices.
         let lost_at = Instant::now();
+        // Detection: the supervisor's attempt counter (process-wide; this test
+        // binary has no other WHEP Input) rising above its value at the stop,
+        // polled every 10 ms. The counter rises when an attempt starts, i.e.
+        // after the supervisor has noticed the loss and waited its first
+        // backoff step (1 s on the real schedule).
+        let attempts_at_stop = attempts_for_test();
+        let detected: Arc<Mutex<Option<Duration>>> = Arc::new(Mutex::new(None));
+        let watcher_stop = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let detected = Arc::clone(&detected);
+            let watcher_stop = Arc::clone(&watcher_stop);
+            std::thread::spawn(move || {
+                while !watcher_stop.load(Ordering::SeqCst) {
+                    if attempts_for_test() > attempts_at_stop {
+                        *detected.lock().unwrap() = Some(lost_at.elapsed());
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
         drop(server);
         let down_until = Instant::now() + DOWN_TIME;
         while Instant::now() < down_until {
@@ -403,12 +429,15 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
         // Buffers still in flight when the server stopped were counted above;
         // media after the restart adds well over this much.
         let waited = client.wait_for_media(from, (50, 10), RECOVERY_BOUND);
+        let media_back = lost_at.elapsed();
         eprintln!(
             "restart {}: media back {:?} after the server stopped ({:?} of it waiting here)",
-            restart,
-            lost_at.elapsed(),
-            waited
+            restart, media_back, waited
         );
+        watcher_stop.store(true, Ordering::SeqCst);
+        watcher.join().expect("detection watcher");
+        let detection = *detected.lock().unwrap();
+        figures.push((restart, detection, media_back));
 
         // The lost session's whepsrc is NULL and out of the pipeline once
         // replaced. Whether it is also finalized is up to upstream (see the
@@ -443,6 +472,24 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
     client.assert_alive("after two restarts");
     drop(client);
     drop(server);
+
+    // Deliberate failure of this throwaway run: CI prints the figures.
+    let mut report = String::from(
+        "EVIDENCE #1356 (deliberate panic). Per restart, measured from the moment the test \
+         dropped the WHEP server pipeline. 'detection' = time until the reconnect \
+         supervisor's attempt counter (attempts_for_test) first rose, polled every 10 ms; \
+         the counter rises when an attempt starts, which is after loss detection plus the \
+         first backoff step (1 s on the real schedule), so the loss was noticed about 1 s \
+         before the figure. 'media back' = time from the same moment until 50 audio and 10 video \
+         buffers arrived after the restart (the server was down for 3 s first).\n",
+    );
+    for (restart, detection, media_back) in &figures {
+        report.push_str(&format!(
+            "restart {}: detection {:?}, media back {:?}\n",
+            restart, detection, media_back
+        ));
+    }
+    panic!("{}", report);
 }
 
 /// What is left of an element that should have been finalized, to name what
