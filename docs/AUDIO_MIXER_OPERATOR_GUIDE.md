@@ -25,7 +25,7 @@ flowchart LR
     CH["Channel Strip<br/>Gain · HPF · Gate · Comp ·<br/>EQ · Pan · Fader · Mute"]:::input
     GRP["Group Buses<br/>1 … 32"]:::bus
     AUX["Aux Buses<br/>1 … 32<br/>(pre/post)"]:::bus
-    MAIN["Main Bus<br/>Comp · EQ · Limiter ·<br/>Master Fader"]:::bus
+    MAIN["Main Bus<br/>Comp · EQ · Master Fader ·<br/>Limiter"]:::bus
     SOLO["Solo Bus<br/>(PFL + AFL)"]:::solo
     MON["Monitor Bus<br/>auto: Main ⇄ Solo"]:::bus
     MAIN_OUT["Main Out"]:::out
@@ -177,7 +177,7 @@ Every channel can be independently routed to **Main**, to any of the
 ### 4.1 Main bus
 
 ```
-   Channel sends ──►  MAIN MIX  ──►  COMP  ──►  EQ  ──►  LIMITER  ──►  MASTER FADER + MUTE  ──►  METER  ──►  MAIN OUT
+   Channel sends ──►  MAIN MIX  ──►  COMP  ──►  EQ  ──►  MASTER FADER + MUTE  ──►  LIMITER  ──►  METER  ──►  MAIN OUT
    Group   sends ──►
 ```
 
@@ -185,9 +185,9 @@ Every channel can be independently routed to **Main**, to any of the
 |---|---|---|---|
 | **Comp** | Thresh −60…0 · Ratio 1:1…20:1 · Atk 0–200 ms · Rel 10–1000 ms · Makeup 0…+24 dB · Knee −24…0 dB | disabled, same defaults as channel comp | Bus glue compressor. |
 | **EQ** | 4 bell bands, Gain ±15 dB, Q 0.1–10 | disabled, flat (80 / 400 / 2000 / 8000 Hz) | Tonal correction of the whole mix. |
-| **Limiter** | Threshold −20 … 0 dB | disabled, −3 dB | Final brick-wall. Leave enabled in live use. |
 | **Master Fader** | 0.0 … 2.0 (≈ −∞ … +6 dB) | 1.0 (unity) | Anti-zipper 20 ms ramp. |
 | **Main Mute** | On/Off | Off | 30 ms anti-click ramp on toggle. |
+| **Limiter** | Threshold −20 … 0 dB | enabled, −3 dB | Final brick-wall, after the master fader, so a fader above unity cannot push the output past the ceiling. Leave enabled in live use. |
 | **Meter (main)** | RMS + Peak + Decay | always on | **Tap is post-master-fader/mute, post-limiter** — true output level. |
 
 ### 4.2 Group buses (subgroups)
@@ -333,7 +333,7 @@ All meters update at **100 ms** and report RMS, Peak and Decay.
 | Main mute | Off |
 | Main Compressor | disabled |
 | Main EQ | disabled, flat |
-| Main Limiter | disabled, −3 dB |
+| Main Limiter | enabled, −3 dB |
 | Group / Aux master fader | 1.0 (unity) |
 | Group / Aux master mute | Off |
 | Monitor master fader | 1.0 (unity) |
