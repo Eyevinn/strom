@@ -50,6 +50,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 - Replay page: the timeline window keeps the playhead in its right half. Near live the window ends at the live edge; further behind, the playhead stays in the middle and a LIVE tab at the right edge shows how far live is past the scale (click to go live). A finished recording ends the window at its last frame
 
 ### Fixed
+- TAMS Output: a failure in its own branch (a muxer or segmenter answering an error) stays in that branch. The input drops its buffers from then on, and the source and the other branches on the same tee keep running. Before, the error went back through the tee and stopped them (#962, #1354). Reporting the failure to the user is not part of this change
 - WHIP Input: a second "ICE gathering complete" on a publisher's WebRTC session no longer aborts Strom. The WHIP server in `whipserversrc` panics on it inside a GStreamer callback (gst-plugin-webrtc 0.15.4), which ends the process and every flow in it. The block now lets the first one through and drops later ones, with a warning (#1289, see UPSTREAM_NOTES.md)
 - Replay audio: an object with no audio (a video-only source with `audio` on) gives no audio, not a data stream error for every segment; an audio pad is recognised by its name when its caps are not set yet.
 - Replay: ending a `follow` (a leader that is gone, or `unfollow`) ends only the follow it looked at, so a `follow` applied in between is not wiped; `unfollow` answers 409 when the follow changed meanwhile.

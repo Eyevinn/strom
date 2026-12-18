@@ -21,12 +21,21 @@
 //! The unit tests in `branch_guard.rs` pin the return mapping, including that
 //! `FLUSHING` is passed upstream (an end-to-end `FLUSHING` cannot be made to
 //! happen on demand).
+//!
+//! TAMS Output is guarded the same way (#1354):
+//! `an_error_from_the_tams_branch_does_not_stop_the_source` builds it through the
+//! real `TamsOutputBuilder` and refuses at its `appsink`. It fails with the
+//! boundary removed (the TAMS input built as a plain `identity` instead of
+//! `branch_guard_input`).
+//!
 //! `a_buffer_without_pts_into_mp4_does_not_stop_the_source` is the exception:
 //! the recorder's muxer-intake probe already drops a buffer without PTS, so it
 //! passes with or without the boundary and guards the end-to-end claim only.
 
 use crate::recorder::{self, *};
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,6 +43,8 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use strom::blocks::builtin::tams_output::{segment_dir, TamsOutputBuilder};
+use strom::blocks::BlockBuilder;
 use strom_types::PropertyValue;
 
 /// Fewest buffers the counting leg must receive in `WINDOW`: a third of what a
@@ -381,4 +392,120 @@ fn an_error_in_the_video_branch_does_not_stop_the_source() {
 #[test]
 fn an_error_in_the_audio_branch_does_not_stop_the_source() {
     run_mp4_track_refusing("rec_guard_audio", Track::Audio, gst::FlowError::Error);
+}
+
+/// Nothing listens here. The test never runs the block's setup hooks, so no
+/// upload is tried.
+const UNREACHABLE_GATEWAY: &str = "http://127.0.0.1:9";
+
+/// Removes the TAMS Output's segment directory when the test ends.
+struct SegmentDirCleanup(PathBuf);
+
+impl Drop for SegmentDirCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// TAMS Output: the branch behind `video_input_0` answers `ERROR`.
+///
+/// The block is built through the real `TamsOutputBuilder` (MPEG-TS, one video
+/// track) and fed from a live H.264 source through a `tee`, with the counting
+/// `appsink` on the other leg. The failure is injected at the block's own video
+/// `appsink`, which the segmenter would otherwise drain: a BUFFER probe on its
+/// sink pad takes each buffer and answers `ERROR`, so the refusal goes back
+/// through the `h264parse` the block inserts, to the input element, as a failing
+/// segmenter or muxer would. The setup hooks are not run: the segmenter and the
+/// uploader are not what is under test, and the probe stands where they take
+/// the buffers.
+///
+/// With the input a plain `identity` (the boundary removed) the refusal goes
+/// straight to the tee and stops the source, or the buffers keep going into the
+/// failed branch: the counting leg falls short, or the branch-dropped count
+/// keeps growing.
+#[test]
+fn an_error_from_the_tams_branch_does_not_stop_the_source() {
+    if !crate::common::plugins_available(&[
+        "tee",
+        "appsink",
+        "capsfilter",
+        "videotestsrc",
+        "x264enc",
+        "h264parse",
+        "mpegtsmux",
+    ]) {
+        return;
+    }
+    let instance_id = format!("tams_guard_{}", uuid::Uuid::new_v4().simple());
+    let _cleanup = SegmentDirCleanup(segment_dir(UNREACHABLE_GATEWAY, &instance_id, "mux"));
+
+    let properties: HashMap<String, PropertyValue> = [
+        (
+            "gateway_url".to_string(),
+            PropertyValue::String(UNREACHABLE_GATEWAY.into()),
+        ),
+        (
+            "container".to_string(),
+            PropertyValue::String("mpegts".into()),
+        ),
+        ("num_video_tracks".to_string(), PropertyValue::UInt(1)),
+        ("num_audio_tracks".to_string(), PropertyValue::UInt(0)),
+    ]
+    .into_iter()
+    .collect();
+
+    let pipeline = gst::Pipeline::new();
+    let ctx = crate::common::block::context();
+    let built = TamsOutputBuilder
+        .build(&instance_id, &properties, &ctx)
+        .expect("TAMS Output block builds");
+    let elements = crate::common::block::install(&pipeline, &built);
+    let input = elements
+        .get(&format!("{instance_id}:video_input_0"))
+        .expect("TAMS Output has a video input")
+        .clone();
+    let sink = elements
+        .get(&format!("{instance_id}:mux_video_sink"))
+        .expect("TAMS Output has a video appsink")
+        .clone();
+
+    let (tee, counter) = source_with_counting_leg(&pipeline);
+    tee.link(&input).expect("link tee to TAMS Output");
+
+    // The BUFFER probe takes the buffer and answers `Handled` with `ERROR`: the
+    // push into the sink fails as if the sink itself had refused it. Test-only,
+    // so the probe may count with SeqCst.
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&calls);
+    sink.static_pad("sink")
+        .expect("appsink sink pad")
+        .add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let _ = info.data.take();
+            info.flow_res = Err(gst::FlowError::Error);
+            gst::PadProbeReturn::Handled
+        });
+
+    let running = Running(pipeline.clone());
+    pipeline
+        .set_state(gst::State::Playing)
+        .expect("pipeline accepts PLAYING");
+    wait_until("the TAMS branch to refuse a buffer", || {
+        calls.load(Ordering::SeqCst) >= 1
+    });
+
+    // Let anything already in flight in the failed branch settle, then count.
+    std::thread::sleep(Duration::from_millis(300));
+    let settled = calls.load(Ordering::SeqCst);
+
+    assert_source_kept_running(&pipeline, &counter, &instance_id);
+
+    // After the first refusal the guard drops its input, so nothing more
+    // reaches the failed branch. A plain `identity` forwards every buffer.
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        settled,
+        "the TAMS branch kept receiving buffers after it had failed"
+    );
+    drop(running);
 }
