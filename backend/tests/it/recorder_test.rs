@@ -97,10 +97,7 @@ fn timeout_report(pipeline: &gst::Pipeline, recent: &VecDeque<String>) -> String
         report.push_str(&format!("  {line}\n"));
     }
     report.push_str("pipeline graph (dot):\n");
-    report.push_str(&gst::debug_bin_to_dot_data(
-        pipeline,
-        gst::DebugGraphDetails::all(),
-    ));
+    report.push_str(&pipeline.debug_to_dot_data(gst::DebugGraphDetails::all()));
     report
 }
 
