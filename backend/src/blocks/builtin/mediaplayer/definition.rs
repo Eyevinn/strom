@@ -230,7 +230,7 @@ pub fn media_player_definition() -> BlockDefinition {
             ExposedProperty {
                 name: AUDIO_PROPERTY.to_string(),
                 label: "Audio".to_string(),
-                description: "Real-time replay: decode the source's audio and add an audio_out pad. Heard at 1x forward only, silent otherwise. A source with several audio tracks is heard as their sum; the group's audio command can choose tracks with audio_tracks (0-based, absent = all). Off = video only."
+                description: "Real-time replay: decode the source's audio and add an audio_out pad. Heard at 1x forward only, silent otherwise. A source with several audio tracks is heard as their sum; the group's audio command can choose tracks with audio_tracks (0-based, absent = all). Tracks are numbered by the order of the source's audio pads; a TAMS MPEG-TS recording from TAMS Output is numbered by the PIDs of its flow collection members instead. Recordings with container=mp4 are not (each essence is a flow of its own). Off = video only."
                     .to_string(),
                 property_type: PropertyType::Bool,
                 default_value: Some(PropertyValue::Bool(false)),

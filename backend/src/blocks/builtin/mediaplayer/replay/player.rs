@@ -503,7 +503,9 @@ impl ReplayPlayer {
             return Ok(());
         };
         let stats = lane.stats();
-        let container = lane.store().info().and_then(|i| i.container);
+        let info = lane.store().info();
+        let container = info.as_ref().and_then(|i| i.container.clone());
+        let audio_ids = info.and_then(|i| i.audio_ids);
         let started = Instant::now();
         let audio_bytes = self.audio_appsrc.get().map(|_| Arc::clone(&bytes));
         let result = decoder.decode(
@@ -648,7 +650,14 @@ impl ReplayPlayer {
         // was evicted meanwhile.
         if picture_bytes > 0 {
             if let (Some(b), Some(o)) = (audio_bytes, origin) {
-                let clips = self.decode_audio_clips(lane, seg, b, container.as_deref(), o);
+                let clips = self.decode_audio_clips(
+                    lane,
+                    seg,
+                    b,
+                    container.as_deref(),
+                    audio_ids.as_ref(),
+                    o,
+                );
                 if !clips.is_empty() {
                     let mut store = lock(&lane.decoded);
                     if let Some(d) = store.segments.get_mut(&seg.start_ns) {
@@ -657,6 +666,9 @@ impl ReplayPlayer {
                         let found = clips.iter().map(|c| c.track + 1).max().unwrap_or(0);
                         store.audio.replace_seg(seg.start_ns, clips);
                         stats.note_audio_tracks(found);
+                        if let Some(ids) = &audio_ids {
+                            stats.note_audio_labels(ids);
+                        }
                         if seg.duration_ns() > 0 {
                             store.bytes_per_s = total as f64 * 1e9 / seg.duration_ns() as f64;
                         }
@@ -684,6 +696,7 @@ impl ReplayPlayer {
         seg: &Segment,
         bytes: Arc<Vec<u8>>,
         container: Option<&str>,
+        ids: Option<&Arc<super::track_ids::TrackIds>>,
         origin: u64,
     ) -> Vec<AudioClip> {
         let timeout = decode_timeout(seg.duration_ns());
@@ -693,7 +706,13 @@ impl ReplayPlayer {
                 self.block_id, seg.object_id, e
             );
         };
-        let demuxed = match super::decode::demux_audio(bytes, container, timeout, &self.threads) {
+        let demuxed = match super::decode::demux_audio(
+            bytes,
+            container,
+            timeout,
+            &self.threads,
+            ids.cloned(),
+        ) {
             Ok(d) if !d.tracks.is_empty() => d,
             Ok(_) => return Vec::new(),
             Err(e) => {
@@ -701,6 +720,20 @@ impl ReplayPlayer {
                 return Vec::new();
             }
         };
+        if (ids.is_none() || demuxed.unmatched > 0)
+            && !lane.audio_ids_logged.swap(true, Ordering::Relaxed)
+        {
+            info!(
+                "Replay {}: the audio tracks of this source are numbered by the demuxer's pad \
+                 order ({})",
+                self.block_id,
+                if ids.is_none() {
+                    "the source does not name its audio tracks by PID"
+                } else {
+                    "a pad has a PID that no member of the flow has"
+                }
+            );
+        }
         if demuxed.discarded > 0 && !lane.audio_discard_logged.swap(true, Ordering::Relaxed) {
             info!(
                 "Replay {}: the source has more than {} audio tracks; the {} beyond are discarded",
@@ -721,7 +754,10 @@ impl ReplayPlayer {
                 .filter(|s| s.start_ns < seg.start_ns && (s.end_ns - seg.start_ns).abs() <= SLACK)
                 .max_by_key(|s| s.start_ns);
             prev.and_then(|p| store.bytes(p.start_ns))
-                .and_then(|b| super::decode::demux_audio(b, container, timeout, &self.threads).ok())
+                .and_then(|b| {
+                    super::decode::demux_audio(b, container, timeout, &self.threads, ids.cloned())
+                        .ok()
+                })
                 .map(|d| {
                     d.tracks
                         .iter()
@@ -1954,6 +1990,7 @@ mod tests {
                 container: Some("video/mp2t".into()),
                 codec: self.codec.clone(),
                 absolute_time: true,
+                audio_ids: None,
             })
         }
         async fn list(&self, start: i64, end: i64) -> anyhow::Result<Vec<Segment>> {
