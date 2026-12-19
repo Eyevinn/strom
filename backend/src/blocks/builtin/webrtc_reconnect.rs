@@ -22,10 +22,9 @@
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_webrtc::{WebRTCICEConnectionState, WebRTCPeerConnectionState};
-use std::collections::HashSet;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
@@ -243,7 +242,6 @@ pub(crate) fn watch_rtpbin(
     watch: &Arc<SessionWatch>,
     generation: u64,
 ) -> bool {
-    diag_rtpbin(rtpbin, generation);
     if gst::glib::subclass::signal::SignalId::lookup("on-ssrc-active", rtpbin.type_()).is_none() {
         return false;
     }
@@ -604,113 +602,4 @@ mod tests {
         watch.begin_session();
         assert_eq!(watch.reports.load(Ordering::SeqCst), 0);
     }
-}
-
-/// TEMPORARY (#1357), to be removed: name of the env var that turns on the RTCP
-/// diagnostics of [`diag_rtpbin`].
-const RTCP_DIAG_ENV: &str = "STROM_WHIP_RTCP_DIAG";
-
-/// TEMPORARY (#1357), to be removed. Whether the RTCP diagnostics are on.
-pub(crate) fn rtcp_diag_enabled() -> bool {
-    std::env::var_os(RTCP_DIAG_ENV).is_some()
-}
-
-/// TEMPORARY (#1357), to be removed. With `STROM_WHIP_RTCP_DIAG` set, print
-/// every emission of the rtpbin signals that might tell a sender about the
-/// receiver's reports, and every RTCP packet an rtpsession receives, each line
-/// starting with `RTCPDIAG`. Only signals the type has are connected. The
-/// handlers keep no reference to an element and run once per RTCP event, never
-/// per buffer.
-pub(crate) fn diag_rtpbin(rtpbin: &gst::Element, generation: u64) {
-    if !rtcp_diag_enabled() {
-        return;
-    }
-    let rtpbin_name = rtpbin.name().to_string();
-    eprintln!(
-        "RTCPDIAG rtpbin-seen rtpbin={} generation={} gst={}",
-        rtpbin_name,
-        generation,
-        gst::version_string()
-    );
-    let seen: Arc<Mutex<HashSet<u32>>> = Arc::default();
-    for signal in [
-        "on-ssrc-active",
-        "on-sender-ssrc-active",
-        "on-new-ssrc",
-        "on-ssrc-sdes",
-    ] {
-        if gst::glib::subclass::signal::SignalId::lookup(signal, rtpbin.type_()).is_none() {
-            eprintln!(
-                "RTCPDIAG no-signal rtpbin={} generation={} signal={}",
-                rtpbin_name, generation, signal
-            );
-            continue;
-        }
-        let name = rtpbin_name.clone();
-        let seen = Arc::clone(&seen);
-        rtpbin.connect(signal, false, move |values| {
-            let session = values.get(1).and_then(|v| v.get::<u32>().ok());
-            let ssrc = values.get(2).and_then(|v| v.get::<u32>().ok());
-            eprintln!(
-                "RTCPDIAG signal={} rtpbin={} generation={} session={:?} ssrc={:?}",
-                signal, name, generation, session, ssrc
-            );
-            let from = values.first().and_then(|v| v.get::<gst::Element>().ok());
-            if let (Some(id), Some(rtpbin)) = (session, from) {
-                diag_session(&rtpbin, &name, id, generation, &seen);
-            }
-            None
-        });
-    }
-}
-
-/// TEMPORARY (#1357), to be removed. Print the RTCP packets rtpsession `id` of
-/// `rtpbin` receives, connecting once per id.
-fn diag_session(
-    rtpbin: &gst::Element,
-    rtpbin_name: &str,
-    id: u32,
-    generation: u64,
-    seen: &Mutex<HashSet<u32>>,
-) {
-    if !seen.lock().map(|mut s| s.insert(id)).unwrap_or(false) {
-        return;
-    }
-    // rtpbin returns an RTPSession, a GObject and not a GstElement. Checked
-    // `get`, so a wrong type cannot panic in a callback (#1283).
-    let session = rtpbin
-        .emit_by_name_with_values("get-internal-session", &[id.to_value()])
-        .and_then(|v| v.get::<Option<gst::glib::Object>>().ok())
-        .flatten();
-    let Some(session) = session else {
-        eprintln!(
-            "RTCPDIAG no-session rtpbin={} generation={} session={}",
-            rtpbin_name, generation, id
-        );
-        return;
-    };
-    let signal = "on-receiving-rtcp";
-    if gst::glib::subclass::signal::SignalId::lookup(signal, session.type_()).is_none() {
-        eprintln!(
-            "RTCPDIAG no-signal rtpbin={} generation={} session={} signal={}",
-            rtpbin_name, generation, id, signal
-        );
-        return;
-    }
-    eprintln!(
-        "RTCPDIAG session-hooked rtpbin={} generation={} session={}",
-        rtpbin_name, generation, id
-    );
-    let name = rtpbin_name.to_string();
-    session.connect(signal, false, move |values| {
-        let size = values
-            .get(1)
-            .and_then(|v| v.get::<gst::Buffer>().ok())
-            .map(|b| b.size());
-        eprintln!(
-            "RTCPDIAG signal={} rtpbin={} generation={} session={} bytes={:?}",
-            signal, name, generation, id, size
-        );
-        None
-    });
 }

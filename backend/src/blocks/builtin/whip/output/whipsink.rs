@@ -489,17 +489,14 @@ fn watch_element(
     reports_counted: &AtomicBool,
     generation: u64,
 ) {
-    let name = element.name();
-    if crate::blocks::builtin::webrtc_reconnect::rtcp_diag_enabled() {
-        // TEMPORARY (#1357), to be removed.
-        eprintln!(
-            "RTCPDIAG element-seen name={} generation={}",
-            name, generation
-        );
-    }
-    if name.starts_with("webrtcbin") {
+    // Match on the factory, not the instance name: whipsink names its webrtcbin
+    // "whip-webrtcbin", which a name prefix test misses, so the session never
+    // looked connected and was rebuilt after the attempt timeout.
+    let factory = element.factory().map(|f| f.name());
+    let factory = factory.as_deref();
+    if factory == Some("webrtcbin") {
         watch_webrtcbin(element, watch, generation);
-    } else if name.starts_with("rtpbin") {
+    } else if factory == Some("rtpbin") {
         if watch_rtpbin(element, watch, generation) {
             reports_counted.store(true, Ordering::SeqCst);
         } else {
