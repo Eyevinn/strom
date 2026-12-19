@@ -234,7 +234,12 @@ impl PipelineManager {
                         flow_id,
                         warning: warning_msg,
                         source,
-                        contained,
+                        contained: contained.or_else(|| {
+                            Some(strom_types::ContainedFailure {
+                                block_id: "x".to_string(),
+                                part: None,
+                            })
+                        }),
                     });
                 }
                 MessageView::Info(inf) => {
