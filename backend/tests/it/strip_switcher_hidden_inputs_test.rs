@@ -456,8 +456,17 @@ fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
         };
         if was_hidden {
             let made = made_at(&sources[input], residue);
+            // The source stamps a frame just before `push_buffer`, so a frame
+            // stamped a few tens of microseconds before `asked` can still be
+            // pushed after the cut: the stamp is not the moment it entered the
+            // pipeline. That is a measurement gap (macOS CI saw 29 and 64 us),
+            // not a frame the gate let through. The tolerance is an eighth of
+            // a frame, far below the 40 ms age of a frame made for the
+            // previous interval, which is what a frame that was processed
+            // while the input was hidden would look like.
+            let tolerance = FRAME / 8;
             assert!(
-                made >= asked,
+                made + tolerance >= asked,
                 "cut {} {:?}: the first frame of input {} was made {:?} before the cut",
                 n,
                 cut,
