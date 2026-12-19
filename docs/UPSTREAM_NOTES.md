@@ -672,6 +672,28 @@ workaround can go once we move past that version.
 - **Found in:** [#1414](https://github.com/Eyevinn/strom/pull/1414), for
   [#1356](https://github.com/Eyevinn/strom/issues/1356).
 
+### webrtcsink fixes its payloader table at registration, so plugin order decides AV1
+- **Seen on:** gst-plugin-webrtc 0.15.4 and gst-plugin-rtp 0.15.4 linked statically,
+  GStreamer 1.28 (ubuntu:26.04 CI image). Not seen where `rtpav1pay` is already in the
+  registry when the webrtc plugin registers (probably Windows and macOS, UNVERIFIED).
+- **Symptom:** `whepserversink` with AV1 input posts "There is no codec present that can
+  handle the stream's type" on the first caps: "Failed to look up output caps: Unsupported
+  caps: video/x-av1 ...". H.264, H.265 and VP9 work (their payloaders are in
+  gst-plugins-good). Measured, CI run 50491628319.
+- **Repro:** register `gstrswebrtc` before `gstrsrtp` in one process, then run a WHEP output
+  with `video/x-av1` input. Untested as `gst-launch`.
+- **Hint (read in the source, not run):** `utils.rs` `CODECS` is a `LazyLock` that lists
+  payloaders once (`Codec::new` -> `get_payloader_for_codec`, utils.rs:465-475, 587, 1002-1021). The
+  first element registration reaches it, through `ObjectImpl::properties()` (webrtcsink/imp.rs:5061)
+  and the pad template (imp.rs:5851); that this happens inside `gst_element_register` is
+  UNVERIFIED. `rtpav1pay` (gst-plugin-rtp av1/pay/imp.rs:585, rank MARGINAL) is then missing,
+  AV1 has no `encoding_info`, `list_encoders_and_payloaders` (utils.rs:1108) drops it and
+  `lookup_caps` (imp.rs:4532, 4555) bails with "Unsupported caps".
+- **Tests:** `whep_output_starts_and_follows_a_size_change_av1`.
+- **Upstream:** not searched, not reported.
+- **Found in:** #1252, #1514. Strom registers the RTP plugin first
+  (`strom::gst::register_static_plugins`).
+
 ## Muxing
 
 ### `splitmuxsink`: a fragment is closed one GOP after its last frame
