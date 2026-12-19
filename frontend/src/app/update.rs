@@ -505,6 +505,7 @@ impl eframe::App for StromApp {
                             flow_id,
                             warning,
                             source,
+                            contained,
                         } => {
                             tracing::warn!(
                                 "Pipeline warning in flow {}: {} (source: {:?})",
@@ -514,7 +515,7 @@ impl eframe::App for StromApp {
                             );
                             self.add_log_entry(LogEntry::new(
                                 LogLevel::Warning,
-                                warning,
+                                warning_log_message(warning, contained.as_ref()),
                                 source,
                                 Some(flow_id),
                             ));
