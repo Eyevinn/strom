@@ -539,33 +539,50 @@ fn hold_port() -> (std::net::TcpListener, Option<std::net::UdpSocket>) {
 /// it is that something *outside* Strom holding a number keeps that number out
 /// of a reservation, and only a real bind proves that path works.
 ///
-/// The pool is `{held, a, b}`, with `a` and `b` chosen by the test (the pool
+/// The pool is `{held, a, b}`, with the numbers chosen by the test (the pool
 /// accepts any set of ports, gaps included), so no number in it is assumed free
-/// by luck of the neighbours, and no `u16` arithmetic can overflow. `a` and `b`
-/// are released just before the pool is built, and something else can still
-/// take one in that gap. A 409 is then retried with fresh ports, a bounded
-/// number of times, and the blocked ports are printed if it never succeeds.
+/// by luck of the neighbours, and no `u16` arithmetic can overflow.
+///
+/// The order matters. `take_free` probes candidates in `order_candidates`
+/// order and stops once it has enough, so a request for 2 out of 3 ports only
+/// probes `held` if it is among the first two candidates. With no run of two
+/// consecutive ports the candidates are ascending, and a run is taken first.
+/// So the test needs `held < a < b`, and either no `a, b` run (`b > a + 1`) or
+/// a run that includes `held` (`a == held + 1`). Then `held` is always probed
+/// (found blocked), and the reservation can only be `{a, b}`. Ports that do
+/// not fit are dropped and chosen again.
+///
+/// `a` and `b` are released just before the pool is built, and something else
+/// can still take one in that gap. A 409 is then retried with fresh ports, a
+/// bounded number of times, and the blocked ports are printed if it never
+/// succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_port_held_by_another_process_is_skipped_and_marked_blocked() {
-    const ATTEMPTS: usize = 5;
+    const ATTEMPTS: usize = 10;
 
     gstreamer::init().unwrap();
 
-    // Take a port the OS says is free, and hold it for the length of the test.
-    // Asking for an ephemeral one rather than naming a number keeps this from
-    // failing on whatever else happens to be listening on the build machine.
-    let (held, _held_udp) = hold_port();
-    let blocked = held.local_addr().unwrap().port();
-
     let mut last_failure = String::new();
     for attempt in 1..=ATTEMPTS {
-        // Two more free ports, held together so they are distinct from each
-        // other and from `blocked`, then released right before the probe.
-        let (tcp_a, udp_a) = hold_port();
-        let (tcp_b, udp_b) = hold_port();
-        let a = tcp_a.local_addr().unwrap().port();
-        let b = tcp_b.local_addr().unwrap().port();
-        drop((tcp_a, udp_a, tcp_b, udp_b));
+        // Three distinct ports the OS says are free, all held at once so they
+        // differ. The lowest is `held` and stays held for the whole attempt.
+        let mut three = (0..3)
+            .map(|_| {
+                let (tcp, udp) = hold_port();
+                (tcp.local_addr().unwrap().port(), tcp, udp)
+            })
+            .collect::<Vec<_>>();
+        three.sort_by_key(|(port, _, _)| *port);
+        let blocked = three[0].0;
+        let (a, b) = (three[1].0, three[2].0);
+        if !(b > a + 1 || a == blocked + 1) {
+            // `a, b` would be a run ahead of `held`: the probe would never
+            // reach `held`. Choose again.
+            last_failure = format!("attempt {attempt}: ports {{{blocked}, {a}, {b}}} unusable");
+            continue;
+        }
+        let _held = three.remove(0);
+        drop(three);
 
         // A fresh state per attempt: a failed attempt must leave nothing behind.
         let dir = TempDir::new().unwrap();
@@ -618,8 +635,6 @@ async fn a_port_held_by_another_process_is_skipped_and_marked_blocked() {
             .unwrap_or_else(|| panic!("{blocked} missing from the pool view: {pool}"));
         assert_eq!(entry["state"], json!("blocked"));
         assert_eq!(pool["free"], json!(0), "two reserved, one blocked");
-
-        drop(held);
         return;
     }
 
