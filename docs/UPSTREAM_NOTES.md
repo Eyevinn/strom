@@ -333,6 +333,39 @@ workaround can go once we move past that version.
 - **Found in:** [#1101](https://github.com/Eyevinn/strom/issues/1101),
   [#1132](https://github.com/Eyevinn/strom/pull/1132)
 
+### `tsdemux`: a second stream-start with the same stream id and group id on macOS
+- **Seen on:** the `Build (macOS)` CI runner, image `macos-26-arm64`, GStreamer from Homebrew:
+  1.28.9 in the failing job, 1.28.10_2 in the passing diagnostic job (both from the job logs).
+  Not seen on Linux CI.
+- **Symptom:** measured at `837ab108` (job 155708839120): during the start-up offset changes the
+  video pad's output carries a second stream-start with a new seqnum (28311, the first was
+  28086) but the same stream id and the same group id as the first. It reaches the output at
+  video buffer 1. Two fixes to Strom's repeat filter (`ccf54062`, `837ab108`) both still failed the test. The
+  decoder `decodebin` picked was `vtdec_hw`, but the second stream-start was already on the
+  demuxer pad. Not measured: why this happens only on macOS. A diagnostic run at `699d0a77`
+  (run 50480487506, job 155762038244, debug target and link trace on) passed all three
+  `offset_changes_*` tests, and its trace shows the filter dropping every repeat, so the
+  failure did not reproduce there and the cause is not shown.
+- **Repro:** the Strom test below, on a macOS runner. Not reduced to `gst-launch-1.0`, and not
+  run on a Mac by hand. It streams MPEG-TS over SRT into the MPEG-TS SRT input block in decode
+  mode, makes the sender stall so the block changes the pad offset, and counts stream-starts
+  after the demuxer.
+- **Hint:** all UNVERIFIED. Related to the entry above: `gst_pad_set_offset` re-sends the sticky
+  events, and Strom's `ResentStickyFilter` is meant to drop that repeat. One reading is that
+  `on_linked()` clears the filter's remembered identity when decodebin links or re-links the
+  demux pad between the two stream-starts, so the repeat looks new
+  (`strom:backend/src/gst/ts_arrival_clock.rs:542-547,640 @ 837ab108`). If so this is a Strom
+  ordering problem on that runner, not a `tsdemux` bug; it is filed here until someone with a
+  Mac can show which.
+- **Tests:** `mpegtssrt_arrival_retiming_test::offset_changes_do_not_restart_the_decoder` is
+  skipped on macOS (`backend/tests/it/mpegtssrt_arrival_retiming_test.rs:642` on `main`).
+  Its B-frame and passthrough variants run there and pass.
+- **Upstream:** not reported.
+- **Found in:** [#1484](https://github.com/Eyevinn/strom/issues/1484), tried in
+  [#1496](https://github.com/Eyevinn/strom/pull/1496) (not merged). Runs: 50480487506 (job
+  155762038244, passed); job 155708839120 (failed). Related entry: "`gst_pad_set_offset`
+  re-sends stream-start, and `GstVideoDecoder` drains on it" ([#1325](https://github.com/Eyevinn/strom/issues/1325)).
+
 ### `tsdemux`: `ignore-pcr` anchors every stream once, on the first PES parsed
 - **Seen on:** GStreamer 1.28.6 (macOS, Homebrew), read in the 1.28 source. Linux not run.
 - **Symptom:** with `ignore-pcr=true`, the running time of every stream is the arrival of
