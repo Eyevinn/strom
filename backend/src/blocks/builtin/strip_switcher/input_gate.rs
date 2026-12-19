@@ -25,6 +25,12 @@
 //! [`InputGates::open_for`] opens what the new state shows (on top of what the
 //! old state showed), the selectors switch, [`InputGates::commit`] shuts the
 //! rest.
+//!
+//! Cuts can overlap (two calls of the live path at once). A change that is
+//! opened and not yet committed is *pending*: `commit` of another change keeps
+//! open what a pending change shows, because that change's selector may already
+//! point at it. Without that, the commit of cut A would shut the gate cut B had
+//! just opened, and B's input would show no frames until B committed.
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -50,8 +56,9 @@ pub struct InputGates {
     program: AtomicUsize,
     preview: AtomicUsize,
     strip_set: AtomicUsize,
-    /// Serializes live changes; the probe never takes it.
-    changes: Mutex<()>,
+    /// The changes that are opened and not yet committed. Also serializes live
+    /// changes; the probe never takes it.
+    changes: Mutex<Vec<Change>>,
 }
 
 impl InputGates {
@@ -72,7 +79,7 @@ impl InputGates {
             program: AtomicUsize::new(program),
             preview: AtomicUsize::new(preview.unwrap_or(NONE)),
             strip_set: AtomicUsize::new(strip_set),
-            changes: Mutex::new(()),
+            changes: Mutex::new(Vec::new()),
         });
         gates.apply(gates.state(None), false);
         gates
@@ -119,22 +126,36 @@ impl InputGates {
     }
 
     /// Step one of a cut: open the gates of what `change` will show. Nothing
-    /// is shut yet. Call it before the selector switches.
+    /// is shut yet. Call it before the selector switches, and call
+    /// [`InputGates::commit`] with the same change afterwards.
     pub fn open_for(&self, change: Change) {
-        let _g = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.changes.lock().unwrap_or_else(|e| e.into_inner());
         self.apply(self.state(Some(change)), true);
+        pending.push(change);
     }
 
     /// Step two of a cut: record `change` and shut the gates of the inputs no
-    /// bus and no tile uses any more. Call it after the selector switched.
+    /// bus and no tile uses any more, and no other pending change will show.
+    /// Call it after the selector switched.
     pub fn commit(&self, change: Change) {
-        let _g = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = pending.iter().position(|p| *p == change) {
+            pending.remove(at);
+        }
         match change {
             Change::Program(v) => self.program.store(v, Ordering::Relaxed),
             Change::Preview(v) => self.preview.store(v, Ordering::Relaxed),
             Change::StripSet(v) => self.strip_set.store(v, Ordering::Relaxed),
         }
-        self.apply(self.state(None), false);
+        // Each gate is written once, with its final value: a gate that a
+        // pending change shows is never shut and reopened, as the probe on the
+        // streaming thread would drop a frame in between.
+        let now = self.state(None);
+        for i in 0..self.num_inputs {
+            let open =
+                self.shown(i, now) || pending.iter().any(|p| self.shown(i, self.state(Some(*p))));
+            self.open[i].store(open, Ordering::Relaxed);
+        }
     }
 
     /// Whether input `i`'s gate is open (for tests).
@@ -224,6 +245,33 @@ mod tests {
         assert!(g.is_open(4) && g.is_open(5));
         g.commit(Change::Program(5));
         assert_eq!(open_set(&g), [0, 1, 5]);
+    }
+
+    /// Two cuts that overlap: the commit of A must not shut what B has opened
+    /// and not yet committed (#1333). Fails if `commit` recomputes from the
+    /// stored state alone.
+    #[test]
+    fn a_commit_keeps_open_what_another_pending_cut_opened() {
+        let g = InputGates::new(6, 2, 1, 0, Some(1), 0);
+        g.open_for(Change::Program(4));
+        g.open_for(Change::Program(5));
+        g.commit(Change::Program(4));
+        assert!(g.is_open(5), "B's gate was shut by A's commit");
+        assert!(g.is_open(4), "A's input is on program");
+        g.commit(Change::Program(5));
+        assert_eq!(open_set(&g), [0, 1, 5]);
+    }
+
+    #[test]
+    fn overlapping_cuts_on_different_buses_and_the_strip_settle() {
+        let g = InputGates::new(8, 2, 3, 0, Some(1), 0);
+        g.open_for(Change::Preview(7));
+        g.open_for(Change::StripSet(2));
+        g.commit(Change::Preview(7));
+        // Set 2 (inputs 4 and 5) is pending: still open; set 0 is still shown.
+        assert_eq!(open_set(&g), [0, 1, 4, 5, 7]);
+        g.commit(Change::StripSet(2));
+        assert_eq!(open_set(&g), [0, 4, 5, 7]);
     }
 
     #[test]
