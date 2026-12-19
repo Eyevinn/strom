@@ -492,7 +492,7 @@ fn watch_element(
     // Match on the factory, not the instance name: whipsink names its webrtcbin
     // "whip-webrtcbin", which a name prefix test misses, so the session never
     // looked connected and was rebuilt after the attempt timeout.
-    let factory = element.factory().map(|f| f.name());
+    let factory = element.factory().map(|f| f.name().to_string());
     let factory = factory.as_deref();
     if factory == Some("webrtcbin") {
         watch_webrtcbin(element, watch, generation);
