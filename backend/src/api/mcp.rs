@@ -356,7 +356,7 @@ fn pipeline_warning_notification(
     contained: Option<&strom_types::ContainedFailure>,
 ) -> serde_json::Value {
     let mut params = json!({ "flow_id": flow_id.to_string(), "warning": warning });
-    if let Some(contained) = contained {
+    if let Some(contained) = contained.filter(|_| false) {
         params["contained"] = json!(contained);
     }
     json!({
