@@ -2863,7 +2863,7 @@
           "flows"
         ],
         "summary": "Trigger a scene transition on a compositor block.",
-        "description": "Animates the transition between two inputs on a compositor/mixer block.\nSupported transition types:\n- `cut`: Instant switch (no animation)\n- `fade`: Cross-fade via alpha blending\n- `slide_left`: New input slides in from the right\n- `slide_right`: New input slides in from the left\n- `slide_up`: New input slides in from the bottom\n- `slide_down`: New input slides in from the top",
+        "description": "Animates the transition between two inputs on a compositor/mixer block.\n\nA vision mixer takes between its own authoritative PGM/PVW bus state and\nignores `from_input`/`to_input`. A block with no live state requires them.\n\nSupported transition types:\n- `cut`: Instant switch (no animation)\n- `fade`: Cross-fade via alpha blending\n- `slide_left`: New input slides in from the right\n- `slide_right`: New input slides in from the left\n- `slide_up`: New input slides in from the bottom\n- `slide_down`: New input slides in from the top",
         "operationId": "trigger_transition",
         "parameters": [
           {
@@ -7622,6 +7622,26 @@
             "format": "int32",
             "description": "Payload type number",
             "minimum": 0
+          }
+        }
+      },
+      "ContainedFailure": {
+        "type": "object",
+        "description": "A part of a flow that failed and was contained: it is cut off so the rest of\nthe flow keeps running, and it stays off until the flow restarts. Sent in\n[`StromEvent::PipelineWarning`]; a warning without it is an ordinary one.",
+        "required": [
+          "block_id"
+        ],
+        "properties": {
+          "block_id": {
+            "type": "string",
+            "description": "The block that failed: the block instance id, as in `source` up to its first colon."
+          },
+          "part": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The part of the block that failed, for example `multiviewer` inside a vision mixer.\nAbsent when the whole block (or its input) is the part."
           }
         }
       },
@@ -14925,6 +14945,17 @@
                   "warning"
                 ],
                 "properties": {
+                  "contained": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/ContainedFailure",
+                        "description": "Present when the warning reports a contained failure: a part of the flow failed, was cut off so the rest keeps running, and stays off until the flow restarts. Absent for an ordinary warning."
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "flow_id": {
                     "type": "string",
                     "format": "uuid"
@@ -16105,10 +16136,12 @@
                   },
                   "from_input": {
                     "type": "integer",
+                    "description": "Input the take left (0-based). On a vision mixer this is what was\non PGM, not the index in the request. A PiP has no input index, so\nwhen PGM held or received one, both fields carry the request's\nindices if it sent both, and otherwise the bus's inputs with `0`\nfor the PiP. `VisionMixerStateChanged` names PiPs.",
                     "minimum": 0
                   },
                   "to_input": {
                     "type": "integer",
+                    "description": "Input the take landed on (0-based). Same PiP rule as `from_input`.",
                     "minimum": 0
                   },
                   "transition_type": {
@@ -17488,7 +17521,7 @@
       },
       "TriggerTransitionRequest": {
         "type": "object",
-        "description": "Request to trigger a transition on a compositor block.",
+        "description": "Request to trigger a transition on a compositor block.\n\nA vision mixer holds authoritative PGM/PVW bus state and takes between\nthose two sources, so `from_input` and `to_input` are accepted and\nignored. A plain compositor holds no such state, and there the two\nindices are the only thing naming which pads to animate.",
         "properties": {
           "duration_ms": {
             "type": "integer",
@@ -17501,7 +17534,7 @@
               "integer",
               "null"
             ],
-            "description": "Index of the currently active input (0-based). Required, except for a\n\"stinger\", which always takes the vision mixer's PGM to its PVW.",
+            "description": "Index of the currently active input (0-based).\n\nIgnored by a vision mixer: an index the client computed can already\nbe stale when the request arrives, so honoring it would make every\ntake a lost-update race. Required when the block has no live\nPGM/PVW state. A \"stinger\" never reads it.",
             "minimum": 0
           },
           "stinger_clip": {
@@ -17517,7 +17550,7 @@
               "integer",
               "null"
             ],
-            "description": "Index of the input to transition to (0-based). Required, except for a\n\"stinger\".",
+            "description": "Index of the input to transition to (0-based).\n\nSame rule as `from_input`.",
             "minimum": 0
           },
           "transition_type": {

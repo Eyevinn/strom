@@ -546,6 +546,7 @@ impl eframe::App for StromApp {
                             flow_id,
                             warning,
                             source,
+                            contained,
                         } => {
                             tracing::warn!(
                                 "Pipeline warning in flow {}: {} (source: {:?})",
@@ -555,7 +556,7 @@ impl eframe::App for StromApp {
                             );
                             self.add_log_entry(LogEntry::new(
                                 LogLevel::Warning,
-                                warning,
+                                warning_log_message(warning, contained.as_ref()),
                                 source,
                                 Some(flow_id),
                             ));
@@ -998,6 +999,26 @@ impl eframe::App for StromApp {
                                     &self.api,
                                     ui.ctx(),
                                     &self.channels.sender(),
+                                );
+                            }
+                        }
+                        StromEvent::TransitionTriggered {
+                            flow_id,
+                            block_instance_id,
+                            from_input,
+                            to_input,
+                            transition_type,
+                            ..
+                        } => {
+                            // The event, not the HTTP reply, says whether the take
+                            // is on air: the reply can be late or lost.
+                            if let Some(editor) = self.compositor_editor.as_mut() {
+                                editor.settle_transition_from_event(
+                                    flow_id,
+                                    &block_instance_id,
+                                    from_input,
+                                    to_input,
+                                    &transition_type,
                                 );
                             }
                         }

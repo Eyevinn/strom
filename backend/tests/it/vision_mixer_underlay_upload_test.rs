@@ -478,7 +478,7 @@ fn run(block_id: &str, backend: &str, mixer_frame_delay: Option<Duration>) {
     // frame and the configuration gave it the zone's color.
     std::thread::sleep(Duration::from_millis(1000));
     manager
-        .trigger_transition(block_id, 0, 0, "cut", 0)
+        .trigger_transition(block_id, Some(0), Some(0), "cut", 0)
         .expect("take the PiP");
     // The first PGM frame showing the PiP (blue background) already shows
     // the border. Had the border's frame only been pushed on the cut, it
@@ -543,22 +543,27 @@ fn run(block_id: &str, backend: &str, mixer_frame_delay: Option<Duration>) {
         held_on, 3,
         "{held_on} underlay pads hold a frame with one bordered source"
     );
+    // An unchanged underlay is not uploaded again. Streaming at 5 fps
+    // would be 5 per underlay per second here. Checked before the frame
+    // rate, so a slow runner still reports the upload result (#1490).
+    assert_eq!(
+        window_uploads, 0,
+        "static underlays pushed {window_uploads} frames in {elapsed:.2}s"
+    );
     // Frames keep coming (a loose bound: CI GL is slow, and slower still with
-    // the mixer held on purpose).
+    // the mixer held on purpose). The macOS runner's software GL measured
+    // 9.7 fps (29 frames in 3 s) against 10, with every other check passing
+    // (#1490), so macOS gets half the floor: still far above a stall.
     let min_fps = if mixer_frame_delay.is_some() {
         3.0
+    } else if cfg!(target_os = "macos") {
+        5.0
     } else {
         10.0
     };
     assert!(
         frames as f64 / elapsed > min_fps,
         "PGM stalled: {frames} frames in {elapsed:.2}s"
-    );
-    // An unchanged underlay is not uploaded again. Streaming at 5 fps
-    // would be 5 per underlay per second here.
-    assert_eq!(
-        window_uploads, 0,
-        "static underlays pushed {window_uploads} frames in {elapsed:.2}s"
     );
 
     // A border colour change still reaches PGM.
@@ -582,11 +587,11 @@ fn run(block_id: &str, backend: &str, mixer_frame_delay: Option<Duration>) {
     // Take away from the PiP (the border goes) and fade back to it (the
     // border returns in its new colour).
     manager
-        .trigger_transition(block_id, 0, 0, "cut", 0)
+        .trigger_transition(block_id, Some(0), Some(0), "cut", 0)
         .expect("take the input");
     wait_for_border(&appsink, "the zone border gone", is_black);
     manager
-        .trigger_transition(block_id, 0, 0, "fade", 300)
+        .trigger_transition(block_id, Some(0), Some(0), "fade", 300)
         .expect("take the PiP back");
     let frames_until_back = wait_for_border(&appsink, "the green zone border back", is_green);
     eprintln!("{backend}: border back after a 300 ms fade: {frames_until_back} PGM frame(s)");

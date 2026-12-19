@@ -12,7 +12,7 @@ use super::properties::*;
 use super::{METER_INTERVAL_NS, MIN_KNEE_LINEAR};
 use strom_types::mixer::{
     DEFAULT_DSP_BACKEND, DEFAULT_INTERNAL_BUS_LATENCY_MS, DEFAULT_LATENCY_MS,
-    DEFAULT_MIN_UPSTREAM_LATENCY_MS, DSP_BACKENDS,
+    DEFAULT_LIMITER_THRESHOLD, DEFAULT_MIN_UPSTREAM_LATENCY_MS, DSP_BACKENDS,
 };
 
 /// Follow a bus mixer with its rate pin at `rate`. Returns the pin's id: the
@@ -249,8 +249,15 @@ impl BlockBuilder for MixerBuilder {
         let main_eq = make_eq_element(&main_eq_id, main_eq_enabled, &main_eq_bands, dsp_backend)?;
         elements.push((main_eq_id.clone(), main_eq));
 
-        let main_limiter_enabled = get_bool_prop(properties, "main_limiter_enabled", false);
-        let main_limiter_threshold = get_float_prop(properties, "main_limiter_threshold", -3.0);
+        // The limiter is the last stage of the main bus, after the master
+        // fader (see the link order below), so a fader above unity cannot push
+        // program audio past its ceiling. On by default (#1023).
+        let main_limiter_enabled = get_bool_prop(properties, "main_limiter_enabled", true);
+        let main_limiter_threshold = get_float_prop(
+            properties,
+            "main_limiter_threshold",
+            DEFAULT_LIMITER_THRESHOLD as f64,
+        );
         let main_limiter_id = format!("{}:main_limiter", instance_id);
         let main_limiter = make_limiter_element(
             &main_limiter_id,
@@ -301,7 +308,7 @@ impl BlockBuilder for MixerBuilder {
             .map_err(|e| BlockBuildError::ElementCreation(format!("main_out_tee: {}", e)))?;
         elements.push((main_out_tee_id.clone(), main_out_tee));
 
-        // Link: mixer → main_comp → main_eq → main_limiter → main_volume → main_level → main_out_tee
+        // Link: mixer → main_comp → main_eq → main_volume → main_limiter → main_level → main_out_tee
         internal_links.push((
             ElementPadRef::pad(&mixer_out_id, "src"),
             ElementPadRef::pad(&main_comp_id, "sink"),
@@ -312,14 +319,14 @@ impl BlockBuilder for MixerBuilder {
         ));
         internal_links.push((
             ElementPadRef::pad(&main_eq_id, "src"),
-            ElementPadRef::pad(&main_limiter_id, "sink"),
-        ));
-        internal_links.push((
-            ElementPadRef::pad(&main_limiter_id, "src"),
             ElementPadRef::pad(&main_volume_id, "sink"),
         ));
         internal_links.push((
             ElementPadRef::pad(&main_volume_id, "src"),
+            ElementPadRef::pad(&main_limiter_id, "sink"),
+        ));
+        internal_links.push((
+            ElementPadRef::pad(&main_limiter_id, "src"),
             ElementPadRef::pad(&main_level_id, "sink"),
         ));
         internal_links.push((

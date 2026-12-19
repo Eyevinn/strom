@@ -60,6 +60,9 @@ pub enum StromEvent {
         flow_id: FlowId,
         warning: String,
         source: Option<String>,
+        /// Present when the warning reports a contained failure: a part of the flow failed, was cut off so the rest keeps running, and stays off until the flow restarts. Absent for an ordinary warning.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contained: Option<ContainedFailure>,
     },
     /// Pipeline info message
     PipelineInfo {
@@ -319,7 +322,13 @@ pub enum StromEvent {
         #[cfg_attr(feature = "openapi", schema(value_type = String, format = Uuid))]
         flow_id: FlowId,
         block_instance_id: String,
+        /// Input the take left (0-based). On a vision mixer this is what was
+        /// on PGM, not the index in the request. A PiP has no input index, so
+        /// when PGM held or received one, both fields carry the request's
+        /// indices if it sent both, and otherwise the bus's inputs with `0`
+        /// for the PiP. `VisionMixerStateChanged` names PiPs.
         from_input: usize,
+        /// Input the take landed on (0-based). Same PiP rule as `from_input`.
         to_input: usize,
         transition_type: String,
         duration_ms: u64,
@@ -556,6 +565,20 @@ pub struct AudioOutputMapping {
     pub fallback: bool,
 }
 
+/// A part of a flow that failed and was contained: it is cut off so the rest of
+/// the flow keeps running, and it stays off until the flow restarts. Sent in
+/// [`StromEvent::PipelineWarning`]; a warning without it is an ordinary one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ContainedFailure {
+    /// The block that failed: the block instance id, as in `source` up to its first colon.
+    pub block_id: String,
+    /// The part of the block that failed, for example `multiviewer` inside a vision mixer.
+    /// Absent when the whole block (or its input) is the part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+}
+
 impl StromEvent {
     /// Get a human-readable description of the event
     pub fn description(&self) -> String {
@@ -583,6 +606,7 @@ impl StromEvent {
                 flow_id,
                 warning,
                 source,
+                ..
             } => {
                 if let Some(src) = source {
                     format!(
@@ -1476,6 +1500,7 @@ mod event_accessor_tests {
                 flow_id: id,
                 warning: "careful".to_string(),
                 source: None,
+                contained: None,
             },
             StromEvent::PipelineInfo {
                 flow_id: id,
@@ -1913,5 +1938,92 @@ mod event_accessor_tests {
         assert!(progress.is_high_frequency());
         assert!(!media_download_event(MediaDownloadState::Done).is_high_frequency());
         assert!(!media_download_event(MediaDownloadState::Failed).is_high_frequency());
+    }
+}
+
+#[cfg(test)]
+mod contained_warning_tests {
+    use super::*;
+
+    fn warning(contained: Option<ContainedFailure>) -> StromEvent {
+        StromEvent::PipelineWarning {
+            flow_id: FlowId::nil(),
+            warning: "careful".to_string(),
+            source: Some("mixer:guard_0".to_string()),
+            contained,
+        }
+    }
+
+    /// A warning from a server or a recording from before the field existed has
+    /// no `contained` key and must still decode, with the field `None`.
+    #[test]
+    fn a_warning_without_the_field_deserialises() {
+        let json = r#"{"type":"PipelineWarning","data":{"flow_id":"00000000-0000-0000-0000-000000000000","warning":"careful","source":"queue0"}}"#;
+        match serde_json::from_str::<StromEvent>(json).unwrap() {
+            StromEvent::PipelineWarning {
+                warning,
+                source,
+                contained,
+                ..
+            } => {
+                assert_eq!(warning, "careful");
+                assert_eq!(source.as_deref(), Some("queue0"));
+                assert_eq!(contained, None);
+            }
+            other => panic!("not a PipelineWarning: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_warning_with_the_field_round_trips() {
+        for part in [None, Some("multiviewer".to_string())] {
+            let event = warning(Some(ContainedFailure {
+                block_id: "mixer".to_string(),
+                part: part.clone(),
+            }));
+            let json = serde_json::to_string(&event).unwrap();
+            match serde_json::from_str::<StromEvent>(&json).unwrap() {
+                StromEvent::PipelineWarning {
+                    contained: Some(contained),
+                    ..
+                } => {
+                    assert_eq!(contained.block_id, "mixer");
+                    assert_eq!(contained.part, part);
+                }
+                other => panic!("the field did not round-trip: {other:?} from {json}"),
+            }
+        }
+    }
+
+    /// The change is additive: with the field `None` the JSON is what it was
+    /// before the field existed, byte for byte.
+    #[test]
+    fn a_warning_without_the_field_serialises_as_before() {
+        let json = serde_json::to_string(&warning(None)).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"PipelineWarning","data":{"flow_id":"00000000-0000-0000-0000-000000000000","warning":"careful","source":"mixer:guard_0"}}"#
+        );
+        assert!(!json.contains("contained"));
+    }
+
+    /// The part is optional inside the field too.
+    #[test]
+    fn the_field_on_the_wire() {
+        let value = serde_json::to_value(warning(Some(ContainedFailure {
+            block_id: "mixer".to_string(),
+            part: Some("multiviewer".to_string()),
+        })))
+        .unwrap();
+        assert_eq!(value["data"]["contained"]["block_id"], "mixer");
+        assert_eq!(value["data"]["contained"]["part"], "multiviewer");
+
+        let value = serde_json::to_value(warning(Some(ContainedFailure {
+            block_id: "mixer".to_string(),
+            part: None,
+        })))
+        .unwrap();
+        assert_eq!(value["data"]["contained"]["block_id"], "mixer");
+        assert!(value["data"]["contained"].get("part").is_none());
     }
 }

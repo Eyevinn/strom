@@ -2773,17 +2773,25 @@ impl AppState {
     }
 
     /// Trigger a transition on a compositor/mixer block.
+    ///
+    /// `from_input`/`to_input` are honoured only for a block with no live
+    /// PGM/PVW state; see [`TriggerTransitionRequest`].
+    ///
+    /// Returns `(actual_kind, old_pgm, new_pgm)` — the latter two are the
+    /// sources the take actually ran between, `None` when that bus is a PiP.
+    ///
+    /// [`TriggerTransitionRequest`]: strom_types::api::TriggerTransitionRequest
     pub async fn trigger_transition(
         &self,
         flow_id: &FlowId,
         block_instance_id: &str,
-        from_input: usize,
-        to_input: usize,
+        from_input: Option<usize>,
+        to_input: Option<usize>,
         transition_type: &str,
         duration_ms: u64,
-    ) -> Result<String, PipelineError> {
+    ) -> Result<(String, Option<usize>, Option<usize>), PipelineError> {
         debug!(
-            "Triggering {} transition on block {} in flow {} ({} -> {}, {}ms)",
+            "Triggering {} transition on block {} in flow {} ({:?} -> {:?}, {}ms)",
             transition_type, block_instance_id, flow_id, from_input, to_input, duration_ms
         );
 
@@ -2826,7 +2834,7 @@ impl AppState {
         )
         .await;
 
-        Ok(actual_kind)
+        Ok((actual_kind, old_pgm, new_pgm))
     }
 
     /// What every take does once the mixer has been told: persist which
@@ -2836,8 +2844,8 @@ impl AppState {
         &self,
         flow_id: &FlowId,
         block_instance_id: &str,
-        from_input: usize,
-        to_input: usize,
+        from_input: Option<usize>,
+        to_input: Option<usize>,
         transition_type: &str,
         duration_ms: u64,
         ftb_cancelled: bool,
@@ -2935,7 +2943,17 @@ impl AppState {
             }
         }
 
-        // Broadcast transition event
+        // Report the pair the take ran between. A PiP bus has no input index,
+        // and then the request's pair is reported if it sent both, else the
+        // bus's with 0 for the PiP. Filling one field from each would name a
+        // pair that is neither.
+        let (from_input, to_input) = match (old_pgm, new_pgm) {
+            (Some(from), Some(to)) => (from, to),
+            _ => match (from_input, to_input) {
+                (Some(from), Some(to)) => (from, to),
+                _ => (old_pgm.unwrap_or(0), new_pgm.unwrap_or(0)),
+            },
+        };
         self.inner
             .events
             .broadcast(StromEvent::TransitionTriggered {

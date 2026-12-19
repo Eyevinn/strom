@@ -2,6 +2,21 @@
 
 All notable changes to the Strom GStreamer Flow Engine project.
 
+## [Unreleased]
+
+### Added
+- Strip Switcher: a `backend` property, `cpu` (default) or `gpu`. With `gpu` the strip is composed by `glvideomixerelement` (a `glupload` and a `glcolorconvert` in front of each tile, a `gldownload` behind the mixer). The inputs, the selectors and the cut stay in system memory and the outputs are in system memory on both backends. `gpu` on a host without the GL elements fails the block's build; it does not fall back to `cpu` (#1333).
+- Media Player, offline export: an item of `clips` takes an optional `source`, in the form of the player's `source` and in the same store (the same TAMS gateway with the block's auth, or a local directory), so one export can mix cameras. A clip without it plays from the player's source. The output rate and grid stay the player's. A clip source in another store, or one that does not open, refuses the flow when it is built; a picture size the output refuses (`layout_changes` off) fails the export when that clip starts. The feature string `clip_source` that announces this to clients, and a check of picture size and audio tracks before the first buffer, follow in a separate change. Additive: `clips` is a JSON string property, so no REST or schema change
+
+### Fixed
+- Strip Switcher: two cuts at nearly the same time could shut the gate of the input the second cut had just opened, so that input showed no frames until the second cut finished. A cut now keeps open what another cut in progress shows (#1333).
+
+### Changed
+- Audio Mixer: the main limiter now sits after the master fader and mute, not before them, so a master fader above unity (up to +6 dB) can no longer push program audio past the limiter's ceiling. The main meter still reads after the fader and the limiter. The limiter is on by default (`main_limiter_enabled` defaults to `true`, was `false`) and its threshold default is the shared -3 dB. Before, a hot mix with the limiter off, or a raised fader with it on, clipped the main output
+
+### Upgrade notes
+- Audio Mixer: mixer flows that do not set `main_limiter_enabled` are now limited at -3 dB after the master fader. Their main output is at most about -3 dBFS and can sound different on a hot mix; set `main_limiter_enabled` to `false` to keep the old, unlimited main bus. A flow that sets `main_limiter_enabled` itself keeps its choice, but its limiter now acts after the master fader. The default `stromdsp` backend's limiter already looks ahead 5 ms while off, so it adds no latency; the `lsp-lv2` backend is not checked for that
+
 ## [0.9.0] - 2026-12-18
 
 ### Added
