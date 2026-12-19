@@ -165,6 +165,91 @@ fn describe_chain(pipeline: &gst::Pipeline) -> String {
     lines.join("\n  ")
 }
 
+/// Diagnostic for #1484: print the `ts_arrival_clock` debug trace (what the
+/// sticky-event filter sees and decides) to stderr. libtest captures only the
+/// print macros and `with_test_writer`; a subscriber that writes to the stderr
+/// handle itself reaches the CI log even when the test fails. Another test of
+/// this binary may have installed a subscriber already: then this is a no-op.
+fn trace_filter_to_stderr() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("ts_arrival_clock=debug"))
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .try_init();
+}
+
+/// Diagnostic for #1484: record the link, unlink and downstream events (the
+/// ones that reach it after `ResentStickyFilter`, which stops the dropped
+/// ones) of every `tsdemux` source pad, in order. Call before the caller
+/// starts. The handlers hold the log and the start time only, no element.
+fn trace_demux_pads(pipeline: &gst::Pipeline) -> Arc<Mutex<Vec<String>>> {
+    let log: Arc<Mutex<Vec<String>>> = Default::default();
+    let mut elements = pipeline.iterate_recurse();
+    let mut found = None;
+    loop {
+        match elements.next() {
+            Ok(Some(e)) => {
+                if e.factory().is_some_and(|f| f.name() == "tsdemux") {
+                    found = Some(e);
+                    break;
+                }
+            }
+            Err(gst::IteratorError::Resync) => elements.resync(),
+            _ => break,
+        }
+    }
+    let Some(demux) = found else {
+        log.lock().unwrap().push("no tsdemux in the pipeline".into());
+        return log;
+    };
+    let start = std::time::Instant::now();
+    let pad_log = log.clone();
+    demux.connect_pad_added(move |_, pad| {
+        let note = {
+            let log = pad_log.clone();
+            move |what: String| {
+                let at = start.elapsed().as_millis();
+                log.lock().unwrap().push(format!("{at} ms: {what}"));
+            }
+        };
+        note(format!("{} added", pad.name()));
+        let linked = note.clone();
+        pad.connect_linked(move |pad, peer| {
+            let to = peer.parent_element().map(|e| e.name().to_string());
+            linked(format!("{} linked to {:?}:{}", pad.name(), to, peer.name()));
+        });
+        let unlinked = note.clone();
+        pad.connect_unlinked(move |pad, peer| {
+            let from = peer.parent_element().map(|e| e.name().to_string());
+            unlinked(format!(
+                "{} unlinked from {:?}:{}",
+                pad.name(),
+                from,
+                peer.name()
+            ));
+        });
+        pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |pad, info| {
+            if let Some(event) = info.event() {
+                let detail = match event.view() {
+                    gst::EventView::StreamStart(e) => {
+                        format!(" stream id {} group id {:?}", e.stream_id(), e.group_id())
+                    }
+                    _ => String::new(),
+                };
+                note(format!(
+                    "{} event {:?} seqnum {:?}{}",
+                    pad.name(),
+                    event.type_(),
+                    event.seqnum(),
+                    detail
+                ));
+            }
+            gst::PadProbeReturn::Ok
+        });
+    });
+    log
+}
+
 fn build_receiver(port: u16, decode: bool, retiming: bool) -> Receiver {
     let mut props: HashMap<String, PropertyValue> = HashMap::new();
     props.insert(
@@ -645,8 +730,10 @@ fn offset_changes_do_not_restart_the_stream(decode: bool, x264: &str) {
     if !common::plugins_available(REQUIRED) {
         return;
     }
+    trace_filter_to_stderr();
     let port = srt_port();
     let r = build_receiver(port, decode, true);
+    let demux_trace = trace_demux_pads(&r.pipeline);
     play(&r);
     std::thread::sleep(Duration::from_millis(500));
     let caller = start_stalling_caller(port, x264, (320, 180));
@@ -657,10 +744,17 @@ fn offset_changes_do_not_restart_the_stream(decode: bool, x264: &str) {
     let samples = r.samples.lock().unwrap().clone();
     let video = r.video.lock().unwrap().clone();
     let changes = video_offset_changes(&samples);
-    eprintln!(
-        "decode={decode} x264={x264:?}: {video:?}, offset changes (at ms, by ms): {changes:?}\n\
-         elements (stream-start seqnum/group id per source pad):\n  {chain}"
-    );
+    let demux_trace = demux_trace.lock().unwrap().join("\n  ");
+    {
+        use std::io::Write;
+        // stderr handle, not eprintln: reaches the CI log whatever the outcome.
+        let _ = writeln!(
+            std::io::stderr(),
+            "decode={decode} x264={x264:?}: {video:?}, offset changes (at ms, by ms): \
+             {changes:?}\nelements (stream-start seqnum/group id per source pad):\n  {chain}\n\
+             tsdemux pad trace (link, unlink, events after the filter):\n  {demux_trace}"
+        );
+    }
     // The first second holds the start-up anchoring; the stalls come after.
     assert!(
         changes.iter().filter(|(at, _)| *at >= 1000).count() >= 3,
@@ -670,7 +764,8 @@ fn offset_changes_do_not_restart_the_stream(decode: bool, x264: &str) {
         video.stream_starts.len(),
         1,
         "the output started a new stream {} times for one caller (at video buffer: {:?}); \
-         offset changes {changes:?}; stream-starts {:?}; elements:\n  {chain}",
+         offset changes {changes:?}; stream-starts {:?}; elements:\n  {chain}\n\
+         tsdemux pad trace:\n  {demux_trace}",
         video.stream_starts.len(),
         video.stream_starts,
         video.stream_start_details

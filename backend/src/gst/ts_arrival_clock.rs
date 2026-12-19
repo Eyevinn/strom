@@ -546,6 +546,12 @@ impl ResentStickyFilter {
         self.passed_ident.store(0, Ordering::Relaxed);
     }
 
+    /// Identity of the last stream-start that passed; 0 if none (diagnostic
+    /// logging only, #1484).
+    pub fn passed_ident(&self) -> u64 {
+        self.passed_ident.load(Ordering::Relaxed)
+    }
+
     /// The pad's offset is about to change.
     pub fn on_offset_change(&self) {
         self.offset_moved.store(true, Ordering::Relaxed);
@@ -589,6 +595,18 @@ impl ResentStickyFilter {
         false
     }
 }
+
+/// `element:pad` of a pad, for the diagnostic log (#1484).
+fn pad_desc(pad: &gst::Pad) -> String {
+    let parent = pad
+        .parent_element()
+        .map_or_else(|| "-".to_string(), |e| e.name().to_string());
+    format!("{}:{}", parent, pad.name())
+}
+
+/// Log target of the diagnostic trace of the sticky-event filter (#1484).
+/// Enable with `ts_arrival_clock=debug`.
+const LOG_TARGET: &str = "ts_arrival_clock";
 
 /// A demuxer pad and the stream it claimed.
 type PadSlot = (gst::glib::WeakRef<gst::Pad>, StreamId);
@@ -637,7 +655,47 @@ pub fn retime_demuxer(tsdemux: &gst::Element, clock: &Arc<ArrivalClock>, label: 
 
         let resent = Arc::new(ResentStickyFilter::default());
         let resent_linked = resent.clone();
-        pad.connect_linked(move |_, _| resent_linked.on_linked());
+        pad.connect_linked(move |pad, peer| {
+            debug!(
+                target: LOG_TARGET,
+                "{}: linked, forgetting passed_ident {:#x}",
+                pad.name(),
+                resent_linked.passed_ident()
+            );
+            debug!(
+                target: LOG_TARGET,
+                "{}: linked to {}",
+                pad.name(),
+                pad_desc(peer)
+            );
+            resent_linked.on_linked();
+        });
+        pad.connect_unlinked(|pad, peer| {
+            debug!(
+                target: LOG_TARGET,
+                "{}: unlinked from {}",
+                pad.name(),
+                pad_desc(peer)
+            );
+        });
+        // Whether tsdemux stored its stream-start before this probe: the
+        // pad's sticky stream-start at install time (#1484).
+        match pad.sticky_event::<gst::event::StreamStart>(0) {
+            Some(e) => debug!(
+                target: LOG_TARGET,
+                "{}: probe installed, sticky stream-start already on the pad: seqnum {:?} \
+                 stream id {} group id {:?}",
+                pad.name(),
+                e.seqnum(),
+                e.stream_id(),
+                e.group_id()
+            ),
+            None => debug!(
+                target: LOG_TARGET,
+                "{}: probe installed, no sticky stream-start on the pad yet",
+                pad.name()
+            ),
+        }
         let resent_events = resent.clone();
         let label_resent = label_added.clone();
         pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |pad, info| {
@@ -646,10 +704,30 @@ pub fn retime_demuxer(tsdemux: &gst::Element, clock: &Arc<ArrivalClock>, label: 
             };
             let ident = stream_start_ident(event);
             let seqnum = event.seqnum().into_glib();
-            if !resent_events.is_resent_ident(event.type_(), seqnum, ident) {
+            let passed_before = resent_events.passed_ident();
+            let dropped = resent_events.is_resent_ident(event.type_(), seqnum, ident);
+            // Per event, not per buffer: stream-start, caps, tags and segment.
+            if let gst::EventView::StreamStart(e) = event.view() {
+                debug!(
+                    target: LOG_TARGET,
+                    "{}: {} saw stream-start seqnum {} stream id {} group id {:?} \
+                     ident {:#x} passed_ident {:#x} (peer {}): {}",
+                    label_resent,
+                    pad.name(),
+                    seqnum,
+                    e.stream_id(),
+                    e.group_id(),
+                    ident,
+                    passed_before,
+                    pad.peer().map_or_else(|| "-".to_string(), |p| pad_desc(&p)),
+                    if dropped { "dropped" } else { "passed" }
+                );
+            }
+            if !dropped {
                 return gst::PadProbeReturn::Ok;
             }
             debug!(
+                target: LOG_TARGET,
                 "{}: {} dropped the re-sent {:?}",
                 label_resent,
                 pad.name(),
