@@ -793,7 +793,14 @@ mod tests {
 
         assert!(!settle(&mut editor, "take-other", 0, 1, "fade"));
         let other_flow = uuid::Uuid::from_u128(1);
-        assert!(!settle_in_flow(&mut editor, other_flow, "take-mine", 0, 1, "fade"));
+        assert!(!settle_in_flow(
+            &mut editor,
+            other_flow,
+            "take-mine",
+            0,
+            1,
+            "fade"
+        ));
 
         assert_eq!(editor.transition_from, 0);
         assert_eq!(editor.transition_to, 1);
@@ -819,10 +826,7 @@ mod tests {
         editor.transition_to = 0;
         editor.transition_type = "slide_right".to_string();
         editor.transition_confirmed = Some((2, 3));
-        crate::app::set_local_storage(
-            &transition_rollback_key("take-no-event"),
-            "0|1|slide_left",
-        );
+        crate::app::set_local_storage(&transition_rollback_key("take-no-event"), "0|1|slide_left");
 
         editor.check_transition_status();
 
