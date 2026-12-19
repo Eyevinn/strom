@@ -109,6 +109,8 @@ struct Receiver {
 struct VideoOut {
     /// Stream-start events, by the number of video buffers before each.
     stream_starts: Vec<usize>,
+    /// One line per stream-start: seqnum, group id, stream id (#1484).
+    stream_start_details: Vec<String>,
     buffers: usize,
     /// Buffers the decoder flagged corrupted: decoded without a reference
     /// (avdec sets the flag; vtdec does not).
@@ -128,6 +130,39 @@ fn running_time(pad: &gst::Pad, pts: gst::ClockTime) -> Option<i64> {
         gst::Signed::Positive(t) => t.nseconds() as i64,
         gst::Signed::Negative(t) => -(t.nseconds() as i64),
     })
+}
+
+/// Every element under `pipeline` by factory name, with the sequence number
+/// and group id of the stream-start sticky on each of its source pads. Shows
+/// which decoder `decodebin` picked and where a second stream-start came from
+/// (#1484). Test diagnostics only.
+fn describe_chain(pipeline: &gst::Pipeline) -> String {
+    let mut lines = Vec::new();
+    let mut visit = |element: gst::Element| {
+        let factory = element
+            .factory()
+            .map(|f| f.name().to_string())
+            .unwrap_or_default();
+        let mut pads = Vec::new();
+        for pad in element.src_pads() {
+            let start = pad
+                .sticky_event::<gst::event::StreamStart>(0)
+                .map(|e| format!("{:?}/{:?}", e.seqnum(), e.group_id()))
+                .unwrap_or_else(|| "-".to_string());
+            pads.push(format!("{}:{}", pad.name(), start));
+        }
+        lines.push(format!(
+            "{} ({}) [{}]",
+            element.name(),
+            factory,
+            pads.join(", ")
+        ));
+    };
+    let mut iter = pipeline.iterate_recurse();
+    while let Err(gst::IteratorError::Resync) = iter.foreach(&mut visit) {
+        iter.resync();
+    }
+    lines.join("\n  ")
 }
 
 fn build_receiver(port: u16, decode: bool, retiming: bool) -> Receiver {
@@ -184,7 +219,16 @@ fn build_receiver(port: u16, decode: bool, retiming: bool) -> Receiver {
             } else if let Some(event) = info.event() {
                 let at = v.buffers;
                 match event.view() {
-                    gst::EventView::StreamStart(_) => v.stream_starts.push(at),
+                    gst::EventView::StreamStart(s) => {
+                        v.stream_starts.push(at);
+                        let detail = format!(
+                            "seqnum={:?} group_id={:?} stream_id={}",
+                            event.seqnum(),
+                            s.group_id(),
+                            s.stream_id()
+                        );
+                        v.stream_start_details.push(detail);
+                    }
                     gst::EventView::Caps(c) => {
                         let width = c
                             .caps()
@@ -607,13 +651,15 @@ fn offset_changes_do_not_restart_the_stream(decode: bool, x264: &str) {
     std::thread::sleep(Duration::from_millis(500));
     let caller = start_stalling_caller(port, x264, (320, 180));
     std::thread::sleep(Duration::from_secs(10));
+    let chain = describe_chain(&r.pipeline);
     stop_caller_then_receiver(&caller, &r);
 
     let samples = r.samples.lock().unwrap().clone();
     let video = r.video.lock().unwrap().clone();
     let changes = video_offset_changes(&samples);
     eprintln!(
-        "decode={decode} x264={x264:?}: {video:?}, offset changes (at ms, by ms): {changes:?}"
+        "decode={decode} x264={x264:?}: {video:?}, offset changes (at ms, by ms): {changes:?}\n\
+         elements (stream-start seqnum/group id per source pad):\n  {chain}"
     );
     // The first second holds the start-up anchoring; the stalls come after.
     assert!(
@@ -624,9 +670,10 @@ fn offset_changes_do_not_restart_the_stream(decode: bool, x264: &str) {
         video.stream_starts.len(),
         1,
         "the output started a new stream {} times for one caller (at video buffer: {:?}); \
-         offset changes {changes:?}",
+         offset changes {changes:?}; stream-starts {:?}; elements:\n  {chain}",
         video.stream_starts.len(),
-        video.stream_starts
+        video.stream_starts,
+        video.stream_start_details
     );
     assert_eq!(
         video.corrupted, 0,
@@ -637,12 +684,8 @@ fn offset_changes_do_not_restart_the_stream(decode: bool, x264: &str) {
 
 #[test]
 fn offset_changes_do_not_restart_the_decoder() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the output starts a new stream twice for one caller on the macOS runner, #1484",
-    ) {
-        return;
-    }
+    // The macOS skip is lifted so a macOS run shows the cause (#1484): the
+    // failure message lists the stream-starts and the decoder chain.
     offset_changes_do_not_restart_the_stream(true, NO_B_FRAMES);
 }
 
