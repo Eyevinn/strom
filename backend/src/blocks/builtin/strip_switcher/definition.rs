@@ -1,5 +1,6 @@
 //! Block definition for the Strip Switcher.
 
+use super::backend::{BACKENDS, BACKEND_PROPERTY};
 use super::builder::{
     ACTIVE_INPUT_PROPERTY, PREVIEW_SELECTOR_ID, SELECTOR_ID, STRIP_MIXER_ID, STRIP_SET_PROPERTY,
 };
@@ -62,6 +63,22 @@ fn block_property(
 
 fn definition() -> BlockDefinition {
     let exposed_properties = vec![
+        block_property(
+            BACKEND_PROPERTY,
+            "Backend",
+            "cpu composes the strip on the CPU (default). gpu composes it with OpenGL; the cut and the outputs stay in system memory.",
+            PropertyType::Enum {
+                values: BACKENDS
+                    .iter()
+                    .map(|b| EnumValue {
+                        value: b.to_string(),
+                        label: Some(b.to_uppercase()),
+                        visible_when: None,
+                    })
+                    .collect(),
+            },
+            PropertyValue::String("cpu".to_string()),
+        ),
         block_property(
             "num_inputs",
             "Number of Inputs",
@@ -210,7 +227,7 @@ fn definition() -> BlockDefinition {
     BlockDefinition {
         id: BLOCK_ID.to_string(),
         name: "Strip Switcher".to_string(),
-        description: "Cut-only switcher with a strip: the selected input as program, and all the inputs as tiles in one video (1 or 2 rows) for a monitor. One encode for the whole strip instead of one per source.".to_string(),
+        description: "Cut-only switcher with a strip: the selected input as program, and all the inputs as tiles in one video (1 or 2 rows) for a monitor. One encode for the whole strip instead of one per source. The strip is composed on the CPU (default) or, with backend gpu, with OpenGL.".to_string(),
         category: "Video".to_string(),
         exposed_properties,
         external_pads: ExternalPads {

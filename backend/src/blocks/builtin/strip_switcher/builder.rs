@@ -1,5 +1,8 @@
-//! Pipeline construction for the Strip Switcher block (CPU backend).
+//! Pipeline construction for the Strip Switcher block. The strip is composed by
+//! the CPU `compositor` or, with `backend` = `gpu`, by the GL mixer (see
+//! `backend`).
 
+use super::backend::{self, Backend};
 use super::definition::{
     AUDIO_PROPERTY, AUDIO_RATES, AUDIO_RATE_PROPERTY, DEFAULT_AUDIO_RATE, DEFAULT_COLUMNS,
     DEFAULT_FRAMERATE, DEFAULT_INPUTS, DEFAULT_LATENCY_MS, DEFAULT_PGM_RESOLUTION,
@@ -122,6 +125,8 @@ pub struct Settings {
     pub audio: bool,
     /// The sample rate of the audio, Hz (checked by [`Settings::validate`]).
     pub audio_rate: u32,
+    /// What composes the strip (`Unknown` is refused by [`Settings::validate`]).
+    pub backend: Backend,
 }
 
 impl Settings {
@@ -166,10 +171,12 @@ impl Settings {
                 DEFAULT_AUDIO_RATE as u64,
             ))
             .unwrap_or(u32::MAX),
+            backend: Backend::parse(properties),
         }
     }
 
-    /// Refuse settings that cannot be built: a bus count outside
+    /// Refuse settings that cannot be built: a backend that is not `cpu` or
+    /// `gpu`, a bus count outside
     /// 1 ..= [`MAX_BUSES`], no strip sets, or strip sets that need more inputs
     /// than the block has.
     pub fn validate(&self, raw_num_inputs: u64) -> Result<(), String> {
@@ -177,6 +184,12 @@ impl Settings {
             return Err(format!(
                 "num_inputs: {} is above the limit of {}",
                 raw_num_inputs, MAX_INPUTS
+            ));
+        }
+        if self.backend == Backend::Unknown {
+            return Err(format!(
+                "backend: must be one of {}",
+                backend::BACKENDS.join(", ")
             ));
         }
         if !(1..=MAX_BUSES).contains(&self.buses) {
@@ -240,7 +253,7 @@ impl Settings {
     }
 }
 
-fn make(factory: &str, name: &str) -> Result<gst::Element, BlockBuildError> {
+pub(super) fn make(factory: &str, name: &str) -> Result<gst::Element, BlockBuildError> {
     gst::ElementFactory::make(factory)
         .name(name)
         .build()
@@ -278,6 +291,29 @@ fn decoupling_queue(name: &str) -> Result<gst::Element, BlockBuildError> {
 fn caps_of(s: &str) -> Result<gst::Caps, BlockBuildError> {
     s.parse::<gst::Caps>()
         .map_err(|_| BlockBuildError::InvalidConfiguration(format!("Invalid caps: {}", s)))
+}
+
+/// The strip's CPU compositor. A pad that has not delivered a buffer is not
+/// waited for, so an input that never starts does not hold the strip back; a
+/// stalled one repeats its last frame.
+fn cpu_strip_mixer(mixer_id: &str, latency_ms: u64) -> Result<gst::Element, BlockBuildError> {
+    let strip_mixer = gst::ElementFactory::make("compositor")
+        .name(mixer_id)
+        .property("force-live", true)
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("compositor: {}", e)))?;
+    strip_mixer.set_property_from_str("background", "black");
+    if strip_mixer.has_property("latency") {
+        strip_mixer.set_property_from_str(
+            "latency",
+            &latency_ms.saturating_mul(1_000_000).to_string(),
+        );
+    }
+    if strip_mixer.has_property("ignore-inactive-pads") {
+        strip_mixer.set_property("ignore-inactive-pads", true);
+    }
+    crate::gst::aggregator_start::disarm_start_time_selection(&strip_mixer);
+    Ok(strip_mixer)
 }
 
 impl BlockBuilder for StripSwitcherBuilder {
@@ -362,6 +398,10 @@ impl BlockBuilder for StripSwitcherBuilder {
         let layout = settings
             .layout()
             .map_err(BlockBuildError::InvalidConfiguration)?;
+        let gpu = settings.backend == Backend::Gpu;
+        if gpu {
+            backend::ensure_gl_elements()?;
+        }
         let (pgm_w, pgm_h) = parse_resolution(properties, "pgm_resolution", DEFAULT_PGM_RESOLUTION);
         let (pgm_n, pgm_d) = parse_framerate(properties, "pgm_framerate", DEFAULT_FRAMERATE);
         let (strip_n, strip_d) = parse_framerate(properties, "strip_framerate", DEFAULT_FRAMERATE);
@@ -383,26 +423,13 @@ impl BlockBuilder for StripSwitcherBuilder {
         let mut elements: Vec<(String, gst::Element)> = Vec::new();
         let mut links: Vec<(ElementPadRef, ElementPadRef)> = Vec::new();
 
-        // The strip: the CPU compositor. A pad that has not delivered a buffer
-        // is not waited for, so an input that never starts does not hold the
-        // strip back; a stalled one repeats its last frame.
+        // The strip: the CPU compositor, or with `backend` = `gpu` the GL mixer.
         let strip_mixer_id = id(STRIP_MIXER_ID);
-        let strip_mixer = gst::ElementFactory::make("compositor")
-            .name(&strip_mixer_id)
-            .property("force-live", true)
-            .build()
-            .map_err(|e| BlockBuildError::ElementCreation(format!("compositor: {}", e)))?;
-        strip_mixer.set_property_from_str("background", "black");
-        if strip_mixer.has_property("latency") {
-            strip_mixer.set_property_from_str(
-                "latency",
-                &latency_ms.saturating_mul(1_000_000).to_string(),
-            );
-        }
-        if strip_mixer.has_property("ignore-inactive-pads") {
-            strip_mixer.set_property("ignore-inactive-pads", true);
-        }
-        crate::gst::aggregator_start::disarm_start_time_selection(&strip_mixer);
+        let strip_mixer = if gpu {
+            backend::gl_strip_mixer(&strip_mixer_id, latency_ms)?
+        } else {
+            cpu_strip_mixer(&strip_mixer_id, latency_ms)?
+        };
 
         // One selector per bus. Each takes its input from the input's own
         // queue after the tee, never from another selector: selectors in
@@ -450,6 +477,14 @@ impl BlockBuilder for StripSwitcherBuilder {
                 mixer_pad.set_property_from_str("sizing-policy", "keep-aspect-ratio");
             }
             let mixer_pad_ref = ElementPadRef::pad(&strip_mixer_id, mixer_pad.name().as_str());
+            // On the GPU the tile's feed ends at `glupload` and the mixer pad
+            // is behind `glcolorconvert`. The input's gate is further up, in
+            // front of everything.
+            let mixer_pad_ref = if gpu {
+                backend::tile_feed(instance_id, t, mixer_pad_ref, &mut elements, &mut links)?
+            } else {
+                mixer_pad_ref
+            };
             if sets > 1 {
                 // Inactive pads are dropped at once: a deselected set must
                 // never hold back the tee that feeds the tile's other uses.
@@ -667,10 +702,20 @@ impl BlockBuilder for StripSwitcherBuilder {
             )
             .build()
             .map_err(|e| BlockBuildError::ElementCreation(format!("strip_caps: {}", e)))?;
-        links.push((
-            ElementPadRef::pad(&strip_mixer_id, "src"),
-            ElementPadRef::pad(&strip_caps_id, "sink"),
-        ));
+        if gpu {
+            backend::download(
+                instance_id,
+                &strip_mixer_id,
+                &strip_caps_id,
+                &mut elements,
+                &mut links,
+            )?;
+        } else {
+            links.push((
+                ElementPadRef::pad(&strip_mixer_id, "src"),
+                ElementPadRef::pad(&strip_caps_id, "sink"),
+            ));
+        }
         elements.push((strip_mixer_id, strip_mixer));
         elements.push((strip_caps_id, strip_caps));
 
@@ -819,6 +864,12 @@ fn build_audio(
     Ok(())
 }
 
+/// Whether an element of this factory is the strip's mixer: the CPU
+/// `compositor` or the GL `glvideomixerelement` (`backend` = `gpu`).
+pub(super) fn is_strip_mixer(factory: &str) -> bool {
+    factory == "compositor" || factory == "glvideomixerelement"
+}
+
 fn input_of(value: &PropertyValue) -> Option<usize> {
     match value {
         PropertyValue::UInt(u) => Some(*u as usize),
@@ -838,7 +889,7 @@ pub fn set_program(
     value: &PropertyValue,
 ) -> Option<Result<(), String>> {
     let factory = element.factory().map(|f| f.name())?;
-    if property_name == STRIP_SET_PROPERTY && factory == "compositor" {
+    if property_name == STRIP_SET_PROPERTY && is_strip_mixer(&factory) {
         return Some(set_strip_set(element, value));
     }
     if property_name != ACTIVE_INPUT_PROPERTY || factory != "input-selector" {
@@ -953,7 +1004,7 @@ fn audio_selector_of(element: &gst::Element) -> Option<gst::Element> {
 /// when data reaches it), or the strip's set.
 pub fn program_of(element: &gst::Element, property_name: &str) -> Option<PropertyValue> {
     let factory = element.factory().map(|f| f.name())?;
-    if property_name == STRIP_SET_PROPERTY && factory == "compositor" {
+    if property_name == STRIP_SET_PROPERTY && is_strip_mixer(&factory) {
         if let Some(set) = recall(element) {
             return Some(PropertyValue::UInt(set as u64));
         }

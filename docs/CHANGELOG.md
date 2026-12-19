@@ -4,6 +4,12 @@ All notable changes to the Strom GStreamer Flow Engine project.
 
 ## [Unreleased]
 
+### Added
+- Strip Switcher: a `backend` property, `cpu` (default) or `gpu`. With `gpu` the strip is composed by `glvideomixerelement` (a `glupload` and a `glcolorconvert` in front of each tile, a `gldownload` behind the mixer). The inputs, the selectors and the cut stay in system memory and the outputs are in system memory on both backends. `gpu` on a host without the GL elements fails the block's build; it does not fall back to `cpu` (#1333).
+
+### Fixed
+- Strip Switcher: two cuts at nearly the same time could shut the gate of the input the second cut had just opened, so that input showed no frames until the second cut finished. A cut now keeps open what another cut in progress shows (#1333).
+
 ### Changed
 - Audio Mixer: the main limiter now sits after the master fader and mute, not before them, so a master fader above unity (up to +6 dB) can no longer push program audio past the limiter's ceiling. The main meter still reads after the fader and the limiter. The limiter is on by default (`main_limiter_enabled` defaults to `true`, was `false`) and its threshold default is the shared -3 dB. Before, a hot mix with the limiter off, or a raised fader with it on, clipped the main output
 
