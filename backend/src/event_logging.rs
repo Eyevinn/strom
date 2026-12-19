@@ -53,10 +53,12 @@ pub(crate) fn log_strom_event(event: &StromEvent) {
             flow_id,
             warning,
             source,
+            contained,
         } => warn!(
             event.domain = "strom",
             event.name = %name,
             strom.flow.id = %flow_id,
+            strom.contained = contained.is_some(),
             error.message = %warning,
             error.source = source.as_deref().unwrap_or_default(),
             "{}",
@@ -127,6 +129,24 @@ mod tests {
             error: "boom".to_string(),
             source: None,
         });
+    }
+
+    #[test]
+    fn logs_pipeline_warning_with_and_without_the_contained_field() {
+        for contained in [
+            None,
+            Some(strom_types::ContainedFailure {
+                block_id: "mixer".to_string(),
+                part: Some("multiviewer".to_string()),
+            }),
+        ] {
+            log_strom_event(&StromEvent::PipelineWarning {
+                flow_id: FlowId::nil(),
+                warning: "careful".to_string(),
+                source: None,
+                contained,
+            });
+        }
     }
 
     #[test]
