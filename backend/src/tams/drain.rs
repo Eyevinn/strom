@@ -1458,6 +1458,9 @@ mod tests {
         ))
     }
 
+    /// `(timerange, ts_offset)` of each registered segment.
+    type TsOffsets = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
     /// A store that records `(flow id, timerange)` and the object per
     /// registration (one or an array per request), and signals each upload it
     /// gets; uploads take `upload_delay`, every request `latency`.
@@ -1465,8 +1468,7 @@ mod tests {
     struct Store {
         base: Arc<Mutex<String>>,
         registered: Arc<Mutex<Vec<(String, String)>>>,
-        /// `(timerange, ts_offset)` of each registered segment.
-        ts_offsets: Arc<Mutex<Vec<(String, Option<String>)>>>,
+        ts_offsets: TsOffsets,
         objects: Arc<Mutex<Vec<String>>>,
         uploads: Arc<AtomicUsize>,
         upload_delay: Duration,

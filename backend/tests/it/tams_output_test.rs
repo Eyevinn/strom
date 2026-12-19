@@ -2659,7 +2659,7 @@ mod ts_timeline {
                 | (b[4] as u64 >> 1)
         };
         let mut found = Vec::new();
-        for p in ts.chunks_exact(188) {
+        for p in ts.as_chunks::<188>().0 {
             assert_eq!(p[0], 0x47, "lost sync");
             let pid = ((p[1] as u16 & 0x1f) << 8) | p[2] as u16;
             // Starts a PES packet, and has a payload.
