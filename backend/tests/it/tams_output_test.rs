@@ -827,6 +827,9 @@ mod stub_gateway {
     /// Each segment deletion (`DELETE /flows/{id}/segments`): `(tams flow id,
     /// timerange)`, in order.
     pub type Deleted = Arc<Mutex<Vec<(String, String)>>>;
+    /// Each segment registration's `(timerange, ts_offset)`, in order; `None`
+    /// when the registration carried no `ts_offset`.
+    pub type TsOffsets = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
     #[derive(Clone)]
     struct Stub {
@@ -836,6 +839,7 @@ mod stub_gateway {
         segments: Segments,
         flows: Flows,
         deleted: Deleted,
+        ts_offsets: TsOffsets,
     }
 
     /// Start the stub on a free local port; returns its base URL.
@@ -852,11 +856,20 @@ mod stub_gateway {
         (base, registered, segments)
     }
 
+    /// As [`start_keeping_bytes`], also recording each registration's
+    /// `ts_offset`.
+    pub fn start_with_ts_offsets(
+        runtime: &tokio::runtime::Runtime,
+    ) -> (String, Segments, TsOffsets) {
+        let (base, _, segments, _, _, ts_offsets) = start_all(runtime);
+        (base, segments, ts_offsets)
+    }
+
     /// As [`start_keeping_bytes`], also recording each flow registration.
     pub fn start_recording(
         runtime: &tokio::runtime::Runtime,
     ) -> (String, Registered, Segments, Flows) {
-        let (base, registered, segments, flows, _) = start_all(runtime);
+        let (base, registered, segments, flows, _, _) = start_all(runtime);
         (base, registered, segments, flows)
     }
 
@@ -864,13 +877,13 @@ mod stub_gateway {
     pub fn start_with_deletions(
         runtime: &tokio::runtime::Runtime,
     ) -> (String, Registered, Deleted) {
-        let (base, registered, _, _, deleted) = start_all(runtime);
+        let (base, registered, _, _, deleted, _) = start_all(runtime);
         (base, registered, deleted)
     }
 
     fn start_all(
         runtime: &tokio::runtime::Runtime,
-    ) -> (String, Registered, Segments, Flows, Deleted) {
+    ) -> (String, Registered, Segments, Flows, Deleted, TsOffsets) {
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .expect("bind stub gateway");
@@ -879,6 +892,7 @@ mod stub_gateway {
         let segments: Segments = Arc::default();
         let flows: Flows = Arc::default();
         let deleted: Deleted = Arc::default();
+        let ts_offsets: TsOffsets = Arc::default();
         let stub = Stub {
             base: base.clone(),
             registered: registered.clone(),
@@ -886,6 +900,7 @@ mod stub_gateway {
             segments: segments.clone(),
             flows: flows.clone(),
             deleted: deleted.clone(),
+            ts_offsets: ts_offsets.clone(),
         };
         let app =
             Router::new()
@@ -936,6 +951,8 @@ mod stub_gateway {
                             if let Some(bytes) = s.uploads.lock().unwrap().remove(obj) {
                                 s.segments.lock().unwrap().push((tr.clone(), bytes));
                             }
+                            let off = body["ts_offset"].as_str().map(String::from);
+                            s.ts_offsets.lock().unwrap().push((tr.clone(), off));
                             s.registered.lock().unwrap().push((id, tr));
                             axum::http::StatusCode::CREATED
                         },
@@ -954,7 +971,7 @@ mod stub_gateway {
         runtime.spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        (base, registered, segments, flows, deleted)
+        (base, registered, segments, flows, deleted, ts_offsets)
     }
 }
 
@@ -2608,6 +2625,266 @@ mod parked_drain {
     }
 }
 
+/// MPEG-TS segments carry the flow time (TAMS app note 0002, #1536): the PTS
+/// and DTS of a segment are the flow's timestamp at 90 kHz modulo 2^33, so the
+/// first video PTS matches the start of the segment's `timerange`, and the
+/// segment is registered with the `ts_offset` that puts it back on the
+/// timeline. Before, the PTS was the flow's running time plus the muxer's own
+/// base, and no `ts_offset` was sent.
+mod ts_timeline {
+    use super::*;
+
+    /// 2^33: the 33-bit PTS counter.
+    const WRAP: u64 = 1 << 33;
+    const VIDEO_PID: u16 = 0x41;
+    const AUDIO_PID: u16 = 0x42;
+    /// One video frame at 50 fps, and one AAC frame at 48 kHz (and 1 ms for
+    /// rounding), in 90 kHz ticks.
+    const VIDEO_FRAME: u64 = 1_800;
+    const AUDIO_FRAME: u64 = 1_920 + 90;
+
+    fn required() -> bool {
+        plugins_available() && common::plugins_available(&["videotestsrc", "x264enc", "capsfilter"])
+    }
+
+    /// The PTS and DTS of every PES packet in `ts`, in file order, read from
+    /// the PES headers (33 bits each) without a demuxer, which would rebase
+    /// them: `(pid, pts, dts)`.
+    fn pes_timestamps(ts: &[u8]) -> Vec<(u16, u64, Option<u64>)> {
+        let read = |b: &[u8]| {
+            (((b[0] as u64 >> 1) & 7) << 30)
+                | ((b[1] as u64) << 22)
+                | ((b[2] as u64 >> 1) << 15)
+                | ((b[3] as u64) << 7)
+                | (b[4] as u64 >> 1)
+        };
+        let mut found = Vec::new();
+        for p in ts.as_chunks::<188>().0 {
+            assert_eq!(p[0], 0x47, "lost sync");
+            let pid = ((p[1] as u16 & 0x1f) << 8) | p[2] as u16;
+            // Starts a PES packet, and has a payload.
+            if p[1] & 0x40 == 0 || p[3] & 0x10 == 0 {
+                continue;
+            }
+            let at = if p[3] & 0x20 != 0 {
+                5 + p[4] as usize
+            } else {
+                4
+            };
+            if at + 14 > 188 || p[at..at + 3] != [0, 0, 1] || p[at + 7] >> 6 < 2 {
+                continue;
+            }
+            let pts = read(&p[at + 9..at + 14]);
+            let dts = (p[at + 7] >> 6 == 3).then(|| read(&p[at + 14..at + 19]));
+            found.push((pid, pts, dts));
+        }
+        found
+    }
+
+    /// The first PES packet of `pid`.
+    fn first(ts: &[u8], pid: u16) -> (u64, Option<u64>) {
+        pes_timestamps(ts)
+            .into_iter()
+            .find(|(p, _, _)| *p == pid)
+            .map(|(_, pts, dts)| (pts, dts))
+            .unwrap_or_else(|| panic!("no PES packet on PID {:#x}", pid))
+    }
+
+    /// Distance between two 33-bit timestamps, the short way round.
+    fn apart(a: u64, b: u64) -> u64 {
+        let d = a.wrapping_sub(b) % WRAP;
+        d.min(WRAP - d)
+    }
+
+    /// 90 kHz ticks of a time in nanoseconds.
+    fn ticks(ns: u64) -> u64 {
+        (ns as u128 * 90_000 / 1_000_000_000) as u64
+    }
+
+    /// Live H.264 with B-frames and AAC for about 4 s in 500 ms segments:
+    /// every registered segment as `(timerange, ts_offset, bytes)`.
+    fn record() -> Vec<(String, Option<String>, axum::body::Bytes)> {
+        let runtime = runtime();
+        let (gateway, segments, offsets) = stub_gateway::start_with_ts_offsets(&runtime);
+        let pipeline = gst::Pipeline::new();
+        let mut out = add_tams_output_props(
+            &pipeline,
+            "tams_ts",
+            &[
+                ("gateway_url", PropertyValue::String(gateway)),
+                ("segment_duration_ms", PropertyValue::UInt(500)),
+                ("container", PropertyValue::String("mpegts".into())),
+                ("num_video_tracks", PropertyValue::UInt(1)),
+                ("num_audio_tracks", PropertyValue::UInt(1)),
+            ],
+        );
+        let src = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .build()
+            .unwrap();
+        let caps = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("width", 160)
+                    .field("height", 90)
+                    .field("framerate", gst::Fraction::new(50, 1))
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let enc = x264_with_bframes();
+        pipeline.add_many([&src, &caps, &enc]).unwrap();
+        gst::Element::link_many([&src, &caps, &enc]).unwrap();
+        enc.link(&out.input("video_input_0")).unwrap();
+        feed_audio(&pipeline, &out.input("audio_input_0"), -1);
+
+        out.run_setups(&runtime);
+        pipeline.set_state(gst::State::Playing).unwrap();
+        std::thread::sleep(Duration::from_millis(4_000));
+        let error = bus_error(&pipeline);
+        for drain in out.ctx.take_stop_drains() {
+            drain();
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        out.release_elements();
+        drop(pipeline);
+        std::thread::sleep(Duration::from_millis(500));
+        let bytes = segments.lock().unwrap().clone();
+        let offsets = offsets.lock().unwrap().clone();
+        runtime.shutdown_background();
+        assert_eq!(error, None, "the pipeline posted an error");
+        bytes
+            .into_iter()
+            .map(|(tr, b)| {
+                let off = offsets
+                    .iter()
+                    .find(|(t, _)| *t == tr)
+                    .and_then(|(_, o)| o.clone());
+                (tr, off, b)
+            })
+            .collect()
+    }
+
+    /// In every segment the first video PTS is the start of its timerange
+    /// (within a frame, modulo 2^33), the first audio PTS is within an audio
+    /// frame of it, the video DTS (B-frames) is just before the PTS, and the
+    /// segment is registered with the `ts_offset` that gives the start back.
+    #[test]
+    fn segment_timestamps_follow_the_timerange_and_come_with_ts_offset() {
+        if !required() {
+            return;
+        }
+        let segs = record();
+        assert!(segs.len() >= 3, "too few segments: {}", segs.len());
+        for (tr, off, ts) in &segs {
+            let start_ns = timerange_start_ns(tr);
+            let start = ticks(start_ns) % WRAP;
+            let (v_pts, v_dts) = first(ts, VIDEO_PID);
+            assert!(
+                apart(v_pts, start) <= VIDEO_FRAME,
+                "{}: first video PTS {} is {} ticks from the timerange start {}",
+                tr,
+                v_pts,
+                apart(v_pts, start),
+                start
+            );
+            let (a_pts, _) = first(ts, AUDIO_PID);
+            assert!(
+                apart(a_pts, start) <= AUDIO_FRAME,
+                "{}: first audio PTS {} is {} ticks from the timerange start {}",
+                tr,
+                a_pts,
+                apart(a_pts, start),
+                start
+            );
+            // B-frames: the first frame is decoded before it is shown, and
+            // the DTS does not underflow when it is close to a rollover.
+            let v_dts = v_dts.expect("video PES has a DTS");
+            assert!(
+                v_pts.wrapping_sub(v_dts) % WRAP <= 90_000,
+                "{}: DTS {} is not just before PTS {}",
+                tr,
+                v_dts,
+                v_pts
+            );
+
+            let off = off
+                .as_deref()
+                .unwrap_or_else(|| panic!("{} was registered without ts_offset", tr));
+            let off_ns = strom_types::tams::parse_timestamp_signed(off).unwrap();
+            // The last rollover at or before the start: a whole number of
+            // 2^33 ticks (to the nanosecond rounding), less than one
+            // rollover back.
+            let back = start_ns as i64 - off_ns;
+            assert!(
+                (0..(WRAP as i64) * 100_000 / 9).contains(&back),
+                "{}: ts_offset {} is not the last rollover before the start",
+                tr,
+                off
+            );
+            let rollovers = (off_ns as u128 * 90_000 + 500_000_000) / 1_000_000_000;
+            assert_eq!(rollovers % WRAP as u128, 0, "{}: ts_offset {}", tr, off);
+            // Object time plus ts_offset is where the segment starts.
+            let placed = ticks(off_ns as u64) as i128 + v_pts as i128;
+            let gap = (placed - ticks(start_ns) as i128).abs();
+            assert!(
+                gap <= VIDEO_FRAME as i128,
+                "{}: PTS {} plus ts_offset {} is {} ticks from the start",
+                tr,
+                v_pts,
+                off,
+                gap
+            );
+        }
+    }
+
+    /// A segment that starts just past a rollover has its first DTS below
+    /// zero, which wraps to just under 2^33; one that starts just before a
+    /// rollover wraps inside. Both are real `mpegtsmux` output with B-frames,
+    /// put on the timeline the way a finished fragment is.
+    #[test]
+    fn timestamps_wrap_at_the_rollover_with_b_frames() {
+        if !required() {
+            return;
+        }
+        let segs = record();
+        let (_, _, ts) = segs.first().expect("a segment");
+        let (_, was_dts) = first(ts, VIDEO_PID);
+        assert!(was_dts.is_some());
+
+        // Just past a rollover: the first PTS is 0.
+        let mut past = ts.to_vec();
+        strom::tams::ts_rebase::rebase(&mut past, Some(VIDEO_PID), 0).unwrap();
+        let (pts, dts) = first(&past, VIDEO_PID);
+        assert_eq!(pts, 0);
+        let dts = dts.unwrap();
+        // The DTS is before the PTS, so it is below zero: just under 2^33.
+        assert!(dts > WRAP - 90_000, "DTS {} did not wrap", dts);
+        assert!(pts.wrapping_sub(dts) % WRAP <= 90_000);
+        let (a_pts, _) = first(&past, AUDIO_PID);
+        assert!(apart(a_pts, 0) <= AUDIO_FRAME, "audio PTS {}", a_pts);
+        for (_, p, d) in pes_timestamps(&past) {
+            assert!(p < WRAP && d.is_none_or(|d| d < WRAP));
+        }
+
+        // Just before a rollover: the segment (0.5 s) crosses it.
+        let mut before = ts.to_vec();
+        strom::tams::ts_rebase::rebase(&mut before, Some(VIDEO_PID), WRAP - 3_600).unwrap();
+        let video: Vec<u64> = pes_timestamps(&before)
+            .into_iter()
+            .filter(|(pid, _, _)| *pid == VIDEO_PID)
+            .map(|(_, pts, _)| pts)
+            .collect();
+        assert_eq!(video[0], WRAP - 3_600);
+        assert!(
+            video.iter().any(|p| *p < 90_000),
+            "no PTS wrapped past the rollover: {:?}",
+            &video[..video.len().min(8)]
+        );
+    }
+}
+
 /// `retention_s` makes the block delete its flow's segments older than the
 /// window through the store's index; without it nothing is deleted.
 mod retention {
@@ -2722,6 +2999,7 @@ fn tams_parking_in_tests_does_not_depend_on_the_host_disk() {
         path: segment.clone(),
         start_ns: 1_000_000_000,
         end_ns: 2_000_000_000,
+        ts_offset_ns: None,
     };
     let parked = park_on_disk(&frag, &ParkTarget::new(UNREACHABLE_GATEWAY, &flow));
     let sidecar_exists = dir.join("seg_r1_00001.ts.meta").exists();

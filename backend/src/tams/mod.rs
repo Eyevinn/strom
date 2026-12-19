@@ -11,6 +11,7 @@ pub mod park;
 pub mod retention;
 pub mod segmenter;
 pub mod tai_mapping;
+pub mod ts_rebase;
 pub mod uploader;
 
 pub use client::{FlowSpec, TamsClient, FORMAT_AUDIO, FORMAT_VIDEO};
