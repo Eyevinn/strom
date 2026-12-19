@@ -20,10 +20,13 @@
 //! flow pipeline, `whepserversink` included, are covered.
 //!
 //! A paused task on an element that is itself `PLAYING` is always wrong, so
-//! that is the signal used here. `gst_pad_get_task_state()` returns `Stopped`
+//! that is the signal used here. The one exception is a branch behind a latched
+//! mixer-output guard: its failure has already been reported as a contained
+//! warning, so it does not mark a block failed. `gst_pad_get_task_state()` returns `Stopped`
 //! both for a pad whose task was stopped and for a pad that never had one, so
 //! `Stopped` cannot be told apart from the common case and is not reported.
 
+use crate::blocks::builtin::branch_guard::is_in_latched_branch;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -101,6 +104,8 @@ fn stalled_pad_on(element: &gst::Element) -> Option<StalledPad> {
                 && pad.peer().is_some()
                 && !(never_fed && pad.last_flow_result().is_ok())
         })
+        // Walked only for a pad that would be reported.
+        .filter(|_| !is_in_latched_branch(element))
         .map(|pad| StalledPad {
             element: element.name().to_string(),
             pad: pad.name().to_string(),
@@ -1132,5 +1137,106 @@ mod tests {
         );
 
         manager.stop().expect("pipeline should stop");
+    }
+
+    /// A mixer-output consumer that fails is reported once, as a contained
+    /// warning; its parked task does not also mark a block failed. The guard is
+    /// named for the capsfilter, so the parked queue is under another id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_parked_task_in_a_contained_mixer_consumer_is_not_reported() {
+        gst::init().unwrap();
+
+        let mut flow = Flow::new("contained consumer health test");
+        flow.elements = vec![
+            element(
+                "cam",
+                "videotestsrc",
+                &[("is-live", PropertyValue::Bool(true))],
+            ),
+            element("pgm", "fakesink", &[("async", PropertyValue::Bool(false))]),
+            element("filter", "capsfilter", &[]),
+            element("mvq", "queue", &[]),
+            element(
+                "bad",
+                "identity",
+                &[("error-after", PropertyValue::Int(30))],
+            ),
+            element("mv", "fakesink", &[("async", PropertyValue::Bool(false))]),
+        ];
+        flow.blocks.push(strom_types::BlockInstance {
+            // Mixer state is global per block id.
+            id: "health_vm".to_string(),
+            block_definition_id: "builtin.vision_mixer".to_string(),
+            name: None,
+            properties: HashMap::from([
+                (
+                    "compositor_preference".to_string(),
+                    PropertyValue::String("cpu".to_string()),
+                ),
+                ("num_inputs".to_string(), PropertyValue::UInt(2)),
+            ]),
+            position: strom_types::block::Position { x: 0.0, y: 0.0 },
+            runtime_data: None,
+            computed_external_pads: None,
+        });
+        flow.links = [
+            ("cam", "health_vm:video_in_0"),
+            ("health_vm:pgm_out", "pgm"),
+            ("health_vm:multiview_out", "filter"),
+            ("filter", "mvq"),
+            ("mvq", "bad"),
+            ("bad", "mv"),
+        ]
+        .into_iter()
+        .map(|(from, to)| Link {
+            from: from.to_string(),
+            to: to.to_string(),
+        })
+        .collect();
+
+        let mut manager = PipelineManager::new(
+            &flow,
+            EventBroadcaster::default(),
+            &BlockRegistry::new("test_blocks.json"),
+            Vec::new(),
+            "all".to_string(),
+            None,
+            std::path::PathBuf::from("./media"),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
+        )
+        .expect("pipeline should build");
+
+        manager.start().expect("pipeline should start");
+
+        // The premise: the branch is off and its queue has parked.
+        let queue_src = manager.elements["mvq"].static_pad("src").unwrap();
+        let guard = manager.elements["filter:mixer_out_guard_1"].clone();
+        assert!(
+            wait_for(
+                || queue_src.task_state() == gst::TaskState::Paused
+                    && crate::blocks::builtin::branch_guard::is_latched(&guard),
+                Duration::from_secs(20)
+            ),
+            "the consumer never failed behind its guard"
+        );
+
+        let went_failed = wait_for(
+            || {
+                manager
+                    .get_block_health()
+                    .iter()
+                    .any(|h| h.status == BlockHealthStatus::Failed)
+            },
+            HEALTH_POLL_INTERVAL * (CONFIRMATIONS_BEFORE_FAILED + 3),
+        );
+        let health = manager.get_block_health();
+        assert_eq!(queue_src.task_state(), gst::TaskState::Paused);
+        manager.stop().expect("pipeline should stop");
+        assert!(
+            !went_failed,
+            "a contained consumer must not read as failed: {health:?}"
+        );
+        assert!(!health.is_empty(), "health scan never produced a snapshot");
     }
 }
