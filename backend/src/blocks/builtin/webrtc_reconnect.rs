@@ -1,10 +1,17 @@
 //! Reconnect supervision for a WebRTC session that can be lost while its flow
-//! runs (#1356).
+//! runs (#1356 WHEP Input, #1357 WHIP Output). Shared by every block that
+//! rebuilds a session element in place.
 //!
 //! A session counts as lost when its webrtcbin reports `connection-state` or
 //! `ice-connection-state` `failed` (or the connection `closed`), or when it has
 //! not connected within [`ATTEMPT_TIMEOUT`] of its start. The second case is
 //! how a refused or failed WHEP request shows: the session never connects.
+//!
+//! A publisher has a third case: a server that restarts can keep ICE up and
+//! drop every packet, so `connection-state` stays `connected` and the
+//! publisher's own counters keep rising. A [`Session`] that returns a
+//! [`Session::report_timeout`] is also lost when no RTCP report from the far
+//! end arrives for that long ([`watch_rtpbin`] counts them).
 //!
 //! [`supervise`] runs on its own thread, never a streaming thread. It asks a
 //! [`Session`] to rebuild with an increasing delay and no limit on attempts,
@@ -22,7 +29,7 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 /// How long a session may take to connect before it counts as lost.
-pub(super) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Test override of [`ATTEMPT_TIMEOUT`] and the backoff, in milliseconds; 0 means
 /// the real schedule. Set only through [`set_timing_for_test`].
@@ -61,7 +68,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// session itself. Blocks the calling thread for at most [`PROBE_TIMEOUT`] per
 /// resolved address, so call it from the supervisor thread only. The URL is
 /// never logged here.
-pub(super) fn endpoint_answers(endpoint: &str) -> bool {
+pub(crate) fn endpoint_answers(endpoint: &str) -> bool {
     let Ok(url) = url::Url::parse(endpoint) else {
         // Not a URL we can probe: let the session fail on its own terms.
         return true;
@@ -93,7 +100,7 @@ const POLL: Duration = Duration::from_millis(100);
 
 /// What the supervisor needs to know about the flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FlowState {
+pub(crate) enum FlowState {
     /// The flow has not reached PLAYING yet (or is paused): do not time sessions.
     NotStarted,
     Running,
@@ -102,7 +109,7 @@ pub(super) enum FlowState {
 }
 
 /// One WebRTC session that can be rebuilt.
-pub(super) trait Session: Send + 'static {
+pub(crate) trait Session: Send + 'static {
     fn flow_state(&mut self) -> FlowState;
     /// Whether the server answers. Asked before each rebuild; when it does not,
     /// nothing is built and the next attempt waits its backoff. Runs on the
@@ -113,25 +120,41 @@ pub(super) trait Session: Send + 'static {
     /// Tear the old session down and build a new one that reports to
     /// `generation`. `Err` counts as a failed attempt.
     fn rebuild(&mut self, generation: u64) -> Result<(), String>;
+    /// How long the far end may send no RTCP report before the session counts
+    /// as lost. `None` (the default) turns this check off. Read on each pass,
+    /// so it may be fixed for the life of the block.
+    fn report_timeout(&self) -> Option<Duration> {
+        None
+    }
+    /// Called once when the supervisor has decided the session is lost, before
+    /// the first rebuild attempt. A publisher drops its input here so upstream
+    /// does not stall while there is no session. Runs on the supervisor thread.
+    fn on_lost(&mut self) {}
+    /// Called once when a rebuilt session has connected. A publisher opens its
+    /// input again and asks upstream for a key frame here. Runs on the
+    /// supervisor thread.
+    fn on_reconnected(&mut self) {}
 }
 
 /// Flags set by the webrtcbin signal handlers, read by the supervisor.
 #[derive(Default)]
-pub(super) struct SessionWatch {
+pub(crate) struct SessionWatch {
     /// Session number. A handler of an older session is ignored.
     generation: AtomicU64,
     connected: AtomicBool,
     lost: AtomicBool,
     stop: AtomicBool,
+    /// RTCP reports from the far end seen in this session.
+    reports: AtomicU64,
 }
 
 impl SessionWatch {
-    pub(super) fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
     /// Ask the supervisor to end. Called when the flow stops.
-    pub(super) fn stop(&self) {
+    pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
     }
 
@@ -144,7 +167,15 @@ impl SessionWatch {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.connected.store(false, Ordering::SeqCst);
         self.lost.store(false, Ordering::SeqCst);
+        self.reports.store(0, Ordering::SeqCst);
         generation
+    }
+
+    /// Count an RTCP report from the far end of session `generation`.
+    pub(crate) fn report(&self, generation: u64) {
+        if generation == self.generation.load(Ordering::SeqCst) {
+            self.reports.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     fn mark(&self, generation: u64, connected: bool, lost: bool) {
@@ -162,14 +193,14 @@ impl SessionWatch {
 
 /// Delay before reconnect attempt `attempt` (1-based): 1, 2, 4, 8, 16 s, then
 /// 30 s for every later attempt.
-pub(super) fn backoff(attempt: u32) -> Duration {
+pub(crate) fn backoff(attempt: u32) -> Duration {
     let secs = 1u64 << attempt.saturating_sub(1).min(5);
     Duration::from_secs(secs).min(MAX_BACKOFF)
 }
 
 /// Report the state of `webrtcbin` to `watch` as session `generation`. The
 /// handlers keep no reference to the element.
-pub(super) fn watch_webrtcbin(
+pub(crate) fn watch_webrtcbin(
     webrtcbin: &gst::Element,
     watch: &Arc<SessionWatch>,
     generation: u64,
@@ -197,6 +228,96 @@ pub(super) fn watch_webrtcbin(
     }
 }
 
+/// Count the RTCP reports the far end sends to `rtpbin`, as session
+/// `generation` of `watch`. Returns whether the count is wired up: an rtpbin
+/// without the `on-ssrc-active` signal leaves it off, and a caller then must
+/// not use a report timeout, or every session would look silent.
+///
+/// rtpbin emits `on-ssrc-active` when it processes an RTCP report from a
+/// source, which for a publisher is the receiver's report. The handler only
+/// bumps a counter and keeps no reference to the element, so it is safe on the
+/// RTCP thread.
+pub(crate) fn watch_rtpbin(
+    rtpbin: &gst::Element,
+    watch: &Arc<SessionWatch>,
+    generation: u64,
+) -> bool {
+    if gst::glib::subclass::signal::SignalId::lookup("on-ssrc-active", rtpbin.type_()).is_none() {
+        return false;
+    }
+    let watch = Arc::clone(watch);
+    rtpbin.connect("on-ssrc-active", false, move |_| {
+        watch.report(generation);
+        None
+    });
+    true
+}
+
+/// The flow a block's element is in, as the supervisor sees it. Finds the
+/// pipeline once and keeps only a weak reference to it.
+pub(crate) struct FlowTracker {
+    element: gst::glib::WeakRef<gst::Element>,
+    pipeline: Option<gst::glib::WeakRef<gst::Pipeline>>,
+    /// The flow has been PLAYING (or starting) at least once.
+    started: bool,
+}
+
+impl FlowTracker {
+    /// Track the flow of `element`, which need not be in a pipeline yet.
+    pub(crate) fn new(element: &gst::Element) -> Self {
+        Self {
+            element: element.downgrade(),
+            pipeline: None,
+            started: false,
+        }
+    }
+
+    /// The flow's pipeline, once the element is in one.
+    pub(crate) fn pipeline(&mut self) -> Option<gst::Pipeline> {
+        if self.pipeline.is_none() {
+            let mut parent = self.element.upgrade()?.parent();
+            while let Some(p) = parent {
+                if let Ok(pipeline) = p.clone().downcast::<gst::Pipeline>() {
+                    self.pipeline = Some(pipeline.downgrade());
+                    break;
+                }
+                parent = p.parent();
+            }
+        }
+        self.pipeline.as_ref().and_then(|p| p.upgrade())
+    }
+
+    pub(crate) fn state(&mut self) -> FlowState {
+        let Some(pipeline) = self.pipeline() else {
+            // Not in a pipeline yet is not started; a pipeline that has gone, or
+            // an element that has, means the flow is gone.
+            let not_yet = self.pipeline.is_none() && self.element.upgrade().is_some();
+            return if not_yet {
+                FlowState::NotStarted
+            } else {
+                FlowState::Gone
+            };
+        };
+        let state = pipeline.current_state();
+        if state == gst::State::Playing {
+            self.started = true;
+            return FlowState::Running;
+        }
+        // A pipeline whose sinks wait for data can sit in a state change toward
+        // PLAYING until media arrives; the pending state says it was started.
+        let (_, _, pending) = pipeline.state(gst::ClockTime::ZERO);
+        let starting = pending >= gst::State::Paused && pending > state;
+        if starting {
+            self.started = true;
+            FlowState::Running
+        } else if self.started && state < gst::State::Paused {
+            FlowState::Gone
+        } else {
+            FlowState::NotStarted
+        }
+    }
+}
+
 /// Sleep for `total` in short steps. Returns false when the supervisor must end.
 fn pause(watch: &SessionWatch, session: &mut impl Session, total: Duration) -> bool {
     let end = Instant::now() + total;
@@ -214,10 +335,14 @@ fn pause(watch: &SessionWatch, session: &mut impl Session, total: Duration) -> b
 
 /// Watch `session` until the flow ends, rebuilding it whenever it is lost.
 /// `label` names the block in the log; it must not carry a URL.
-pub(super) fn supervise(watch: Arc<SessionWatch>, label: String, mut session: impl Session) {
+pub(crate) fn supervise(watch: Arc<SessionWatch>, label: String, mut session: impl Session) {
     let mut attempt: u32 = 0;
     let mut up_since = Instant::now();
     let mut connected_at: Option<Instant> = None;
+    // For the report timeout: the count seen last, and when it last changed
+    // (or the session connected, whichever is later).
+    let mut reports_seen: u64 = 0;
+    let mut last_report_at = Instant::now();
 
     loop {
         if !pause(&watch, &mut session, POLL) {
@@ -231,26 +356,49 @@ pub(super) fn supervise(watch: Arc<SessionWatch>, label: String, mut session: im
         if watch.connected.load(Ordering::SeqCst) {
             if connected_at.is_none() {
                 connected_at = Some(Instant::now());
+                last_report_at = Instant::now();
+                reports_seen = watch.reports.load(Ordering::SeqCst);
                 if attempt > 0 {
                     info!("{}: reconnected after {} attempt(s)", label, attempt);
+                    session.on_reconnected();
                 }
             }
             attempt = 0;
         }
+        let reports = watch.reports.load(Ordering::SeqCst);
+        if reports != reports_seen {
+            reports_seen = reports;
+            last_report_at = Instant::now();
+        }
+        // Only a connected session can go silent; one that never connected is
+        // the timed-out case below.
+        let silent_for = match (session.report_timeout(), connected_at) {
+            (Some(limit), Some(_)) if last_report_at.elapsed() > limit => {
+                Some(last_report_at.elapsed())
+            }
+            _ => None,
+        };
         let never_connected = !watch.connected.load(Ordering::SeqCst);
         let timed_out = never_connected && up_since.elapsed() > attempt_timeout();
-        if !watch.lost.load(Ordering::SeqCst) && !timed_out {
+        if !watch.lost.load(Ordering::SeqCst) && !timed_out && silent_for.is_none() {
             continue;
         }
 
-        match connected_at.take() {
-            Some(at) => warn!(
+        match (connected_at.take(), silent_for) {
+            (Some(_), Some(silent)) => warn!(
+                "{}: no RTCP report from the far end for {:.1}s while the connection stayed up, \
+                 reconnecting with backoff",
+                label,
+                silent.as_secs_f32()
+            ),
+            (Some(at), None) => warn!(
                 "{}: session lost {:.1}s after it connected, reconnecting with backoff",
                 label,
                 at.elapsed().as_secs_f32()
             ),
-            None => warn!("{}: session did not connect, reconnecting", label),
+            (None, _) => warn!("{}: session did not connect, reconnecting", label),
         }
+        session.on_lost();
 
         // Retry until a rebuilt session is in place; the next pass of the
         // outer loop then judges it.
@@ -281,6 +429,7 @@ pub(super) fn supervise(watch: Arc<SessionWatch>, label: String, mut session: im
             match session.rebuild(generation) {
                 Ok(()) => {
                     up_since = Instant::now();
+                    reports_seen = 0;
                     break;
                 }
                 Err(e) => warn!("{}: reconnect attempt {} failed: {}", label, attempt, e),
@@ -355,5 +504,102 @@ mod tests {
         // Attempt 1 waits one backoff step; the fake ends the flow after one rebuild.
         supervise(Arc::clone(&watch), "test".to_string(), session);
         assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
+    }
+
+    /// A session that stays connected but whose far end sends no reports.
+    struct Quiet {
+        rebuilds: Arc<AtomicU64>,
+        lost_calls: Arc<AtomicU64>,
+        reconnected_calls: Arc<AtomicU64>,
+        watch: Arc<SessionWatch>,
+        /// The flow ends at this time.
+        end: Instant,
+    }
+
+    impl Session for Quiet {
+        fn flow_state(&mut self) -> FlowState {
+            if Instant::now() >= self.end || self.rebuilds.load(Ordering::SeqCst) >= 1 {
+                FlowState::Gone
+            } else {
+                FlowState::Running
+            }
+        }
+        fn report_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_millis(300))
+        }
+        fn on_lost(&mut self) {
+            self.lost_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn on_reconnected(&mut self) {
+            self.reconnected_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn rebuild(&mut self, generation: u64) -> Result<(), String> {
+            self.rebuilds.fetch_add(1, Ordering::SeqCst);
+            self.watch.mark(generation, true, false);
+            Ok(())
+        }
+    }
+
+    fn quiet(
+        watch: &Arc<SessionWatch>,
+        run_for: Duration,
+    ) -> (Quiet, Arc<AtomicU64>, Arc<AtomicU64>) {
+        let rebuilds = Arc::new(AtomicU64::new(0));
+        let lost_calls = Arc::new(AtomicU64::new(0));
+        let session = Quiet {
+            rebuilds: Arc::clone(&rebuilds),
+            lost_calls: Arc::clone(&lost_calls),
+            reconnected_calls: Arc::new(AtomicU64::new(0)),
+            watch: Arc::clone(watch),
+            end: Instant::now() + run_for,
+        };
+        (session, rebuilds, lost_calls)
+    }
+
+    /// The case the connection state cannot show: connected, nothing coming
+    /// back. The session is dropped for the input to be closed, then rebuilt.
+    #[test]
+    fn connected_session_without_reports_is_rebuilt() {
+        let watch = SessionWatch::new();
+        watch.mark(0, true, false);
+        let (session, rebuilds, lost_calls) = quiet(&watch, Duration::from_secs(30));
+        supervise(Arc::clone(&watch), "test".to_string(), session);
+        assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
+        assert_eq!(lost_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A far end that keeps reporting keeps its session.
+    #[test]
+    fn connected_session_with_reports_is_kept() {
+        let watch = SessionWatch::new();
+        watch.mark(0, true, false);
+        let (session, rebuilds, lost_calls) = quiet(&watch, Duration::from_millis(1500));
+        let reporter = Arc::clone(&watch);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_reporter = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stop_reporter.load(Ordering::SeqCst) {
+                reporter.report(0);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        supervise(Arc::clone(&watch), "test".to_string(), session);
+        stop.store(true, Ordering::SeqCst);
+        thread.join().unwrap();
+        assert_eq!(rebuilds.load(Ordering::SeqCst), 0);
+        assert_eq!(lost_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn report_of_an_old_session_is_ignored() {
+        let watch = SessionWatch::new();
+        let old = watch.begin_session();
+        let new = watch.begin_session();
+        watch.report(old);
+        assert_eq!(watch.reports.load(Ordering::SeqCst), 0);
+        watch.report(new);
+        assert_eq!(watch.reports.load(Ordering::SeqCst), 1);
+        watch.begin_session();
+        assert_eq!(watch.reports.load(Ordering::SeqCst), 0);
     }
 }

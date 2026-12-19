@@ -4,6 +4,9 @@ All notable changes to the Strom GStreamer Flow Engine project.
 
 ## [Unreleased]
 
+### Added
+- WHIP Output (`whipsink`): a lost session is rebuilt in place, with backoff, for as long as the flow runs. A session counts as lost when ICE or the connection fails, when it never connects, or when the WHIP server sends no RTCP receiver report for `receiver_report_timeout` seconds (new block property, default 10, 0 turns that check off). The last case is a media server that restarts and keeps ICE up while it drops every packet, which no connection state shows. While there is no session the block drops its input, so upstream keeps flowing, and a key frame is requested from upstream when the new session connects. The flow never fails for a lost session and no new event is sent. Additive: no existing property or route changes. The other implementation (`whipclientsink`) is unchanged.
+
 ### Changed
 - Audio Mixer: the main limiter now sits after the master fader and mute, not before them, so a master fader above unity (up to +6 dB) can no longer push program audio past the limiter's ceiling. The main meter still reads after the fader and the limiter. The limiter is on by default (`main_limiter_enabled` defaults to `true`, was `false`) and its threshold default is the shared -3 dB. Before, a hot mix with the limiter off, or a raised fader with it on, clipped the main output
 
