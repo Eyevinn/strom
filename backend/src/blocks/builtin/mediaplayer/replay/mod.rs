@@ -1096,21 +1096,44 @@ mod tests {
 
         let mut frames = 0;
         let mut error = None;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // What a red log needs to classify the failure (#1495): PTS seen,
+        // bus warnings, and whether the loop ended at end of stream or at
+        // the deadline.
+        let mut first_pts = None;
+        let mut last_pts = None;
+        let mut warnings = Vec::new();
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(30);
         while std::time::Instant::now() < deadline && !sink.is_eos() {
-            if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
-                if let gst::MessageView::Error(e) = msg.view() {
-                    error = Some(format!("{} ({:?})", e.error(), e.debug()));
-                }
-                break;
-            }
-            if sink
-                .try_pull_sample(gst::ClockTime::from_mseconds(50))
-                .is_some()
+            if let Some(msg) =
+                bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Warning])
             {
+                match msg.view() {
+                    gst::MessageView::Error(e) => {
+                        error = Some(format!("{} ({:?})", e.error(), e.debug()));
+                        break;
+                    }
+                    gst::MessageView::Warning(w) => {
+                        warnings.push(format!("{} ({:?})", w.error(), w.debug()));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(50)) {
                 frames += 1;
+                let pts = sample.buffer().and_then(|b| b.pts());
+                first_pts = first_pts.or(pts);
+                last_pts = pts.or(last_pts);
             }
         }
+        let ended = if sink.is_eos() {
+            "end of stream"
+        } else if error.is_some() {
+            "a bus error"
+        } else {
+            "the 30 s deadline"
+        };
+        let elapsed_ms = started.elapsed().as_millis();
         pipeline.set_state(gst::State::Null).unwrap();
         bus.disconnect(handler);
 
@@ -1120,7 +1143,12 @@ mod tests {
             error
         );
         // [1 s, 3 s) of 25p: 50 frames, then end of stream.
-        assert_eq!(frames, 50, "frames that reached the flow's sink");
+        assert_eq!(
+            frames, 50,
+            "frames that reached the flow's sink: ended by {ended} after {elapsed_ms} ms, \
+             first PTS {first_pts:?}, last PTS {last_pts:?}, \
+             bus warnings {warnings:?}"
+        );
     }
 
     #[test]
