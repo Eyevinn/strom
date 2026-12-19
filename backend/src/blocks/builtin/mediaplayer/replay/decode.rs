@@ -313,6 +313,11 @@ pub struct Decoded {
     /// Earliest PTS among the demuxed access units, before decoding: the
     /// object's first sample, even when the decoder drops leading pictures.
     pub first_pts: Option<u64>,
+    /// Frames that reached the appsink without a PTS and were dropped from
+    /// `frames` (they cannot be placed). Only the tests read it: it tells a
+    /// decoder that put out too few frames from one that put out frames it
+    /// did not stamp (#1495).
+    pub untimed: usize,
 }
 
 /// How long a decode may take before it is given up: five times the
@@ -820,16 +825,22 @@ pub fn decode_bytes(
     );
     let (got, first_pts) = run_once(&desc, None, bytes, timeout, threads)?;
     let caps = got.caps.ok_or("no frames decoded")?;
+    let (frames, untimed) = without_untimed(got.frames);
     Ok(Decoded {
-        frames: without_untimed(got.frames),
+        frames,
         caps,
         first_pts,
+        untimed,
     })
 }
 
-/// Frames without a PTS cannot be placed: dropped (marked `u64::MAX`).
-fn without_untimed(frames: Vec<(u64, gst::Buffer)>) -> Vec<(u64, gst::Buffer)> {
-    frames.into_iter().filter(|(p, _)| *p != u64::MAX).collect()
+/// Frames without a PTS cannot be placed: dropped (marked `u64::MAX`). Also
+/// returns how many were dropped.
+fn without_untimed(frames: Vec<(u64, gst::Buffer)>) -> (Vec<(u64, gst::Buffer)>, usize) {
+    let all = frames.len();
+    let timed: Vec<_> = frames.into_iter().filter(|(p, _)| *p != u64::MAX).collect();
+    let untimed = all - timed.len();
+    (timed, untimed)
 }
 
 /// A long-lived `decoder ! videoconvert ! appsink` pipeline, fed access
@@ -992,10 +1003,12 @@ impl DecoderSession {
         }
         let got = wait_eos(&self.out, &self.errors, deadline)?;
         let caps = got.caps.ok_or("no frames decoded")?;
+        let (frames, untimed) = without_untimed(got.frames);
         Ok(Decoded {
-            frames: without_untimed(got.frames),
+            frames,
             caps,
             first_pts,
+            untimed,
         })
     }
 }
@@ -2291,6 +2304,7 @@ pub(super) mod tests {
             return;
         }
         let bytes = Arc::new(test_ts("x264enc", 25));
+        let started = Instant::now();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut dec = SegmentDecoder::with_memory("vtdec_hw", FrameMemory::Gl, None);
@@ -2300,7 +2314,18 @@ pub(super) mod tests {
             .recv_timeout(Duration::from_secs(30))
             .expect("decode returned")
             .expect("decode ok");
-        assert!(d.frames.len() >= 24, "{} frames", d.frames.len());
+        // A short count is one of two things: the decoder put out too few
+        // frames, or it put out frames with no PTS that were dropped. The
+        // message tells which (#1495).
+        assert!(
+            d.frames.len() >= 24,
+            "{} timed frames of 25, {} frames reached the appsink without a PTS, \
+             {} in all, decode returned Ok after {} ms",
+            d.frames.len(),
+            d.untimed,
+            d.frames.len() + d.untimed,
+            started.elapsed().as_millis()
+        );
         assert!(in_device_memory(Some(d.caps.as_ref())), "caps {}", d.caps);
     }
 
