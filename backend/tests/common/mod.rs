@@ -39,10 +39,10 @@ pub fn require_or_skip(missing: &[&str]) -> bool {
         "STROM_REQUIRE_GST_PLUGINS is set but these elements are missing: {}",
         missing.join(", ")
     );
-    eprintln!(
+    skip_notice(&format!(
         "SKIP: required GStreamer elements missing: {}",
         missing.join(", ")
-    );
+    ));
     false
 }
 
@@ -76,8 +76,19 @@ pub fn skip_known_ci_failure(platforms: &[&str], reason: &str) -> bool {
     {
         return false;
     }
-    eprintln!("SKIP: known CI runner failure: {reason}");
+    skip_notice(&format!("SKIP: known CI runner failure: {reason}"));
     true
+}
+
+/// Print a skip line so it reaches the CI log of a passing test.
+///
+/// libtest captures output from the `print!`/`eprint!` macros of a passing
+/// test, so `eprintln!` hides a skip: the log shows only `... ok` and a skip
+/// cannot be told from a pass. A direct write to the stderr handle bypasses
+/// that capture (#1528).
+pub fn skip_notice(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// Fail outright if any element in `required` is missing, whatever
@@ -212,7 +223,7 @@ pub fn gl_available(required: &[&str]) -> bool {
          platform is supposed to render, so a skip here would hide a GL regression",
         error
     );
-    eprintln!("SKIP: GL environment unavailable ({})", error);
+    skip_notice(&format!("SKIP: GL environment unavailable ({})", error));
     false
 }
 
