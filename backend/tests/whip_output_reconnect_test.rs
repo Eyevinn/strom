@@ -367,10 +367,7 @@ impl Client {
             );
             match rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(text) => eprintln!("RTCPDIAG stats webrtcbin={} {}", element.name(), text),
-                Err(_) => eprintln!(
-                    "RTCPDIAG stats webrtcbin={} no reply in 5s",
-                    element.name()
-                ),
+                Err(_) => eprintln!("RTCPDIAG stats webrtcbin={} no reply in 5s", element.name()),
             }
         }
     }

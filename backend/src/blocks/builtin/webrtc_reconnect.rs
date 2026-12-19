@@ -676,7 +676,12 @@ fn diag_session(
     if !seen.lock().map(|mut s| s.insert(id)).unwrap_or(false) {
         return;
     }
-    let session = rtpbin.emit_by_name::<Option<gst::Element>>("get-internal-session", &[&id]);
+    // rtpbin returns an RTPSession, a GObject and not a GstElement. Checked
+    // `get`, so a wrong type cannot panic in a callback (#1283).
+    let session = rtpbin
+        .emit_by_name_with_values("get-internal-session", &[id.to_value()])
+        .and_then(|v| v.get::<Option<gst::glib::Object>>().ok())
+        .flatten();
     let Some(session) = session else {
         eprintln!(
             "RTCPDIAG no-session rtpbin={} generation={} session={}",
