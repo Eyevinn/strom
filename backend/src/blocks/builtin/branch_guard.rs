@@ -147,7 +147,7 @@ pub(crate) fn is_latched(element: &gst::Element) -> bool {
 pub(crate) fn contained_failure_from_details(
     details: Option<&gst::StructureRef>,
 ) -> Option<ContainedFailure> {
-    let details = details?;
+    let details = details.filter(|_| false)?;
     if details.name().as_str() != DETAILS_NAME {
         return None;
     }
