@@ -6,6 +6,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 
 ### Added
 - Strip Switcher: a `backend` property, `cpu` (default) or `gpu`. With `gpu` the strip is composed by `glvideomixerelement` (a `glupload` and a `glcolorconvert` in front of each tile, a `gldownload` behind the mixer). The inputs, the selectors and the cut stay in system memory and the outputs are in system memory on both backends. `gpu` on a host without the GL elements fails the block's build; it does not fall back to `cpu` (#1333).
+- Media Player, offline export: an item of `clips` takes an optional `source`, in the form of the player's `source` and in the same store (the same TAMS gateway with the block's auth, or a local directory), so one export can mix cameras. A clip without it plays from the player's source. The output rate and grid stay the player's. A clip source in another store, or one that does not open, refuses the flow when it is built; a picture size the output refuses (`layout_changes` off) fails the export when that clip starts. The feature string `clip_source` that announces this to clients, and a check of picture size and audio tracks before the first buffer, follow in a separate change. Additive: `clips` is a JSON string property, so no REST or schema change
 
 ### Fixed
 - Strip Switcher: two cuts at nearly the same time could shut the gate of the input the second cut had just opened, so that input showed no frames until the second cut finished. A cut now keeps open what another cut in progress shows (#1333).

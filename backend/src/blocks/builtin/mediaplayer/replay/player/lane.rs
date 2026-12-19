@@ -314,6 +314,42 @@ impl ReplayPlayer {
         }
     }
 
+    /// Offline: show the source `uri` (opened with `open`) from now on, once
+    /// its lane has the picture at group time `aim`, the in point of the clip
+    /// that plays from it. The same lane, decode and commit as a switch at
+    /// runtime, without a client to tell. `Err(None)` when the player stops;
+    /// `Err(Some(why))` when the source cannot be shown (a picture size the
+    /// output refuses, no picture in time): the export fails.
+    pub(super) fn open_clip_lane(
+        &self,
+        open: &OpenSource,
+        uri: &str,
+        aim: i64,
+    ) -> Result<(), Option<String>> {
+        let opened = open(uri).map_err(Some)?;
+        let lane = self.new_lane(opened, None, 0, false);
+        lane.fetcher.set_aim(Some(aim));
+        lock(&self.lanes).pending = Some(Arc::clone(&lane));
+        lane.spawn();
+        loop {
+            if !self.alive() {
+                lane.halt();
+                return Err(None);
+            }
+            match switch_ready(&lane, Some(aim)) {
+                Ok(true) => {
+                    self.commit(&lane);
+                    return Ok(());
+                }
+                Ok(false) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => {
+                    self.abandon(&lane, e.clone());
+                    return Err(Some(e));
+                }
+            }
+        }
+    }
+
     /// Drop the pending lane `p` without showing it.
     fn drop_pending(&self, p: &Arc<Lane>, why: &str) {
         {
