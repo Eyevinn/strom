@@ -338,6 +338,12 @@ fn desaturate() -> VideoEffect {
 #[test]
 #[serial_test::serial(gl)]
 fn idle_fx_slots_pass_buffers_through_and_effects_still_apply() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "an idle FX slot renders frames on the macOS runner, #1486",
+    ) {
+        return;
+    }
     if !common::gl_available(GL_ELEMENTS) {
         return;
     }

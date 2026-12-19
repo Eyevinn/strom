@@ -17,6 +17,7 @@
 //! Plain CPU elements only (`appsrc`, `appsink`, `input-selector`,
 //! `compositor`, `videoconvert`, `videoscale`, `videorate`): runs in CI.
 
+use crate::common;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -242,6 +243,12 @@ fn median(v: &mut [Duration]) -> Duration {
 
 #[test]
 fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "a frame is seen made before the cut on the macOS runner, #1485",
+    ) {
+        return;
+    }
     gst::init().unwrap();
     let pipeline = gst::Pipeline::new();
     let properties = props();

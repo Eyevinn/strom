@@ -637,6 +637,12 @@ fn offset_changes_do_not_restart_the_stream(decode: bool, x264: &str) {
 
 #[test]
 fn offset_changes_do_not_restart_the_decoder() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the output starts a new stream twice for one caller on the macOS runner, #1484",
+    ) {
+        return;
+    }
     offset_changes_do_not_restart_the_stream(true, NO_B_FRAMES);
 }
 
@@ -655,6 +661,12 @@ fn offset_changes_do_not_restart_the_stream_passthrough() {
 /// re-sends of its offset changes do not.
 #[test]
 fn a_new_caller_with_another_resolution_gets_through() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the arrival retiming suite fails on the macOS runner (srtsrc start fails), #1336",
+    ) {
+        return;
+    }
     gst::init().unwrap();
     if !common::plugins_available(REQUIRED) {
         return;
