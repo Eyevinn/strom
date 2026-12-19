@@ -129,35 +129,12 @@ const INPUT_RESTART: u8 = 2;
 ///   tokio worker holding the endpoint's slot lock.
 ///
 /// If the pad never goes idle (a chain stalled downstream, #906), the work
-/// would wait for ever. A claim's restart is therefore timed: if it has not
-/// run `INPUT_RESTART_BOUND` after the claim, `expire` logs it and flushes the
-/// slot's decoder, contained before the slot's output tee, so the stalled
-/// chain unwinds and the pad goes idle. A consumer stalled past the tee is out
-/// of reach of that flush; there the warning is all that happens.
+/// waits, as before, and nothing else does.
 #[derive(Default)]
 pub struct SlotInputWork {
     pending: AtomicU8,
     armed: AtomicBool,
-    /// Counts the claims that queued a restart. A watchdog only acts for the
-    /// claim that started it.
-    claims: AtomicU64,
-    /// Claims whose restart had not run within `INPUT_RESTART_BOUND`.
-    expired: AtomicU64,
-    /// A decoder flush is in progress. It can wait for a stalled consumer, so
-    /// a later claim does not start a second one behind it.
-    unsticking: AtomicBool,
 }
-
-/// How long a claim's decoder restart may stay queued before it is logged and
-/// the decoder side is flushed (#906).
-///
-/// The restart runs at the next gap between buffers on the slot's appsrc, so
-/// normally within a frame interval of the claim, and the publisher's ICE and
-/// DTLS setup comes before its first packet. A second is already long for
-/// that; three leaves room for a loaded machine without a false alarm, and is
-/// still short next to a publisher's wait for a first picture, which is what a
-/// stalled slot costs it.
-pub const INPUT_RESTART_BOUND: Duration = Duration::from_secs(3);
 
 /// A slot's `SlotInputWork`, one per input.
 #[derive(Default)]
@@ -178,9 +155,6 @@ impl SlotInputWork {
         ops: u8,
     ) {
         self.pending.fetch_or(ops, Ordering::SeqCst);
-        if ops & INPUT_RESTART != 0 {
-            self.watch_restart(appsrc, restart.clone(), slot);
-        }
         if self.armed.swap(true, Ordering::SeqCst) {
             // The installed probe runs it.
             return;
@@ -231,83 +205,6 @@ impl SlotInputWork {
             }
             gst::PadProbeReturn::Remove
         });
-    }
-
-    /// Number of claims whose restart was still queued `INPUT_RESTART_BOUND`
-    /// after the claim.
-    pub fn expired_restarts(&self) -> u64 {
-        self.expired.load(Ordering::SeqCst)
-    }
-
-    /// Start the timer for a claim's restart. A thread of its own that holds
-    /// only weak references: it must not keep the appsrc or a decodebin alive,
-    /// and it never touches the slot lock the claim is made under.
-    fn watch_restart(
-        self: &Arc<Self>,
-        appsrc: &gst_app::AppSrc,
-        restart: Vec<gst::glib::WeakRef<gst::Element>>,
-        slot: usize,
-    ) {
-        let claim = self.claims.fetch_add(1, Ordering::SeqCst) + 1;
-        let work = self.clone();
-        let appsrc_weak = appsrc.downgrade();
-        let spawned = std::thread::Builder::new()
-            .name(format!("whip-slot{}-watch", slot))
-            .spawn(move || {
-                std::thread::sleep(INPUT_RESTART_BOUND);
-                work.expire(claim, &appsrc_weak, &restart, slot);
-            });
-        if let Err(e) = spawned {
-            error!(
-                "WhipEndpointConfig: Cannot start the restart timer for slot {}: {}",
-                slot, e
-            );
-        }
-    }
-
-    /// The timer of `claim` ran out. If the claim's restart is still queued,
-    /// say so and flush the slot's decoder; see `flush_slot_decoder`.
-    fn expire(
-        &self,
-        claim: u64,
-        appsrc: &gst::glib::WeakRef<gst_app::AppSrc>,
-        restart: &[gst::glib::WeakRef<gst::Element>],
-        slot: usize,
-    ) {
-        if self.claims.load(Ordering::SeqCst) != claim
-            || self.pending.load(Ordering::SeqCst) & INPUT_RESTART == 0
-        {
-            // Done, or a later claim has its own timer.
-            return;
-        }
-        let Some(appsrc) = appsrc.upgrade() else {
-            // Pipeline already torn down.
-            return;
-        };
-        self.expired.fetch_add(1, Ordering::SeqCst);
-        // The pipeline is named after its flow; the appsrc after its block and slot.
-        let flow = appsrc
-            .parent()
-            .map(|p| p.name().to_string())
-            .unwrap_or_else(|| "unknown".to_string());
-        warn!(
-            "WhipEndpointConfig: Decoder restart for slot {} not run {:?} after the claim \
-             (flow pipeline {}, input {}): the slot's video chain is not going idle, \
-             flushing the decoder",
-            slot,
-            INPUT_RESTART_BOUND,
-            flow,
-            appsrc.name()
-        );
-        if self.unsticking.swap(true, Ordering::SeqCst) {
-            debug!(
-                "WhipEndpointConfig: Decoder flush for slot {} already waiting, not starting another",
-                slot
-            );
-            return;
-        }
-        flush_slot_decoder(&appsrc, restart, slot);
-        self.unsticking.store(false, Ordering::SeqCst);
     }
 
     /// Run the queued work, and any queued while it ran, with the input's pad
@@ -379,50 +276,6 @@ fn flush_slot_appsrc(appsrc: &gst_app::AppSrc, src: &gst::Pad, slot: usize) {
         appsrc.name(),
         slot,
         queued
-    );
-}
-
-/// Unstick a slot's decoder chain that keeps the appsrc's pad from going idle.
-///
-/// The flush goes in through the appsrc, as in `flush_slot_appsrc`, but is let
-/// into the decodebin: flush-start sets its pads flushing, which wakes a
-/// streaming thread held in or behind the decoder, and flush-stop makes them
-/// accept data again. A probe on each peer of a decodebin's source pad, the
-/// slot's output tee, drops the flush events there: past the tee they would
-/// flush every consumer of the flow, and a flush on a live consumer is a
-/// glitch in the output. The decoder's sticky events are re-sent on the next
-/// buffer, and the queued restart replaces the decoder when the pad goes idle.
-///
-/// The flush-stop waits for the appsrc's stream lock. A thread stalled in a
-/// consumer past the tee does not release it, so this can wait until that
-/// consumer moves; it runs on the timer's own thread, and takes nothing the
-/// pipeline or the slot lock needs. The probes stay until it returns.
-fn flush_slot_decoder(
-    appsrc: &gst_app::AppSrc,
-    decodebins: &[gst::glib::WeakRef<gst::Element>],
-    slot: usize,
-) {
-    let mut contained: Vec<(gst::Pad, gst::PadProbeId)> = Vec::new();
-    for decodebin in decodebins.iter().filter_map(|d| d.upgrade()) {
-        for out in decodebin.src_pads() {
-            if let Some(peer) = out.peer() {
-                if let Some(id) = peer.add_probe(gst::PadProbeType::EVENT_FLUSH, |_, _| {
-                    gst::PadProbeReturn::Handled
-                }) {
-                    contained.push((peer, id));
-                }
-            }
-        }
-    }
-    appsrc.send_event(gst::event::FlushStart::new());
-    appsrc.send_event(gst::event::FlushStop::new(false));
-    for (peer, id) in contained {
-        peer.remove_probe(id);
-    }
-    debug!(
-        "WhipEndpointConfig: Flushed the decoder of {} for slot {}",
-        appsrc.name(),
-        slot
     );
 }
 
@@ -1043,21 +896,6 @@ impl SessionActivity {
     /// the publisher negotiated.
     pub fn has_delivered_audio(&self) -> bool {
         self.ingress_audio.last() != 0
-    }
-
-    /// How long this session has existed without a single buffer arriving from
-    /// the publisher, `None` once one has.
-    ///
-    /// This is the clock `idle` does not run: `idle` is `None` until the first
-    /// buffer, so a session that completes signalling and never sends is never
-    /// judged by it. Counted from session start (`ingress`'s epoch). Only the
-    /// inactivity watchdog reads it; `allocate_slot_or_take_over` reads `idle`
-    /// alone, so takeover rules do not change.
-    pub fn no_media_for(&self) -> Option<Duration> {
-        if self.ingress.last() != 0 {
-            return None;
-        }
-        Some(self.ingress.epoch.elapsed())
     }
 
     /// The slot's output counter, for comparing two readings a poll apart. A
