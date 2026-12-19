@@ -1305,22 +1305,23 @@ mod tests {
     }
 
     /// What an export with audio put out: the pictures' (PTS, source TAI),
-    /// and the audio buffers' (PTS, duration, sum of absolute sample values).
-    type AvOut = (Vec<(u64, u64)>, Vec<(u64, u64, f64)>);
+    /// and the audio buffers' (PTS, duration, sum of absolute sample values,
+    /// sign changes of the samples up to and including the buffer's last).
+    type AvOut = (Vec<(u64, u64)>, Vec<(u64, u64, f64, u64)>);
 
     /// Run an offline player with audio over four seconds of AAC and
     /// B-frame H.264 to end of stream, with `extra` properties.
     fn export_av(id: &str, extra: &[(&str, PropertyValue)]) -> AvOut {
-        export_av_from(id, &["av"], extra)
+        export_av_from(id, &[("av", 440)], extra)
     }
 
-    /// The same over the source directories `dirs` (each the same material);
-    /// the first is the player's `source`.
-    fn export_av_from(id: &str, dirs: &[&str], extra: &[(&str, PropertyValue)]) -> AvOut {
+    /// The same over the source directories `dirs`, each with the Hz of its
+    /// tone; the first is the player's `source`.
+    fn export_av_from(id: &str, dirs: &[(&str, u32)], extra: &[(&str, PropertyValue)]) -> AvOut {
         gst::init().unwrap();
         let root = tempfile::tempdir().unwrap();
-        for dir in dirs {
-            if write_av_segments(root.path(), dir).is_none() {
+        for (dir, hz) in dirs {
+            if write_av_segments_at(root.path(), dir, *hz).is_none() {
                 skip_for_missing_elements("the AAC elements");
                 return Default::default();
             }
@@ -1329,7 +1330,7 @@ mod tests {
         let mut list = vec![
             ("_flow_id", st(&flow_id)),
             ("_media_path", st(root.path().to_str().unwrap())),
-            (SOURCE_PROPERTY, st(dirs[0])),
+            (SOURCE_PROPERTY, st(dirs[0].0)),
             (PACING_PROPERTY, st("offline")),
             (AUDIO_PROPERTY, PropertyValue::Bool(true)),
         ];
@@ -1370,19 +1371,27 @@ mod tests {
         // Both outputs are drained at once: each blocks when its queue is full.
         let audio_reader = std::thread::spawn(move || {
             let mut out = Vec::new();
+            let mut crossings = 0u64;
+            let mut last: Option<f32> = None;
             while let Some(s) = audio_sink.try_pull_sample(gst::ClockTime::from_seconds(20)) {
                 let b = s.buffer().unwrap();
                 let map = b.map_readable().unwrap();
-                let sum: f64 = map
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c).abs() as f64)
-                    .sum();
+                let mut sum = 0.0f64;
+                for c in map.as_chunks::<4>().0 {
+                    let x = f32::from_le_bytes(*c);
+                    sum += x.abs() as f64;
+                    // A sign change between neighbouring samples: twice per
+                    // cycle of a sine (both channels carry the same tone).
+                    if last.is_some_and(|l| (l < 0.0) != (x < 0.0) && l != 0.0 && x != 0.0) {
+                        crossings += 1;
+                    }
+                    last = Some(x);
+                }
                 out.push((
                     b.pts().unwrap().nseconds(),
                     b.duration().unwrap().nseconds(),
                     sum,
+                    crossings,
                 ));
             }
             assert!(audio_sink.is_eos(), "the audio ended without end of stream");
@@ -1411,10 +1420,10 @@ mod tests {
 
     /// The audio's total length and whether its buffers follow each other
     /// with no gap and no overlap.
-    fn audio_span(audio: &[(u64, u64, f64)]) -> (u64, bool) {
+    fn audio_span(audio: &[(u64, u64, f64, u64)]) -> (u64, bool) {
         let mut next = 0;
         let mut contiguous = true;
-        for (pts, dur, _) in audio {
+        for (pts, dur, ..) in audio {
             contiguous &= *pts == next;
             next = pts + dur;
         }
@@ -1494,7 +1503,7 @@ mod tests {
         let heard = |from: u64, to: u64| -> f64 {
             audio
                 .iter()
-                .filter(|(pts, dur, _)| *pts >= from && pts + dur <= to)
+                .filter(|(pts, dur, ..)| *pts >= from && pts + dur <= to)
                 .map(|a| a.2)
                 .sum()
         };
@@ -1673,13 +1682,13 @@ mod tests {
     /// With audio, an export that goes from one source to another is one
     /// stream: the pictures' PTS count on, the audio is as long as the
     /// pictures with no gap and has sound on both sides of the cut, and both
-    /// outputs end. (Both sources carry the same tone: this shows the audio
-    /// follows the cut and stays in step, not which source it is from.)
+    /// outputs end. The sources carry different tones (440 Hz and 880 Hz): the
+    /// pitch heard in each clip's window is that of the clip's source.
     #[test]
     fn audio_goes_on_across_a_cut_to_another_source() {
         let (frames, audio) = export_av_from(
             "av_cut",
-            &["av", "av2"],
+            &[("av", 440), ("av2", 880)],
             &[(
                 CLIPS_PROPERTY,
                 st(r#"[{"in": "1800000001:0", "out": "1800000002:0"},
@@ -1703,7 +1712,7 @@ mod tests {
         let heard = |from: u64, to: u64| -> f64 {
             audio
                 .iter()
-                .filter(|(pts, dur, _)| *pts >= from && pts + dur <= to)
+                .filter(|(pts, dur, ..)| *pts >= from && pts + dur <= to)
                 .map(|a| a.2)
                 .sum()
         };
@@ -1711,6 +1720,32 @@ mod tests {
         assert!(
             heard(1_080_000_000, 1_960_000_000) > 100.0,
             "the clip from the other source is silent"
+        );
+        // The pitch in a window: the sign changes between the first buffer's
+        // end and the last buffer's end, over twice the buffers' duration.
+        // A sine of f Hz changes sign 2f times a second; AAC does not move
+        // that, so 10 % is ample between 440 and 880.
+        let pitch = |from: u64, to: u64| -> f64 {
+            let inside: Vec<_> = audio
+                .iter()
+                .filter(|(pts, dur, ..)| *pts >= from && pts + dur <= to)
+                .collect();
+            let (first, last) = (inside[0], inside[inside.len() - 1]);
+            let changes = last.3 - first.3;
+            let covered: u64 = inside[1..].iter().map(|a| a.1).sum();
+            changes as f64 / (2.0 * covered as f64 / 1e9)
+        };
+        let before = pitch(100_000_000, 960_000_000);
+        let after = pitch(1_080_000_000, 1_960_000_000);
+        assert!(
+            (400.0..=480.0).contains(&before),
+            "the first clip is {:.0} Hz, not its source's 440",
+            before
+        );
+        assert!(
+            (800.0..=960.0).contains(&after),
+            "the clip with its own source is {:.0} Hz, not that source's 880",
+            after
         );
     }
 
@@ -2415,6 +2450,11 @@ mod tests {
     /// AAC frames that start in its second, keeping the stream's timestamps.
     /// `None` without the AAC elements.
     fn write_av_segments(root: &std::path::Path, dir: &str) -> Option<()> {
+        write_av_segments_at(root, dir, 440)
+    }
+
+    /// The same with a sine of `hz`.
+    fn write_av_segments_at(root: &std::path::Path, dir: &str, hz: u32) -> Option<()> {
         const BASE: i64 = 1_800_000_000_000_000_000;
         for e in ["avenc_aac", "avdec_aac", "aacparse", "mpegtsmux", "x264enc"] {
             gst::ElementFactory::find(e)?;
@@ -2446,9 +2486,11 @@ mod tests {
              video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false",
         );
         let audio = collect(
-            "audiotestsrc num-buffers=190 samplesperbuffer=1024 wave=sine freq=440 volume=0.5 ! \
-             audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! \
-             audio/mpeg,mpegversion=4,stream-format=adts ! appsink name=sink sync=false",
+            &format!(
+                "audiotestsrc num-buffers=190 samplesperbuffer=1024 wave=sine freq={hz} \
+                 volume=0.5 ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! \
+                 audio/mpeg,mpegversion=4,stream-format=adts ! appsink name=sink sync=false"
+            ),
         );
         // GOPs: from each picture that is not a delta unit.
         let mut gops: Vec<Vec<gst::Buffer>> = Vec::new();
