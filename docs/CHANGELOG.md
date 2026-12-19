@@ -4,6 +4,9 @@ All notable changes to the Strom GStreamer Flow Engine project.
 
 ## [Unreleased]
 
+### Added
+- Media Player, offline export: an item of `clips` takes an optional `source`, in the form of the player's `source` and in the same store (the same TAMS gateway with the block's auth, or a local directory), so one export can mix cameras. A clip without it plays from the player's source. The output rate and grid stay the player's. A clip source in another store, or one that does not open, refuses the flow when it is built; a picture size the output refuses (`layout_changes` off) fails the export when that clip starts. The feature string `clip_source` that announces this to clients, and a check of picture size and audio tracks before the first buffer, follow in a separate change. Additive: `clips` is a JSON string property, so no REST or schema change
+
 ### Changed
 - Audio Mixer: the main limiter now sits after the master fader and mute, not before them, so a master fader above unity (up to +6 dB) can no longer push program audio past the limiter's ceiling. The main meter still reads after the fader and the limiter. The limiter is on by default (`main_limiter_enabled` defaults to `true`, was `false`) and its threshold default is the shared -3 dB. Before, a hot mix with the limiter off, or a raised fader with it on, clipped the main output
 
