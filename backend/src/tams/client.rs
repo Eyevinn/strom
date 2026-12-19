@@ -632,15 +632,19 @@ impl TamsClient {
     /// Register a segment on the flow timeline. `key_round` is mixed into the
     /// idempotency key (see [`segment_idempotency_key`]): the caller moves to
     /// the next round after the store answered a try with a failure.
+    /// `ts_offset` (a TAMS timestamp) is sent when the object's own timestamps
+    /// are offset from the flow timeline by it; it is derived from the segment,
+    /// so it is not part of the idempotency key.
     pub async fn register_segment(
         &self,
         flow_id: &str,
         object_id: &str,
         timerange: &str,
+        ts_offset: Option<&str>,
         key_round: u32,
     ) -> Result<()> {
         let url = self.url(&format!("/flows/{}/segments", flow_id))?;
-        let body = serde_json::json!({ "object_id": object_id, "timerange": timerange });
+        let body = segment_body(object_id, timerange, ts_offset);
         let context = format!("POST {}", redact_url(url.as_str()));
         let key = segment_idempotency_key(flow_id, object_id, timerange, key_round);
         let resp = self
@@ -676,12 +680,13 @@ impl TamsClient {
     /// Register several segments in one request (a JSON array, as the TAMS
     /// spec allows). Returns the `(object_id, timerange)` of each segment the
     /// store reports as failed (a 200 with `failed_segments`); empty when all
-    /// are registered (201). Each segment is `(object_id, timerange, round)`,
-    /// its idempotency round (see [`segment_idempotency_key`]).
+    /// are registered (201). Each segment is `(object_id, timerange, round,
+    /// ts_offset)`: its idempotency round (see [`segment_idempotency_key`]) and
+    /// the `ts_offset` to send, if any.
     pub async fn register_segments(
         &self,
         flow_id: &str,
-        segments: &[(String, String, u32)],
+        segments: &[(String, String, u32, Option<String>)],
     ) -> Result<Vec<(String, Option<String>)>> {
         #[derive(Deserialize)]
         struct Failed {
@@ -698,7 +703,7 @@ impl TamsClient {
         let body = serde_json::Value::Array(
             segments
                 .iter()
-                .map(|(o, t, _)| serde_json::json!({ "object_id": o, "timerange": t }))
+                .map(|(o, t, _, off)| segment_body(o, t, off.as_deref()))
                 .collect(),
         );
         let context = format!("POST {}", redact_url(url.as_str()));
@@ -709,7 +714,7 @@ impl TamsClient {
             flow_id,
             &segments
                 .iter()
-                .map(|(o, t, round)| match round {
+                .map(|(o, t, round, _)| match round {
                     0 => format!("{}@{}", o, t),
                     r => format!("{}@{}#{}", o, t, r),
                 })
@@ -748,6 +753,16 @@ impl TamsClient {
 /// spec, but some stores require it (OpenTAMS, REQ-IDEM-01) and others ignore
 /// an unknown header.
 const IDEMPOTENCY_KEY_HEADER: &str = "X-Idempotency-Key";
+
+/// The JSON of one segment registration. `ts_offset` is left out when `None`,
+/// so a segment without one is registered exactly as before.
+fn segment_body(object_id: &str, timerange: &str, ts_offset: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "object_id": object_id, "timerange": timerange });
+    if let Some(o) = ts_offset {
+        body["ts_offset"] = o.into();
+    }
+    body
+}
 
 /// The idempotency key of a segment registration: derived from what is
 /// registered, so a retry of the same segment whose outcome is unknown (a
@@ -1328,6 +1343,16 @@ mod tests {
         assert!(line.contains("wait_ms=3000"), "{}", line);
     }
 
+    /// `ts_offset` goes into the registration only when the segment has one.
+    #[test]
+    fn a_registration_carries_ts_offset_only_when_given() {
+        let with = segment_body("o1", "[1:0_2:0)", Some("95443:717694444"));
+        assert_eq!(with["ts_offset"], "95443:717694444");
+        assert_eq!(with["object_id"], "o1");
+        let without = segment_body("o1", "[1:0_2:0)", None);
+        assert!(without.get("ts_offset").is_none(), "{}", without);
+    }
+
     #[test]
     fn paging_prefers_next_key() {
         assert_eq!(
@@ -1885,7 +1910,7 @@ mod tests {
             let c = osc_client(&gw, token_url);
 
             // Writer path: registering a segment survives the stale SAT.
-            c.register_segment("f", "o1", "[0:0_1:0)", 0).await.unwrap();
+            c.register_segment("f", "o1", "[0:0_1:0)", None, 0).await.unwrap();
             assert_eq!(
                 auths(&seen),
                 vec![Some("Bearer sat-1".into()), Some("Bearer sat-2".into())]
@@ -1926,8 +1951,8 @@ mod tests {
                 )
                 .with_state(keys.clone());
             let c = osc_client(&serve(app).await, token_url);
-            c.register_segment("f", "o1", "[0:0_1:0)", 0).await.unwrap();
-            c.register_segment("f", "o2", "[1:0_2:0)", 0).await.unwrap();
+            c.register_segment("f", "o1", "[0:0_1:0)", None, 0).await.unwrap();
+            c.register_segment("f", "o2", "[1:0_2:0)", None, 0).await.unwrap();
             let k = keys.lock().unwrap().clone();
             assert_eq!(k.len(), 3, "{:?}", k);
             assert_eq!(k[0].1.as_deref(), Some("Bearer sat-1"));

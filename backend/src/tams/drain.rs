@@ -686,6 +686,7 @@ impl Job {
                 path: f.path.clone(),
                 start_ns: f.start_ns,
                 end_ns: f.end_ns,
+                ts_offset_ns: f.ts_offset_ns,
             })
             .collect();
         let started = Instant::now();
@@ -1113,6 +1114,7 @@ impl Drainer {
                         path: seg.path,
                         start_ns: seg.start_ns,
                         end_ns: seg.end_ns,
+                        ts_offset_ns: seg.ts_offset_ns,
                     };
                     picked.push_back((frag, claim));
                     if picked.len() == free {
@@ -1463,6 +1465,8 @@ mod tests {
     struct Store {
         base: Arc<Mutex<String>>,
         registered: Arc<Mutex<Vec<(String, String)>>>,
+        /// `(timerange, ts_offset)` of each registered segment.
+        ts_offsets: Arc<Mutex<Vec<(String, Option<String>)>>>,
         objects: Arc<Mutex<Vec<String>>>,
         uploads: Arc<AtomicUsize>,
         upload_delay: Duration,
@@ -1573,6 +1577,8 @@ mod tests {
                         };
                         for seg in segs {
                             let tr = seg["timerange"].as_str().unwrap_or_default().to_string();
+                            let off = seg["ts_offset"].as_str().map(String::from);
+                            s.ts_offsets.lock().unwrap().push((tr.clone(), off));
                             s.registered.lock().unwrap().push((id.clone(), tr));
                             s.objects
                                 .lock()
@@ -1625,6 +1631,18 @@ mod tests {
 
     /// Park a 100-byte segment of `flow` starting at `start_s`.
     fn park(p: &Parking, root: &Path, gateway: &str, flow: &str, start_s: u64) -> PathBuf {
+        park_with(p, root, gateway, flow, start_s, None)
+    }
+
+    /// As [`park`], with the `ts_offset` (nanoseconds) its sidecar carries.
+    fn park_with(
+        p: &Parking,
+        root: &Path,
+        gateway: &str,
+        flow: &str,
+        start_s: u64,
+        ts_offset_ns: Option<i64>,
+    ) -> PathBuf {
         let dir = root.join(flow);
         std::fs::create_dir_all(&dir).unwrap();
         let seg = dir.join(format!("seg_r1_{:05}.ts", start_s));
@@ -1634,7 +1652,7 @@ mod tests {
         p.park(
             &seg,
             start,
-            &sidecar_contents(start, start + 1_000_000_000, &target),
+            &sidecar_contents(start, start + 1_000_000_000, &target, ts_offset_ns),
         )
         .unwrap();
         seg
@@ -1716,11 +1734,55 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.join("fa")).unwrap().count(), 1); // park.json
     }
 
+    /// A segment parked with a `ts_offset` is registered with it. One parked
+    /// before segments had any (an old sidecar) is registered without: none
+    /// is worked out from its timerange, since its timestamps are not on the
+    /// flow timeline. Both a flow with several parked segments and one with a
+    /// single segment.
+    #[tokio::test]
+    async fn tams_drain_registers_ts_offset_only_for_segments_that_have_one() {
+        let store = Store::default();
+        let gw = start_store(store.clone()).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let p = parking(root, u64::MAX);
+        manifest(root, &gw, "fa", AuthRef::None);
+        manifest(root, &gw, "fb", AuthRef::None);
+        park_with(p, root, &gw, "fa", 10, None);
+        park_with(p, root, &gw, "fa", 11, Some(7_000_000_000));
+        park_with(p, root, &gw, "fb", 20, Some(95_443_717_688_888));
+        park_with(p, root, &gw, "fb", 21, None);
+        let mut d = drainer(p, leak(LiveBusy::new()));
+        for _ in 0..10 {
+            if matches!(d.step().await, Step::Idle(_)) {
+                break;
+            }
+        }
+        let mut got: Vec<(u64, Option<String>)> = store
+            .ts_offsets
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(tr, off)| (start_s(tr), off.clone()))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                (10, None),
+                (11, Some("7:0".to_string())),
+                (20, Some("95443:717688888".to_string())),
+                (21, None),
+            ]
+        );
+    }
+
     fn live_fragment(n: u64) -> FragmentReady {
         FragmentReady {
             path: PathBuf::from(format!("live-{}", n)),
             start_ns: n,
             end_ns: n + 1,
+            ts_offset_ns: None,
         }
     }
 
@@ -2459,7 +2521,7 @@ mod tests {
             p.park(
                 &seg,
                 start,
-                &sidecar_contents(start, start + 1_000_000_000, &target),
+                &sidecar_contents(start, start + 1_000_000_000, &target, None),
             )
             .unwrap();
             seg
@@ -2529,7 +2591,7 @@ mod tests {
         let start = 12_000_000_000;
         std::fs::write(
             sidecar_path(&c),
-            sidecar_contents(start, start + 1_000_000_000, &ParkTarget::new(gw, "fa")),
+            sidecar_contents(start, start + 1_000_000_000, &ParkTarget::new(gw, "fa"), None),
         )
         .unwrap();
         // Old enough to be trusted as unchanged next time.

@@ -89,6 +89,11 @@ pub struct OpenDecision {
     pub prev_ready: Option<FragmentReady>,
     /// Running time at which the new fragment is to end.
     pub next_split_ns: Option<u64>,
+    /// The flow time (TAI, nanoseconds) of the new fragment's first reference
+    /// buffer. When set, the finished file's timestamps are rewritten to the
+    /// flow time at 90 kHz modulo 2^33 (see [`crate::tams::ts_rebase`]); only
+    /// for MPEG-TS. `None`: the file keeps the muxer's timestamps.
+    pub rebase_to_ns: Option<u64>,
 }
 
 /// How one essence enters each fragment's muxer.
@@ -117,6 +122,16 @@ struct Fragment {
     pipeline: gst::Pipeline,
     srcs: Vec<Option<gst_app::AppSrc>>,
     location: PathBuf,
+    rebase: Option<Rebase>,
+}
+
+/// How a finished fragment's timestamps are put on the flow timeline.
+#[derive(Debug, Clone, Copy)]
+struct Rebase {
+    /// Flow time (TAI, nanoseconds) of the fragment's first reference buffer.
+    tai_start_ns: u64,
+    /// MPEG-TS PID of the reference essence, when its pad was named.
+    pid: Option<u16>,
 }
 
 /// A fragment that has been split off but waits for other essences to pass
@@ -169,6 +184,7 @@ struct Inner {
 struct FinishJob {
     pipeline: gst::Pipeline,
     location: PathBuf,
+    rebase: Option<Rebase>,
     ready: Option<FragmentReady>,
     done: Option<mpsc::SyncSender<()>>,
 }
@@ -377,7 +393,11 @@ impl Segmenter {
                 );
             }
             g.pending_split = decision.next_split_ns;
-            match self.open_fragment(g, fragment_id, &decision.location) {
+            let rebase = decision.rebase_to_ns.map(|tai_start_ns| Rebase {
+                tai_start_ns,
+                pid: self.reference_pid(g),
+            });
+            match self.open_fragment(g, fragment_id, &decision.location, rebase) {
                 Ok(f) => g.current = Some(f),
                 Err(e) => error!(
                     "TAMS {}: cannot open segment {}: {}",
@@ -590,12 +610,25 @@ impl Segmenter {
         }
     }
 
+    /// The MPEG-TS PID the reference essence is muxed to, from its pad name
+    /// (`sink_<pid>`).
+    fn reference_pid(&self, g: &Inner) -> Option<u16> {
+        self.mux_streams
+            .get(g.reference)?
+            .pad_name
+            .as_deref()?
+            .strip_prefix("sink_")?
+            .parse()
+            .ok()
+    }
+
     /// Build and start the muxing pipeline of a new fragment.
     fn open_fragment(
         &self,
         g: &Inner,
         id: u32,
         location: &std::path::Path,
+        rebase: Option<Rebase>,
     ) -> Result<Fragment, String> {
         let pipeline = gst::Pipeline::new();
         // Outside the flow: threads picked from GStreamer's pool may still
@@ -671,6 +704,7 @@ impl Segmenter {
             pipeline,
             srcs,
             location: location.to_path_buf(),
+            rebase,
         })
     }
 
@@ -687,6 +721,7 @@ impl Segmenter {
         let job = FinishJob {
             pipeline: fragment.pipeline,
             location: fragment.location,
+            rebase: fragment.rebase,
             ready,
             done,
         };
@@ -798,6 +833,7 @@ fn finish(label: &str, job: FinishJob, deliver: &DeliverFn) {
     let FinishJob {
         pipeline,
         location,
+        rebase,
         ready,
         done,
     } = job;
@@ -827,6 +863,23 @@ fn finish(label: &str, job: FinishJob, deliver: &DeliverFn) {
         }
     }
     let _ = pipeline.set_state(gst::State::Null);
+    if let (true, Some(r)) = (ok, rebase) {
+        // The file's timestamps become the flow time, which is what its
+        // `ts_offset` (registered with it) is relative to. A file that could
+        // not be rewritten must not be registered with that `ts_offset`, so it
+        // is not a segment: a hole, as for a muxer that did not finish.
+        if let Err(e) = crate::tams::ts_rebase::rebase_file(&location, r.pid, r.tai_start_ns) {
+            if e != crate::tams::ts_rebase::RebaseError::NoTimestamps {
+                error!(
+                    "TAMS {}: cannot put segment {} on the flow timeline: {}",
+                    label,
+                    location.display(),
+                    e
+                );
+                ok = false;
+            }
+        }
+    }
     if ok {
         debug!("TAMS {}: segment closed {}", label, location.display());
         if let Some(r) = ready {
@@ -872,6 +925,7 @@ mod tests {
             location: files.join(format!("seg_{}.ts", req.fragment_id)),
             prev_ready: None,
             next_split_ns: Some((req.running_time_ns / SEG + 1) * SEG),
+            rebase_to_ns: None,
         };
         let seg = Segmenter::new(
             "test".into(),
