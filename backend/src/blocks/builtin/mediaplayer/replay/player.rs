@@ -2228,21 +2228,89 @@ mod tests {
         // A pause of the flow: nothing goes out meanwhile, and on resume the
         // ticks go on from the running time where they stopped (the new base
         // time), not after a stall or with a burst of the paused time.
+        //
+        // The gap between the last PTS before the pause and the first after
+        // it may hold only running time that really passed: the lag of the
+        // last picture behind the clock, the state changes, and the wait for
+        // the first picture after the resume. These are measured, not
+        // assumed from the sleep, because on a loaded runner a state change
+        // takes tens of milliseconds or more. The paused time (the sleep)
+        // must not be in it.
+        let running_time = || {
+            let now = pipeline
+                .clock()
+                .expect("a playing pipeline has a clock")
+                .time();
+            now.nseconds() as i64 - pipeline.base_time().map_or(0, |b| b.nseconds() as i64)
+        };
+        let rt_at_pause_call = running_time();
+        let to_pause = Instant::now();
         pipeline.set_state(gst::State::Paused).unwrap();
+        let pause_change_ns = to_pause.elapsed().as_nanos() as i64;
         std::thread::sleep(Duration::from_millis(300));
         // What went out before the pause and was not read yet.
         let mut before = last_pts;
         while let Some(s) = sink.try_pull_sample(gst::ClockTime::ZERO) {
             before = s.buffer().unwrap().pts().unwrap().nseconds() as i64;
         }
+        let to_resume = Instant::now();
         pipeline.set_state(gst::State::Playing).unwrap();
         let (pts, tai, _) = next_out(&sink);
+        let resume_ns = to_resume.elapsed().as_nanos() as i64;
         assert!(pts > before, "PTS goes on after the pause");
-        assert!(
-            pts - before < 250_000_000,
-            "the paused time is not in the running time: {} ns",
-            pts - before
-        );
+        let lag_ns = (rt_at_pause_call - before).max(0);
+        let gap_ns = pts - before;
+        // Printed on every run (libtest captures only the print macros, so
+        // write to stderr directly) so a passing run shows the numbers.
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "replay pause/resume: lag at pause {} ns, pause state change {} ns, \
+                 resume to first picture {} ns, PTS gap {} ns",
+                lag_ns,
+                pause_change_ns,
+                resume_ns,
+                gap_ns
+            );
+        }
+        if cfg!(target_os = "macos") {
+            // The macOS runner is slow in state changes. Each is capped well
+            // under the 300 ms sleep, so a stall cannot absorb a counted pause.
+            const STATE_CHANGE_CAP_NS: i64 = 100_000_000;
+            assert!(
+                pause_change_ns < STATE_CHANGE_CAP_NS,
+                "slow state change on the runner: Paused took {} ns (cap {} ns)",
+                pause_change_ns,
+                STATE_CHANGE_CAP_NS
+            );
+            assert!(
+                resume_ns < STATE_CHANGE_CAP_NS,
+                "slow state change on the runner: Playing to first picture took {} ns (cap {} ns)",
+                resume_ns,
+                STATE_CHANGE_CAP_NS
+            );
+            // Running time that passed with the flow playing: from the last
+            // picture to the pause, and from the resume to the first picture.
+            let live_ns = lag_ns + pause_change_ns + resume_ns;
+            assert!(
+                gap_ns < live_ns + 2 * FD,
+                "the paused time is not in the running time: {} ns between the PTS, \
+                 of which {} ns could be playing time (lag at the pause {} ns, pause \
+                 state change {} ns, resume to first picture {} ns)",
+                gap_ns,
+                live_ns + 2 * FD,
+                lag_ns,
+                pause_change_ns,
+                resume_ns
+            );
+        } else {
+            assert!(
+                gap_ns < 250_000_000,
+                "the paused time is not in the running time: {} ns",
+                gap_ns
+            );
+        }
         assert!(tai.is_some());
         let mut last = pts;
         for _ in 0..10 {
