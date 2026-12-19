@@ -1650,17 +1650,21 @@ mod tests {
             .filter(|p| p.extension().is_some_and(|x| x == ext))
             .collect();
         assert_eq!(files.len(), 1, "one file expected, got {:?}", files);
+        // The location is a property, not part of the launch string: a Windows
+        // path (backslashes, a drive colon) does not survive the parser (#1480).
         let play = gst::parse::launch(&format!(
-            "filesrc location=\"{}\" ! {} name=d \
+            "filesrc name=src ! {} name=d \
              d.video_0 ! h264parse ! appsink name=v sync=false async=false \
              d.audio_0 ! aacparse ! avdec_aac ! audioconvert ! \
              audio/x-raw,format=F32LE ! appsink name=a sync=false async=false",
-            files[0].display(),
             demux
         ))
         .unwrap()
         .downcast::<gst::Pipeline>()
         .unwrap();
+        play.by_name("src")
+            .unwrap()
+            .set_property("location", files[0].to_str().unwrap());
         let sink = |n: &str| {
             play.by_name(n)
                 .unwrap()
@@ -1668,7 +1672,18 @@ mod tests {
                 .unwrap()
         };
         let (video, audio) = (sink("v"), sink("a"));
-        play.set_state(gst::State::Playing).unwrap();
+        if play.set_state(gst::State::Playing).is_err() {
+            let bus = play.bus().unwrap();
+            let mut cause = "no error on the bus".to_string();
+            while let Some(msg) = bus.pop() {
+                if let gst::MessageView::Error(e) = msg.view() {
+                    cause = format!("{} ({:?})", e.error(), e.debug());
+                    break;
+                }
+            }
+            let _ = play.set_state(gst::State::Null);
+            panic!("the read-back did not reach Playing: {}", cause);
+        }
         // Both streams are drained at once: the demuxer feeds them from one
         // thread, and one that is not read must not hold the other. The sinks
         // are `async=false` for the same reason: an appsink that prerolls
