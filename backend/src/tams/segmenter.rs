@@ -863,21 +863,38 @@ fn finish(label: &str, job: FinishJob, deliver: &DeliverFn) {
         }
     }
     let _ = pipeline.set_state(gst::State::Null);
+    conclude(label, &location, rebase, ok, ready, deliver);
+    if let Some(done) = done {
+        let _ = done.send(());
+    }
+}
+
+/// What happens to a fragment's file once its muxer is done: the file is put
+/// on the flow timeline, then delivered. Anything short of that deletes it.
+/// Split out of [`finish`] so the decision can be tested without a pipeline.
+fn conclude(
+    label: &str,
+    location: &std::path::Path,
+    rebase: Option<Rebase>,
+    mut ok: bool,
+    ready: Option<FragmentReady>,
+    deliver: &DeliverFn,
+) {
     if let (true, Some(r)) = (ok, rebase) {
         // The file's timestamps become the flow time, which is what its
         // `ts_offset` (registered with it) is relative to. A file that could
         // not be rewritten must not be registered with that `ts_offset`, so it
-        // is not a segment: a hole, as for a muxer that did not finish.
-        if let Err(e) = crate::tams::ts_rebase::rebase_file(&location, r.pid, r.tai_start_ns) {
-            if e != crate::tams::ts_rebase::RebaseError::NoTimestamps {
-                error!(
-                    "TAMS {}: cannot put segment {} on the flow timeline: {}",
-                    label,
-                    location.display(),
-                    e
-                );
-                ok = false;
-            }
+        // is not a segment: a hole, as for a muxer that did not finish. That
+        // includes a file with no PES packet (`NoTimestamps`): it carries no
+        // media.
+        if let Err(e) = crate::tams::ts_rebase::rebase_file(location, r.pid, r.tai_start_ns) {
+            error!(
+                "TAMS {}: cannot put segment {} on the flow timeline: {}",
+                label,
+                location.display(),
+                e
+            );
+            ok = false;
         }
     }
     if ok {
@@ -887,10 +904,7 @@ fn finish(label: &str, job: FinishJob, deliver: &DeliverFn) {
         }
     } else {
         // A file the muxer did not finish is not a segment: leave a hole.
-        let _ = std::fs::remove_file(&location);
-    }
-    if let Some(done) = done {
-        let _ = done.send(());
+        let _ = std::fs::remove_file(location);
     }
 }
 
@@ -1081,5 +1095,101 @@ mod tests {
         assert_eq!(got, want);
         drop(seg);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// One TS packet that starts a PES packet with a PTS, padded with an
+    /// adaptation field (the layout of `ts_rebase::tests::pes`).
+    fn ts_packet_with_pts(pid: u16) -> Vec<u8> {
+        let mut p = vec![0u8; 188];
+        p[0] = 0x47;
+        p[1] = 0x40 | (pid >> 8) as u8;
+        p[2] = pid as u8;
+        p[3] = 0x30;
+        let af_len = 188 - 5 - 14;
+        p[4] = af_len as u8;
+        let at = 5 + af_len;
+        p[at..at + 4].copy_from_slice(&[0, 0, 1, 0xE0]);
+        p[at + 6] = 0x80;
+        p[at + 7] = 0x80;
+        p[at + 8] = 5;
+        // PTS 0, with its marker bits.
+        p[at + 9..at + 14].copy_from_slice(&[0x21, 0x00, 0x01, 0x00, 0x01]);
+        p
+    }
+
+    /// What `conclude` did with a file: whether it still exists, and the
+    /// fragments handed on for upload and registration.
+    fn concluded(
+        name: &str,
+        content: &[u8],
+        muxer_ok: bool,
+        rebase: Option<Rebase>,
+    ) -> (bool, Vec<Option<i64>>) {
+        let dir = std::env::temp_dir().join(format!("strom-conclude-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let sink = delivered.clone();
+        let deliver: DeliverFn = Box::new(move |r| sink.lock().unwrap().push(r.ts_offset_ns));
+        let ready = FragmentReady {
+            path: path.clone(),
+            start_ns: 0,
+            end_ns: 1,
+            ts_offset_ns: Some(0),
+        };
+        conclude("test", &path, rebase, muxer_ok, Some(ready), &deliver);
+        let exists = path.exists();
+        let got = delivered.lock().unwrap().clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        (exists, got)
+    }
+
+    const REBASE: Rebase = Rebase {
+        tai_start_ns: 1_000_000_000,
+        pid: Some(0x41),
+    };
+
+    /// Control: a file that can be rewritten is kept and delivered with its
+    /// `ts_offset`.
+    #[test]
+    fn a_rewritten_file_is_delivered() {
+        let (exists, got) = concluded("a.ts", &ts_packet_with_pts(0x41), true, Some(REBASE));
+        assert!(exists);
+        assert_eq!(got, vec![Some(0)]);
+    }
+
+    /// A file that cannot be rewritten (not a whole number of 188-byte
+    /// packets) is deleted and not delivered. Without `ok = false` in
+    /// `conclude` it would be delivered with a `ts_offset` that does not fit.
+    #[test]
+    fn a_file_that_cannot_be_rewritten_is_deleted_and_not_delivered() {
+        let mut data = ts_packet_with_pts(0x41);
+        data.truncate(187);
+        let (exists, got) = concluded("b.ts", &data, true, Some(REBASE));
+        assert!(!exists);
+        assert!(got.is_empty(), "delivered with a ts_offset: {:?}", got);
+    }
+
+    /// A file with no PES packet carries no media: deleted, not delivered.
+    #[test]
+    fn a_file_with_no_pes_packet_is_deleted_and_not_delivered() {
+        // One null packet (PID 0x1FFF), a whole packet that starts with 0x47.
+        let mut data = vec![0xFFu8; 188];
+        data[0] = 0x47;
+        data[1] = 0x1F;
+        data[2] = 0xFF;
+        data[3] = 0x10;
+        let (exists, got) = concluded("c.ts", &data, true, Some(REBASE));
+        assert!(!exists);
+        assert!(got.is_empty(), "delivered with a ts_offset: {:?}", got);
+    }
+
+    /// A file the muxer did not finish is deleted and not delivered, rebase or not.
+    #[test]
+    fn a_file_the_muxer_did_not_finish_is_deleted_and_not_delivered() {
+        let (exists, got) = concluded("d.ts", &ts_packet_with_pts(0x41), false, Some(REBASE));
+        assert!(!exists);
+        assert!(got.is_empty());
     }
 }
