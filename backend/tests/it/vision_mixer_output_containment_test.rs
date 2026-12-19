@@ -103,6 +103,17 @@ fn count_buffers(pad: &gst::Pad) -> Arc<AtomicU64> {
     count
 }
 
+/// The names of the `*:mixer_out_guard_*` elements in the pipeline.
+fn guard_names(pipeline: &gst::Pipeline) -> Vec<String> {
+    pipeline
+        .iterate_recurse()
+        .into_iter()
+        .filter_map(Result::ok)
+        .map(|element| element.name().to_string())
+        .filter(|name| name.contains(":mixer_out_guard_"))
+        .collect()
+}
+
 /// Which output of the mixer has the failing consumer.
 #[derive(Clone, Copy)]
 enum Failing {
@@ -193,19 +204,53 @@ fn run(block_id: &str, backend: Backend, failing: Failing) {
         .filter(|name| *name != bad)
         .map(|name| (name.to_string(), count_buffers(&sink_pad(name))))
         .collect();
-    // The failure, outside the mixer: every buffer that reaches the consumer is
-    // refused with ERROR.
-    sink_pad(&bad).add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
-        let _ = info.data.take();
-        info.flow_res = Err(gst::FlowError::Error);
-        gst::PadProbeReturn::Handled
-    });
+    // The failure, outside the mixer: every buffer on its way to the consumer
+    // is refused with ERROR. The probe sits on the src pad of the guard in
+    // front of the consumer, the pad that pushes into it, so the refusal is the
+    // return of that push, as a consumer's own `ERROR` would be. (A first version
+    // put the probe on the consumer's sink pad; in CI no guard latched and no
+    // warning came. The likely cause, UNVERIFIED, is that a flow return set by a
+    // probe on a sink pad does not reach the pusher, while it does on the
+    // pushing pad, which is how the vision mixer input test forces its failure.)
+    let guard_prefix = format!("{bad}:");
+    let guards = guard_names(&pipeline);
+    let guard_of_bad = guards
+        .iter()
+        .find(|name| name.starts_with(&guard_prefix))
+        .unwrap_or_else(|| {
+            panic!("no guard named {guard_prefix}* was built; guards in the pipeline: {guards:?}")
+        });
+    pipeline
+        .by_name(guard_of_bad)
+        .and_then(|guard| guard.static_pad("src"))
+        .expect("the guard has a src pad")
+        .add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
+            let _ = info.data.take();
+            info.flow_res = Err(gst::FlowError::Error);
+            gst::PadProbeReturn::Handled
+        });
+    let all_sinks: Vec<(String, Arc<AtomicU64>)> = ["pgm_ok", "pgm_bad", "mv_ok", "mv_bad"]
+        .into_iter()
+        .map(|name| (name.to_string(), count_buffers(&sink_pad(name))))
+        .collect();
+    let report = |seen: &Seen| {
+        format!(
+            "guards in the pipeline: {:?}; buffers per sink so far: {:?}; warnings: {:?}; \
+             errors: {:?}",
+            guard_names(&pipeline),
+            all_sinks
+                .iter()
+                .map(|(name, count)| (name.as_str(), count.load(Ordering::Relaxed)))
+                .collect::<Vec<_>>(),
+            seen.warnings,
+            seen.errors
+        )
+    };
 
     started.manager.start().expect("start the flow");
 
     // The consumer's guard reports the failure, from a name that starts with
     // the consumer's id.
-    let guard_prefix = format!("{bad}:");
     let mut seen = Seen::default();
     let deadline = Instant::now() + DEADLINE;
     while !seen
@@ -215,9 +260,8 @@ fn run(block_id: &str, backend: Backend, failing: Failing) {
     {
         assert!(
             Instant::now() < deadline,
-            "no PipelineWarning from {guard_prefix}* in {DEADLINE:?}: {:?}, {:?}",
-            seen.warnings,
-            seen.errors
+            "no PipelineWarning from {guard_prefix}* in {DEADLINE:?}; {}",
+            report(&seen)
         );
         std::thread::sleep(Duration::from_millis(20));
         drain(&mut rx, &mut seen);
@@ -235,7 +279,8 @@ fn run(block_id: &str, backend: Backend, failing: Failing) {
         assert!(
             in_window >= MIN_IN_WINDOW,
             "{name} received {in_window} buffers in {WINDOW:?} after {bad} failed; it should \
-             have kept running (at least {MIN_IN_WINDOW})"
+             have kept running (at least {MIN_IN_WINDOW}); {}",
+            report(&seen)
         );
     }
 
