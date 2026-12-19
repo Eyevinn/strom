@@ -1578,6 +1578,12 @@ fn record_through_lag_step(at: Duration, step: Duration) -> (gst::ClockTime, gst
 /// must not declare the returning frames' time empty.
 #[test]
 fn a_lasting_lag_step_costs_the_video_only_the_stall() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
     // Two moments: where the step lands in the lag windows sets how long a
     // stale estimate lasts.
     for at in [Duration::from_millis(5000), Duration::from_millis(6500)] {

@@ -1,5 +1,6 @@
 use super::warning_gate::{mask_digits, WarningGate, WARNING_REPEAT_INTERVAL};
 use super::PipelineManager;
+use crate::blocks::builtin::branch_guard::{contain_branch_of, contained_failure_from_details};
 use crate::gst::flow_error::identify_first_flow_error;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -129,6 +130,36 @@ impl PipelineManager {
                     let debug_info = err.debug();
                     let source = err.src().map(|s| s.name().to_string());
 
+                    // An error from an element in a branch a guard contains is
+                    // the branch's failure, not the flow's: it is reported as a
+                    // warning that says so (#1430, decision 5 of #1423). It
+                    // goes first, before the error log and the event: the
+                    // element posts its error before it returns the flow error
+                    // that would latch its guard, so the guard is usually still
+                    // open here, and `contain_branch_of` latches it. An element
+                    // that is not behind a guard, or has an input that is not,
+                    // gets `None` and is reported as an error below.
+                    if let Some(contained) = err
+                        .src()
+                        .and_then(|s| s.downcast_ref::<gst::Element>())
+                        .and_then(contain_branch_of)
+                    {
+                        warn!(
+                            "Pipeline error in flow '{}' from a contained branch, reported as a warning: {} (debug: {:?}, source: {:?}, block: {}, part: {:?})",
+                            flow_name, error_msg, debug_info, source, contained.block_id, contained.part
+                        );
+                        events.broadcast(StromEvent::PipelineWarning {
+                            flow_id,
+                            warning: format!(
+                                "{} (contained: the branch stays off until the flow restarts)",
+                                error_msg
+                            ),
+                            source,
+                            contained: Some(contained),
+                        });
+                        return;
+                    }
+
                     // Not the flow's end: a flow can post an error and keep
                     // running (one branch fails, the rest records on), and
                     // its stop drains must still run. An error that stops the
@@ -158,6 +189,8 @@ impl PipelineManager {
                     let warning_msg = warn.error().to_string();
                     let debug_info = warn.debug();
                     let source = warn.src().map(|s| s.name().to_string());
+                    // Set by a guard that latched, from the message's details.
+                    let contained = contained_failure_from_details(warn.details());
 
                     // The source name is kept as it is: queue3 and queue4 are
                     // different elements. Only the debug text carries values.
@@ -201,6 +234,7 @@ impl PipelineManager {
                         flow_id,
                         warning: warning_msg,
                         source,
+                        contained,
                     });
                 }
                 MessageView::Info(inf) => {

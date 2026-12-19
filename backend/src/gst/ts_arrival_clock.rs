@@ -973,6 +973,91 @@ mod tests {
     }
 
     #[test]
+    fn coarse_arrivals_give_video_and_audio_the_same_offset_at_every_moment() {
+        // #1493: on Windows the integration test saw video 15 ms off audio.
+        // Data arrives there in steps of the ~15.6 ms timer tick. This feeds
+        // arrivals rounded down to that tick, H.264 with two B-frames in
+        // decode order (30 fps) and AAC in 1024-sample frames at 48 kHz, and
+        // compares the offset each pad has at the same moment.
+        //
+        // A move of the common anchor reaches each pad on its own next buffer,
+        // so the two may differ for up to one buffer interval. A difference
+        // above one apply step that lasts longer than that is a product bug.
+        // If this passes, the integration test's comparison against one
+        // median audio value is what fails on the runner.
+        const TICK_NS: i64 = 15_625_000;
+        const VIDEO_FRAME_NS: i64 = 1_000_000_000 / 30;
+        const AUDIO_FRAME_NS: i64 = 1024 * 1_000_000_000 / 48_000;
+        const RUN_NS: i64 = 12_000 * MS;
+        const SETTLED_NS: i64 = 2_500 * MS;
+        const MAX_DISAGREE_NS: i64 = 50 * MS;
+
+        let c = two_streams(100);
+        // (send time, slot, raw running time by PTS, by DTS), in send order.
+        let mut buffers: Vec<(i64, usize, i64, Option<i64>)> = Vec::new();
+        let mut k = 0;
+        while k * VIDEO_FRAME_NS < RUN_NS {
+            let t = k * VIDEO_FRAME_NS;
+            let dts = t + 500 * MS;
+            let pts = dts + if k % 3 == 0 { 2 * VIDEO_FRAME_NS } else { 0 };
+            buffers.push((t, 0, pts, Some(dts)));
+            k += 1;
+        }
+        k = 0;
+        while k * AUDIO_FRAME_NS < RUN_NS {
+            let t = k * AUDIO_FRAME_NS;
+            buffers.push((t, 1, t + 350 * MS, None));
+            k += 1;
+        }
+        buffers.sort_by_key(|b| b.0);
+
+        let mut offsets = [0i64; MAX_STREAMS];
+        let mut applied_once = [false; MAX_STREAMS];
+        let mut changes: Vec<String> = Vec::new();
+        let mut disagree_since: Option<i64> = None;
+        let mut longest_ns = 0;
+        let mut longest_at_ms = 0;
+        for &(t, slot, pts, dts) in &buffers {
+            let arrival = t - t % TICK_NS;
+            let a = arrival.max(0);
+            if c.arrive(a as u64, a) {
+                c.calibrate_at(a as u64, a);
+            }
+            if let Some(o) = c.on_buffer(id(&c, slot), pts, dts) {
+                offsets[slot] = o;
+                applied_once[slot] = true;
+                let name = if slot == 0 { "video" } else { "audio" };
+                changes.push(format!("{} {name}={}", t / MS, o / MS));
+            }
+            if t < SETTLED_NS || !applied_once.iter().all(|&x| x) {
+                continue;
+            }
+            if (offsets[0] - offsets[1]).abs() > APPLY_STEP_NS {
+                let since = *disagree_since.get_or_insert(t);
+                if t - since > longest_ns {
+                    longest_ns = t - since;
+                    longest_at_ms = since / MS;
+                }
+            } else {
+                disagree_since = None;
+            }
+        }
+        println!("offset changes (send ms, stream=offset ms): {changes:?}");
+        println!(
+            "longest video/audio disagreement above {} ms: {} ms, from {longest_at_ms} ms",
+            APPLY_STEP_NS / MS,
+            longest_ns / MS
+        );
+        assert!(
+            longest_ns <= MAX_DISAGREE_NS,
+            "video and audio offsets differ by more than {} ms for {} ms from {longest_at_ms} ms; \
+             changes (send ms, stream=offset ms): {changes:?}",
+            APPLY_STEP_NS / MS,
+            longest_ns / MS
+        );
+    }
+
+    #[test]
     fn small_changes_are_not_applied() {
         // ±2 ms jitter must not send a new segment every buffer.
         let c = two_streams(100);

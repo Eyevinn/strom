@@ -196,6 +196,9 @@ pub struct ExportClip {
     pub clip: Clip,
     /// The tracks heard (0-based): `None` = all, empty = silence.
     pub audio_tracks: Option<Vec<u32>>,
+    /// The clip's own source, in the player's `source` form; `None` = the
+    /// player's source.
+    pub source: Option<String>,
 }
 
 /// What a player outputs: at which rate, and paced how.
@@ -224,6 +227,9 @@ pub struct ReplayPlayer {
     /// Lock order: `lanes` before any lock of a lane.
     lanes: Mutex<Lanes>,
     switching: Option<Arc<OpenSource>>,
+    /// Offline: the player's own source as given, and how to open the source
+    /// of a clip that names one. Not a runtime switch: `switching` stays off.
+    clip_open: Option<(String, Arc<OpenSource>)>,
     /// See `Output::layout_changes`.
     layout_changes: bool,
     /// Seconds of coded bytes a fetcher reads ahead.
@@ -305,10 +311,12 @@ impl ReplayPlayer {
             Arc::clone(&stats),
             prefetch_s,
         );
-        let (uri, switching) = match switching {
-            // An export plays its clips from one source.
-            Some((uri, open)) if clips.is_empty() => (Some(uri), Some(open)),
-            _ => (None, None),
+        let (uri, switching, clip_open) = match switching {
+            Some((uri, open)) if clips.is_empty() => (Some(uri), Some(open), None),
+            // An export does not switch at runtime: each clip plays from its
+            // own source, or the player's.
+            Some(base) => (None, None, Some(base)),
+            None => (None, None, None),
         };
         let player = Arc::new(Self {
             block_id: block_id.to_string(),
@@ -317,6 +325,7 @@ impl ReplayPlayer {
                 pending: None,
             }),
             switching,
+            clip_open,
             layout_changes,
             prefetch_s,
             timeline,
@@ -1330,7 +1339,31 @@ impl ReplayPlayer {
         // The output frame counter goes on across the clips: no gap, no
         // restart at 0.
         let mut k: i64 = 0;
+        // The source the lane shown plays: the player's until a clip names
+        // another. A clip without a source is on the player's.
+        let base = self.clip_open.as_ref().map(|(uri, _)| uri.clone());
+        let mut shown = base.clone();
         for (n, item) in self.clips.iter().enumerate() {
+            let wanted = item.source.clone().or_else(|| base.clone());
+            if wanted != shown {
+                let (Some(uri), Some((_, open))) = (&wanted, &self.clip_open) else {
+                    return Err(Some(format!("clip {}: no way to open its source", n)));
+                };
+                // Fetched and decoded at the clip's in point before the
+                // counter moves: the clip starts with its own picture.
+                let aim = in_point_tai(&item.clip).ok_or_else(|| {
+                    Some(format!("clip {}: no in point to open its source at", n))
+                })?;
+                self.open_clip_lane(open.as_ref(), uri, aim)
+                    .map_err(|e| e.map(|e| format!("clip {}: source: {}", n, e)))?;
+                shown = wanted;
+            }
+            // Frames are looked up on the grid of the lane shown; the output
+            // keeps the player's rate and grid.
+            let lookup_ns = self
+                .stats
+                .grid()
+                .map_or(period_ns, |g| g.frame_ns().ceil() as i64);
             let start_rt = tick_rt(k, on, od);
             self.timeline.set_counter(start_rt);
             let applied = self
@@ -1359,7 +1392,7 @@ impl ReplayPlayer {
                 };
                 self.stats.wanted_tai.store(t_group, Ordering::Relaxed);
                 let t = t_group.saturating_sub(self.stats.offset_ns());
-                let (ft, b, gap) = self.wait_frame(t, period_ns)?;
+                let (ft, b, gap) = self.wait_frame(t, lookup_ns)?;
                 self.stats.set_gap(gap);
                 if self.read_strip && gap.is_none() && last_frame != Some(ft) {
                     if let Some(info) = &video_info {
@@ -1464,7 +1497,8 @@ impl ReplayPlayer {
         period_ns: i64,
     ) -> Result<(i64, gst::Buffer, Option<(i64, i64)>), Option<String>> {
         let deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
-        // An export does not switch source: one lane.
+        // The lane shown: a clip of another source puts its lane there before
+        // its first tick (`open_clip_lane`).
         let lane = self.current();
         let mut store = lock(&lane.decoded);
         loop {
@@ -1605,6 +1639,17 @@ fn pick_decodes(
         out.push(Arc::clone(s));
     }
     out
+}
+
+/// The TAI (group time) a clip starts at, from its in point as an export
+/// takes it: `t` or `utc`.
+fn in_point_tai(clip: &Clip) -> Option<i64> {
+    let at = &clip.in_point;
+    match (&at.t, &at.utc) {
+        (Some(t), _) => t.trim().parse().ok(),
+        (None, Some(u)) => strom_types::tai::parse_utc(u).map(strom_types::tai::utc_to_tai_ns),
+        _ => None,
+    }
 }
 
 /// A segment for a decode worker, and the lane it is from.
@@ -2228,21 +2273,89 @@ mod tests {
         // A pause of the flow: nothing goes out meanwhile, and on resume the
         // ticks go on from the running time where they stopped (the new base
         // time), not after a stall or with a burst of the paused time.
+        //
+        // The gap between the last PTS before the pause and the first after
+        // it may hold only running time that really passed: the lag of the
+        // last picture behind the clock, the state changes, and the wait for
+        // the first picture after the resume. These are measured, not
+        // assumed from the sleep, because on a loaded runner a state change
+        // takes tens of milliseconds or more. The paused time (the sleep)
+        // must not be in it.
+        let running_time = || {
+            let now = pipeline
+                .clock()
+                .expect("a playing pipeline has a clock")
+                .time();
+            now.nseconds() as i64 - pipeline.base_time().map_or(0, |b| b.nseconds() as i64)
+        };
+        let rt_at_pause_call = running_time();
+        let to_pause = Instant::now();
         pipeline.set_state(gst::State::Paused).unwrap();
+        let pause_change_ns = to_pause.elapsed().as_nanos() as i64;
         std::thread::sleep(Duration::from_millis(300));
         // What went out before the pause and was not read yet.
         let mut before = last_pts;
         while let Some(s) = sink.try_pull_sample(gst::ClockTime::ZERO) {
             before = s.buffer().unwrap().pts().unwrap().nseconds() as i64;
         }
+        let to_resume = Instant::now();
         pipeline.set_state(gst::State::Playing).unwrap();
         let (pts, tai, _) = next_out(&sink);
+        let resume_ns = to_resume.elapsed().as_nanos() as i64;
         assert!(pts > before, "PTS goes on after the pause");
-        assert!(
-            pts - before < 250_000_000,
-            "the paused time is not in the running time: {} ns",
-            pts - before
-        );
+        let lag_ns = (rt_at_pause_call - before).max(0);
+        let gap_ns = pts - before;
+        // Printed on every run (libtest captures only the print macros, so
+        // write to stderr directly) so a passing run shows the numbers.
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "replay pause/resume: lag at pause {} ns, pause state change {} ns, \
+                 resume to first picture {} ns, PTS gap {} ns",
+                lag_ns,
+                pause_change_ns,
+                resume_ns,
+                gap_ns
+            );
+        }
+        if cfg!(target_os = "macos") {
+            // The macOS runner is slow in state changes. Each is capped well
+            // under the 300 ms sleep, so a stall cannot absorb a counted pause.
+            const STATE_CHANGE_CAP_NS: i64 = 100_000_000;
+            assert!(
+                pause_change_ns < STATE_CHANGE_CAP_NS,
+                "slow state change on the runner: Paused took {} ns (cap {} ns)",
+                pause_change_ns,
+                STATE_CHANGE_CAP_NS
+            );
+            assert!(
+                resume_ns < STATE_CHANGE_CAP_NS,
+                "slow state change on the runner: Playing to first picture took {} ns (cap {} ns)",
+                resume_ns,
+                STATE_CHANGE_CAP_NS
+            );
+            // Running time that passed with the flow playing: from the last
+            // picture to the pause, and from the resume to the first picture.
+            let live_ns = lag_ns + pause_change_ns + resume_ns;
+            assert!(
+                gap_ns < live_ns + 2 * FD,
+                "the paused time is not in the running time: {} ns between the PTS, \
+                 of which {} ns could be playing time (lag at the pause {} ns, pause \
+                 state change {} ns, resume to first picture {} ns)",
+                gap_ns,
+                live_ns + 2 * FD,
+                lag_ns,
+                pause_change_ns,
+                resume_ns
+            );
+        } else {
+            assert!(
+                gap_ns < 250_000_000,
+                "the paused time is not in the running time: {} ns",
+                gap_ns
+            );
+        }
         assert!(tai.is_some());
         let mut last = pts;
         for _ in 0..10 {
