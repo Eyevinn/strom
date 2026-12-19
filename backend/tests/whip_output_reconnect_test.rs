@@ -341,6 +341,40 @@ impl Client {
         names[0].clone()
     }
 
+    /// TEMPORARY (#1357), to be removed: print the `get-stats` structure of each
+    /// webrtcbin in the pipeline, lines starting with `RTCPDIAG stats`.
+    fn dump_stats(&self) {
+        for element in self.pipeline.iterate_recurse().into_iter().flatten() {
+            let is_webrtcbin = element
+                .factory()
+                .map(|f| f.name() == "webrtcbin")
+                .unwrap_or(false);
+            if !is_webrtcbin {
+                continue;
+            }
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let promise = gst::Promise::with_change_func(move |reply| {
+                let text = match reply {
+                    Ok(Some(s)) => s.to_string(),
+                    Ok(None) => "empty reply".to_string(),
+                    Err(e) => format!("error {:?}", e),
+                };
+                let _ = tx.send(text);
+            });
+            element.emit_by_name_with_values(
+                "get-stats",
+                &[None::<gst::Pad>.to_value(), promise.to_value()],
+            );
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(text) => eprintln!("RTCPDIAG stats webrtcbin={} {}", element.name(), text),
+                Err(_) => eprintln!(
+                    "RTCPDIAG stats webrtcbin={} no reply in 5s",
+                    element.name()
+                ),
+            }
+        }
+    }
+
     fn assert_playing(&self, when: &str) {
         assert_eq!(
             self.pipeline.current_state(),
@@ -357,6 +391,8 @@ fn whip_output_rebuilds_a_session_the_server_lost() {
         return;
     }
     set_timing_for_test(ATTEMPT_TIMEOUT, BACKOFF);
+    // TEMPORARY (#1357), to be removed.
+    std::env::set_var("STROM_WHIP_RTCP_DIAG", "1");
 
     let server = Server::start(None);
     let port = server.port;
@@ -369,8 +405,14 @@ fn whip_output_rebuilds_a_session_the_server_lost() {
     // A healthy server keeps its session, well past the timeout.
     let base = attempts_for_test();
     let until = Instant::now() + HEALTHY_FOR;
+    let dump_at = Instant::now() + Duration::from_secs(8);
+    let mut dumped = false;
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(250));
+        if !dumped && Instant::now() >= dump_at {
+            dumped = true;
+            client.dump_stats();
+        }
     }
     assert_eq!(
         attempts_for_test(),
