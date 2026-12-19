@@ -37,13 +37,34 @@
 //! GStreamer warning on the bus when the guard latches, once, never on the OK
 //! path. The bus handler turns it into a `PipelineWarning` whose source is the
 //! guard's element name. The other users keep the log line only.
+//!
+//! The warning carries structured details (`strom-contained-failure`: the
+//! block id, and the part inside the block when the guard was given one). The
+//! bus handler reads them, not the text, and sets the `contained` field of the
+//! `PipelineWarning` (#1430).
+//!
+//! A guard made by [`branch_guard_mixer_output`] also marks the branch behind
+//! it as contained, for errors: [`contain_branch_of`] says whether an element
+//! that posted an error sits in such a branch, and if it does, latches the
+//! guards in front of it. The bus handler then reports that error as a
+//! warning. The mixer's own input guards do not do this: the mixer is not a
+//! contained branch, and its errors stay errors.
 
 use crate::blocks::BlockBuildError;
 use gst::glib;
 use gst::glib::subclass::prelude::ObjectSubclassIsExt;
 use gst::prelude::*;
 use gstreamer as gst;
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
+use strom_types::ContainedFailure;
+
+/// Name of the structure in the details of a guard's warning.
+const DETAILS_NAME: &str = "strom-contained-failure";
+
+/// How many elements upstream [`contain_branch_of`] looks. A real pipeline is
+/// far shallower; past it the answer is "not contained".
+const MAX_DEPTH: usize = 64;
 
 glib::wrapper! {
     pub struct BranchGuard(ObjectSubclass<imp::BranchGuard>)
@@ -72,11 +93,26 @@ pub(crate) fn branch_guard_input(name: &str) -> Result<gst::Element, BlockBuildE
 /// [`branch_guard_input`], and when the guard latches it also posts one warning
 /// on the bus, from the element named `name`. The text says the input was
 /// contained and stays off until the flow restarts. The element name is the
-/// event's `source`, so it starts with the block instance id.
+/// event's `source`, so it starts with the block instance id, which is also the
+/// block id in the warning's details.
 pub(crate) fn branch_guard_input_reporting(name: &str) -> Result<gst::Element, BlockBuildError> {
     let guard: BranchGuard = glib::Object::builder().property("name", name).build();
     guard.imp().report.store(true, Ordering::Relaxed);
     Ok(guard.upcast())
+}
+
+/// [`branch_guard_input_reporting`] for a guard that stands for one part of its
+/// block, such as the mixer's input: `part` goes into the warning's details.
+pub(crate) fn branch_guard_input_reporting_part(
+    name: &str,
+    part: &str,
+) -> Result<gst::Element, BlockBuildError> {
+    let guard = branch_guard_input_reporting(name)?;
+    if let Some(imp) = guard.downcast_ref::<BranchGuard>().map(|g| g.imp()) {
+        // Set once, here, before the guard is in a pipeline.
+        let _ = imp.part.set(part.to_string());
+    }
+    Ok(guard)
 }
 
 /// [`branch_guard_input_reporting`] for the guard at the start of a consumer of
@@ -91,7 +127,117 @@ pub(crate) fn branch_guard_mixer_output(name: &str) -> Result<gst::Element, Bloc
     if let Some(srcpad) = guard.static_pad("src") {
         srcpad.set_pad_flags(gst::PadFlags::PROXY_CAPS);
     }
+    // What follows this guard is a contained branch: see `contain_branch_of`.
+    if let Some(guard) = guard.downcast_ref::<BranchGuard>() {
+        guard.imp().branch.store(true, Ordering::Relaxed);
+    }
     Ok(guard)
+}
+
+/// Whether `element`, a guard, has latched. For tests only.
+#[cfg(test)]
+pub(crate) fn is_latched(element: &gst::Element) -> bool {
+    element
+        .downcast_ref::<BranchGuard>()
+        .is_some_and(|guard| guard.imp().is_latched())
+}
+
+/// The contained failure a guard's warning describes, from the details the
+/// guard put on it. `None` for any other warning, which is an ordinary one.
+pub(crate) fn contained_failure_from_details(
+    details: Option<&gst::StructureRef>,
+) -> Option<ContainedFailure> {
+    let details = details?;
+    if details.name().as_str() != DETAILS_NAME {
+        return None;
+    }
+    let block_id = details.get::<&str>("block_id").ok()?.to_string();
+    let part = details.get::<&str>("part").ok().map(str::to_string);
+    Some(ContainedFailure { block_id, part })
+}
+
+/// Is `element`, which posted an error, inside a branch contained by a
+/// [`branch_guard_mixer_output`] guard? If it is, latch the guards in front of
+/// it, so the branch is off as the warning will say whatever order things
+/// happened in, and return what to report. If it is not, return `None`: the
+/// error is the flow's.
+///
+/// The walk goes upstream through the sink pads, and the answer is yes only
+/// when every linked sink pad of every element on the way leads, without
+/// meeting a source, to such a guard. So:
+/// - an element also fed from outside a guard (a muxer with another input) is
+///   not contained;
+/// - an element with no linked sink pad (a source) is not contained;
+/// - a guard that is not a branch guard ends the walk with `None`: the mixer's
+///   own input guards, because the mixer is not a contained branch, and the
+///   recording blocks' guards, whose errors stay errors until the maintainers
+///   move them (#1423);
+/// - a bin, an element that is a guard itself, a pad, and a graph deeper than
+///   [`MAX_DEPTH`] are not contained either: the walk gives up and the error
+///   stays an error.
+///
+/// It runs on the bus thread, once per error message, reads pad links only and
+/// keeps no reference past the call. A guard still open when the error arrives
+/// is the normal case: the element posts its error before it returns the flow
+/// error that would latch the guard.
+pub(crate) fn contain_branch_of(element: &gst::Element) -> Option<ContainedFailure> {
+    if element.is::<BranchGuard>() || element.is::<gst::Bin>() {
+        return None;
+    }
+    let mut guards: Vec<BranchGuard> = Vec::new();
+    let mut visited = HashSet::new();
+    if !upstream_is_contained(element, &mut guards, &mut visited, 0) || guards.is_empty() {
+        return None;
+    }
+    for guard in &guards {
+        guard.imp().latch();
+    }
+    guards.first().map(|guard| guard.imp().contained_failure())
+}
+
+/// See [`contain_branch_of`]. Guards met on the way go into `guards`.
+fn upstream_is_contained(
+    element: &gst::Element,
+    guards: &mut Vec<BranchGuard>,
+    visited: &mut HashSet<String>,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_DEPTH {
+        return false;
+    }
+    if let Some(guard) = element.downcast_ref::<BranchGuard>() {
+        if !guard.imp().branch.load(Ordering::Relaxed) {
+            return false;
+        }
+        if !guards.contains(guard) {
+            guards.push(guard.clone());
+        }
+        return true;
+    }
+    // A bin is not looked into: which of its inner elements feeds its src pad
+    // is not known here.
+    if element.is::<gst::Bin>() {
+        return false;
+    }
+    // An element seen already is being checked by the call that saw it.
+    if !visited.insert(element.name().to_string()) {
+        return true;
+    }
+    let mut fed = false;
+    for pad in element.sink_pads() {
+        let Some(peer) = pad.peer() else {
+            continue;
+        };
+        // A peer that is a ghost pad has no element of its own to look at.
+        let Some(upstream) = peer.parent_element() else {
+            return false;
+        };
+        fed = true;
+        if !upstream_is_contained(&upstream, guards, visited, depth + 1) {
+            return false;
+        }
+    }
+    fed
 }
 
 /// What the warning of a reporting guard says.
@@ -102,7 +248,7 @@ mod imp {
     use super::*;
     use gst::subclass::prelude::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::LazyLock;
+    use std::sync::{LazyLock, OnceLock};
     use tracing::warn;
 
     pub struct BranchGuard {
@@ -112,19 +258,57 @@ mod imp {
         failed: AtomicBool,
         /// Post a bus warning when the branch fails. Set once, at build time.
         pub(super) report: AtomicBool,
+        /// What follows the guard is a contained branch: an error from an
+        /// element in it is reported as a warning. Set once, at build time.
+        pub(super) branch: AtomicBool,
+        /// The part of the block this guard stands for, for the warning's
+        /// details. Set once, at build time, or never.
+        pub(super) part: OnceLock<String>,
     }
 
     impl BranchGuard {
+        /// Latch the guard, from outside the streaming thread: the branch is
+        /// known to have failed. Returns whether it was latched before. After
+        /// this the guard posts no warning of its own, because the one who
+        /// latched it reports.
+        pub(super) fn latch(&self) -> bool {
+            self.failed.swap(true, Ordering::SeqCst)
+        }
+
+        /// Whether the guard has latched, from the test.
+        #[cfg(test)]
+        pub(super) fn is_latched(&self) -> bool {
+            self.failed.load(Ordering::SeqCst)
+        }
+
+        /// What the warning of this guard says is contained: the block is what
+        /// the element name says before its first colon.
+        pub(super) fn contained_failure(&self) -> ContainedFailure {
+            let name = self.obj().name();
+            ContainedFailure {
+                block_id: name.split(':').next().unwrap_or_default().to_string(),
+                part: self.part.get().cloned(),
+            }
+        }
+
         /// Tell the bus, once, that this input is contained. Runs on the
-        /// streaming thread at the latch only.
+        /// streaming thread at the latch only. The block and part go in the
+        /// details of the message, as data, for the bus handler to read.
         fn post_contained(&self, err: gst::FlowError) {
             let element = self.obj().upcast_ref::<gst::Element>().clone();
-            gst::element_warning!(
-                element,
-                gst::StreamError::Failed,
-                ("{}", CONTAINED_TEXT),
-                ["the branch returned {:?}", err]
-            );
+            let failure = self.contained_failure();
+            let block_id = failure.block_id.as_str();
+            let mut details = gst::Structure::builder(DETAILS_NAME).field("block_id", block_id);
+            if let Some(part) = failure.part.as_deref() {
+                details = details.field("part", part);
+            }
+            let debug = format!("the branch returned {:?}", err);
+            let message = gst::message::Warning::builder(gst::StreamError::Failed, CONTAINED_TEXT)
+                .debug(debug.as_str())
+                .details(details.build())
+                .src(&element)
+                .build();
+            let _ = element.post_message(message);
         }
 
         fn chain(&self, buffer: gst::Buffer) -> Result<gst::FlowSuccess, gst::FlowError> {
@@ -183,6 +367,8 @@ mod imp {
                 srcpad,
                 failed: AtomicBool::new(false),
                 report: AtomicBool::new(false),
+                branch: AtomicBool::new(false),
+                part: OnceLock::new(),
             }
         }
     }
@@ -327,6 +513,18 @@ mod tests {
                 bus,
                 name: name.to_string(),
             }
+        }
+
+        /// The contained failures the guard's warnings describe, from their
+        /// details. A warning without the details has `None`.
+        fn contained(&self) -> Vec<Option<ContainedFailure>> {
+            let mut out = Vec::new();
+            while let Some(msg) = self.bus.pop_filtered(&[gst::MessageType::Warning]) {
+                if let gst::MessageView::Warning(w) = msg.view() {
+                    out.push(contained_failure_from_details(w.details()));
+                }
+            }
+            out
         }
 
         /// The warnings the guard posted so far, as (source name, text).
@@ -490,5 +688,185 @@ mod tests {
         assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
         assert_eq!(h.reached_branch(), 1);
         assert!(h.warnings().is_empty());
+    }
+
+    /// The warning's details say which block and part were contained, as data:
+    /// the block is the name before the first colon, the part is what the guard
+    /// was given. Without the details a warning is an ordinary one.
+    #[test]
+    fn the_warning_carries_the_block_and_part_as_details() {
+        let h = Harness::reporting("blk:guard_0");
+        h.set_branch_answer(ANSWER_ERROR);
+        assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
+        assert_eq!(
+            h.contained(),
+            vec![Some(ContainedFailure {
+                block_id: "blk".to_string(),
+                part: None,
+            })]
+        );
+
+        gst::init().unwrap();
+        let guard = branch_guard_input_reporting_part("blk:guard_1", "input").unwrap();
+        let imp = guard.downcast_ref::<BranchGuard>().unwrap().imp();
+        assert_eq!(
+            imp.contained_failure(),
+            ContainedFailure {
+                block_id: "blk".to_string(),
+                part: Some("input".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_warning_without_the_details_is_not_a_contained_failure() {
+        gst::init().unwrap();
+        assert_eq!(contained_failure_from_details(None), None);
+        let other = gst::Structure::builder("something-else")
+            .field("block_id", "blk")
+            .build();
+        assert_eq!(contained_failure_from_details(Some(&other)), None);
+        let ours = gst::Structure::builder(DETAILS_NAME)
+            .field("block_id", "blk")
+            .field("part", "multiviewer")
+            .build();
+        assert_eq!(
+            contained_failure_from_details(Some(&ours)),
+            Some(ContainedFailure {
+                block_id: "blk".to_string(),
+                part: Some("multiviewer".to_string()),
+            })
+        );
+    }
+
+    fn make(factory: &str, name: &str) -> gst::Element {
+        gst::init().unwrap();
+        gst::ElementFactory::make(factory)
+            .name(name)
+            .build()
+            .unwrap_or_else(|e| panic!("{factory}: {e}"))
+    }
+
+    fn link(from: &gst::Element, to: &gst::Element) {
+        from.link(to)
+            .unwrap_or_else(|e| panic!("{} -> {}: {e}", from.name(), to.name()));
+    }
+
+    fn latched(guard: &gst::Element) -> bool {
+        is_latched(guard)
+    }
+
+    /// An element behind a mixer output guard is in a contained branch, and
+    /// the guard is latched by the answer, before any flow return could. The
+    /// same element behind the mixer's own input guard is not: with the
+    /// `branch` flag ignored the second half fails.
+    #[test]
+    fn an_element_behind_an_output_guard_is_contained_and_latches_it() {
+        let src = make("fakesrc", "c_src");
+        let guard = branch_guard_mixer_output("cons:mixer_out_guard_0").unwrap();
+        let queue = make("queue", "c_q");
+        let sink = make("fakesink", "c_sink");
+        link(&src, &guard);
+        link(&guard, &queue);
+        link(&queue, &sink);
+
+        assert!(!latched(&guard));
+        for element in [&queue, &sink] {
+            assert_eq!(
+                contain_branch_of(element),
+                Some(ContainedFailure {
+                    block_id: "cons".to_string(),
+                    part: None,
+                }),
+                "{}",
+                element.name()
+            );
+        }
+        assert!(latched(&guard), "the guard stays off after the answer");
+
+        let src = make("fakesrc", "i_src");
+        let guard = branch_guard_input_reporting("mix:guard_0").unwrap();
+        let queue = make("queue", "i_q");
+        link(&src, &guard);
+        link(&guard, &queue);
+        assert_eq!(contain_branch_of(&queue), None);
+        assert!(!latched(&guard));
+    }
+
+    /// Only what is behind a guard is contained: a source, the guard itself,
+    /// a bin, and the element in front of the guard are not.
+    #[test]
+    fn what_is_not_behind_a_guard_is_not_contained() {
+        let src = make("fakesrc", "n_src");
+        let before = make("queue", "n_before");
+        let guard = branch_guard_mixer_output("cons:mixer_out_guard_0").unwrap();
+        let after = make("queue", "n_after");
+        link(&src, &before);
+        link(&before, &guard);
+        link(&guard, &after);
+
+        assert_eq!(contain_branch_of(&src), None);
+        assert_eq!(contain_branch_of(&before), None);
+        assert_eq!(contain_branch_of(&guard), None);
+        assert_eq!(contain_branch_of(gst::Pipeline::new().upcast_ref()), None);
+        assert!(!latched(&guard));
+        assert!(contain_branch_of(&after).is_some());
+    }
+
+    /// With a tee in front of the guard, the guarded consumer is contained and
+    /// the unguarded one is not: the shape Strom builds for a mixer output with
+    /// two consumers.
+    #[test]
+    fn of_two_consumers_on_a_tee_only_the_guarded_one_is_contained() {
+        let src = make("fakesrc", "t_src");
+        let tee = make("tee", "t_tee");
+        let q_guarded = make("queue", "t_q1");
+        let guard = branch_guard_mixer_output("one:mixer_out_guard_0").unwrap();
+        let sink_guarded = make("fakesink", "t_sink1");
+        let q_plain = make("queue", "t_q2");
+        let sink_plain = make("fakesink", "t_sink2");
+        link(&src, &tee);
+        link(&tee, &q_guarded);
+        link(&q_guarded, &guard);
+        link(&guard, &sink_guarded);
+        link(&tee, &q_plain);
+        link(&q_plain, &sink_plain);
+
+        assert_eq!(contain_branch_of(&sink_plain), None);
+        assert_eq!(contain_branch_of(&q_plain), None);
+        assert!(!latched(&guard));
+        assert!(contain_branch_of(&sink_guarded).is_some());
+        assert!(latched(&guard));
+    }
+
+    /// An element with an input outside the guard is not contained, whatever
+    /// else feeds it: a muxer that also carries audio from elsewhere.
+    #[test]
+    fn an_element_with_an_unguarded_input_is_not_contained() {
+        let video = make("fakesrc", "m_video");
+        let guard = branch_guard_mixer_output("cons:mixer_out_guard_0").unwrap();
+        let audio = make("fakesrc", "m_audio");
+        let mux = make("funnel", "m_mux");
+        link(&video, &guard);
+        link(&guard, &mux);
+        link(&audio, &mux);
+
+        assert_eq!(contain_branch_of(&mux), None);
+        assert!(!latched(&guard));
+    }
+
+    /// A recording block's own guard ends the walk: its errors stay errors.
+    #[test]
+    fn a_consumer_with_its_own_plain_guard_is_not_contained() {
+        let src = make("fakesrc", "r_src");
+        let out_guard = branch_guard_mixer_output("rec:mixer_out_guard_0").unwrap();
+        let own_guard = branch_guard_input("rec:video_in").unwrap();
+        let muxer = make("identity", "r_mux");
+        link(&src, &out_guard);
+        link(&out_guard, &own_guard);
+        link(&own_guard, &muxer);
+
+        assert_eq!(contain_branch_of(&muxer), None);
+        assert!(!latched(&out_guard));
     }
 }

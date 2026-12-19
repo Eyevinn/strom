@@ -356,6 +356,9 @@ pub(crate) mod test_utils {
 }
 
 #[cfg(test)]
+mod contained_bus_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::blocks::BlockRegistry;

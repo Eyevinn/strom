@@ -399,12 +399,23 @@ fn create_sse_stream(
                         "params": { "flow_id": flow_id.to_string(), "error": error }
                     })),
                     strom_types::StromEvent::PipelineWarning {
-                        flow_id, warning, ..
-                    } => Some(json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/strom/pipelineWarning",
-                        "params": { "flow_id": flow_id.to_string(), "warning": warning }
-                    })),
+                        flow_id,
+                        warning,
+                        contained,
+                        ..
+                    } => {
+                        let mut params = json!({ "flow_id": flow_id.to_string(), "warning": warning });
+                        // Only a contained failure has the key, so an ordinary
+                        // warning's notification is what it was.
+                        if let Some(contained) = contained {
+                            params["contained"] = json!(contained);
+                        }
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/strom/pipelineWarning",
+                            "params": params
+                        }))
+                    }
                     // Everything else is dropped. The mapped events above are
                     // the state changes an assistant acts on; the rest of the
                     // bus is telemetry that arrives many times per second per
