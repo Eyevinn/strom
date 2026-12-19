@@ -158,7 +158,8 @@ fn bframe_join_flow(block_id: &str) -> Flow {
     for (output, sink) in [("pgm_out", "pgm"), ("multiview_out", "mv")] {
         flow.elements
             .push(elem(sink, "fakesink", vec![("sync", PV::Bool(false))]));
-        flow.elements.push(elem(&format!("{sink}_q"), "queue", vec![]));
+        flow.elements
+            .push(elem(&format!("{sink}_q"), "queue", vec![]));
         link(&mut flow, &format!("{sink}_q:src"), &format!("{sink}:sink"));
         link(
             &mut flow,
@@ -252,7 +253,10 @@ fn run(block_id: &str, join_after: Duration) {
 
     let (caps, frames) = encode_frames();
     let b_frames = count_b_frames(&frames);
-    println!("source: {} frames, {b_frames} of them B-frames", frames.len());
+    println!(
+        "source: {} frames, {b_frames} of them B-frames",
+        frames.len()
+    );
     assert!(
         b_frames > 0,
         "the encoded source has no B-frames (PTS never step back in decode order), so the test \
