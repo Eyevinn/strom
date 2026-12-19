@@ -650,6 +650,12 @@ impl Session for WhipSession {
             self.remove_current();
             return Err(format!("the new whipsink did not start: {}", e));
         }
+        // Open the valves now, not when the session connects. A closed valve
+        // holds back the caps and the buffers, and webrtcbin makes its offer
+        // only once it has seen both, so a session behind closed valves never
+        // connects: it would be judged "never connected" and rebuilt again,
+        // forever. Upstream flows into the new session as it did into the first.
+        self.set_dropping(false);
         Ok(())
     }
 }
