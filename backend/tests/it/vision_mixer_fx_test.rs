@@ -10,6 +10,7 @@
 use crate::common;
 
 use std::collections::HashMap;
+use std::io::Write;
 use strom_types::effects::{EffectTarget, VideoEffect};
 use strom_types::Flow;
 
@@ -294,6 +295,7 @@ async fn wipe_between_letterboxed_sources_animates() {
         "appsink",
         vec![
             ("sync", PV::Bool(false)),
+            // Moot once the wipe test installs callbacks that pull every sample.
             ("max-buffers", PV::UInt(1)),
             ("drop", PV::Bool(true)),
         ],
@@ -420,23 +422,76 @@ async fn wipe_between_letterboxed_sources_animates() {
     assert!(w0 > 0.5, "PGM should start mostly white, got {}", w0);
     assert!(r0 < 0.05, "no red expected before take, got {}", r0);
 
-    // Watch a wipe to completion: pull every PGM frame, record whether any
-    // frame showed a substantial amount of BOTH sources (the wipe animated
-    // rather than hard-switching), and stop once the picture settles on the
-    // incoming source. Watching the whole window instead of sampling at
-    // fixed wall-clock offsets keeps the test honest on slow runners, where
-    // a single "mid-wipe" sample can land after the wipe already finished.
-    let observe_wipe = |incoming_is_red: bool| -> (bool, f64, f64) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Watch a wipe to completion: look at every PGM frame the sink receives,
+    // record whether any frame showed a substantial amount of BOTH sources (the
+    // wipe animated rather than hard-switching), and stop once the picture
+    // settles on the incoming source. Watching the whole window instead of
+    // sampling at fixed wall-clock offsets keeps the test honest on slow
+    // runners, where a single "mid-wipe" sample can land after the wipe already
+    // finished.
+    //
+    // "Every frame" is the point (#1498). Pulling from an appsink set to
+    // `max-buffers=1 drop=true` loses whatever arrives while the scan of the
+    // previous frame is still running, and the wipe lasts two seconds, so a
+    // slow macOS runner could skip from the last frame before the wipe to the
+    // first after it. So from here a callback on the sink hands a copy of each
+    // frame (the callback only copies, it does not scan, so it never holds the
+    // streaming thread back) to a channel, and the scan below reads the channel
+    // in order, however far behind the pipeline it runs. The callback reaches
+    // the sink through its argument, not through a captured reference.
+    let (frame_tx, frame_rx) =
+        std::sync::mpsc::channel::<(Option<gstreamer::ClockTime>, gstreamer::Sample)>();
+    appsink.set_callbacks(
+        gstreamer_app::AppSinkCallbacks::builder()
+            .new_sample(move |sink| {
+                let sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
+                if let (Some(buffer), Some(caps)) = (sample.buffer(), sample.caps_owned()) {
+                    let pts = buffer.pts();
+                    let copy = gstreamer::Sample::builder()
+                        .buffer(&buffer.copy())
+                        .caps(&caps)
+                        .build();
+                    // The receiver is gone once the test has finished.
+                    let _ = frame_tx.send((pts, copy));
+                }
+                Ok(gstreamer::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+
+    let observe_wipe = |label: &str, incoming_is_red: bool| -> (bool, f64, f64, u32, u32) {
+        // Frames queued before the take are the old picture: skip them, so the
+        // scan starts at the take and does not spend the window on a backlog.
+        while frame_rx.try_recv().is_ok() {}
+        // The window is measured in stream time, so a scan that runs behind the
+        // pipeline does not eat it. The wall-clock limit only stops a hang.
+        let hard_deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let window = gstreamer::ClockTime::from_seconds(10);
+        let mut first_pts: Option<gstreamer::ClockTime> = None;
+        let mut last_pts: Option<gstreamer::ClockTime> = None;
+        let mut max_gap = gstreamer::ClockTime::ZERO;
+        let (mut frames, mut mixed_frames) = (0u32, 0u32);
         let mut saw_both = false;
         let mut last = (0.0, 0.0);
-        while std::time::Instant::now() < deadline {
-            let Some(s) = appsink.try_pull_sample(gstreamer::ClockTime::from_mseconds(500)) else {
+        while std::time::Instant::now() < hard_deadline {
+            let Ok((pts, s)) = frame_rx.recv_timeout(std::time::Duration::from_millis(500)) else {
                 continue;
             };
+            if let Some(pts) = pts {
+                let first = *first_pts.get_or_insert(pts);
+                if let Some(prev) = last_pts {
+                    max_gap = max_gap.max(pts.saturating_sub(prev));
+                }
+                last_pts = Some(pts);
+                if pts.saturating_sub(first) > window {
+                    break;
+                }
+            }
+            frames += 1;
             let f = fractions_of(&s);
             if f.0 > 0.10 && f.1 > 0.10 {
                 saw_both = true;
+                mixed_frames += 1;
             }
             last = f;
             let (incoming, outgoing) = if incoming_is_red {
@@ -446,12 +501,29 @@ async fn wipe_between_letterboxed_sources_animates() {
             };
             // Settled on the incoming source after animating — done. (A
             // hard-switch regression never sets saw_both and runs out the
-            // deadline, failing the animation assert below.)
+            // window, failing the animation assert by the caller.)
             if saw_both && incoming > 0.5 && outgoing < 0.05 {
                 break;
             }
         }
-        (saw_both, last.0, last.1)
+        // Evidence for #1498: if no frame showed both colours, these say whether
+        // the sink saw the wipe at all (frames and PTS span cover the 2 s) or
+        // the mixer never rendered it (few frames, one large PTS gap).
+        //
+        // Written to stderr directly: libtest captures only the print macros
+        // for a passing test, and CI runs without `--nocapture`, so `eprintln!`
+        // would never reach the logs of a green run.
+        let _ = writeln!(
+            std::io::stderr(),
+            "{} wipe: {} frames scanned, {} with both colours, pts {:?}..{:?}, largest pts gap {:?}",
+            label,
+            frames,
+            mixed_frames,
+            first_pts,
+            last_pts,
+            max_gap
+        );
+        (saw_both, last.0, last.1, frames, mixed_frames)
     };
 
     // --- classic orientation: 2.40:1 -> 2.34:1 (outgoing does not cover) ---
@@ -464,10 +536,13 @@ async fn wipe_between_letterboxed_sources_animates() {
     manager
         .update_vision_mixer_after_take(LETTERBOX_BLOCK_ID, Some(1), Some(0), 2)
         .expect("after take 0->1");
-    let (animated, w_end, r_end) = observe_wipe(true);
-    eprintln!(
+    let (animated, w_end, r_end, frames1, mixed1) = observe_wipe("classic", true);
+    let _ = writeln!(
+        std::io::stderr(),
         "classic wipe: animated={} end white={:.2} red={:.2}",
-        animated, w_end, r_end
+        animated,
+        w_end,
+        r_end
     );
     assert!(r_end > 0.5, "wipe 0->1 should end on red, got {}", r_end);
     assert!(
@@ -477,7 +552,8 @@ async fn wipe_between_letterboxed_sources_animates() {
     );
     assert!(
         animated,
-        "classic wipe should animate (no frame showed both sources)"
+        "classic wipe should animate (no frame showed both sources): {} frames scanned, {} mixed",
+        frames1, mixed1
     );
 
     // --- inverted orientation: 2.34:1 -> 2.40:1 (outgoing covers) ---
@@ -487,10 +563,13 @@ async fn wipe_between_letterboxed_sources_animates() {
     manager
         .update_vision_mixer_after_take(LETTERBOX_BLOCK_ID, Some(0), Some(1), 2)
         .expect("after take 1->0");
-    let (animated2, w_end2, r_end2) = observe_wipe(false);
-    eprintln!(
+    let (animated2, w_end2, r_end2, frames2, mixed2) = observe_wipe("inverted", false);
+    let _ = writeln!(
+        std::io::stderr(),
         "inverted wipe: animated={} end white={:.2} red={:.2}",
-        animated2, w_end2, r_end2
+        animated2,
+        w_end2,
+        r_end2
     );
     // Debug: pad + fx state at the broken end state.
     let mixer = manager
@@ -530,7 +609,8 @@ async fn wipe_between_letterboxed_sources_animates() {
     );
     assert!(
         animated2,
-        "inverted wipe should animate (no frame showed both sources)"
+        "inverted wipe should animate (no frame showed both sources): {} frames scanned, {} mixed",
+        frames2, mixed2
     );
 
     manager.stop().expect("stop");
