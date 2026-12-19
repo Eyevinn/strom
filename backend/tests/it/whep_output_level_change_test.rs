@@ -89,21 +89,12 @@ fn whep_output_starts_and_follows_a_size_change_vp9() {
 /// av1parse refines its caps the same way as vp9parse.
 #[test]
 fn whep_output_starts_and_follows_a_size_change_av1() {
-    // Open on Linux (#1252): the 360p to 1080p switch ends in an error from
-    // whepserversink. The cause is not located. webrtcsink's renegotiation check
-    // (it lets only size, frame rate and colorimetry change for AV1) would reject
-    // a level or tier change, but the block strips both before the sink
-    // (`whep/output/caps_change.rs`) and that check logs a different message; no
-    // source of this message was found in gst-plugins-rs main. Seen with SVT-AV1
-    // 2.3 and GStreamer 1.28 in the ubuntu:26.04 CI image; passes on Windows.
-    if common::skip_known_ci_failure(
-        &["linux"],
-        "whepserversink posts \"There is no codec present that can handle the stream's type\" \
-         on the 360p to 1080p switch with SVT-AV1 2.3 on the Linux runner; the cause is not \
-         found yet (#1252)",
-    ) {
-        return;
-    }
+    // #1252, round 1: the Linux skip is out on purpose. The 360p to 1080p switch
+    // ended in "There is no codec present that can handle the stream's type"
+    // from whepserversink with SVT-AV1 2.3 and GStreamer 1.28 (ubuntu:26.04 CI
+    // image); the cause is not located. `size_change_in` now prints the caps at the
+    // sink pad, the failing element's path and the full error, so a red run says
+    // where it comes from.
     // #1328 adds the SVT-AV1 version lookup (`svtav1_version.rs`); this skip comes out
     // once a macOS run shows the lookup returns 4.x and the test passes repeatedly.
     if common::skip_known_ci_failure(
@@ -204,6 +195,29 @@ fn size_change_in(
         assert_eq!(picked, encoder, "{preference} {codec} encoder");
     }
 
+    // #1252 diagnostics: which encoder library and which live settings the
+    // Video Encoder chose (the #1328 version lookup picks `hierarchical-levels`).
+    {
+        let encoder = &enc_els["enc:encoder"];
+        let plugin_file = encoder
+            .factory()
+            .and_then(|f| f.plugin())
+            .and_then(|p| p.filename().map(|f| f.display().to_string()))
+            .unwrap_or_default();
+        let parameters = if encoder.has_property("parameters-string") {
+            encoder
+                .property::<Option<String>>("parameters-string")
+                .unwrap_or_default()
+        } else {
+            "(no parameters-string property)".to_string()
+        };
+        eprintln!(
+            "{codec}: encoder {picked}, plugin file {plugin_file:?}, parameters-string \
+             {parameters:?} (hierarchical-levels=1 means the #1328 lookup returned 4.x, 2 \
+             means below 4.0 or unknown)"
+        );
+    }
+
     let appsrc = gst_app::AppSrc::builder()
         .format(gst::Format::Time)
         .is_live(true)
@@ -248,6 +262,27 @@ fn size_change_in(
                     == Some(1920)
                 {
                     hd_frames.fetch_add(1, Ordering::Relaxed);
+                }
+                gst::PadProbeReturn::Ok
+            });
+    }
+
+    // #1252 diagnostics: every CAPS event that reaches the sink's pad, so the
+    // log shows the caps before and after the 360p to 1080p switch. An event
+    // probe only; it holds no GStreamer object.
+    {
+        let started = Instant::now();
+        sink.static_pad("video_0")
+            .expect("whepserversink video_0 pad")
+            .add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                if let Some(gst::PadProbeData::Event(event)) = &info.data {
+                    if let gst::EventView::Caps(c) = event.view() {
+                        eprintln!(
+                            "[{:?}] whepserversink video_0 caps: {}",
+                            started.elapsed(),
+                            c.caps()
+                        );
+                    }
                 }
                 gst::PadProbeReturn::Ok
             });
@@ -311,6 +346,17 @@ fn size_change_in(
             &[gst::MessageType::Error],
         ) {
             if let gst::MessageView::Error(err) = msg.view() {
+                // #1252 diagnostics: where the error comes from, in full.
+                let path = msg
+                    .src()
+                    .map(|s| s.path_string().to_string())
+                    .unwrap_or_default();
+                eprintln!(
+                    "error message from {path}\n  error: {:?}\n  debug: {:?}\n  details: {:?}",
+                    err.error(),
+                    err.debug(),
+                    err.details()
+                );
                 errors.push(format!(
                     "{}: {}",
                     msg.src().map(|s| s.name().to_string()).unwrap_or_default(),
@@ -325,6 +371,7 @@ fn size_change_in(
         .and_then(|p| p.current_caps())
         .map(|c| c.to_string())
         .unwrap_or_default();
+    eprintln!("{codec}: whepserversink video_0 caps at the end: {sink_caps}");
     stop_within(&pipeline, Duration::from_secs(30), &sink_caps);
     pusher.join().unwrap();
 
