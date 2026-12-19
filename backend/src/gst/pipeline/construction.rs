@@ -1,4 +1,5 @@
 use super::{PipelineError, PipelineManager, QoSAggregator};
+use crate::blocks::builtin::branch_guard::branch_guard_input_reporting;
 use crate::blocks::builtin::html_input;
 use crate::blocks::BlockRegistry;
 use crate::events::EventBroadcaster;
@@ -254,7 +255,13 @@ impl PipelineManager {
         manager.whip_endpoint_configs = expanded.whip_endpoint_configs;
 
         // Analyze links and auto-insert tee elements where needed
-        let all_links = expanded.links;
+        // Each consumer of a vision mixer's outputs gets a guard first, so the
+        // tee, if one is needed, feeds the guards (#1429).
+        let guarded = Self::guard_mixer_output_consumers(expanded.links, &flow.blocks);
+        for guard_id in &guarded.guards {
+            manager.add_mixer_output_guard(guard_id)?;
+        }
+        let all_links = guarded.links;
         debug!("Analyzing links and inserting tee elements if needed...");
         let processed_links = Self::insert_tees_if_needed(&all_links);
         info!(
@@ -457,6 +464,32 @@ impl PipelineManager {
         })?;
 
         self.elements.insert(element_def.id.clone(), element);
+        Ok(())
+    }
+
+    /// Add the guard that stands between a vision mixer's output and one of
+    /// its consumers (#1429).
+    ///
+    /// `guard_id` starts with the consumer's id, not the mixer's: Open Live
+    /// attributes a warning to the part before the first colon, and ends the
+    /// production on an error from the mixer's block. The guard posts one
+    /// warning when it latches, which the bus handler sends as a
+    /// `PipelineWarning`, and stays off until the flow restarts.
+    pub(super) fn add_mixer_output_guard(&mut self, guard_id: &str) -> Result<(), PipelineError> {
+        debug!("Creating mixer output guard: {}", guard_id);
+
+        let guard = branch_guard_input_reporting(guard_id).map_err(|e| {
+            PipelineError::ElementCreation(format!("Failed to create guard {}: {}", guard_id, e))
+        })?;
+
+        self.pipeline.add(&guard).map_err(|e| {
+            PipelineError::ElementCreation(format!(
+                "Failed to add guard {} to pipeline: {}",
+                guard_id, e
+            ))
+        })?;
+
+        self.elements.insert(guard_id.to_string(), guard);
         Ok(())
     }
 

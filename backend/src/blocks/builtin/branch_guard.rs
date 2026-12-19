@@ -37,6 +37,11 @@
 //! GStreamer warning on the bus when the guard latches, once, never on the OK
 //! path. The bus handler turns it into a `PipelineWarning` whose source is the
 //! guard's element name. The other users keep the log line only.
+//!
+//! The Vision Mixer also puts one at the start of each outside consumer of its
+//! PGM and multiview outputs, so a consumer that refuses buffers stops neither
+//! the mixer nor the other consumers (#1429). Those guards are made where the
+//! links are processed, not by the block, and are named for the consumer.
 
 use crate::blocks::BlockBuildError;
 use gst::glib;
@@ -162,7 +167,15 @@ mod imp {
                 )
                 .build();
             let src_templ = klass.pad_template("src").unwrap();
-            let srcpad = gst::Pad::builder_from_template(&src_templ).build();
+            // The src pad answers a caps query as the input does, with what is
+            // upstream of the guard, as an `identity` would. Without it the
+            // guard advertises any caps, and a link that must be adapted
+            // (GL memory into a consumer that takes system memory, #802) would
+            // not be refused at link time and fail only at negotiation, where
+            // the guard would hide it.
+            let srcpad = gst::Pad::builder_from_template(&src_templ)
+                .flags(gst::PadFlags::PROXY_CAPS)
+                .build();
             Self {
                 sinkpad,
                 srcpad,
