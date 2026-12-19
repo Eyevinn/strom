@@ -1,0 +1,379 @@
+//! Program video must keep going when a B-frame source starts to send while
+//! another mixer input is idle (#1525, split from #1327).
+//!
+//! On the beta, an H.264 source with B-frames joined `builtin.vision_mixer`
+//! while input 1 had no caller, and program video out of the mixer stopped for
+//! 0.83 to 0.90 s at the join. This test is written before any fix: it shows
+//! whether the stall reproduces on the CI GL (Mesa).
+//!
+//! The mixer is built through the real `VisionMixerBuilder` on the GL backend,
+//! in a flow run by a real `PipelineManager`: 2 inputs, 1280x720, 30 fps, the
+//! block's default latencies. Input 1 is linked to a live `appsrc` that never
+//! gets data. Input 0 is a live `appsrc` into `h264parse ! avdec_h264`, so the
+//! decoder's reordering delay is in front of the mixer pad, as with a decoded
+//! SRT input. The source is encoded before the flow starts (x264enc with
+//! `bframes=2 b-adapt=false`, no `tune=zerolatency` and no `ultrafast`, which
+//! make no B-frames, #1265), and the test asserts that its PTS step back in
+//! decode order. Its buffers are pushed in real time, stamped with the
+//! flow's running time, either 3 s after start (`late`) or at once
+//! (`at_start`).
+//!
+//! A buffer probe on the mixer's own src pad records arrival time and PTS. The
+//! test is a measurement and the probe is test only. The largest gap between
+//! two program buffers from the join on, in arrival time and in PTS, must not
+//! exceed one frame interval plus `TOLERANCE`.
+//!
+//! Runs with the other GL tests (`serial(gl)`, #1095). It skips when the host
+//! cannot create a GL context, unless `STROM_REQUIRE_GL` is set, as it is on
+//! the Linux CI job.
+
+use crate::common;
+use crate::vision_mixer_input_format::{elem, link, mixer_block, ready, Backend};
+
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use strom_types::{Flow, PropertyValue as PV};
+
+const FPS: u64 = 30;
+/// Frames encoded for the source: 4 s.
+const FRAMES: usize = 120;
+/// One frame interval at 30 fps.
+const FRAME_INTERVAL: Duration = Duration::from_micros(1_000_000 / FPS);
+/// How much longer than one frame interval a program gap may be before the
+/// test fails, in arrival time and in PTS. Not measured: chosen to leave room
+/// for a loaded software-GL CI runner (a late frame or two) while staying far
+/// under the stall in #1525 (0.83 s and more, 25 frames). On a platform where
+/// the passing run is measured to need more, relax it with
+/// `cfg!(target_os = ...)`, the measured value and the issue in a comment;
+/// do not skip the test (#1490).
+const TOLERANCE: Duration = Duration::from_millis(100);
+/// How long the program is watched, from the join.
+const WATCH: Duration = Duration::from_secs(3);
+/// Program buffers that must have passed before the gaps are counted, so the
+/// GL start-up (shader compile, first frames) is not counted as a stall.
+const WARMUP_BUFFERS: usize = 5;
+/// How long the `late` case waits before the source starts to send.
+const JOIN_AFTER: Duration = Duration::from_secs(3);
+
+/// Stops the flow and the main loop when the test ends, also on a failed
+/// assertion.
+struct Started {
+    manager: strom::gst::pipeline::PipelineManager,
+    main_loop: gst::glib::MainLoop,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        let _ = self.manager.stop();
+        self.main_loop.quit();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Encode `FRAMES` frames with B-frames, not live and not real time (fast),
+/// and return them in decode order with their caps.
+fn encode_frames() -> (gst::Caps, Vec<gst::Buffer>) {
+    let pipeline = gst::parse::launch(&format!(
+        "videotestsrc pattern=ball num-buffers={FRAMES} ! \
+         video/x-raw,format=I420,width=1280,height=720,framerate={FPS}/1 ! \
+         x264enc speed-preset=superfast bframes=2 b-adapt=false rc-lookahead=5 \
+         key-int-max=30 ! video/x-h264,stream-format=byte-stream,alignment=au ! \
+         appsink name=sink sync=false"
+    ))
+    .expect("encoder pipeline")
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let sink = pipeline
+        .by_name("sink")
+        .unwrap()
+        .downcast::<gst_app::AppSink>()
+        .unwrap();
+    pipeline.set_state(gst::State::Playing).unwrap();
+    let mut caps = None;
+    let mut frames = Vec::new();
+    while let Ok(sample) = sink.pull_sample() {
+        caps = sample.caps().map(|c| c.to_owned());
+        frames.push(sample.buffer().unwrap().to_owned());
+    }
+    pipeline.set_state(gst::State::Null).unwrap();
+    assert_eq!(frames.len(), FRAMES, "encoder produced too few frames");
+    (caps.expect("encoded caps"), frames)
+}
+
+/// Buffers whose PTS is lower than one before them in decode order: B-frames.
+fn count_b_frames(frames: &[gst::Buffer]) -> usize {
+    let mut highest = 0u64;
+    let mut count = 0;
+    for frame in frames {
+        let pts = frame.pts().expect("encoded buffer has a PTS").nseconds();
+        assert!(frame.dts().is_some(), "encoded buffer has no DTS");
+        if pts < highest {
+            count += 1;
+        } else {
+            highest = pts;
+        }
+    }
+    count
+}
+
+/// The mixer block of the flow: 1280x720 at 30 fps on PGM, default latencies.
+fn bframe_join_flow(block_id: &str) -> Flow {
+    let mut flow = Flow::new(format!("vm_bframe_join_{block_id}"));
+    let mut mixer = mixer_block(block_id, Backend::Gpu);
+    mixer
+        .properties
+        .insert("pgm_resolution".into(), PV::String("1280x720".into()));
+    mixer
+        .properties
+        .insert("pgm_framerate".into(), PV::String("30/1".into()));
+    mixer
+        .properties
+        .insert("multiview_resolution".into(), PV::String("640x360".into()));
+    flow.blocks.push(mixer);
+
+    // Input 0: encoded H.264 in, decoded in front of the mixer.
+    flow.elements.push(elem("src0", "appsrc", vec![]));
+    flow.elements.push(elem("parse0", "h264parse", vec![]));
+    flow.elements.push(elem("dec0", "avdec_h264", vec![]));
+    flow.elements.push(elem("q0", "queue", vec![]));
+    link(&mut flow, "src0:src", "parse0:sink");
+    link(&mut flow, "parse0:src", "dec0:sink");
+    link(&mut flow, "dec0:src", "q0:sink");
+    link(&mut flow, "q0:src", &format!("{block_id}:video_in_0"));
+
+    // Input 1: linked, never gets data.
+    flow.elements.push(elem("src1", "appsrc", vec![]));
+    flow.elements.push(elem("q1", "queue", vec![]));
+    link(&mut flow, "src1:src", "q1:sink");
+    link(&mut flow, "q1:src", &format!("{block_id}:video_in_1"));
+
+    // Both outputs have a consumer, as in a real flow.
+    for (output, sink) in [("pgm_out", "pgm"), ("multiview_out", "mv")] {
+        flow.elements
+            .push(elem(sink, "fakesink", vec![("sync", PV::Bool(false))]));
+        flow.elements
+            .push(elem(&format!("{sink}_q"), "queue", vec![]));
+        link(&mut flow, &format!("{sink}_q:src"), &format!("{sink}:sink"));
+        link(
+            &mut flow,
+            &format!("{block_id}:{output}"),
+            &format!("{sink}_q:sink"),
+        );
+    }
+    flow
+}
+
+/// Push `frames` into `appsrc` in real time, from now, stamped with the
+/// flow's running time as a live source is. The first buffer's DTS maps to
+/// the running time at the call, so PTS stay ahead of DTS as encoded.
+fn feed(appsrc: gst_app::AppSrc, frames: Vec<gst::Buffer>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let origin = frames[0].dts().expect("first DTS").nseconds();
+        let running = appsrc
+            .current_running_time()
+            .expect("the flow has a clock")
+            .nseconds();
+        let start = Instant::now();
+        for frame in frames {
+            let dts = frame.dts().unwrap().nseconds().saturating_sub(origin);
+            let pts = frame.pts().unwrap().nseconds().saturating_sub(origin);
+            let due = start + Duration::from_nanos(dts);
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            let mut buffer = frame.copy();
+            {
+                let b = buffer.make_mut();
+                b.set_dts(gst::ClockTime::from_nseconds(running + dts));
+                b.set_pts(gst::ClockTime::from_nseconds(running + pts));
+            }
+            if appsrc.push_buffer(buffer).is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// One program buffer: when it arrived and its PTS.
+type Seen = (Instant, Option<gst::ClockTime>);
+
+/// The largest gap between program buffers in `[from, until]`, in arrival
+/// time and in PTS, and how many buffers arrived in it. The time from the last
+/// buffer to `until` counts as a gap, so a program that stopped is caught.
+fn largest_gaps(seen: &[Seen], from: Instant, until: Instant) -> (Duration, Duration, usize) {
+    let mut wall = Duration::ZERO;
+    let mut pts = Duration::ZERO;
+    let mut count = 0;
+    for pair in seen.windows(2) {
+        let (before, after) = (pair[0], pair[1]);
+        if after.0 < from || after.0 > until {
+            continue;
+        }
+        count += 1;
+        wall = wall.max(after.0 - before.0);
+        if let (Some(a), Some(b)) = (before.1, after.1) {
+            pts = pts.max(Duration::from_nanos(
+                b.nseconds().saturating_sub(a.nseconds()),
+            ));
+        }
+    }
+    if let Some(last) = seen.last() {
+        wall = wall.max(until.saturating_duration_since(last.0.max(from)));
+    }
+    (wall, pts, count)
+}
+
+/// `join_after` is how long after the flow started the B-frame source starts
+/// to send; `Duration::ZERO` is "already sending at start".
+fn run(block_id: &str, join_after: Duration) {
+    gst::init().unwrap();
+    common::init_static_plugins();
+    if !ready(Backend::Gpu)
+        || !common::plugins_available(&[
+            "appsrc",
+            "appsink",
+            "h264parse",
+            "avdec_h264",
+            "x264enc",
+            "videotestsrc",
+            "queue",
+            "fakesink",
+        ])
+    {
+        return;
+    }
+    strom::gpu::detect_gpu_capabilities();
+
+    let (caps, frames) = encode_frames();
+    let b_frames = count_b_frames(&frames);
+    println!(
+        "source: {} frames, {b_frames} of them B-frames",
+        frames.len()
+    );
+    assert!(
+        b_frames > 0,
+        "the encoded source has no B-frames (PTS never step back in decode order), so the test \
+         would not exercise the case"
+    );
+
+    // The mixer's geometry refresh and the bus watch need a main loop. The
+    // real app has one; a test does not.
+    let main_loop = gst::glib::MainLoop::new(None, false);
+    let thread = {
+        let ml = main_loop.clone();
+        std::thread::spawn(move || ml.run())
+    };
+    let flow = bframe_join_flow(block_id);
+    let manager = common::manager::build_with(
+        &flow,
+        strom::events::EventBroadcaster::with_capacity(4096),
+        std::env::temp_dir(),
+    )
+    .expect("build the flow with the vision mixer");
+    let mut started = Started {
+        manager,
+        main_loop,
+        thread: Some(thread),
+    };
+    let pipeline = started.manager.pipeline().clone();
+
+    for id in ["src0", "src1"] {
+        let src = pipeline
+            .by_name(id)
+            .unwrap_or_else(|| panic!("{id} in the pipeline"));
+        src.set_property("is-live", true);
+        src.set_property_from_str("format", "time");
+    }
+    let src0 = pipeline
+        .by_name("src0")
+        .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+        .expect("src0 is an appsrc");
+    src0.set_caps(Some(&caps));
+
+    // The mixer's own src pad, as the issue measures program.
+    let mixer_src = pipeline
+        .by_name(&format!("{block_id}:mixer"))
+        .and_then(|e| e.static_pad("src"))
+        .expect("the program mixer has a src pad");
+    let (tx, rx) = mpsc::channel::<Seen>();
+    mixer_src.add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
+        if let Some(gst::PadProbeData::Buffer(ref buffer)) = info.data {
+            let _ = tx.send((Instant::now(), buffer.pts()));
+        }
+        gst::PadProbeReturn::Ok
+    });
+
+    started.manager.start().expect("start the flow");
+    let flow_started = Instant::now();
+
+    let mut seen: Vec<Seen> = Vec::new();
+    if !join_after.is_zero() {
+        // Wait until the idle-input program is running before the join.
+        let wait_until = flow_started + join_after;
+        while Instant::now() < wait_until {
+            std::thread::sleep(Duration::from_millis(20));
+            seen.extend(rx.try_iter());
+        }
+        assert!(
+            seen.len() >= WARMUP_BUFFERS,
+            "only {} program buffers in {join_after:?} before the source joined; the mixer \
+             should run on its latency with input 1 idle",
+            seen.len()
+        );
+    }
+
+    let joined_at = Instant::now();
+    let feeder = feed(src0, frames);
+    let watch_until = joined_at + WATCH;
+    while Instant::now() < watch_until + Duration::from_millis(50) {
+        std::thread::sleep(Duration::from_millis(20));
+        seen.extend(rx.try_iter());
+    }
+    feeder.join().expect("the feeder thread");
+    seen.extend(rx.try_iter());
+    drop(started);
+
+    assert!(
+        seen.len() > WARMUP_BUFFERS,
+        "the mixer produced only {} program buffers, none after warm-up",
+        seen.len()
+    );
+    // Count from the join, and not before the warm-up buffers have passed.
+    let from = joined_at.max(seen[WARMUP_BUFFERS].0);
+    let (wall, pts, count) = largest_gaps(&seen, from, watch_until);
+    let limit = FRAME_INTERVAL + TOLERANCE;
+    println!(
+        "{block_id}: join after {join_after:?}: {count} program buffers in {WATCH:?} from the \
+         join; largest gap {wall:?} in arrival time, {pts:?} in PTS (limit {limit:?}, one frame \
+         is {FRAME_INTERVAL:?}); {b_frames} B-frames in the source"
+    );
+    assert!(count > 0, "no program buffer after the source joined");
+    assert!(
+        wall <= limit,
+        "program stopped at the join: largest gap {wall:?} in arrival time, over {limit:?} \
+         (#1525)"
+    );
+    assert!(
+        pts <= limit,
+        "program skipped frames at the join: largest gap {pts:?} in PTS, over {limit:?} (#1525)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
+async fn program_keeps_going_when_a_bframe_source_joins_while_input_1_is_idle() {
+    run("vm_bframe_late", JOIN_AFTER);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
+async fn program_keeps_going_when_a_bframe_source_is_sending_at_start_and_input_1_is_idle() {
+    run("vm_bframe_at_start", Duration::ZERO);
+}
