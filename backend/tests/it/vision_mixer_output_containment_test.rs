@@ -148,7 +148,8 @@ fn containment_flow(block_id: &str, backend: Backend) -> Flow {
     for sink in ["pgm_ok", "pgm_bad", "mv_ok", "mv_bad"] {
         let fakesink = elem(sink, "fakesink", vec![("sync", PV::Bool(false))]);
         flow.elements.push(fakesink);
-        flow.elements.push(elem(&format!("{sink}_q"), "queue", vec![]));
+        flow.elements
+            .push(elem(&format!("{sink}_q"), "queue", vec![]));
         link(&mut flow, &format!("{sink}_q:src"), &format!("{sink}:sink"));
     }
     link(&mut flow, "src0:src", &format!("{block_id}:video_in_0"));
