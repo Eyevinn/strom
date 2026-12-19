@@ -1180,15 +1180,15 @@ mod tests {
             |id: &str, g: gst::GroupId| gst::event::StreamStart::builder(id).group_id(g).build();
         let g1 = gst::GroupId::next();
         let g2 = gst::GroupId::next();
-        let a = stream_start_ident(&*ev("a", g1));
+        let a = stream_start_ident(&ev("a", g1));
         assert_ne!(a, 0);
         assert_eq!(
             a,
-            stream_start_ident(&*ev("a", g1)),
+            stream_start_ident(&ev("a", g1)),
             "new seqnum, same ident"
         );
-        assert_ne!(a, stream_start_ident(&*ev("b", g1)));
-        assert_ne!(a, stream_start_ident(&*ev("a", g2)));
+        assert_ne!(a, stream_start_ident(&ev("b", g1)));
+        assert_ne!(a, stream_start_ident(&ev("a", g2)));
         assert_eq!(stream_start_ident(&gst::event::Eos::new()), 0);
     }
 
