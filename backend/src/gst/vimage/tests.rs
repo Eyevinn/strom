@@ -445,25 +445,54 @@ fn flat_source(info: &VideoInfo, colour: [u8; 3]) -> gst::Buffer {
     .buffer
 }
 
-/// At HD sizes, caps without a `chroma-site` field mean left-cosited chroma,
-/// which vImage does not write. The element must label its output with the
-/// centred siting it produces, and then match `videoconvert` given that label.
+/// A steep horizontal colour ramp, so that chroma sited half a pixel off is
+/// further from `videoconvert` than [`MAX_DELTA`]. The two columns at each
+/// edge are flat, where the two filters treat the frame border differently.
+fn ramp_buffer(info: &VideoInfo) -> gst::Buffer {
+    let mut buffer = gst::Buffer::with_size(info.size()).expect("allocate");
+    {
+        let mut map = buffer
+            .get_mut()
+            .unwrap()
+            .map_writable()
+            .expect("map writable");
+        let stride = info.stride()[0] as usize;
+        for row in map.as_mut_slice().chunks_mut(stride) {
+            for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let level = 8 * x.clamp(2, 29) as u8;
+                pixel.copy_from_slice(&[level, 248 - level, 128, 255]);
+            }
+        }
+    }
+    buffer
+}
+
+/// Encoders that write no chroma location leave a player assuming left-sited
+/// chroma, so RGB to Y'CbCr output must be labelled `mpeg2` and sampled there.
 /// RGB has no chroma, so a `chroma-site` on the input caps changes nothing.
 #[test]
-fn hd_output_is_labelled_with_the_siting_vimage_writes() {
+fn rgb_to_yuv_output_is_left_sited() {
     init();
 
-    let in_info = VideoInfo::builder(VideoFormat::Rgba, 1920, 1080)
+    // 32 wide: the ramp must not wrap.
+    let in_info = VideoInfo::builder(VideoFormat::Rgba, 32, 64)
         .fps(gst::Fraction::new(30, 1))
         .build()
         .expect("input info");
     let unlabelled = in_info.to_caps().expect("input caps");
     let mut labelled = unlabelled.clone();
-    labelled.make_mut().set("chroma-site", "mpeg2");
-    let input = packed_rgb_buffer(&in_info);
+    labelled.make_mut().set("chroma-site", "jpeg");
+    let input = ramp_buffer(&in_info);
 
     for (in_caps, dst) in [&unlabelled, &labelled].into_iter().flat_map(|caps| {
-        [VideoFormat::Nv12, VideoFormat::I420, VideoFormat::Uyvy].map(|dst| (caps, dst))
+        [
+            VideoFormat::Nv12,
+            VideoFormat::I420,
+            VideoFormat::Yv12,
+            VideoFormat::Uyvy,
+            VideoFormat::Yuy2,
+        ]
+        .map(|dst| (caps, dst))
     }) {
         let ours = convert_one(
             super::ELEMENT_NAME,
@@ -475,15 +504,15 @@ fn hd_output_is_labelled_with_the_siting_vimage_writes() {
         );
         assert_eq!(
             ours.info.chroma_site(),
-            gst_video::VideoChromaSite::JPEG,
-            "RGBA -> {dst:?} at 1080p from {in_caps} was not labelled with centred chroma"
+            gst_video::VideoChromaSite::MPEG2,
+            "RGBA -> {dst:?} from {in_caps} was not labelled left-sited"
         );
         assert_eq!(ours.path.as_deref(), Some(PATH_VIMAGE), "from {in_caps}");
 
         let out_caps = ours.info.to_caps().expect("output caps");
         let reference = convert_one("videoconvert", in_caps, &out_caps, &input);
         assert_frames_match(
-            &format!("Rgba -> {dst:?} at 1080p"),
+            &format!("Rgba -> {dst:?}, left-sited"),
             &ours.info,
             &ours.buffer,
             &reference.buffer,
@@ -492,10 +521,10 @@ fn hd_output_is_labelled_with_the_siting_vimage_writes() {
     }
 }
 
-/// A siting the peer insists on is not vImage's, so it has to go to the
-/// fallback, which resamples to it.
+/// A siting vImage's output cannot be filtered to has to go to the fallback,
+/// which resamples to it.
 #[test]
-fn a_pinned_cosited_siting_takes_the_fallback() {
+fn a_siting_vimage_does_not_write_takes_the_fallback() {
     init();
 
     let in_info = VideoInfo::builder(VideoFormat::Rgba, 1920, 1080)
@@ -507,11 +536,11 @@ fn a_pinned_cosited_siting_takes_the_fallback() {
         &in_info.to_caps().expect("input caps"),
         &gst::Caps::builder("video/x-raw")
             .field("format", "NV12")
-            .field("chroma-site", "mpeg2")
+            .field("chroma-site", "dv")
             .build(),
         &packed_rgb_buffer(&in_info),
     );
-    assert_eq!(ours.info.chroma_site(), gst_video::VideoChromaSite::MPEG2);
+    assert_eq!(ours.info.chroma_site(), gst_video::VideoChromaSite::DV);
     assert_eq!(ours.path.as_deref(), Some(PATH_FALLBACK));
 }
 

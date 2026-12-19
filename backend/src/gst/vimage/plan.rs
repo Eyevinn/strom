@@ -52,6 +52,9 @@ pub(super) enum Plan {
         /// Gather map: `canonical_ARGB[i] = src_pixel[permute[i]]`.
         permute: [u8; 4],
         dest: YuvKind,
+        /// Move the chroma vImage wrote from the centre of its pixels to the
+        /// left column, see [`super::convert::cosite_left`].
+        left_sited: bool,
     },
     YuvToRgb {
         info: acc::vImage_YpCbCrToARGB,
@@ -111,11 +114,14 @@ impl Plan {
                 let range = yuv_pixel_range(out_info)?;
                 let matrix = rgb_to_yuv_matrix(out_info)?;
                 require_full_range_rgb(in_info)?;
-                // vImage averages chroma around its centre. Any other siting
-                // needs the filter `GstVideoConverter` applies.
-                if out_info.chroma_site() != VideoChromaSite::JPEG {
-                    return None;
-                }
+                // vImage averages chroma around its centre (`jpeg`). Left
+                // siting (`mpeg2`) is filtered from that; any other one needs
+                // `GstVideoConverter`.
+                let left_sited = match out_info.chroma_site() {
+                    VideoChromaSite::JPEG => false,
+                    VideoChromaSite::MPEG2 => true,
+                    _ => return None,
+                };
                 let mut info = acc::vImage_ARGBToYpCbCr { opaque: [0; 128] };
                 // SAFETY: `matrix` is one of Accelerate's own static matrices,
                 // `range` is a fully initialised value type, and `info` is a
@@ -137,6 +143,7 @@ impl Plan {
                     info,
                     permute: layout,
                     dest: kind,
+                    left_sited,
                 });
             }
             _ => {}

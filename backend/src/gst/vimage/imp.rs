@@ -519,17 +519,15 @@ fn choose_format(othercaps: &gst::Caps, in_format: Option<VideoFormat>) -> gst::
     caps
 }
 
-/// Label the chroma siting this element will actually write.
+/// Choose the chroma siting of the output.
 ///
-/// vImage averages each chroma sample from the pixels around it, which is
-/// centred siting (`jpeg`). Caps without a `chroma-site` field default to
-/// left-cosited (`mpeg2`) at HD sizes, and the encoders carry that label into
-/// the stream, so an unlabelled RGB-to-Y'CbCr output would tell the player
-/// the colour sits half a pixel from where it is. RGB has no chroma to site,
-/// so a `chroma-site` on RGB caps is ignored. A Y'CbCr input keeps its own
-/// siting, since the chroma is copied, not resampled. A siting the
-/// peer insists on is left alone; [`Plan::build`] then declines vImage and
-/// `GstVideoConverter` resamples to it.
+/// RGB to Y'CbCr writes left-sited chroma (`mpeg2`), at every size: several
+/// encoders, `vtenc` and `x265enc` among them, write no chroma location into
+/// the stream, and a player then assumes left. RGB has no chroma to site, so a
+/// `chroma-site` on RGB caps is ignored. A Y'CbCr input keeps its own siting,
+/// since the chroma is copied, not resampled. A siting the peer insists on is
+/// left alone; [`Plan::build`] takes vImage for `jpeg` and `mpeg2` and
+/// otherwise `GstVideoConverter` resamples to it.
 fn fixate_chroma_site(
     s: &mut gst::StructureRef,
     in_s: &gst::StructureRef,
@@ -548,7 +546,7 @@ fn fixate_chroma_site(
         return;
     }
     let target = if VideoFormatInfo::from_format(in_format).is_rgb() {
-        "jpeg".to_owned()
+        "mpeg2".to_owned()
     } else if let Ok(site) = in_s.get::<&str>("chroma-site") {
         site.to_owned()
     } else {

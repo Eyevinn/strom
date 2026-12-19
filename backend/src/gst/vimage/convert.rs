@@ -1,7 +1,8 @@
 //! Executing a [`Plan`] against one pair of mapped frames.
 //!
-//! This is the per-buffer hot path. It does no allocation, takes no locks and
-//! makes exactly one or two vImage calls; every decision was made in
+//! This is the per-buffer hot path. It does no heap allocation and takes no
+//! locks: one or two vImage calls, and for left-sited output one pass over the
+//! chroma. Every decision was made in
 //! [`Plan::build`](super::plan::Plan::build) at negotiation time.
 
 use gstreamer as gst;
@@ -131,6 +132,7 @@ pub(super) fn run(
             info,
             permute,
             dest,
+            left_sited,
         } => {
             let (src_ptr, src_stride) = src_plane(inframe, 0).ok_or_else(missing)?;
             let src = plane_buffer(src_ptr, width, height, src_stride);
@@ -179,7 +181,11 @@ pub(super) fn run(
                     ),
                 }
             };
-            check(err)
+            check(err)?;
+            if *left_sited {
+                cosite_frame(*dest, width, outframe).ok_or_else(missing)?;
+            }
+            Ok(())
         }
 
         Plan::YuvToRgb { info, permute, src } => {
@@ -313,6 +319,79 @@ pub(super) fn run(
     }
 }
 
+/// Filter every chroma row of `frame` with [`cosite_left`].
+fn cosite_frame(kind: YuvKind, width: u32, frame: &mut DstFrame<'_>) -> Option<()> {
+    let width = width as usize;
+    // Plane, visible bytes per row, rows, bytes between two samples of one
+    // component, and which bytes of the row are chroma.
+    let (planes, row_bytes, step, chroma): (&[u32], usize, usize, Chroma) = match kind {
+        YuvKind::Nv12 => (&[1], width, 2, Chroma::All),
+        YuvKind::Planar420 { .. } => (&[1, 2], width / 2, 1, Chroma::All),
+        YuvKind::Uyvy => (&[0], width * 2, 4, Chroma::Even),
+        YuvKind::Yuy2 => (&[0], width * 2, 4, Chroma::Odd),
+    };
+    for &plane in planes {
+        let stride = *frame.plane_stride().get(plane as usize)? as usize;
+        let rows = frame.plane_height(plane) as usize;
+        let data = frame.plane_data_mut(plane).ok()?;
+        for row in data.chunks_mut(stride).take(rows) {
+            let row = row.get_mut(..row_bytes)?;
+            match step {
+                1 => cosite_left::<1>(row, chroma),
+                2 => cosite_left::<2>(row, chroma),
+                _ => cosite_left::<4>(row, chroma),
+            }
+        }
+    }
+    Some(())
+}
+
+/// Which bytes of a row are chroma.
+#[derive(Clone, Copy)]
+enum Chroma {
+    All,
+    Even,
+    Odd,
+}
+
+/// Move centred chroma samples half a luma pixel left, in place.
+///
+/// Sample `i` sits at luma column `2i + 0.5` and is wanted at `2i`, a quarter
+/// of the way to sample `i - 1`, so it becomes `(c[i-1] + 3 c[i] + 2) / 4`.
+/// The first sample of a row has no left neighbour and is kept. `STEP` is the
+/// distance in bytes between two samples of one component.
+fn cosite_left<const STEP: usize>(row: &mut [u8], chroma: Chroma) {
+    const BLOCK: usize = 128;
+    // Which bytes to replace, indexed from an even or odd position in the row.
+    let mask: [u8; BLOCK + 1] = std::array::from_fn(|i| match chroma {
+        Chroma::All => 0xff,
+        Chroma::Even if i % 2 == 0 => 0xff,
+        Chroma::Odd if i % 2 == 1 => 0xff,
+        _ => 0,
+    });
+    let mut old = [0u8; BLOCK + 4];
+    // Right to left, so the neighbours a block reads are still unfiltered. The
+    // copy lets the compiler vectorise the block.
+    let mut end = row.len();
+    while end > STEP {
+        let start = end.saturating_sub(BLOCK).max(STEP);
+        let n = end - start;
+        old[..n + STEP].copy_from_slice(&row[start - STEP..end]);
+        let (left, here) = (&old[..n], &old[STEP..STEP + n]);
+        let mask = &mask[start % 2..start % 2 + n];
+        for (((out, &left), &here), &mask) in
+            row[start..end].iter_mut().zip(left).zip(here).zip(mask)
+        {
+            // `(left + 3 * here + 2) / 4` without widening past a byte, which
+            // doubles the lanes per instruction.
+            let half = (left & here) + ((left ^ here) >> 1);
+            let filtered = (half | here) - ((half ^ here) >> 1);
+            *out = (filtered & mask) | (*out & !mask);
+        }
+        end = start;
+    }
+}
+
 /// Copy the luma plane unchanged, honouring a stride difference between the
 /// two frames.
 fn copy_luma(
@@ -335,5 +414,42 @@ fn check(err: acc::vImage_Error) -> Result<(), ConvertError> {
         Ok(())
     } else {
         Err(ConvertError::VImage(err))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The block-wise filter against the plain definition, for every layout
+    /// and for row lengths on both sides of the block size.
+    #[test]
+    fn cosite_left_matches_the_definition() {
+        fn check<const STEP: usize>(chroma: Chroma) {
+            for len in (0..600).step_by(2) {
+                let before: Vec<u8> = (0..len).map(|i| (i * 89 + i / 7) as u8).collect();
+                let expected: Vec<u8> = (0..len)
+                    .map(|i| {
+                        let is_chroma = match chroma {
+                            Chroma::All => true,
+                            Chroma::Even => i % 2 == 0,
+                            Chroma::Odd => i % 2 == 1,
+                        };
+                        if !is_chroma || i < STEP {
+                            return before[i];
+                        }
+                        let (left, here) = (u32::from(before[i - STEP]), u32::from(before[i]));
+                        ((left + 3 * here + 2) / 4) as u8
+                    })
+                    .collect();
+                let mut row = before.clone();
+                cosite_left::<STEP>(&mut row, chroma);
+                assert_eq!(row, expected, "step {STEP}, {len} bytes");
+            }
+        }
+        check::<1>(Chroma::All);
+        check::<2>(Chroma::All);
+        check::<4>(Chroma::Even);
+        check::<4>(Chroma::Odd);
     }
 }
