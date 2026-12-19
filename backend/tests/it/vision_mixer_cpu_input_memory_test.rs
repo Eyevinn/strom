@@ -119,12 +119,12 @@ async fn gl_memory_on_an_input_is_downloaded_by_its_front() {
 
     let not_plain: Vec<_> = built_converters(&running, block_id)
         .into_iter()
-        .filter(|(_, factory)| factory != "videoconvert")
+        .filter(|(_, factory)| factory != strom::gpu::video_convert_factory())
         .collect();
     assert!(
         not_plain.is_empty(),
-        "the CPU mixer built {not_plain:?}; its converters \
-         must be plain videoconvert, with GPU memory left to each input's front"
+        "the CPU mixer built {not_plain:?}; its converters must be the one \
+         gpu::video_convert_factory() names, with GPU memory left to each input's front"
     );
     running.stop();
 }
