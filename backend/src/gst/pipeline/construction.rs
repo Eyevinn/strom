@@ -257,7 +257,11 @@ impl PipelineManager {
         // Analyze links and auto-insert tee elements where needed
         // Each consumer of a vision mixer's outputs gets a guard first, so the
         // tee, if one is needed, feeds the guards (#1429).
-        let guarded = Self::guard_mixer_output_consumers(expanded.links, &flow.blocks);
+        // DIAGNOSTIC (#1429 revert check): link-time guard disabled, links stay as before the PR.
+        let guarded = super::GuardedLinks {
+            links: expanded.links,
+            guards: Vec::new(),
+        };
         for guard_id in &guarded.guards {
             manager.add_mixer_output_guard(guard_id)?;
         }

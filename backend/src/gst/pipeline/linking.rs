@@ -731,6 +731,7 @@ impl PipelineManager {
     ///
     /// A consumer that is itself a vision mixer is not guarded here: its inputs
     /// start with a guard of their own.
+    #[allow(dead_code)] // DIAGNOSTIC (#1429 revert check): call site disabled
     pub(super) fn guard_mixer_output_consumers(
         links: Vec<Link>,
         blocks: &[BlockInstance],
