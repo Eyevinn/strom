@@ -304,10 +304,8 @@ fn cpu_strip_mixer(mixer_id: &str, latency_ms: u64) -> Result<gst::Element, Bloc
         .map_err(|e| BlockBuildError::ElementCreation(format!("compositor: {}", e)))?;
     strip_mixer.set_property_from_str("background", "black");
     if strip_mixer.has_property("latency") {
-        strip_mixer.set_property_from_str(
-            "latency",
-            &latency_ms.saturating_mul(1_000_000).to_string(),
-        );
+        strip_mixer
+            .set_property_from_str("latency", &latency_ms.saturating_mul(1_000_000).to_string());
     }
     if strip_mixer.has_property("ignore-inactive-pads") {
         strip_mixer.set_property("ignore-inactive-pads", true);

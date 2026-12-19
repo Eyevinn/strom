@@ -101,10 +101,7 @@ pub fn gl_strip_mixer(mixer_id: &str, latency_ms: u64) -> Result<gst::Element, B
         .map_err(|e| BlockBuildError::ElementCreation(format!("glvideomixerelement: {}", e)))?;
     mixer.set_property_from_str("background", "black");
     if mixer.has_property("latency") {
-        mixer.set_property_from_str(
-            "latency",
-            &latency_ms.saturating_mul(1_000_000).to_string(),
-        );
+        mixer.set_property_from_str("latency", &latency_ms.saturating_mul(1_000_000).to_string());
     }
     if mixer.has_property("ignore-inactive-pads") {
         mixer.set_property("ignore-inactive-pads", true);
@@ -230,11 +227,8 @@ mod tests {
             assert!(e.starts_with("backend:"), "{}", e);
             // The strip-layout API refuses what the block will not build.
             assert!(Settings::layout_of(&p).is_err());
-            let built = StripSwitcherBuilder.build(
-                "t",
-                &p,
-                &BlockBuildContext::new(vec![], "all".into()),
-            );
+            let built =
+                StripSwitcherBuilder.build("t", &p, &BlockBuildContext::new(vec![], "all".into()));
             assert!(built.is_err(), "{:?} built", v);
         }
         for v in ["cpu", "gpu"] {

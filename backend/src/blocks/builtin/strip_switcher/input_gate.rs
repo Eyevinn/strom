@@ -152,8 +152,8 @@ impl InputGates {
         // streaming thread would drop a frame in between.
         let now = self.state(None);
         for i in 0..self.num_inputs {
-            let open = self.shown(i, now)
-                || pending.iter().any(|p| self.shown(i, self.state(Some(*p))));
+            let open =
+                self.shown(i, now) || pending.iter().any(|p| self.shown(i, self.state(Some(*p))));
             self.open[i].store(open, Ordering::Relaxed);
         }
     }
