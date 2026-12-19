@@ -494,8 +494,11 @@ const RESENT_KINDS: [gst::EventType; 3] = [
 ///
 /// Repeats are dropped only between an offset change and the next buffer or
 /// link. A link also re-sends the sticky events with their old sequence
-/// numbers, and the new peer needs them. An event with a new sequence number (a new
-/// caller, a new resolution) always passes.
+/// numbers, and the new peer needs them. Caps and tags with a new sequence
+/// number (a new resolution) always pass. A stream-start passes only if its
+/// stream id or group id is new: tsdemux also announces the same stream again
+/// by itself, under a new sequence number (#1484, see
+/// [`Self::is_resent_ident`]).
 #[derive(Default)]
 pub struct ResentStickyFilter {
     /// The pad's offset changed and no buffer has left since.
@@ -538,6 +541,9 @@ impl ResentStickyFilter {
     /// pad sends them at its next push, before that buffer's probe runs.
     pub fn on_linked(&self) {
         self.offset_moved.store(false, Ordering::Relaxed);
+        // The new peer has seen no stream-start: the next one passes, whatever
+        // its identity.
+        self.passed_ident.store(0, Ordering::Relaxed);
     }
 
     /// The pad's offset is about to change.
@@ -551,12 +557,18 @@ impl ResentStickyFilter {
     }
 
     /// As [`Self::is_resent`], with the stream-start's identity (stream id and
-    /// group id, see [`stream_start_ident`]; 0 if unknown). tsdemux re-sends
-    /// its stream-start with a new sequence number but the same stream id and
-    /// group id while the offset settles (#1484): while the offset has moved,
-    /// that is a repeat too. A new caller or a new resolution is a new stream
-    /// and is expected to carry a new stream id or group id (UNVERIFIED in
-    /// code); the `offset_moved` gate keeps the rule to the re-send window.
+    /// group id, see [`stream_start_ident`]; 0 if unknown).
+    ///
+    /// tsdemux announces its streams again with a new sequence number but the
+    /// same stream id and group id, for every pad at once, with no offset
+    /// change near (#1484: on macOS the second stream-start reached the output
+    /// after one video buffer, the first offset change came 5 s later). A
+    /// stream-start of the stream that already passed is a repeat whatever
+    /// its sequence number and whenever it comes: the decoder would restart
+    /// for it all the same. A link ends that: the new peer has seen nothing
+    /// and [`Self::on_linked`] forgets the identity. A new caller that brings
+    /// a new stream id or group id passes (UNVERIFIED for a caller that
+    /// brings neither; its caps change still passes).
     pub fn is_resent_ident(&self, kind: gst::EventType, seqnum: u32, ident: u64) -> bool {
         let Some(i) = RESENT_KINDS.iter().position(|k| *k == kind) else {
             return false;
@@ -564,8 +576,9 @@ impl ResentStickyFilter {
         let same_stream = kind == gst::EventType::StreamStart
             && ident != 0
             && self.passed_ident.load(Ordering::Relaxed) == ident;
-        if self.offset_moved.load(Ordering::Relaxed)
-            && (self.passed[i].load(Ordering::Relaxed) == seqnum || same_stream)
+        if same_stream
+            || (self.offset_moved.load(Ordering::Relaxed)
+                && self.passed[i].load(Ordering::Relaxed) == seqnum)
         {
             return true;
         }
@@ -1152,12 +1165,17 @@ mod tests {
         use gst::EventType::StreamStart;
         let f = ResentStickyFilter::default();
         assert!(!f.is_resent_ident(StreamStart, 1, 7), "first passes");
-        f.on_offset_change();
+        // tsdemux's own re-announcement: no offset change, a buffer has gone.
+        f.on_buffer();
         assert!(
             f.is_resent_ident(StreamStart, 2, 7),
-            "same stream id and group id, new seqnum: a repeat"
+            "same stream id and group id, new seqnum, no offset change: a repeat"
         );
-        assert!(f.is_resent_ident(StreamStart, 3, 7), "and again");
+        f.on_offset_change();
+        assert!(
+            f.is_resent_ident(StreamStart, 3, 7),
+            "and inside an offset change"
+        );
         assert!(
             !f.is_resent_ident(StreamStart, 4, 8),
             "a different stream id or group id passes"
@@ -1167,10 +1185,14 @@ mod tests {
             "and is then the reference"
         );
         f.on_buffer();
+        assert!(f.is_resent_ident(StreamStart, 6, 8), "also after a buffer");
+        // A link: the new peer needs a stream-start, the sticky one included.
+        f.on_linked();
         assert!(
             !f.is_resent_ident(StreamStart, 6, 8),
-            "after a buffer a repeat is a relink and passes"
+            "a new peer gets its stream-start"
         );
+        assert!(f.is_resent_ident(StreamStart, 7, 8), "once");
     }
 
     #[test]
