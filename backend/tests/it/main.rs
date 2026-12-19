@@ -119,6 +119,7 @@ pub mod vision_mixer_gl_output_test;
 pub mod vision_mixer_input_containment_test;
 pub mod vision_mixer_output_containment_test;
 pub mod vision_mixer_overlay_upload_test;
+pub mod vision_mixer_premultiplied_alpha_test;
 pub mod vision_mixer_signals_test;
 pub mod vision_mixer_source_resize_test;
 pub mod vision_mixer_start_failure_test;
