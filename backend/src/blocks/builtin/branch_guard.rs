@@ -219,7 +219,8 @@ fn upstream_is_contained(
     if element.is::<gst::Bin>() {
         return false;
     }
-    // An element seen already is being checked by the call that saw it.
+    // An element seen already is being checked by the call that saw it. Sound
+    // because a `false` anywhere on that path propagates up to the caller.
     if !visited.insert(element.name().to_string()) {
         return true;
     }

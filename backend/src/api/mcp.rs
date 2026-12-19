@@ -348,6 +348,24 @@ pub async fn mcp_get(
         .into_response()
 }
 
+/// The MCP notification for a `PipelineWarning`. Only a contained failure has
+/// the `contained` key, so an ordinary warning's notification is what it was.
+fn pipeline_warning_notification(
+    flow_id: strom_types::FlowId,
+    warning: &str,
+    contained: Option<&strom_types::ContainedFailure>,
+) -> serde_json::Value {
+    let mut params = json!({ "flow_id": flow_id.to_string(), "warning": warning });
+    if let Some(contained) = contained {
+        params["contained"] = json!(contained);
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/strom/pipelineWarning",
+        "params": params
+    })
+}
+
 /// Create an SSE stream that combines MCP session events and Strom events.
 fn create_sse_stream(
     _session_id: String,
@@ -404,18 +422,8 @@ fn create_sse_stream(
                         contained,
                         ..
                     } => {
-                        let mut params =
-                            json!({ "flow_id": flow_id.to_string(), "warning": warning });
-                        // Only a contained failure has the key, so an ordinary
-                        // warning's notification is what it was.
-                        if let Some(contained) = contained {
-                            params["contained"] = json!(contained);
-                        }
-                        Some(json!({
-                            "jsonrpc": "2.0",
-                            "method": "notifications/strom/pipelineWarning",
-                            "params": params
-                        }))
+                        let c = contained.as_ref();
+                        Some(pipeline_warning_notification(*flow_id, warning, c))
                     }
                     // Everything else is dropped. The mapped events above are
                     // the state changes an assistant acts on; the rest of the
@@ -626,5 +634,39 @@ mod tests {
             false
         )
         .is_ok());
+    }
+
+    #[test]
+    fn an_ordinary_warning_notification_has_no_contained_key() {
+        let flow_id = strom_types::FlowId::new_v4();
+        let n = pipeline_warning_notification(flow_id, "a routine warning", None);
+        assert_eq!(n["method"], "notifications/strom/pipelineWarning");
+        assert_eq!(n["params"]["flow_id"], flow_id.to_string());
+        assert_eq!(n["params"]["warning"], "a routine warning");
+        assert!(
+            n["params"].get("contained").is_none(),
+            "an ordinary warning carries no contained key: {n}"
+        );
+    }
+
+    #[test]
+    fn a_contained_warning_notification_names_the_block_and_the_part() {
+        let flow_id = strom_types::FlowId::new_v4();
+        let with_part = strom_types::ContainedFailure {
+            block_id: "mixer".to_string(),
+            part: Some("input".to_string()),
+        };
+        let n = pipeline_warning_notification(flow_id, "w", Some(&with_part));
+        assert_eq!(n["params"]["contained"]["block_id"], "mixer");
+        assert_eq!(n["params"]["contained"]["part"], "input");
+
+        // A whole-block failure has no part, and the key is absent.
+        let whole = strom_types::ContainedFailure {
+            block_id: "consumer".to_string(),
+            part: None,
+        };
+        let n = pipeline_warning_notification(flow_id, "w", Some(&whole));
+        assert_eq!(n["params"]["contained"]["block_id"], "consumer");
+        assert!(n["params"]["contained"].get("part").is_none(), "{n}");
     }
 }
