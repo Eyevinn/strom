@@ -490,6 +490,13 @@ fn watch_element(
     generation: u64,
 ) {
     let name = element.name();
+    if crate::blocks::builtin::webrtc_reconnect::rtcp_diag_enabled() {
+        // TEMPORARY (#1357), to be removed.
+        eprintln!(
+            "RTCPDIAG element-seen name={} generation={}",
+            name, generation
+        );
+    }
     if name.starts_with("webrtcbin") {
         watch_webrtcbin(element, watch, generation);
     } else if name.starts_with("rtpbin") {
