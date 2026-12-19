@@ -5,8 +5,10 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use strom::events::EventBroadcaster;
 use strom::gst::pipeline::PipelineManager;
-use strom_types::{Flow, PropertyValue as PV};
+use strom_types::{Flow, PropertyValue as PV, StromEvent};
+use tokio::sync::broadcast::error::TryRecvError;
 
 use crate::common;
 
@@ -153,6 +155,100 @@ pub fn testsrc_flow(block_id: &str, backend: Backend, front: Front) -> Flow {
     flow
 }
 
+/// How long a failed start waits for the bus error that explains it.
+pub const BUS_ERROR_WAIT: Duration = Duration::from_secs(2);
+
+/// One `StromEvent::PipelineError`: its source element and its message.
+pub type BusError = (Option<String>, String);
+
+/// Wait up to `wait` for a `PipelineError`, then take every one that is
+/// queued. Empty when none arrived.
+pub fn collect_bus_errors(
+    receiver: &mut tokio::sync::broadcast::Receiver<StromEvent>,
+    wait: Duration,
+) -> Vec<BusError> {
+    let deadline = Instant::now() + wait;
+    let mut errors: Vec<BusError> = Vec::new();
+    let mut settle_until: Option<Instant> = None;
+    loop {
+        match receiver.try_recv() {
+            Ok(StromEvent::PipelineError { error, source, .. }) => {
+                errors.push((source, error));
+                // Take errors that follow the first one closely.
+                settle_until = Some(Instant::now() + Duration::from_millis(100));
+            }
+            Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Closed) => break,
+            Err(TryRecvError::Empty) => {
+                let end = settle_until.unwrap_or(deadline);
+                if Instant::now() >= end {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if settle_until.is_none() && Instant::now() >= deadline {
+            break;
+        }
+    }
+    errors
+}
+
+/// Every element of `pipeline` (the pipeline itself and all nested ones)
+/// whose current state is not Playing, as `name (factory): current=.., pending=..`.
+pub fn not_playing(pipeline: &gst::Pipeline) -> Vec<String> {
+    let mut elements: Vec<gst::Element> = vec![pipeline.clone().upcast()];
+    elements.extend(
+        pipeline
+            .iterate_recurse()
+            .into_iter()
+            .filter_map(Result::ok),
+    );
+    elements
+        .iter()
+        .filter_map(|element| {
+            let (_, current, pending) = element.state(gst::ClockTime::ZERO);
+            (current != gst::State::Playing).then(|| {
+                format!(
+                    "{} ({}): current={current:?}, pending={pending:?}",
+                    element.name(),
+                    factory_name(element)
+                )
+            })
+        })
+        .collect()
+}
+
+/// The text of a failed start: the start error, the bus errors (or that none
+/// arrived) and the elements not in Playing.
+pub fn describe_start_failure(
+    start_error: &str,
+    bus_errors: &[BusError],
+    not_playing: &[String],
+) -> String {
+    let mut text = format!("start failed: {start_error}");
+    if bus_errors.is_empty() {
+        text.push_str(&format!(
+            "\nno bus error arrived within {} ms of the failed start",
+            BUS_ERROR_WAIT.as_millis()
+        ));
+    }
+    for (source, message) in bus_errors {
+        text.push_str(&format!(
+            "\nbus error from {}: {message}",
+            source.as_deref().unwrap_or("<unknown>")
+        ));
+    }
+    text.push_str("\nelements not in Playing:");
+    if not_playing.is_empty() {
+        text.push_str(" none");
+    }
+    for line in not_playing {
+        text.push_str(&format!("\n  {line}"));
+    }
+    text
+}
+
 /// A running flow and the glib main loop the mixer's geometry refresh needs.
 pub struct Running {
     pub manager: PipelineManager,
@@ -174,6 +270,23 @@ impl Running {
         flow: Flow,
         configure: impl FnOnce(&gst::Pipeline),
     ) -> Running {
+        Self::try_start_with(block_id, flow, configure)
+            .unwrap_or_else(|e| panic!("start vision mixer pipeline: {e}"))
+    }
+
+    /// [`Running::start_with`], returning the failure instead of panicking.
+    ///
+    /// `PipelineManager::start` reports a failed PAUSED -> PLAYING transition
+    /// as a bare "current: Paused, pending: Playing", which does not say which
+    /// element refused (#1494). The `Err` text adds what the bus said and where
+    /// each element stands. A bus error is dispatched on the main loop thread
+    /// and can land after `start` has returned, so the harness waits for one,
+    /// for at most [`BUS_ERROR_WAIT`], before it gives up and says none arrived.
+    pub fn try_start_with(
+        block_id: &str,
+        flow: Flow,
+        configure: impl FnOnce(&gst::Pipeline),
+    ) -> Result<Running, String> {
         gst::init().unwrap();
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -185,23 +298,39 @@ impl Running {
             let ml = main_loop.clone();
             std::thread::spawn(move || ml.run())
         };
-        let mut manager =
-            crate::common::manager::build(&flow).expect("build vision mixer pipeline");
+        // Own broadcaster, subscribed before `start`, so no PipelineError can
+        // be missed.
+        let events = EventBroadcaster::with_capacity(64);
+        let mut receiver = events.subscribe();
+        let mut manager = crate::common::manager::build_with(&flow, events, std::env::temp_dir())
+            .expect("build vision mixer pipeline");
         configure(manager.pipeline());
-        manager.start().expect("start vision mixer pipeline");
+        if let Err(start_error) = manager.start() {
+            let bus_errors = collect_bus_errors(&mut receiver, BUS_ERROR_WAIT);
+            let text = describe_start_failure(
+                &start_error.to_string(),
+                &bus_errors,
+                &not_playing(manager.pipeline()),
+            );
+            let _ = manager.stop();
+            drop(manager);
+            main_loop.quit();
+            let _ = main_loop_thread.join();
+            return Err(text);
+        }
         let appsink = manager
             .pipeline()
             .by_name("pgmsink")
             .expect("appsink in pipeline")
             .downcast::<gstreamer_app::AppSink>()
             .expect("appsink type");
-        Running {
+        Ok(Running {
             manager,
             appsink,
             block_id: block_id.to_string(),
             main_loop,
             main_loop_thread,
-        }
+        })
     }
 
     pub fn element(&self, name: &str) -> gst::Element {
