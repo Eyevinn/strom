@@ -529,46 +529,46 @@ fn b_frames_get_the_offset_of_every_other_stream() {
         s[s.len() / 2]
     };
 
-    // The anchor moves in steps. A move reaches each pad on its own next
-    // buffer, so video and audio may differ by one step for up to a buffer
-    // interval. On Windows data arrives in ~15.6 ms timer ticks, the anchor
-    // moves back and forth by about a tick, and a single median audio shift
-    // put video 11 to 15 ms off (#1493). The unit test
-    // `ts_arrival_clock::tests::coarse_arrivals_give_video_and_audio_the_same_offset_at_every_moment`
-    // feeds the same ticks to `ArrivalClock` and passes, so the clock is not
-    // the cause and the comparison is made against the audio of the same
-    // moment: a video buffer must match an audio buffer left within
-    // `MOMENT_MS` of it, to within `OFFSET_BOUND_MS`.
-    const MOMENT_MS: i64 = 50;
     const OFFSET_BOUND_MS: i64 = 10;
+    let audio_shift = median(&audio);
+    // Linux and macOS: every video buffer against the one median audio shift.
+    // This guards #1332 and #1265 and is not loosened.
+    let against_median = |_at: i64, shift: i64| shift - audio_shift;
+    // Windows only (#1493): the unit test
+    // `ts_arrival_clock::tests::coarse_arrivals_give_video_and_audio_the_same_offset_at_every_moment`
+    // passed on Linux (run 50493960271), so `ArrivalClock` gives both streams
+    // the same offset at each moment under 15.6 ms arrivals. What differs on
+    // Windows is the ~15.6 ms timer tick moving the shared anchor, which a pad
+    // takes on its own next buffer. There each video buffer is compared with
+    // the audio buffer nearest in time, still within the same bound.
+    let against_nearest_audio = |at: i64, shift: i64| {
+        let (_, a_shift) = audio
+            .iter()
+            .min_by_key(|&&(a, _)| (a - at).abs())
+            .copied()
+            .unwrap_or((at, audio_shift));
+        shift - a_shift
+    };
+    let diff = |at: i64, shift: i64| {
+        if cfg!(windows) {
+            against_nearest_audio(at, shift)
+        } else {
+            against_median(at, shift)
+        }
+    };
     let off: Vec<i64> = video
         .iter()
-        .filter_map(|&(at, shift)| {
-            let nearest = audio
-                .iter()
-                .filter(|&&(a, _)| (a - at).abs() <= MOMENT_MS)
-                .map(|&(_, a_shift)| shift - a_shift)
-                .min_by_key(|d| d.abs());
-            // No audio in the window: compare with the nearest one in time.
-            let d = nearest.or_else(|| {
-                audio
-                    .iter()
-                    .min_by_key(|&&(a, _)| (a - at).abs())
-                    .map(|&(_, a_shift)| shift - a_shift)
-            })?;
-            (d.abs() > OFFSET_BOUND_MS).then_some(d)
-        })
+        .map(|&(at, shift)| diff(at, shift))
+        .filter(|d| d.abs() > OFFSET_BOUND_MS)
         .collect();
     assert!(
         off.is_empty(),
-        "{} of {} video buffers carry another offset than audio at the same moment \
-         (ms off): {:?}",
+        "{} of {} video buffers carry another offset than audio (ms off): {:?}",
         off.len(),
         video.len(),
         &off[..off.len().min(30)]
     );
-    // A persistent difference (#1332) fails here, as before, with no allowance
-    // for a flapping anchor: the typical offsets are within the same bound.
+    // The typical offsets of the whole run, on every platform.
     let (video_median, audio_median) = (median(&video), median(&audio));
     assert!(
         (video_median - audio_median).abs() <= OFFSET_BOUND_MS,
