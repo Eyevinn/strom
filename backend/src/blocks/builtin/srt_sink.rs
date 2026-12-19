@@ -198,11 +198,23 @@ pub(crate) fn link_mux_to_srtsink(
 fn caller_queue(
     instance_id: &str,
 ) -> Result<(gst::Element, Arc<QueueDropMonitor>), BlockBuildError> {
-    build_sink_queue(
+    caller_queue_with(instance_id, |_| {})
+}
+
+/// [`caller_queue`], with `before_monitor` run on the queue before the
+/// monitor's probes go on. Production passes a no-op. A test uses it to put a
+/// probe on a pad ahead of the monitor's, which probes run in the order they
+/// were added.
+fn caller_queue_with(
+    instance_id: &str,
+    before_monitor: impl FnOnce(&gst::Element),
+) -> Result<(gst::Element, Arc<QueueDropMonitor>), BlockBuildError> {
+    build_sink_queue_with(
         instance_id,
         "SRT output",
         "srtsink",
         format!("{}:srtsink_queue", instance_id),
+        before_monitor,
     )
 }
 
@@ -234,6 +246,16 @@ fn build_sink_queue(
     sink: &'static str,
     queue_name: String,
 ) -> Result<(gst::Element, Arc<QueueDropMonitor>), BlockBuildError> {
+    build_sink_queue_with(instance_id, kind, sink, queue_name, |_| {})
+}
+
+fn build_sink_queue_with(
+    instance_id: &str,
+    kind: &str,
+    sink: &'static str,
+    queue_name: String,
+    before_monitor: impl FnOnce(&gst::Element),
+) -> Result<(gst::Element, Arc<QueueDropMonitor>), BlockBuildError> {
     let queue = gst::ElementFactory::make("queue")
         .name(queue_name)
         .property_from_str("leaky", "downstream")
@@ -242,6 +264,7 @@ fn build_sink_queue(
         .property("max-size-time", queue_max_size_time(None).nseconds())
         .build()
         .map_err(|e| BlockBuildError::ElementCreation(format!("{} queue: {}", sink, e)))?;
+    before_monitor(&queue);
     let monitor =
         install_queue_monitor(QueueDropMonitor::labelled(instance_id, kind, sink), &queue);
     Ok((queue, monitor))
@@ -1014,6 +1037,15 @@ mod tests {
         assert_eq!(mon.dropped(), 10);
     }
 
+    /// Poll until `cond` holds, or fail after 5 s naming `what`.
+    fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "waiting for {what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// Fill the block's queue while the sink holds a buffer, flush it, then
     /// overrun it a little: only the buffers the overrun leaked are drops.
     /// The pushes, the flush and EOS go through a pad linked to the queue, so
@@ -1074,8 +1106,20 @@ mod tests {
         );
         start(&src);
 
+        // The sink holds a buffer only once the monitor's `src` probe has
+        // counted it out: until then the queue's thread may still hold it in
+        // between, and a flush or an EOS count in that gap sees it as a drop
+        // or as a flushed buffer (#1509,
+        // `a_buffer_between_dequeue_and_the_src_probe_is_counted_as_a_drop`).
+        let wait_out = |out: u64| {
+            wait_until(&format!("{out} buffer(s) out"), || {
+                mon.out_buffers.load(Ordering::Relaxed) >= out
+            })
+        };
+
         // 2.6 s of media: below the 3 s limit, nothing leaks.
         push(&src, 0..27);
+        wait_out(1);
         let wait_level = |level: u32| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while queue.property::<u32>("current-level-buffers") != level {
@@ -1095,9 +1139,13 @@ mod tests {
         start(&src);
 
         // 3.6 s of media into an empty queue whose sink holds one buffer:
-        // the last few leak.
+        // the last few leak. The first buffer goes alone, and the rest wait
+        // until the sink holds it, so none is between the queue and the
+        // sink's probe when an overrun or the EOS is counted.
         let pushed = 37;
-        push(&src, 0..pushed);
+        push(&src, 0..1);
+        wait_out(2);
+        push(&src, 1..pushed);
         assert!(src.push_event(gst::event::Eos::new()));
         fakesink.static_pad("sink").unwrap().remove_probe(block);
 
@@ -1117,6 +1165,121 @@ mod tests {
         let leaked = pushed - rendered.load(Ordering::Relaxed);
         assert!((1..10).contains(&leaked), "leaked {leaked}");
         assert_eq!(mon.dropped(), leaked, "the 26 flushed buffers are no drops");
+    }
+
+    /// One buffer through the block's queue, then EOS, with the queue's `src`
+    /// thread held between taking the buffer off the queue and the monitor's
+    /// `src` probe (a probe added before the monitor's, by
+    /// [`caller_queue_with`]). With `release_first` the thread is let go, and
+    /// the monitor's `out` waited for, before EOS: the wait
+    /// `the_queue_counts_a_flush_as_no_drop` does. Returns what the monitor
+    /// counted as dropped right after EOS, what it counted at the end, and
+    /// how many buffers the sink got. Nothing here leaks: the queue never
+    /// fills.
+    fn one_buffer_held_in_the_gap(release_first: bool) -> (u64, u64, u64) {
+        use std::sync::mpsc;
+        let timeout = std::time::Duration::from_secs(5);
+        gst::init().unwrap();
+        let (held_tx, held_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let held_tx = Mutex::new(held_tx);
+        let release_rx = Mutex::new(release_rx);
+        let first = AtomicBool::new(true);
+        let (queue, mon) = caller_queue_with("t", |queue| {
+            queue
+                .static_pad("src")
+                .unwrap()
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    if first.swap(false, Ordering::Relaxed) {
+                        let _ = held_tx.lock().unwrap().send(());
+                        let _ = release_rx.lock().unwrap().recv_timeout(timeout);
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+        })
+        .expect("a queue");
+
+        let fakesink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .property("signal-handoffs", true)
+            .build()
+            .unwrap();
+        let rendered = Arc::new(AtomicU64::new(0));
+        let counter = rendered.clone();
+        fakesink.connect("handoff", false, move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        let pipeline = gst::Pipeline::new();
+        pipeline.add_many([&queue, &fakesink]).unwrap();
+        queue.link(&fakesink).unwrap();
+        let src = gst::Pad::builder(gst::PadDirection::Src).build();
+        src.link(&queue.static_pad("sink").unwrap()).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        src.set_active(true).unwrap();
+        assert!(src.push_event(gst::event::StreamStart::new("s")));
+        assert!(
+            src.push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
+                "video/mpegts"
+            )))
+        );
+        assert!(
+            src.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
+                gst::ClockTime,
+            >::new()))
+        );
+
+        let mut b = gst::Buffer::with_size(188).unwrap();
+        b.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+        assert_eq!(src.push(b), Ok(gst::FlowSuccess::Ok));
+        held_rx
+            .recv_timeout(timeout)
+            .expect("the queue's src thread holds the first buffer");
+        if release_first {
+            release_tx.send(()).unwrap();
+            wait_until("1 buffer out", || {
+                mon.out_buffers.load(Ordering::Relaxed) >= 1
+            });
+        }
+        // The probe on the `sink` pad counts the drops before the queue
+        // handles the EOS, on this thread, so the count is done when this
+        // returns.
+        assert!(src.push_event(gst::event::Eos::new()));
+        let at_eos = mon.dropped();
+        if !release_first {
+            release_tx.send(()).unwrap();
+        }
+        let msg = pipeline
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(5),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .expect("EOS");
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert!(matches!(msg.view(), gst::MessageView::Eos(_)), "{msg:?}");
+        (at_eos, mon.dropped(), rendered.load(Ordering::Relaxed))
+    }
+
+    /// The cause of the flake in `the_queue_counts_a_flush_as_no_drop`
+    /// (#1509), run on purpose: the documented error of
+    /// [`QueueDropMonitor`] ("a buffer the queue's `src` thread dequeued but
+    /// did not push yet is missing from both the level and `out`"). The
+    /// buffer is rendered, nothing leaked, and the monitor counts one drop.
+    /// The production monitor is meant to be so: this pins it, so a change to
+    /// it shows up here, and the flush test has to wait for `out` instead of
+    /// relying on timing. The control, with the wait, counts none.
+    #[test]
+    fn a_buffer_between_dequeue_and_the_src_probe_is_counted_as_a_drop() {
+        let (at_eos, at_end, rendered) = one_buffer_held_in_the_gap(false);
+        assert_eq!(rendered, 1, "the buffer was delivered, so nothing leaked");
+        assert_eq!(at_eos, 1, "the buffer in the gap is counted as dropped");
+        assert_eq!(at_end, 1, "the total is a high-water mark");
+
+        let (at_eos, at_end, rendered) = one_buffer_held_in_the_gap(true);
+        assert_eq!(rendered, 1);
+        assert_eq!((at_eos, at_end), (0, 0), "with `out` counted: no drop");
     }
 
     /// The queue a caller gets, fed a buffer without a timestamp between two
