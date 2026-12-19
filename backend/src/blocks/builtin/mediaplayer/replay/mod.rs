@@ -618,7 +618,7 @@ pub fn build(
         index.describe()
     );
     let open = source_opener(properties, &media_path, flow_id, spec);
-    check_clip_sources(&clips, &open).map_err(invalid)?;
+    check_clip_sources(&clips, open.as_ref()).map_err(invalid)?;
 
     let appsrc_id = format!("{}:appsrc_video", instance_id);
     let queue_id = format!("{}:queue_video", instance_id);

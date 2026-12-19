@@ -1354,7 +1354,7 @@ impl ReplayPlayer {
                 let aim = in_point_tai(&item.clip).ok_or_else(|| {
                     Some(format!("clip {}: no in point to open its source at", n))
                 })?;
-                self.open_clip_lane(open, uri, aim)
+                self.open_clip_lane(open.as_ref(), uri, aim)
                     .map_err(|e| e.map(|e| format!("clip {}: source: {}", n, e)))?;
                 shown = wanted;
             }
