@@ -130,6 +130,21 @@ pub(crate) fn whip_output_definition() -> BlockDefinition {
                 visible_when: None,
             },
             ExposedProperty {
+                name: "receiver_report_timeout".to_string(),
+                label: "Receiver Report Timeout (s)".to_string(),
+                description: "WHIP Output with whipsink only. Seconds without an RTCP receiver report from the WHIP server before the session counts as lost and is rebuilt with backoff, for as long as the flow runs. Catches a server that restarts and keeps ICE up while dropping every packet. Keep it above a few RTCP intervals (receivers report every 2.5 to 7.5 s). 0 turns the check off; a session that fails or never connects is still rebuilt.".to_string(),
+                property_type: PropertyType::Int,
+                default_value: Some(PropertyValue::Int(10)),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: "receiver_report_timeout".to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: None,
+            },
+            ExposedProperty {
                 name: "ice_transport_policy".to_string(),
                 label: "ICE Transport Policy".to_string(),
                 description: "Which ICE candidates this WHIP publisher may use. Leave on the server default to follow the server-wide setting. Force TURN relay when host and server-reflexive candidates cannot cross the network in between — every candidate then goes through the configured TURN server, which requires one to be configured in the server's ICE servers.".to_string(),
