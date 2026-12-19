@@ -408,7 +408,7 @@ pub fn video_convert_factory() -> &'static str {
 
 /// Whether a `STROM_DISABLE_VIMAGE` value turns vImage off: any value but a
 /// blank one, `0` or `false`.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn vimage_disabled(value: Option<&str>) -> bool {
     value
         .map(str::trim)
@@ -590,8 +590,7 @@ mod tests {
         assert!(!name.is_empty(), "perflevel0.name was empty");
     }
 
-    /// The override is the escape hatch for a machine wider than this one, so
-    /// it must beat the sanity bound — and must not be trusted blindly.
+    #[cfg(target_os = "macos")]
     #[test]
     fn disable_vimage_is_read_as_a_value() {
         for off in [
@@ -609,6 +608,8 @@ mod tests {
         }
     }
 
+    /// The override is the escape hatch for a machine wider than this one, so
+    /// it must beat the sanity bound — and must not be trusted blindly.
     #[cfg(target_os = "macos")]
     #[test]
     fn thread_count_override_bypasses_the_bound() {
