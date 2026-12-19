@@ -10,6 +10,7 @@
 use crate::common;
 
 use std::collections::HashMap;
+use std::io::Write;
 use strom_types::effects::{EffectTarget, VideoEffect};
 use strom_types::Flow;
 
@@ -294,6 +295,7 @@ async fn wipe_between_letterboxed_sources_animates() {
         "appsink",
         vec![
             ("sync", PV::Bool(false)),
+            // Moot once the wipe test installs callbacks that pull every sample.
             ("max-buffers", PV::UInt(1)),
             ("drop", PV::Bool(true)),
         ],
@@ -457,7 +459,7 @@ async fn wipe_between_letterboxed_sources_animates() {
             .build(),
     );
 
-    let observe_wipe = |label: &str, incoming_is_red: bool| -> (bool, f64, f64) {
+    let observe_wipe = |label: &str, incoming_is_red: bool| -> (bool, f64, f64, u32, u32) {
         // Frames queued before the take are the old picture: skip them, so the
         // scan starts at the take and does not spend the window on a backlog.
         while frame_rx.try_recv().is_ok() {}
@@ -507,11 +509,21 @@ async fn wipe_between_letterboxed_sources_animates() {
         // Evidence for #1498: if no frame showed both colours, these say whether
         // the sink saw the wipe at all (frames and PTS span cover the 2 s) or
         // the mixer never rendered it (few frames, one large PTS gap).
-        eprintln!(
+        //
+        // Written to stderr directly: libtest captures only the print macros
+        // for a passing test, and CI runs without `--nocapture`, so `eprintln!`
+        // would never reach the logs of a green run.
+        let _ = writeln!(
+            std::io::stderr(),
             "{} wipe: {} frames scanned, {} with both colours, pts {:?}..{:?}, largest pts gap {:?}",
-            label, frames, mixed_frames, first_pts, last_pts, max_gap
+            label,
+            frames,
+            mixed_frames,
+            first_pts,
+            last_pts,
+            max_gap
         );
-        (saw_both, last.0, last.1)
+        (saw_both, last.0, last.1, frames, mixed_frames)
     };
 
     // --- classic orientation: 2.40:1 -> 2.34:1 (outgoing does not cover) ---
@@ -524,10 +536,13 @@ async fn wipe_between_letterboxed_sources_animates() {
     manager
         .update_vision_mixer_after_take(LETTERBOX_BLOCK_ID, Some(1), Some(0), 2)
         .expect("after take 0->1");
-    let (animated, w_end, r_end) = observe_wipe("classic", true);
-    eprintln!(
+    let (animated, w_end, r_end, frames1, mixed1) = observe_wipe("classic", true);
+    let _ = writeln!(
+        std::io::stderr(),
         "classic wipe: animated={} end white={:.2} red={:.2}",
-        animated, w_end, r_end
+        animated,
+        w_end,
+        r_end
     );
     assert!(r_end > 0.5, "wipe 0->1 should end on red, got {}", r_end);
     assert!(
@@ -537,7 +552,8 @@ async fn wipe_between_letterboxed_sources_animates() {
     );
     assert!(
         animated,
-        "classic wipe should animate (no frame showed both sources)"
+        "classic wipe should animate (no frame showed both sources): {} frames scanned, {} mixed",
+        frames1, mixed1
     );
 
     // --- inverted orientation: 2.34:1 -> 2.40:1 (outgoing covers) ---
@@ -547,10 +563,13 @@ async fn wipe_between_letterboxed_sources_animates() {
     manager
         .update_vision_mixer_after_take(LETTERBOX_BLOCK_ID, Some(0), Some(1), 2)
         .expect("after take 1->0");
-    let (animated2, w_end2, r_end2) = observe_wipe("inverted", false);
-    eprintln!(
+    let (animated2, w_end2, r_end2, frames2, mixed2) = observe_wipe("inverted", false);
+    let _ = writeln!(
+        std::io::stderr(),
         "inverted wipe: animated={} end white={:.2} red={:.2}",
-        animated2, w_end2, r_end2
+        animated2,
+        w_end2,
+        r_end2
     );
     // Debug: pad + fx state at the broken end state.
     let mixer = manager
@@ -590,7 +609,8 @@ async fn wipe_between_letterboxed_sources_animates() {
     );
     assert!(
         animated2,
-        "inverted wipe should animate (no frame showed both sources)"
+        "inverted wipe should animate (no frame showed both sources): {} frames scanned, {} mixed",
+        frames2, mixed2
     );
 
     manager.stop().expect("stop");
