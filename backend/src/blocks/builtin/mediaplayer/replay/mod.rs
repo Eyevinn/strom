@@ -1587,8 +1587,8 @@ mod tests {
         use std::hash::{Hash, Hasher};
         gst::init().unwrap();
         let root = tempfile::tempdir().unwrap();
-        write_segments_with(root.path(), "a", "smpte", false, 2);
-        write_segments_with(root.path(), "b", "ball", false, 2);
+        write_segments_with(root.path(), "a", "smpte", true, 2);
+        write_segments_with(root.path(), "b", "ball", true, 2);
         let built = build_export(root.path(), id, "a", clips).unwrap();
         let pipeline = gst::Pipeline::new();
         let elements = install_block(&pipeline, &built);
