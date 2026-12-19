@@ -6,6 +6,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 
 ### Added
 - Strip Switcher: a `backend` property, `cpu` (default) or `gpu`. With `gpu` the strip is composed by `glvideomixerelement` (a `glupload` and a `glcolorconvert` in front of each tile, a `gldownload` behind the mixer). The inputs, the selectors and the cut stay in system memory and the outputs are in system memory on both backends. `gpu` on a host without the GL elements fails the block's build; it does not fall back to `cpu` (#1333).
+- WHIP Output (`whipsink`): a lost session is rebuilt in place, with backoff, for as long as the flow runs. A session counts as lost when ICE or the connection fails, when it never connects, or when the WHIP server sends no RTCP receiver report for `receiver_report_timeout` seconds (new block property, default 10, 0 turns that check off). The last case is a media server that restarts and keeps ICE up while it drops every packet, which no connection state shows. While there is no session the block drops its input, so upstream keeps flowing, and a key frame is requested from upstream when the new session connects. The flow never fails for a lost session and no new event is sent. Additive: no existing property or route changes. The other implementation (`whipclientsink`) is unchanged.
 
 ### Fixed
 - Strip Switcher: two cuts at nearly the same time could shut the gate of the input the second cut had just opened, so that input showed no frames until the second cut finished. A cut now keeps open what another cut in progress shows (#1333).
