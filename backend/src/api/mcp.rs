@@ -404,7 +404,8 @@ fn create_sse_stream(
                         contained,
                         ..
                     } => {
-                        let mut params = json!({ "flow_id": flow_id.to_string(), "warning": warning });
+                        let mut params =
+                            json!({ "flow_id": flow_id.to_string(), "warning": warning });
                         // Only a contained failure has the key, so an ordinary
                         // warning's notification is what it was.
                         if let Some(contained) = contained {

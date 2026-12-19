@@ -174,7 +174,10 @@ impl Rig {
 
     fn start(&mut self) {
         self.manager.start().expect("start the flow");
-        let (result, state, _) = self.manager.pipeline.state(gst::ClockTime::from_seconds(10));
+        let (result, state, _) = self
+            .manager
+            .pipeline
+            .state(gst::ClockTime::from_seconds(10));
         assert!(result.is_ok() && state == gst::State::Playing, "{state:?}");
     }
 
@@ -317,7 +320,11 @@ async fn the_field_names_the_block_and_the_part() {
     );
     add_chain(
         rig.pipeline(),
-        &[&live_source("o_src"), &output_guard, &failing_sink("o_sink")],
+        &[
+            &live_source("o_src"),
+            &output_guard,
+            &failing_sink("o_sink"),
+        ],
     );
     rig.start();
 
@@ -387,7 +394,13 @@ async fn an_ordinary_warning_has_no_field() {
     assert_eq!(ordinary.len(), 2, "{seen:?}");
     for item in ordinary {
         assert!(
-            matches!(item, Seen::Warning { contained: None, .. }),
+            matches!(
+                item,
+                Seen::Warning {
+                    contained: None,
+                    ..
+                }
+            ),
             "{item:?}"
         );
     }
@@ -424,7 +437,10 @@ async fn an_error_from_a_contained_branch_before_the_latch_is_a_warning() {
     let seen = rig.flush().await;
     rig.stop();
 
-    assert!(errors(&seen).is_empty(), "a PipelineError was sent: {seen:?}");
+    assert!(
+        errors(&seen).is_empty(),
+        "a PipelineError was sent: {seen:?}"
+    );
     let reported: Vec<_> = from(&seen, "o_q").collect();
     assert_eq!(reported.len(), 1, "{seen:?}");
     match reported[0] {
@@ -474,7 +490,10 @@ async fn an_error_from_a_contained_branch_after_the_latch_is_a_warning() {
     let seen = rig.flush().await;
     rig.stop();
 
-    assert!(errors(&seen).is_empty(), "a PipelineError was sent: {seen:?}");
+    assert!(
+        errors(&seen).is_empty(),
+        "a PipelineError was sent: {seen:?}"
+    );
     assert!(
         from(&seen, "d_i").any(|s| matches!(
             s,
@@ -553,9 +572,13 @@ async fn an_error_from_outside_a_contained_branch_is_still_an_error() {
         "{seen:?}"
     );
     assert!(
-        !seen
-            .iter()
-            .any(|s| matches!(s, Seen::Warning { contained: Some(_), .. })),
+        !seen.iter().any(|s| matches!(
+            s,
+            Seen::Warning {
+                contained: Some(_),
+                ..
+            }
+        )),
         "{seen:?}"
     );
     assert!(!is_latched(&out_guard) && !is_latched(&in_guard));
@@ -588,14 +611,22 @@ async fn a_real_failing_consumer_behind_a_queue_gives_no_error() {
     // Wait for the failure to be reported, from the guard or from the queue.
     let mut seen = rig
         .read_until(|s| {
-            matches!(s, Seen::Warning { contained: Some(_), .. })
-                || matches!(s, Seen::Error { .. })
+            matches!(
+                s,
+                Seen::Warning {
+                    contained: Some(_),
+                    ..
+                }
+            ) || matches!(s, Seen::Error { .. })
         })
         .await;
     seen.extend(rig.flush().await);
     rig.stop();
 
-    assert!(errors(&seen).is_empty(), "a PipelineError was sent: {seen:?}");
+    assert!(
+        errors(&seen).is_empty(),
+        "a PipelineError was sent: {seen:?}"
+    );
     assert!(is_latched(&guard), "the branch is not off: {seen:?}");
     for item in from(&seen, "q_q").chain(from(&seen, "bad:mixer_out_guard_0")) {
         assert!(
