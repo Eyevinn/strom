@@ -203,6 +203,10 @@ pub struct CompositorEditor {
     transition_duration_ms: u64,
     /// Last transition status message
     transition_status: Option<String>,
+    /// Pair `(from, to)` of the last `TransitionTriggered` event settled into the
+    /// controls since the last dispatch. A late failure of the request for that same
+    /// pair must not roll the swap back, because the server has put the take on air.
+    transition_confirmed: Option<(usize, usize)>,
 
     // Thumbnail state
     /// Cached thumbnail textures by input index
@@ -263,6 +267,7 @@ impl CompositorEditor {
             transition_type: "dip_to_black".to_string(),
             transition_duration_ms: 300,
             transition_status: None,
+            transition_confirmed: None,
             // Thumbnail state
             thumbnails: std::collections::HashMap::new(),
             thumbnail_fetch_times: std::collections::HashMap::new(),

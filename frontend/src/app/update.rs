@@ -960,6 +960,26 @@ impl eframe::App for StromApp {
                                 );
                             }
                         }
+                        StromEvent::TransitionTriggered {
+                            flow_id,
+                            block_instance_id,
+                            from_input,
+                            to_input,
+                            transition_type,
+                            ..
+                        } => {
+                            // The event, not the HTTP reply, says whether the take
+                            // is on air: the reply can be late or lost.
+                            if let Some(editor) = self.compositor_editor.as_mut() {
+                                editor.settle_transition_from_event(
+                                    flow_id,
+                                    &block_instance_id,
+                                    from_input,
+                                    to_input,
+                                    &transition_type,
+                                );
+                            }
+                        }
                         _ => {}
                     }
                 }
