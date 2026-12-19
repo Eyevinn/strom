@@ -79,6 +79,21 @@ pub(crate) fn branch_guard_input_reporting(name: &str) -> Result<gst::Element, B
     Ok(guard.upcast())
 }
 
+/// [`branch_guard_input_reporting`] for the guard at the start of a consumer of
+/// a vision mixer's output (#1429). Its src pad also answers a caps query as
+/// the input does, with what is upstream of the guard, as an `identity` would.
+/// Without it the guard advertises any caps, and a link that must be adapted
+/// (GL memory into a consumer that takes system memory, #802) would not be
+/// refused at link time and fail only at negotiation, where the guard would
+/// hide it. The other users of the guard keep the plain src pad.
+pub(crate) fn branch_guard_mixer_output(name: &str) -> Result<gst::Element, BlockBuildError> {
+    let guard = branch_guard_input_reporting(name)?;
+    if let Some(srcpad) = guard.static_pad("src") {
+        srcpad.set_pad_flags(gst::PadFlags::PROXY_CAPS);
+    }
+    Ok(guard)
+}
+
 /// What the warning of a reporting guard says.
 const CONTAINED_TEXT: &str =
     "The input was contained after a failure in the block and stays off until the flow restarts";
