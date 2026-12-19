@@ -1582,14 +1582,13 @@ mod tests {
 
     /// An offline export over two sources of the same size, "a" (smpte) and
     /// "b" (ball), B-frame H.264 each, to end of stream: each picture's PTS,
-    /// source TAI and a hash of its pixels.
-    fn export_sources(id: &str, clips: &str) -> Vec<(u64, u64, u64)> {
+    /// source TAI and a hash of its pixels. The segments are written once by
+    /// the caller (`two_sources`) and shared by every export that is
+    /// compared: x264enc does not give the same bitstream on every run, so
+    /// exports over separate encodes differ in pixels.
+    fn export_sources(root: &std::path::Path, id: &str, clips: &str) -> Vec<(u64, u64, u64)> {
         use std::hash::{Hash, Hasher};
-        gst::init().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        write_segments_with(root.path(), "a", "smpte", true, 2);
-        write_segments_with(root.path(), "b", "ball", true, 2);
-        let built = build_export(root.path(), id, "a", clips).unwrap();
+        let built = build_export(root, id, "a", clips).unwrap();
         let pipeline = gst::Pipeline::new();
         let elements = install_block(&pipeline, &built);
         let sink = gst_app::AppSink::builder().sync(false).build();
@@ -1621,6 +1620,15 @@ mod tests {
         frames
     }
 
+    /// A store with the two sources of `export_sources`, encoded once.
+    fn two_sources() -> tempfile::TempDir {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_segments_with(root.path(), "a", "smpte", true, 2);
+        write_segments_with(root.path(), "b", "ball", true, 2);
+        root
+    }
+
     /// One export mixes two cameras: the first clip has no `source` (the
     /// player's, a smpte pattern), the second names another (a ball pattern).
     /// Each picture is the one its source gives for the same clip alone, the
@@ -1629,11 +1637,13 @@ mod tests {
     fn a_clip_with_its_own_source_is_taken_from_that_source() {
         let first = r#"{"in": "1800000001:0", "out": "1800000002:0"}"#;
         let second_b = r#"{"in": "1800000002:0", "out": "1800000003:0", "source": "b"}"#;
-        let mixed = export_sources("mixed", &format!("[{}, {}]", first, second_b));
-        let only_a = export_sources("only_a", &format!("[{}]", first));
+        let root = two_sources();
+        let root = root.path();
+        let mixed = export_sources(root, "mixed", &format!("[{}, {}]", first, second_b));
+        let only_a = export_sources(root, "only_a", &format!("[{}]", first));
         // The first clip on the other source: the lane changes before any
         // picture goes out.
-        let only_b = export_sources("only_b", &format!("[{}]", second_b));
+        let only_b = export_sources(root, "only_b", &format!("[{}]", second_b));
         assert_eq!(mixed.len(), 50);
         assert_eq!(only_a.len(), 25);
         assert_eq!(only_b.len(), 25);
