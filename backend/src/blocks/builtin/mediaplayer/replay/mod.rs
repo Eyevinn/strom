@@ -1146,8 +1146,8 @@ mod tests {
         assert_eq!(
             frames, 50,
             "frames that reached the flow's sink: ended by {ended} after {elapsed_ms} ms, \
-             first PTS {first_pts:?}, last PTS {last_pts:?} (the second segment starts at \
-             1 s), bus warnings {warnings:?}"
+             first PTS {first_pts:?}, last PTS {last_pts:?}, \
+             bus warnings {warnings:?}"
         );
     }
 
