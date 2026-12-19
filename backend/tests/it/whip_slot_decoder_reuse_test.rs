@@ -438,6 +438,36 @@ impl FlushClearedStall {
     }
 }
 
+impl FlushClearedStall {
+    /// The issue's repro: a `BLOCK_DOWNSTREAM` probe on `pad` that holds every
+    /// buffer, and every serialized event, until a flush-start arrives on the
+    /// pad. A flush-start also sets the pad flushing, which wakes a blocked
+    /// push; from then on the probe lets data through.
+    fn install_block(pad: gst::Pad) -> Self {
+        let open = Arc::new(AtomicBool::new(false));
+        let open_for_probe = open.clone();
+        let block = pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, move |_, info| {
+            if let Some(gst::PadProbeData::Event(event)) = &info.data {
+                if event.type_() == gst::EventType::FlushStart {
+                    open_for_probe.store(true, Ordering::SeqCst);
+                    return gst::PadProbeReturn::Pass;
+                }
+            }
+            if open_for_probe.load(Ordering::SeqCst) {
+                gst::PadProbeReturn::Pass
+            } else {
+                // Ok keeps the pad blocked.
+                gst::PadProbeReturn::Ok
+            }
+        });
+        Self {
+            pad,
+            open,
+            probes: block.into_iter().collect(),
+        }
+    }
+}
+
 impl Drop for FlushClearedStall {
     fn drop(&mut self) {
         self.open.store(true, Ordering::SeqCst);
@@ -583,5 +613,84 @@ fn stall_past_the_tee_is_reported_and_leaves_the_consumer_alone() {
     assert_eq!(
         flushed, 0,
         "the decoder flush reached a consumer past the slot's tee"
+    );
+}
+
+/// #906, the issue's repro: a `BLOCK_DOWNSTREAM` probe on the video decoder's
+/// source pad holds the decoder's streaming thread, so the slot's appsrc pad
+/// never goes idle when the next session claims the slot. The flush that the
+/// timer sends through the decodebin must reach the blocked pad, and the claim
+/// must end with decoded video from a fresh decoder.
+///
+/// Fails without the fix: nothing flushes the blocked chain, the restart stays
+/// queued, and the second session decodes no frame.
+#[test]
+fn stalled_decoder_output_is_unstuck_for_a_new_session() {
+    gst::init().expect("gstreamer init");
+    if !plugins_available() {
+        eprintln!("skipping: required GStreamer elements missing");
+        return;
+    }
+    let slot = start_slot("whip_stalled_dec");
+    let index = slot.config.allocate_slot("first").expect("a free slot");
+    let publisher = start_publisher(slot.config.slot_video_appsrcs[index].clone(), H264);
+    let first_frames = wait_for_frames(&slot.frames, 0, 10);
+
+    // A consumer of the slot's tee, to see whether a flush reaches it.
+    let consumer_flushes = watch_consumer_flushes(&slot, "whip_stalled_dec");
+    let decoder = video_decoder(&slot.decodebin).expect("the first session plugged a decoder");
+    let stall = FlushClearedStall::install_block(
+        decoder
+            .static_pad("src")
+            .expect("the video decoder has a src pad"),
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let stalled_at = slot.frames.load(Ordering::Relaxed);
+
+    // The first session leaves with its media in flight, the next one claims.
+    publisher
+        .set_state(gst::State::Null)
+        .expect("publisher stops");
+    assert!(slot.config.release_slot(index, "first"));
+    slot.config.video_decoding[index].store(false, Ordering::Relaxed);
+    let started = Instant::now();
+    let again = slot.config.allocate_slot("second").expect("a free slot");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "allocate_slot waited on the stalled chain"
+    );
+    assert_eq!(again, index, "the second session did not reuse the slot");
+    let publisher = start_publisher(slot.config.slot_video_appsrcs[again].clone(), H264);
+
+    let second_frames = wait_for_frames_within(
+        &slot.frames,
+        stalled_at,
+        10,
+        INPUT_RESTART_BOUND + Duration::from_secs(10),
+    );
+    publisher
+        .set_state(gst::State::Null)
+        .expect("publisher stops");
+    let expired = slot.config.slot_input_work[again].video.expired_restarts();
+    drop(stall);
+
+    assert!(
+        first_frames >= 10,
+        "the first session decoded {} frames",
+        first_frames
+    );
+    assert!(
+        expired >= 1,
+        "the claim's decoder restart was never reported as overdue"
+    );
+    assert_eq!(
+        consumer_flushes.load(Ordering::SeqCst),
+        0,
+        "the decoder flush reached a consumer past the slot's tee"
+    );
+    assert!(
+        second_frames >= 10,
+        "the second session decoded {} frames behind a blocked decoder output",
+        second_frames
     );
 }
