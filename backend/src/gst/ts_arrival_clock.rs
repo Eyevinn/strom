@@ -1157,7 +1157,10 @@ mod tests {
             !f.is_resent_ident(StreamStart, 4, 8),
             "a different stream id or group id passes"
         );
-        assert!(f.is_resent_ident(StreamStart, 5, 8), "and is then the reference");
+        assert!(
+            f.is_resent_ident(StreamStart, 5, 8),
+            "and is then the reference"
+        );
         f.on_buffer();
         assert!(
             !f.is_resent_ident(StreamStart, 6, 8),
@@ -1168,14 +1171,17 @@ mod tests {
     #[test]
     fn stream_start_ident_follows_stream_id_and_group_id() {
         gst::init().unwrap();
-        let ev = |id: &str, g: gst::GroupId| {
-            gst::event::StreamStart::builder(id).group_id(g).build()
-        };
+        let ev =
+            |id: &str, g: gst::GroupId| gst::event::StreamStart::builder(id).group_id(g).build();
         let g1 = gst::GroupId::next();
         let g2 = gst::GroupId::next();
         let a = stream_start_ident(&*ev("a", g1));
         assert_ne!(a, 0);
-        assert_eq!(a, stream_start_ident(&*ev("a", g1)), "new seqnum, same ident");
+        assert_eq!(
+            a,
+            stream_start_ident(&*ev("a", g1)),
+            "new seqnum, same ident"
+        );
         assert_ne!(a, stream_start_ident(&*ev("b", g1)));
         assert_ne!(a, stream_start_ident(&*ev("a", g2)));
         assert_eq!(stream_start_ident(&gst::event::Eos::new()), 0);
