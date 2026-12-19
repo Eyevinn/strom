@@ -1,6 +1,7 @@
 //! WHEP Input using `whepclientsrc` (signaller-based).
 
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult};
+use crate::gst::orphan_guard;
 use crate::gst::whep_probe;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -218,6 +219,13 @@ pub(super) fn build_whepclientsrc(
         let liveadder_weak2 = liveadder.downgrade();
         let whepclientsrc_weak = whepclientsrc.downgrade();
         let ice_transport_policy = ice_transport_policy.clone();
+
+        // whepclientsrc shares webrtcbasesrc's session teardown with whipserversrc:
+        // a task on its own thread takes each session's bin to NULL and removes it,
+        // which can land while this pipeline is on its way down and leave the bin
+        // orphaned above NULL. Scoped to session bins, and the NULL transition runs
+        // off the calling thread (see `crate::gst::orphan_guard`, #953).
+        orphan_guard::install_for_webrtc_sessions(&bin);
 
         // Use deep-element-added to catch webrtcbin when it's created
         bin.connect("deep-element-added", false, move |values| {

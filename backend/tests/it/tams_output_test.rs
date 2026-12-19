@@ -257,7 +257,7 @@ fn feed_audio(pipeline: &gst::Pipeline, target: &gst::Element, num_buffers: i32)
 
 /// An input that stays connected but never carries data, like an Audio
 /// Encoder behind an empty mixer channel's direct out.
-fn feed_nothing(pipeline: &gst::Pipeline, target: &gst::Element) {
+fn feed_nothing(pipeline: &gst::Pipeline, target: &gst::Element) -> gst::Element {
     let src = gst::ElementFactory::make("appsrc")
         .property("is-live", true)
         .property_from_str("format", "time")
@@ -266,6 +266,7 @@ fn feed_nothing(pipeline: &gst::Pipeline, target: &gst::Element) {
     pipeline.add(&src).unwrap();
     src.link(target)
         .expect("link silent source into TAMS Output");
+    src
 }
 
 /// Wait up to `timeout` for EOS on the pipeline bus. Panics on a pipeline
@@ -305,6 +306,31 @@ fn bus_error(pipeline: &gst::Pipeline) -> Option<String> {
         }
     }
     None
+}
+
+/// A pipeline that reads `path` with a `filesrc` named `src` and continues with `tail`.
+///
+/// The location is set as a property, never put in the launch string: a Windows
+/// path (backslashes, a drive colon) does not survive the launch-string parser.
+fn file_pipeline(path: &Path, tail: &str) -> gst::Pipeline {
+    let pipeline = gst::parse::launch(&format!("filesrc name=src ! {tail}"))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+    pipeline
+        .by_name("src")
+        .unwrap()
+        .set_property("location", path.to_str().unwrap());
+    pipeline
+}
+
+/// Set `pipeline` to Playing. If that fails, stop it and panic with the bus error.
+fn play_or_panic(pipeline: &gst::Pipeline) {
+    if pipeline.set_state(gst::State::Playing).is_err() {
+        let cause = bus_error(pipeline).unwrap_or_else(|| "no error on the bus".to_string());
+        let _ = pipeline.set_state(gst::State::Null);
+        panic!("pipeline did not reach Playing: {}", cause);
+    }
 }
 
 /// x264 with a GOP of 25 and B-frames (two per GOP gap, always used), at low
@@ -435,6 +461,351 @@ mod idle_input {
             total_bytes(&segments) > 0,
             "the segments are empty: {:?}",
             segments
+        );
+    }
+
+    // #937: one MPEG-TS TAMS Output with a muxed track that never carries data.
+    // The report was that the other tracks then write nothing while the flow shows
+    // PLAYING with no error. These two tests run that case against the segmenter
+    // as it is: a track with no caps must not hold the others.
+
+    /// Wait up to `timeout` for segment bytes on disk or a bus error. Returns
+    /// the bytes seen and the first error, if any.
+    fn wait_for_bytes(
+        pipeline: &gst::Pipeline,
+        out: &TamsOutput,
+        timeout: Duration,
+    ) -> (u64, Option<String>) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(error) = bus_error(pipeline) {
+                return (total_bytes(&out.segments()), Some(error));
+            }
+            let bytes = total_bytes(&out.segments());
+            if bytes > 0 || Instant::now() >= deadline {
+                return (bytes, None);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn assert_playing(pipeline: &gst::Pipeline) {
+        let (result, current, pending) = pipeline.state(gst::ClockTime::from_seconds(15));
+        assert_eq!(
+            (result.expect("pipeline state readable"), current, pending),
+            (
+                gst::StateChangeSuccess::Success,
+                gst::State::Playing,
+                gst::State::VoidPending
+            ),
+            "the pipeline did not reach PLAYING"
+        );
+    }
+
+    /// Audio only: `audio_input_0` is live, `audio_input_1` never carries data.
+    #[test]
+    fn one_silent_audio_track_does_not_hold_the_other_audio_track() {
+        if !plugins_available() {
+            return;
+        }
+        let runtime = runtime();
+        let pipeline = gst::Pipeline::new();
+        let out = add_tams_output_props(
+            &pipeline,
+            "tams_two_audio",
+            &[
+                (
+                    "gateway_url",
+                    PropertyValue::String(UNREACHABLE_GATEWAY.into()),
+                ),
+                ("segment_duration_ms", PropertyValue::UInt(1000)),
+                ("container", PropertyValue::String("mpegts".into())),
+                ("num_video_tracks", PropertyValue::UInt(0)),
+                ("num_audio_tracks", PropertyValue::UInt(2)),
+            ],
+        );
+        feed_audio(&pipeline, &out.input("audio_input_0"), -1);
+        feed_nothing(&pipeline, &out.input("audio_input_1"));
+        out.run_setups(&runtime);
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline accepts PLAYING");
+        let (bytes, error) = wait_for_bytes(&pipeline, &out, Duration::from_secs(20));
+        assert_playing(&pipeline);
+        pipeline
+            .set_state(gst::State::Null)
+            .expect("pipeline to NULL");
+        runtime.shutdown_background();
+
+        assert_eq!(error, None, "the pipeline posted an error");
+        assert!(
+            bytes > 0,
+            "a silent audio track held the live one: no segment bytes in 20 s ({:?})",
+            out.segments()
+        );
+    }
+
+    /// Video (x264 with B-frames) is the reference; the one audio track never
+    /// carries data.
+    #[test]
+    fn silent_audio_track_does_not_hold_video() {
+        if !plugins_available()
+            || !common::plugins_available(&["videotestsrc", "x264enc", "capsfilter"])
+        {
+            return;
+        }
+        let runtime = runtime();
+        let pipeline = gst::Pipeline::new();
+        let out = add_tams_output_props(
+            &pipeline,
+            "tams_video_silent_audio",
+            &[
+                (
+                    "gateway_url",
+                    PropertyValue::String(UNREACHABLE_GATEWAY.into()),
+                ),
+                ("segment_duration_ms", PropertyValue::UInt(1000)),
+                ("container", PropertyValue::String("mpegts".into())),
+                ("num_video_tracks", PropertyValue::UInt(1)),
+                ("num_audio_tracks", PropertyValue::UInt(1)),
+            ],
+        );
+        let src = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .build()
+            .unwrap();
+        let caps = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("width", 160)
+                    .field("height", 90)
+                    .field("framerate", gst::Fraction::new(50, 1))
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let enc = x264_with_bframes();
+        pipeline.add_many([&src, &caps, &enc]).unwrap();
+        gst::Element::link_many([&src, &caps, &enc]).unwrap();
+        enc.link(&out.input("video_input_0")).unwrap();
+        feed_nothing(&pipeline, &out.input("audio_input_0"));
+        out.run_setups(&runtime);
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline accepts PLAYING");
+        let (bytes, error) = wait_for_bytes(&pipeline, &out, Duration::from_secs(20));
+        assert_playing(&pipeline);
+        pipeline
+            .set_state(gst::State::Null)
+            .expect("pipeline to NULL");
+        runtime.shutdown_background();
+
+        assert_eq!(error, None, "the pipeline posted an error");
+        assert!(
+            bytes > 0,
+            "a silent audio track held the video: no segment bytes in 20 s ({:?})",
+            out.segments()
+        );
+    }
+
+    // #937: the reference track (video here) carries no data. The block keeps
+    // waiting and writes nothing; after a bounded wait it posts one warning
+    // naming the input, and recording starts by itself when the video comes.
+
+    /// Warnings naming `video_in_0` and errors seen on the bus so far.
+    #[derive(Default)]
+    struct BusSeen {
+        reference_warnings: Vec<String>,
+        errors: Vec<String>,
+    }
+
+    /// Move everything on the bus into `seen`.
+    fn drain_bus(pipeline: &gst::Pipeline, seen: &mut BusSeen) {
+        let bus = pipeline.bus().expect("pipeline has a bus");
+        while let Some(msg) = bus.pop() {
+            match msg.view() {
+                gst::MessageView::Warning(w) => {
+                    let text = w.error().to_string();
+                    if text.contains("video_in_0") {
+                        seen.reference_warnings.push(text);
+                    }
+                }
+                gst::MessageView::Error(e) => seen.errors.push(format!(
+                    "{:?}: {} ({:?})",
+                    e.src().map(|s| s.path_string()),
+                    e.error(),
+                    e.debug()
+                )),
+                _ => {}
+            }
+        }
+    }
+
+    /// A TAMS Output with one video and one audio track (1 s segments), the
+    /// audio live and the video input fed by a silent source, which is returned.
+    fn video_and_audio_output(pipeline: &gst::Pipeline, name: &str) -> (TamsOutput, gst::Element) {
+        let out = add_tams_output_props(
+            pipeline,
+            name,
+            &[
+                (
+                    "gateway_url",
+                    PropertyValue::String(UNREACHABLE_GATEWAY.into()),
+                ),
+                ("segment_duration_ms", PropertyValue::UInt(1000)),
+                ("container", PropertyValue::String("mpegts".into())),
+                ("num_video_tracks", PropertyValue::UInt(1)),
+                ("num_audio_tracks", PropertyValue::UInt(1)),
+            ],
+        );
+        feed_audio(pipeline, &out.input("audio_input_0"), -1);
+        let silent = feed_nothing(pipeline, &out.input("video_input_0"));
+        (out, silent)
+    }
+
+    /// Poll the bus until a warning naming the video input has arrived or
+    /// `timeout` has passed.
+    fn wait_for_reference_warning(pipeline: &gst::Pipeline, seen: &mut BusSeen, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            drain_bus(pipeline, seen);
+            if !seen.reference_warnings.is_empty() || !seen.errors.is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Video never fed, audio live: one warning naming `video_in_0` within a
+    /// bounded time, no error, still PLAYING, nothing written, and no second
+    /// warning while the wait goes on.
+    #[test]
+    fn empty_video_reference_posts_one_warning_and_writes_nothing() {
+        if !plugins_available() {
+            return;
+        }
+        let runtime = runtime();
+        let pipeline = gst::Pipeline::new();
+        let (out, _silent) = video_and_audio_output(&pipeline, "tams_empty_video");
+        out.run_setups(&runtime);
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline accepts PLAYING");
+        let mut seen = BusSeen::default();
+        wait_for_reference_warning(&pipeline, &mut seen, Duration::from_secs(30));
+        // The warning is a one-off: give a repeat time to show.
+        std::thread::sleep(Duration::from_secs(4));
+        drain_bus(&pipeline, &mut seen);
+        assert_playing(&pipeline);
+        let bytes = total_bytes(&out.segments());
+        pipeline
+            .set_state(gst::State::Null)
+            .expect("pipeline to NULL");
+        runtime.shutdown_background();
+
+        assert_eq!(
+            seen.errors,
+            Vec::<String>::new(),
+            "the pipeline posted an error"
+        );
+        assert_eq!(
+            seen.reference_warnings.len(),
+            1,
+            "expected exactly one warning naming video_in_0: {:?}",
+            seen.reference_warnings
+        );
+        assert_eq!(bytes, 0, "something was written without a reference");
+    }
+
+    /// The video starts after the warning: segment bytes get written without
+    /// a restart, and the warning stays the only one.
+    #[test]
+    fn video_reference_starting_late_starts_recording_by_itself() {
+        if !plugins_available()
+            || !common::plugins_available(&["videotestsrc", "x264enc", "capsfilter"])
+        {
+            return;
+        }
+        let runtime = runtime();
+        let pipeline = gst::Pipeline::new();
+        let (out, silent) = video_and_audio_output(&pipeline, "tams_late_video");
+        out.run_setups(&runtime);
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline accepts PLAYING");
+        let mut seen = BusSeen::default();
+        wait_for_reference_warning(&pipeline, &mut seen, Duration::from_secs(30));
+        let warned = !seen.reference_warnings.is_empty();
+        let bytes_before = total_bytes(&out.segments());
+
+        // The camera connects: a live encoded source joins the running flow.
+        let src = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .build()
+            .unwrap();
+        let caps = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("width", 160)
+                    .field("height", 90)
+                    .field("framerate", gst::Fraction::new(50, 1))
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let enc = x264_with_bframes();
+        // The silent source leaves the input the camera takes over.
+        silent.unlink(&out.input("video_input_0"));
+        silent.set_state(gst::State::Null).unwrap();
+        pipeline.remove(&silent).unwrap();
+        let chain = [&src, &caps, &enc];
+        pipeline.add_many(chain).unwrap();
+        gst::Element::link_many(chain).unwrap();
+        enc.link(&out.input("video_input_0")).unwrap();
+        for element in chain {
+            element.sync_state_with_parent().unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut bytes = 0;
+        while Instant::now() < deadline && seen.errors.is_empty() {
+            drain_bus(&pipeline, &mut seen);
+            bytes = total_bytes(&out.segments());
+            if bytes > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drain_bus(&pipeline, &mut seen);
+        assert_playing(&pipeline);
+        pipeline
+            .set_state(gst::State::Null)
+            .expect("pipeline to NULL");
+        runtime.shutdown_background();
+
+        assert!(warned, "no warning naming video_in_0 within 30 s");
+        assert_eq!(bytes_before, 0, "something was written without a reference");
+        assert_eq!(
+            seen.errors,
+            Vec::<String>::new(),
+            "the pipeline posted an error"
+        );
+        assert!(
+            bytes > 0,
+            "recording did not start when the video came ({:?})",
+            out.segments()
+        );
+        assert_eq!(
+            seen.reference_warnings.len(),
+            1,
+            "expected exactly one warning naming video_in_0: {:?}",
+            seen.reference_warnings
         );
     }
 }
@@ -936,7 +1307,9 @@ mod last_segment {
         ranges.sort_by_key(|tr| timerange_start_ns(tr));
         assert!(ranges.len() >= 2, "too few segments: {:?}", ranges);
         // The segments cover the frames exactly: from the first frame to the
-        // end of the last one, with the last segment shorter than 1 s.
+        // end of the last one, with the last segment no longer than 1 s. Cuts
+        // follow the wall clock, so it is exactly 1 s when the next cut falls
+        // where the input ends.
         let first = timerange_start_ns(&ranges[0]);
         let last = ranges.last().unwrap();
         assert_eq!(
@@ -946,23 +1319,21 @@ mod last_segment {
             ranges
         );
         assert!(
-            timerange_end_ns(last) - timerange_start_ns(last) < 1_000_000_000,
-            "last segment claims a full second: {}",
+            timerange_end_ns(last) - timerange_start_ns(last) <= 1_000_000_000,
+            "last segment claims more than a second: {}",
             last
         );
     }
 
     /// Frames a decoder gets out of an MPEG-TS segment.
     pub(super) fn decoded_frames(ts: &[u8]) -> u64 {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), ts).unwrap();
-        let pipeline = gst::parse::launch(&format!(
-            "filesrc location=\"{}\" ! tsdemux ! h264parse ! avdec_h264 ! fakesink name=out",
-            file.path().display()
-        ))
-        .unwrap()
-        .downcast::<gst::Pipeline>()
-        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("segment.ts");
+        std::fs::write(&path, ts).unwrap();
+        let pipeline = file_pipeline(
+            &path,
+            "tsdemux ! h264parse ! avdec_h264 ! fakesink name=out",
+        );
         let frames = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let counted = frames.clone();
         let sink = pipeline.by_name("out").unwrap();
@@ -972,7 +1343,7 @@ mod last_segment {
                 counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 gst::PadProbeReturn::Ok
             });
-        pipeline.set_state(gst::State::Playing).unwrap();
+        play_or_panic(&pipeline);
         let ended = wait_for_eos(&pipeline, Duration::from_secs(10));
         pipeline.set_state(gst::State::Null).unwrap();
         assert!(ended, "decoding a segment never reached EOS");
@@ -1381,15 +1752,13 @@ mod close_at_boundary {
             assert_eq!(end_ns(&pair[0].0), timerange_start_ns(&pair[1].0));
         }
         for (tr, age, bytes) in segs.iter().skip(2) {
-            let file = tempfile::NamedTempFile::new().unwrap();
-            std::fs::write(file.path(), bytes).unwrap();
-            let pipeline = gst::parse::launch(&format!(
-                "filesrc location=\"{}\" ! qtdemux ! h264parse ! avdec_h264 ! fakesink name=out sync=false",
-                file.path().display()
-            ))
-            .unwrap()
-            .downcast::<gst::Pipeline>()
-            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("segment.mp4");
+            std::fs::write(&path, bytes).unwrap();
+            let pipeline = file_pipeline(
+                &path,
+                "qtdemux ! h264parse ! avdec_h264 ! fakesink name=out sync=false",
+            );
             let frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let counted = frames.clone();
             pipeline
@@ -1401,7 +1770,7 @@ mod close_at_boundary {
                     counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     gst::PadProbeReturn::Ok
                 });
-            pipeline.set_state(gst::State::Playing).unwrap();
+            play_or_panic(&pipeline);
             let ended = wait_for_eos(&pipeline, Duration::from_secs(10));
             pipeline.set_state(gst::State::Null).unwrap();
             assert!(ended, "reading segment {} never reached EOS", tr);

@@ -38,6 +38,11 @@ pub(super) fn track_counts(properties: &HashMap<String, PropertyValue>) -> (usiz
     )
 }
 
+/// The request pad template of the `tee` that ends each output slot, in every mode.
+/// The tee has `allow-not-linked=true`, so an output nobody wired is dropped
+/// quietly instead of posting `not-linked` on the slot's queue (#1032, #1404).
+const OUT_TEE_PAD: &str = "src_%u";
+
 /// The suffix that names a track slot's elements and pads. Slot 0 has none, so
 /// `video_out` and `audio_out` stay what they were and existing flows link as
 /// before; slot 1 is `_1`, and so on.
@@ -54,12 +59,14 @@ impl BlockBuilder for MediaPlayerBuilder {
         &self,
         properties: &HashMap<String, PropertyValue>,
     ) -> Option<ExternalPads> {
-        // A timeline player has one video output and no audio (yet). An
-        // invalid mode fails the build; until then show the playlist pads.
+        // A timeline player has one video output, and an audio output when
+        // its `audio` property is on. An invalid mode fails the build; until
+        // then show the playlist pads. Every mode ends its outputs in a tee.
         let (num_video, num_audio) = match PlayerMode::from_properties(properties) {
-            Ok(PlayerMode::Timeline) => (1, 0),
+            Ok(PlayerMode::Timeline) => (1, usize::from(super::replay::audio_wanted(properties))),
             _ => track_counts(properties),
         };
+        let out_pad = OUT_TEE_PAD;
         let mut outputs = Vec::new();
         for (count, media_type, kind, tag) in [
             (num_video, MediaType::Video, "video", "V"),
@@ -72,7 +79,7 @@ impl BlockBuilder for MediaPlayerBuilder {
                     name: name.clone(),
                     media_type,
                     internal_element_id: name,
-                    internal_pad_name: "src".to_string(),
+                    internal_pad_name: out_pad.to_string(),
                 });
             }
         }
@@ -269,9 +276,11 @@ fn build_media_player(
     num_audio_tracks: usize,
     thread_config: SessionThreadConfig,
 ) -> Result<BlockBuildResult, BlockBuildError> {
-    // --- Main pipeline elements, per track slot: appsrc → queue → identity ---
+    // --- Main pipeline elements, per track slot: appsrc → queue → tee ---
     // The queue keeps downstream sinks (e.g. srtsink) from warning about
-    // insufficient buffering for their processing deadline.
+    // insufficient buffering for their processing deadline. The tee, named
+    // `{kind}_out`, is the block's output; `allow-not-linked` lets a slot
+    // nobody wired drop its buffers instead of failing the flow (#1032).
     let mut elements: Vec<(String, gst::Element)> = Vec::new();
     let mut internal_links = Vec::new();
     let mut video_appsrcs = Vec::new();
@@ -294,8 +303,9 @@ fn build_media_player(
                 .name(&queue_id)
                 .build()
                 .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", queue_id, e)))?;
-            let out = gst::ElementFactory::make("identity")
+            let out = gst::ElementFactory::make("tee")
                 .name(&out_id)
+                .property("allow-not-linked", true)
                 .build()
                 .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", out_id, e)))?;
 
@@ -1104,6 +1114,17 @@ mod tests {
             ("num_audio_tracks", PropertyValue::UInt(2)),
         ]);
         assert_eq!(names(&timeline), ["video_out"]);
+        // `audio` adds the audio output, an export too.
+        let with_audio = |extra: &[(&str, PropertyValue)]| {
+            let mut v = vec![mode("timeline"), ("audio", PropertyValue::Bool(true))];
+            v.extend(extra.iter().cloned());
+            names(&props_of(&v))
+        };
+        assert_eq!(with_audio(&[]), ["video_out", "audio_out"]);
+        assert_eq!(
+            with_audio(&[("pacing", PropertyValue::String("offline".to_string()))]),
+            ["video_out", "audio_out"]
+        );
         // So does a player that only the legacy properties put in timeline mode.
         let legacy = props_of(&[("replay_group", PropertyValue::String("g".to_string()))]);
         assert_eq!(names(&legacy), ["video_out"]);

@@ -53,7 +53,7 @@ type IsAggregateFn = unsafe extern "C" fn(*mut gst::ffi::GstElement) -> i32;
 /// `gstreamer-rtp-sys` is a build dependency of the binary, so `libgstrtp-1.0`
 /// is loaded and its symbols are in scope before this runs.
 #[cfg(unix)]
-fn lookup(name: &str) -> Option<*mut c_void> {
+pub(crate) fn lookup(name: &str) -> Option<*mut c_void> {
     let cname = std::ffi::CString::new(name).ok()?;
     // SAFETY: `cname` is a valid NUL-terminated string for the duration of the
     // call. `dlsym` with RTLD_DEFAULT only reads the global symbol table and
@@ -63,7 +63,7 @@ fn lookup(name: &str) -> Option<*mut c_void> {
 }
 
 #[cfg(windows)]
-fn lookup(name: &str) -> Option<*mut c_void> {
+pub(crate) fn lookup(name: &str) -> Option<*mut c_void> {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> *mut c_void;

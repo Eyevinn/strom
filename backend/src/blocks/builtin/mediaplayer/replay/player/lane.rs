@@ -35,6 +35,10 @@ pub(super) struct Lane {
     pub(super) ident: SourceIdent,
     /// Why the source cannot be shown, found while decoding it.
     pub(super) error: Mutex<Option<String>>,
+    /// The layout (memory, format, size, interlacing) this source decodes
+    /// to, from its first decoded segment. Sources of different sizes may
+    /// take turns on one player: the output follows the lane shown.
+    pub(super) caps: Mutex<Option<gst::Caps>>,
     pub(super) created: Instant,
     /// The `client_ref` of the command that switched to it.
     pub(super) client_ref: Option<String>,
@@ -46,6 +50,12 @@ pub(super) struct Lane {
     /// another source for this angle. Not a queued clip's lane on the
     /// source shown.
     pub(super) announce: bool,
+    /// Whether the audio tracks beyond the limit were logged for this
+    /// source (once per source, not per segment).
+    pub(super) audio_discard_logged: AtomicBool,
+    /// Whether the fall back to pad order for the audio tracks was logged for
+    /// this source (once per source).
+    pub(super) audio_ids_logged: AtomicBool,
 }
 
 impl Lane {
@@ -70,10 +80,13 @@ impl Lane {
             uri,
             ident,
             error: Mutex::new(None),
+            caps: Mutex::new(None),
             created: Instant::now(),
             client_ref,
             item,
             announce,
+            audio_discard_logged: AtomicBool::new(false),
+            audio_ids_logged: AtomicBool::new(false),
         })
     }
 

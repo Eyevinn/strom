@@ -1,89 +1,273 @@
 //! What one more WHEP viewer costs the server, measured on the real block.
 //!
-//! Ignored: it needs `whepserversink` and `whepclientsrc` from gst-plugins-rs,
-//! spawns consumer processes and runs for about a minute.
-//!
 //! Builds the WHEP Output block, feeds it `videotestsrc` in a chosen pixel
 //! format, measures this process's CPU with no consumers and again with
-//! `STROM_BENCH_CONSUMERS` of them, and reports the difference per consumer.
-//! Each consumer negotiates a single codec so the arm being measured is known.
+//! `STROM_BENCH_CONSUMERS` of them, and reports the difference per consumer,
+//! per thread group: threads are grouped by OS thread name with the digits
+//! removed (`queue12:src` and `queue3:src` are one group), and a group names the
+//! elements that own its threads where Strom's thread registry knows them. The
+//! pipeline here installs the same `StreamStatus` handler a flow does, so
+//! streaming threads are mapped to elements; threads outside GStreamer's pool
+//! (tokio, ICE and libnice, encoder workers) have no element and show `-`.
+//! Per-thread numbers are Linux only (`/proc/self/task`); elsewhere only the
+//! process total is reported.
 //!
-//!   STROM_BENCH_FORMAT=RGBA STROM_BENCH_CODEC=H265 \
-//!     cargo test --test whep_fanout_bench -- --ignored --nocapture
+//! No installed gst-plugins-rs and no `gst-launch-1.0` are needed. Each consumer
+//! is a child process of this test binary (so its decryption and depayloading
+//! stay out of the measurement) that runs the `whep_consumer_child` test, which
+//! registers the statically linked plugins and builds `whepclientsrc`.
+//! A consumer reports whether it reached PLAYING and how many RTP buffers
+//! arrived; a consumer that connected and received nothing fails the run.
+//!
+//! The full bench is ignored. One command, for example N = 4 with H.264:
+//!
+//!   STROM_BENCH_CODEC=H264 STROM_BENCH_CONSUMERS=4 \
+//!     cargo test --features efp --test whep_fanout_bench \
+//!     fanout_cpu_per_consumer -- --ignored --nocapture
+//!
+//! Other knobs: `STROM_BENCH_FORMAT` (feed pixel format, default RGBA),
+//! `STROM_BENCH_SETTLE` and `STROM_BENCH_WINDOW` (seconds, default 10 and 15).
+//!
+//! `whep_smoke` is not ignored: one consumer, a small feed, a few seconds. It
+//! keeps the bench from rotting and runs in CI on Linux.
 
-use std::collections::HashMap;
+pub mod common;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
 use strom::blocks::builtin::whep::WHEPOutputBuilder;
 use strom::blocks::{BlockBuildContext, BlockBuilder};
-use strom_types::PropertyValue;
+use strom::process_threads::ProcessThreadSampler;
+use strom::thread_registry::ThreadRegistry;
+use strom_types::{FlowId, ProcessThreadCpu, ProcessThreadStats, PropertyValue, ThreadPriority};
+
+/// Set in a consumer child: the port of the WHEP endpoint to pull from.
+const CHILD_PORT: &str = "STROM_BENCH_CHILD_PORT";
+/// Set in a consumer child: the one video codec it offers.
+const CHILD_CODEC: &str = "STROM_BENCH_CHILD_CODEC";
+/// Prefix of the status lines a consumer prints for its parent.
+const CHILD_LINE: &str = "BENCH_CONSUMER ";
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
-/// Cumulative CPU time of a process in seconds. macOS `ps` prints `MM:SS.ss`,
-/// Linux `MM:SS`.
-fn cpu_seconds(pid: u32) -> f64 {
-    let out = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "time="])
-        .output()
-        .expect("ps");
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .split(':')
-        .fold(0.0, |acc, part| {
-            acc * 60.0 + part.parse::<f64>().unwrap_or(0.0)
-        })
+/// What a consumer child has reported so far.
+#[derive(Default, Clone, Debug)]
+struct ConsumerStatus {
+    /// Reached PLAYING at some point.
+    playing: bool,
+    /// RTP buffers that arrived at its sink.
+    buffers: u64,
+    /// Bus errors it printed.
+    errors: Vec<String>,
 }
 
-/// One consumer, in its own process so its decryption and depayloading do not
-/// land in the measurement. `fpsdisplaysink` reports what actually arrived —
-/// a session that connects and then receives nothing looks identical from the
-/// server side.
-fn spawn_consumer(port: u16, codec: &str) -> Child {
-    Command::new("gst-launch-1.0")
-        .arg("-v")
-        .arg("whepclientsrc")
-        .arg(format!(
-            "signaller::whep-endpoint=http://127.0.0.1:{}/whep/endpoint",
-            port
-        ))
-        .arg(format!("video-codecs=<{}>", codec))
-        .arg("audio-codecs=<>")
-        .args(["!", "application/x-rtp", "!", "fpsdisplaysink"])
-        .args(["video-sink=fakesink", "text-overlay=false", "sync=false"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn gst-launch-1.0 whepclientsrc")
+/// Parse one `BENCH_CONSUMER playing=<bool> buffers=<n>` or
+/// `BENCH_CONSUMER error=<text>` line into `status`.
+fn apply_child_line(status: &mut ConsumerStatus, line: &str) {
+    let Some(rest) = line.strip_prefix(CHILD_LINE) else {
+        return;
+    };
+    if let Some(error) = rest.strip_prefix("error=") {
+        status.errors.push(error.to_string());
+        return;
+    }
+    for field in rest.split_whitespace() {
+        match field.split_once('=') {
+            Some(("playing", v)) => status.playing |= v == "true",
+            Some(("buffers", v)) => status.buffers = v.parse().unwrap_or(status.buffers),
+            _ => {}
+        }
+    }
 }
 
-#[test]
-#[ignore]
-fn fanout_cpu_per_consumer() {
-    gst::init().unwrap();
-    strom::gpu::detect_gpu_capabilities();
-    for element in ["whepserversink", "videotestsrc", "fpsdisplaysink"] {
-        assert!(
-            gst::ElementFactory::find(element).is_some(),
-            "{} is required for this benchmark",
-            element
-        );
+/// Consumer child processes. Dropping this kills them, so a failed assertion
+/// does not leave them running.
+struct Consumers {
+    children: Vec<Child>,
+    status: Vec<Arc<Mutex<ConsumerStatus>>>,
+}
+
+impl Consumers {
+    /// Start `count` consumers, each in its own process: this test binary,
+    /// running only `whep_consumer_child`, which builds `whepclientsrc` from the
+    /// statically linked plugins. `--exact` keeps the child from running the
+    /// smoke test or the bench again.
+    fn spawn(count: usize, port: u16, codec: &str) -> Self {
+        let exe = std::env::current_exe().expect("path of this test binary");
+        let mut children = Vec::new();
+        let mut status = Vec::new();
+        for _ in 0..count {
+            let mut child = Command::new(&exe)
+                .args([
+                    "whep_consumer_child",
+                    "--exact",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_PORT, port.to_string())
+                .env(CHILD_CODEC, codec)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("spawn consumer child");
+            let shared = Arc::new(Mutex::new(ConsumerStatus::default()));
+            let stdout = child.stdout.take().expect("child stdout");
+            let reader_status = shared.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    apply_child_line(&mut reader_status.lock().unwrap(), &line);
+                }
+            });
+            children.push(child);
+            status.push(shared);
+        }
+        Self { children, status }
     }
 
-    let format = env_or("STROM_BENCH_FORMAT", "RGBA");
-    let codec = env_or("STROM_BENCH_CODEC", "H265");
-    let consumers: usize = env_or("STROM_BENCH_CONSUMERS", "2").parse().unwrap();
-    let window: u64 = env_or("STROM_BENCH_WINDOW", "15").parse().unwrap();
-    let settle: u64 = env_or("STROM_BENCH_SETTLE", "10").parse().unwrap();
+    fn snapshot(&self) -> Vec<ConsumerStatus> {
+        self.status
+            .iter()
+            .map(|s| s.lock().unwrap().clone())
+            .collect()
+    }
 
+    /// Wait until every consumer has received data, or `timeout` passes.
+    fn wait_for_data(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.snapshot().iter().all(|s| s.buffers > 0) {
+                return true;
+            }
+            sleep(Duration::from_millis(250));
+        }
+        false
+    }
+
+    /// Stop the consumers and return what each last reported.
+    fn finish(&mut self) -> Vec<ConsumerStatus> {
+        for child in &mut self.children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        // The reader threads end at EOF, which the kill brings; give them a
+        // moment to deliver the last line.
+        sleep(Duration::from_millis(200));
+        self.snapshot()
+    }
+}
+
+impl Drop for Consumers {
+    fn drop(&mut self) {
+        for child in &mut self.children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// The consumer side. Not a test on its own: `Consumers::spawn` runs it in a
+/// child process (it is ignored so a normal run skips it, and returns at once
+/// when the environment is not set). It prints a status line twice a second
+/// until its parent kills it.
+#[test]
+#[ignore]
+fn whep_consumer_child() {
+    let (Ok(port), Ok(codec)) = (std::env::var(CHILD_PORT), std::env::var(CHILD_CODEC)) else {
+        return;
+    };
+    common::init_static_plugins();
+
+    // `fakesink` counts what actually arrived: a session that connects and
+    // then receives nothing looks identical from the server side.
+    let description = format!(
+        "whepclientsrc signaller::whep-endpoint=http://127.0.0.1:{}/whep/endpoint \
+         video-codecs=<{}> audio-codecs=<> ! application/x-rtp ! fakesink name=sink sync=false",
+        port, codec
+    );
+    let pipeline = gst::parse::launch(&description).expect("consumer pipeline");
+    let pipeline = pipeline
+        .downcast::<gst::Pipeline>()
+        .expect("a pipeline of several elements");
+    let sink = pipeline.by_name("sink").expect("sink");
+    let buffers = Arc::new(AtomicU64::new(0));
+    let counted = buffers.clone();
+    // Probe reason: counting the RTP buffers that reach the sink is the
+    // evidence that the viewer receives data; the bench fails without it.
+    sink.static_pad("sink")
+        .expect("sink pad")
+        .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
+    pipeline
+        .set_state(gst::State::Playing)
+        .expect("consumer to PLAYING");
+
+    let bus = pipeline.bus().expect("bus");
+    loop {
+        while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
+            if let gst::MessageView::Error(err) = msg.view() {
+                println!("{}error={}", CHILD_LINE, err.error());
+            }
+        }
+        let (_, current, _) = pipeline.state(gst::ClockTime::ZERO);
+        println!(
+            "{}playing={} buffers={}",
+            CHILD_LINE,
+            current == gst::State::Playing,
+            buffers.load(Ordering::Relaxed)
+        );
+        sleep(Duration::from_millis(500));
+    }
+}
+
+struct Config {
+    format: String,
+    codec: String,
+    consumers: usize,
+    width: i32,
+    height: i32,
+    /// Seconds to let a phase settle before measuring it.
+    settle: u64,
+    /// Seconds each measurement lasts.
+    window: u64,
+}
+
+struct Outcome {
+    idle: ProcessThreadStats,
+    loaded: ProcessThreadStats,
+    consumers: Vec<ConsumerStatus>,
+    encoders: Vec<String>,
+}
+
+/// CPU of the process and each thread over `window` seconds. The first
+/// `refresh` only sets the baseline.
+fn measure(
+    sampler: &mut ProcessThreadSampler,
+    registry: &ThreadRegistry,
+    window: u64,
+) -> ProcessThreadStats {
+    let _ = sampler.refresh(registry);
+    sleep(Duration::from_secs(window));
+    sampler
+        .refresh(registry)
+        .expect("a CPU report for the measurement window")
+}
+
+/// Run the server with no consumers, then with `cfg.consumers`.
+fn run(cfg: &Config) -> Outcome {
     let ctx = BlockBuildContext::new(Vec::new(), "all".to_string());
     let mut props: HashMap<String, PropertyValue> = HashMap::new();
     props.insert("num_audio_tracks".to_string(), PropertyValue::UInt(0));
@@ -106,9 +290,9 @@ fn fanout_cpu_per_consumer() {
         .property(
             "caps",
             gst::Caps::builder("video/x-raw")
-                .field("format", &format)
-                .field("width", 1920i32)
-                .field("height", 1080i32)
+                .field("format", cfg.format.as_str())
+                .field("width", cfg.width)
+                .field("height", cfg.height)
                 .field("framerate", gst::Fraction::new(30, 1))
                 .build(),
         )
@@ -174,66 +358,241 @@ fn fanout_cpu_per_consumer() {
         Some(false.to_value())
     });
 
+    // Register streaming threads with a registry the same way a flow does, so
+    // the report can name the element of every thread that is in it.
+    let registry = ThreadRegistry::new();
+    let _priority_state = strom::gst::setup_thread_priority_handler(
+        &pipeline,
+        ThreadPriority::Normal,
+        None,
+        FlowId::nil(),
+        Some(registry.clone()),
+    );
+
     pipeline.set_state(gst::State::Playing).unwrap();
-    let pid = std::process::id();
+    let mut sampler = ProcessThreadSampler::new();
 
-    sleep(Duration::from_secs(settle));
-    let idle_start = cpu_seconds(pid);
-    sleep(Duration::from_secs(window));
-    let idle = cpu_seconds(pid) - idle_start;
+    sleep(Duration::from_secs(cfg.settle));
+    let idle = measure(&mut sampler, &registry, cfg.window);
 
-    let mut procs: Vec<Child> = (0..consumers)
-        .map(|_| spawn_consumer(port, &codec))
-        .collect();
-    sleep(Duration::from_secs(settle));
-    let loaded_start = cpu_seconds(pid);
-    sleep(Duration::from_secs(window));
-    let loaded = cpu_seconds(pid) - loaded_start;
+    let mut consumers = Consumers::spawn(cfg.consumers, port, &cfg.codec);
+    consumers.wait_for_data(Duration::from_secs(45));
+    sleep(Duration::from_secs(cfg.settle));
+    let loaded = measure(&mut sampler, &registry, cfg.window);
 
-    let mut received = Vec::new();
-    for mut child in procs.drain(..) {
-        let _ = child.kill();
-        let output = child.wait_with_output().expect("consumer output");
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        received.push(
-            text.split("rendered: ")
-                .skip(1)
-                .filter_map(|rest| {
-                    rest.split(|c: char| !c.is_ascii_digit())
-                        .next()
-                        .and_then(|n| n.parse::<u64>().ok())
-                })
-                .max()
-                .unwrap_or(0),
-        );
-    }
+    let received = consumers.finish();
     pipeline.set_state(gst::State::Null).unwrap();
+    let encoders = encoders.lock().unwrap().clone();
+    Outcome {
+        idle,
+        loaded,
+        consumers: received,
+        encoders,
+    }
+}
 
-    let percent = |seconds: f64| 100.0 * seconds / window as f64;
-    let per_consumer = (loaded - idle) / consumers as f64;
-    println!("feed format   : {}", format);
-    println!("consumer codec: {}", codec);
+/// Threads of one kind: the OS thread name without digits, so the threads of
+/// every viewer's session fall in the same group.
+fn group_key(name: &str) -> String {
+    name.chars().filter(|c| !c.is_ascii_digit()).collect()
+}
+
+#[derive(Default)]
+struct Group {
+    idle_threads: usize,
+    loaded_threads: usize,
+    idle: f32,
+    loaded: f32,
+    elements: BTreeSet<String>,
+}
+
+fn group_threads(outcome: &Outcome) -> BTreeMap<String, Group> {
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    let mut add = |threads: &[ProcessThreadCpu], loaded: bool| {
+        for t in threads {
+            let group = groups.entry(group_key(&t.name)).or_default();
+            if let Some(element) = &t.element_name {
+                group.elements.insert(group_key(element));
+            }
+            if loaded {
+                group.loaded_threads += 1;
+                group.loaded += t.cpu_usage;
+            } else {
+                group.idle_threads += 1;
+                group.idle += t.cpu_usage;
+            }
+        }
+    };
+    add(&outcome.idle.threads, false);
+    add(&outcome.loaded.threads, true);
+    groups
+}
+
+fn report(cfg: &Config, outcome: &Outcome) {
+    let n = cfg.consumers as f32;
+    let buffers: Vec<u64> = outcome.consumers.iter().map(|c| c.buffers).collect();
+    let idle = outcome.idle.process_cpu_usage;
+    let loaded = outcome.loaded.process_cpu_usage;
+    println!("feed format   : {}", cfg.format);
+    println!("consumer codec: {}", cfg.codec);
     println!(
         "consumers     : {} (RTP buffers received: {:?})",
-        consumers, received
+        cfg.consumers, buffers
     );
-    println!("idle          : {:.1}% of a core", percent(idle));
-    println!("loaded        : {:.1}% of a core", percent(loaded));
-    println!("per consumer  : {:.1}% of a core", percent(per_consumer));
-    for line in encoders.lock().unwrap().iter() {
+    println!(
+        "window        : {} s each, after {} s settle",
+        cfg.window, cfg.settle
+    );
+    println!("idle          : {:.1}% of a core", idle);
+    println!("loaded        : {:.1}% of a core", loaded);
+    println!("per consumer  : {:.1}% of a core", (loaded - idle) / n);
+    for line in &outcome.encoders {
         println!("encoder       : {}", line);
     }
 
-    // A consumer that connected and then received nothing costs the server
-    // almost nothing, which would read as a cheap viewer rather than a failed
-    // run.
+    if !outcome.loaded.per_thread_available {
+        println!("per thread    : not available on this platform");
+        return;
+    }
+    let mut rows: Vec<(String, Group)> = group_threads(outcome).into_iter().collect();
+    let per_consumer = |g: &Group| (g.loaded - g.idle) / n;
+    rows.sort_by(|a, b| per_consumer(&b.1).total_cmp(&per_consumer(&a.1)));
+    println!();
+    println!("CPU by thread group, % of a core (100 = one core)");
+    println!(
+        "{:<18} {:>9} {:>9} {:>10} {:>9}  elements",
+        "thread name", "idle", "loaded", "per viewer", "threads"
+    );
+    for (name, g) in &rows {
+        let elements = if g.elements.is_empty() {
+            "-".to_string()
+        } else {
+            g.elements.iter().cloned().collect::<Vec<_>>().join(", ")
+        };
+        println!(
+            "{:<18} {:>9.1} {:>9.1} {:>+10.1} {:>4}->{:<4}  {}",
+            name,
+            g.idle,
+            g.loaded,
+            per_consumer(g),
+            g.idle_threads,
+            g.loaded_threads,
+            elements
+        );
+    }
+    let unmapped = outcome
+        .loaded
+        .threads
+        .iter()
+        .filter(|t| t.element_name.is_none())
+        .count();
+    println!(
+        "threads with no element in the registry: {} of {} (loaded)",
+        unmapped,
+        outcome.loaded.threads.len()
+    );
+}
+
+/// A consumer that connected and then received nothing costs the server almost
+/// nothing, which would read as a cheap viewer rather than a failed run.
+fn assert_consumers_received(outcome: &Outcome) {
+    let consumers = &outcome.consumers;
     assert!(
-        received.iter().all(|&n| n > 0),
-        "a consumer received no RTP buffers ({:?}), so the per-consumer figure is not a measurement",
-        received
+        consumers.iter().all(|c| c.playing && c.buffers > 0),
+        "a consumer did not reach PLAYING and receive RTP buffers ({:?}), so the per-consumer figure is not a measurement",
+        consumers
+    );
+}
+
+#[test]
+#[ignore]
+fn fanout_cpu_per_consumer() {
+    common::init_static_plugins();
+    strom::gpu::detect_gpu_capabilities();
+    for element in ["whepserversink", "whepclientsrc", "videotestsrc"] {
+        assert!(
+            gst::ElementFactory::find(element).is_some(),
+            "{} is required for this benchmark",
+            element
+        );
+    }
+
+    let cfg = Config {
+        format: env_or("STROM_BENCH_FORMAT", "RGBA"),
+        codec: env_or("STROM_BENCH_CODEC", "H264"),
+        consumers: env_or("STROM_BENCH_CONSUMERS", "2").parse().unwrap(),
+        width: 1920,
+        height: 1080,
+        settle: env_or("STROM_BENCH_SETTLE", "10").parse().unwrap(),
+        window: env_or("STROM_BENCH_WINDOW", "15").parse().unwrap(),
+    };
+    let outcome = run(&cfg);
+    report(&cfg, &outcome);
+    assert_consumers_received(&outcome);
+}
+
+/// One consumer for a few seconds on a small feed. Asserts that the consumer
+/// reached PLAYING and received data, and that the report has a thread with CPU
+/// use above zero, so a session that never connects cannot pass.
+#[test]
+fn whep_smoke() {
+    // Per-thread numbers, and the CI image that has the encoder, are Linux.
+    if !cfg!(target_os = "linux") {
+        eprintln!("SKIP: the WHEP bench smoke test runs on Linux only");
+        return;
+    }
+    let required = [
+        "whepserversink",
+        "whepclientsrc",
+        "videotestsrc",
+        "x264enc",
+        "nicesrc",
+        "nicesink",
+    ];
+    common::init_static_plugins();
+    strom::gpu::detect_gpu_capabilities();
+    if !common::plugins_available(&required) {
+        return;
+    }
+
+    let cfg = Config {
+        format: "I420".to_string(),
+        codec: "H264".to_string(),
+        consumers: 1,
+        width: 640,
+        height: 360,
+        settle: 2,
+        window: 3,
+    };
+    let outcome = run(&cfg);
+    report(&cfg, &outcome);
+
+    assert_consumers_received(&outcome);
+    assert!(
+        outcome.loaded.per_thread_available,
+        "per-thread CPU is expected on Linux"
+    );
+    assert!(
+        outcome.loaded.threads.iter().any(|t| t.cpu_usage > 0.0),
+        "no thread used CPU in the loaded window: {:?}",
+        outcome.loaded.threads
+    );
+
+    let groups = group_threads(&outcome);
+    assert!(
+        !groups.is_empty(),
+        "the thread grouping is empty: {:?}",
+        outcome.loaded.threads
+    );
+    let group_names: Vec<&String> = groups.keys().collect();
+    let with_element = outcome
+        .loaded
+        .threads
+        .iter()
+        .any(|t| t.element_name.is_some());
+    assert!(
+        with_element,
+        "no thread sampled under load has an element from the thread registry; groups: {:?}, threads: {:?}",
+        group_names, outcome.loaded.threads
     );
 }

@@ -3,13 +3,14 @@
 use super::bridge::Decoder;
 use strom_types::block::*;
 use strom_types::mediaplayer::{
-    PlayerMode, CLIP_IN_PROPERTY, CLIP_OUT_PROPERTY, CLIP_SPEED_PROPERTY, DECODED_AHEAD_PROPERTY,
-    DEFAULT_DECODED_AHEAD_S, GROUP_PROPERTY, MODE_PROPERTY, OUTPUT_FRAMERATE_PROPERTY,
-    PACING_OFFLINE, PACING_PROPERTY, PACING_REALTIME, READ_AHEAD_PROPERTY, SOURCE_PROPERTY,
+    PlayerMode, CLIPS_PROPERTY, CLIP_IN_PROPERTY, CLIP_OUT_PROPERTY, CLIP_SPEED_PROPERTY,
+    DECODED_AHEAD_PROPERTY, DEFAULT_DECODED_AHEAD_S, GROUP_PROPERTY, MODE_PROPERTY,
+    OUTPUT_FRAMERATE_PROPERTY, PACING_OFFLINE, PACING_PROPERTY, PACING_REALTIME,
+    READ_AHEAD_PROPERTY, SOURCE_PROPERTY,
 };
 use strom_types::mediaplayer::{
-    FOLLOW_LIVE_PROPERTY, JOG_GRID_PROPERTY, LIVE_MARGIN_PROPERTY, OFFSET_MS_PROPERTY,
-    START_MODE_PROPERTY,
+    AUDIO_PROPERTY, FOLLOW_LIVE_PROPERTY, JOG_GRID_PROPERTY, LAYOUT_CHANGES_PROPERTY,
+    LIVE_MARGIN_PROPERTY, OFFSET_MS_PROPERTY, START_MODE_PROPERTY,
 };
 use strom_types::{MediaType, PropertyValue};
 
@@ -161,6 +162,18 @@ pub fn media_player_definition() -> BlockDefinition {
                 visible_when: in_modes(&[PlayerMode::Timeline]),
             },
             ExposedProperty {
+                name: CLIPS_PROPERTY.to_string(),
+                label: "Clips".to_string(),
+                description: "Offline: a JSON list of clips rendered back to back as one continuous stream, instead of Clip In, Clip Out and Clip Speed (giving both is an error). Each item: {\"in\": .., \"out\": .., \"speed\": 1.0, \"audio_tracks\": [0, 1]}; in and out as Clip In and Clip Out, speed above 0 and at most 8 (default 1), audio_tracks optional (absent = all tracks, empty = silence, at most 8). Audio follows playback: heard at 1x, silent at any other speed, always delivered in step with the pictures. Reverse is not supported."
+                    .to_string(),
+                property_type: PropertyType::String,
+                default_value: Some(PropertyValue::String(String::new())),
+                mapping: block_mapping(CLIPS_PROPERTY),
+                live: false,
+                persist: None,
+                visible_when: in_modes(&[PlayerMode::Timeline]),
+            },
+            ExposedProperty {
                 name: OUTPUT_FRAMERATE_PROPERTY.to_string(),
                 label: "Output Framerate".to_string(),
                 description: "Frame rate of the output. Empty = the source's own rate. Set it to the rate of what follows (e.g. the vision mixer) for slow motion from high-frame-rate sources: a 100p source at 50 % on a 50p output shows every source frame."
@@ -223,6 +236,30 @@ pub fn media_player_definition() -> BlockDefinition {
                 property_type: PropertyType::Bool,
                 default_value: Some(PropertyValue::Bool(true)),
                 mapping: block_mapping(FOLLOW_LIVE_PROPERTY),
+                live: false,
+                persist: None,
+                visible_when: in_modes(&[PlayerMode::Timeline]),
+            },
+            ExposedProperty {
+                name: AUDIO_PROPERTY.to_string(),
+                label: "Audio".to_string(),
+                description: "Decode the source's audio and add an audio_out pad. Heard at 1x forward only, silent otherwise. Offline (see Clips): the audio of the clips follows playback the same way and goes out in step with the pictures. A source with several audio tracks is heard as their sum; the group's audio command can choose tracks with audio_tracks (0-based, absent = all). Tracks are numbered by the order of the source's audio pads; a TAMS MPEG-TS recording from TAMS Output is numbered by the PIDs of its flow collection members instead. Recordings with container=mp4 are not (each essence is a flow of its own). Off = video only."
+                    .to_string(),
+                property_type: PropertyType::Bool,
+                default_value: Some(PropertyValue::Bool(false)),
+                mapping: block_mapping(AUDIO_PROPERTY),
+                live: false,
+                persist: None,
+                visible_when: in_modes(&[PlayerMode::Timeline]),
+            },
+            ExposedProperty {
+                name: LAYOUT_CHANGES_PROPERTY.to_string(),
+                label: "Layout Changes".to_string(),
+                description: "Allow the source to change picture size over time: the output follows the frame shown and sends new caps. Off: such a segment is refused."
+                    .to_string(),
+                property_type: PropertyType::Bool,
+                default_value: Some(PropertyValue::Bool(false)),
+                mapping: block_mapping(LAYOUT_CHANGES_PROPERTY),
                 live: false,
                 persist: None,
                 visible_when: in_modes(&[PlayerMode::Timeline]),
@@ -449,14 +486,14 @@ pub fn media_player_definition() -> BlockDefinition {
                     name: "video_out".to_string(),
                     media_type: MediaType::Video,
                     internal_element_id: "video_out".to_string(),
-                    internal_pad_name: "src".to_string(),
+                    internal_pad_name: "src_%u".to_string(),
                 },
                 ExternalPad {
                     label: None,
                     name: "audio_out".to_string(),
                     media_type: MediaType::Audio,
                     internal_element_id: "audio_out".to_string(),
-                    internal_pad_name: "src".to_string(),
+                    internal_pad_name: "src_%u".to_string(),
                 },
             ],
         },
@@ -545,11 +582,14 @@ mod tests {
                 "clip_in",
                 "clip_out",
                 "clip_speed",
+                "clips",
                 "output_framerate",
                 "read_ahead_s",
                 "decoded_ahead_s",
                 "live_margin_ms",
                 "follow_live",
+                "audio",
+                "layout_changes",
                 "jog_grid",
                 "start_mode",
                 "offset_ms",

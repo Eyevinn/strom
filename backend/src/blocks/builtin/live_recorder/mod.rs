@@ -2,8 +2,8 @@
 //! the others.
 //!
 //! ```text
-//! video_input_N (identity) --[caps probe]--> parser --> queue --> muxer --> fragment sink
-//! audio_input_N (identity) --[caps probe]--> parser --> queue -->   ^
+//! video_input_N (branch guard) --[caps probe]--> parser --> queue --> muxer --> fragment sink
+//! audio_input_N (branch guard) --[caps probe]--> parser --> queue -->   ^
 //! ```
 //!
 //! The muxer is a live aggregator (`isofmp4mux`, `matroskamux` or `mpegtsmux`):
@@ -32,6 +32,7 @@ mod keepalive;
 mod mkv_cluster;
 mod mp4_boxes;
 
+use super::branch_guard::branch_guard_input;
 use super::refusal::{audio_refusal, refuse_input, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use fragment_sink::{Format, FragmentFileSink, SplitPolicy};
@@ -360,8 +361,8 @@ impl BlockBuilder for LiveRecorderBuilder {
     }
 }
 
-/// Build one track's input `identity` and the `queue` in front of the muxer, and
-/// the caps probe that puts the right parser between them.
+/// Build one track's input (a branch guard) and the `queue` in front of the
+/// muxer, and the caps probe that puts the right parser between them.
 fn build_track(
     instance_id: &str,
     container: Container,
@@ -370,10 +371,10 @@ fn build_track(
     mux: &gst::Element,
 ) -> Result<(gst::Element, gst::Element, Arc<Track>), BlockBuildError> {
     let label = format!("{} {}", kind.name(), index);
-    let input = gst::ElementFactory::make("identity")
-        .name(format!("{}:{}_input_{}", instance_id, kind.name(), index))
-        .build()
-        .map_err(|e| BlockBuildError::ElementCreation(format!("identity: {}", e)))?;
+    // The input is a branch guard, not an `identity`: a muxer or file sink that
+    // answers ERROR or NOT_NEGOTIATED would otherwise travel back through the
+    // source's `tee` and stop the source and every other branch with it.
+    let input = branch_guard_input(&format!("{}:{}_input_{}", instance_id, kind.name(), index))?;
     // Each muxer pad needs its own streaming thread, so a quiet track never holds
     // the thread another track needs.
     //
@@ -396,7 +397,7 @@ fn build_track(
 
     let src_pad = input
         .static_pad("src")
-        .ok_or_else(|| BlockBuildError::ElementCreation("identity has no src pad".to_string()))?;
+        .ok_or_else(|| BlockBuildError::ElementCreation("input has no src pad".to_string()))?;
     let parser_inserted = AtomicBool::new(false);
     let probe_track = Arc::clone(&track);
     let queue_weak = queue.downgrade();

@@ -122,6 +122,11 @@ pub const PACING_OFFLINE: &str = "offline";
 pub const CLIP_IN_PROPERTY: &str = "clip_in";
 pub const CLIP_OUT_PROPERTY: &str = "clip_out";
 pub const CLIP_SPEED_PROPERTY: &str = "clip_speed";
+/// Timeline mode, offline: a JSON list of clips played back to back as one
+/// stream, `[{"in": .., "out": .., "speed": 1.0, "audio_tracks": [0, 1]}, ..]`
+/// (`speed` and `audio_tracks` optional). Instead of `clip_in`, `clip_out`
+/// and `clip_speed`, never together with them.
+pub const CLIPS_PROPERTY: &str = "clips";
 /// Timeline mode, replay group: distance behind the live edge when live, ms
 /// (empty = computed from the live edge's steps).
 pub const LIVE_MARGIN_PROPERTY: &str = "live_margin_ms";
@@ -134,6 +139,14 @@ pub const JOG_GRID_PROPERTY: &str = "jog_grid";
 /// Timeline mode, replay group: how the group starts, `paused`, `first` or
 /// `live`.
 pub const START_MODE_PROPERTY: &str = "start_mode";
+/// Timeline mode, real-time: the player also decodes the source's audio and
+/// has an `audio_out` pad (default off: video only).
+pub const AUDIO_PROPERTY: &str = "audio";
+/// Timeline mode: a source may change picture size over time (default off:
+/// a segment decoded in another layout than the output's is refused, as in
+/// a Media Player that has no such property). On: the output follows the
+/// frame shown and sends new caps downstream when the layout changes.
+pub const LAYOUT_CHANGES_PROPERTY: &str = "layout_changes";
 /// Timeline mode: trim, ms; the angle's media moves this much on the group's
 /// axis, positive later.
 pub const OFFSET_MS_PROPERTY: &str = "offset_ms";

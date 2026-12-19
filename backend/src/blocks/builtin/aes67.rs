@@ -846,6 +846,23 @@ impl BlockBuilder for AES67OutputBuilder {
             .build()
             .map_err(|e| BlockBuildError::ElementCreation(format!("udpsink: {}", e)))?;
 
+        // A thread of its own for the synced sink (#926). `udpsink sync=true`
+        // holds each buffer until its time plus the pipeline latency, on the
+        // thread that pushed it. Strom links one block output to several
+        // blocks through a `tee` without queues, so with AES67 Output on a
+        // mixer's `main_out` that thread was the mixer's, and the mixer's
+        // monitor branch got Main too late and dropped it. The queue is leaky
+        // and bounded by time from the pipeline latency, like the SRT callers'
+        // (docs/BLOCK_GUIDELINES.md, "Sinks That Block"); `srt_sink::sink_queue`
+        // sets the limits, justifies them and counts and logs the drops.
+        let udpsink_queue_id = format!("{}:udpsink_queue", instance_id);
+        let udpsink_queue = super::srt_sink::sink_queue(
+            instance_id,
+            "AES67 output",
+            "udpsink",
+            udpsink_queue_id.clone(),
+        )?;
+
         // Define internal links
         let internal_links = vec![
             (
@@ -862,6 +879,10 @@ impl BlockBuilder for AES67OutputBuilder {
             ),
             (
                 ElementPadRef::pad(&payloader_id, "src"),
+                ElementPadRef::pad(&udpsink_queue_id, "sink"),
+            ),
+            (
+                ElementPadRef::pad(&udpsink_queue_id, "src"),
                 ElementPadRef::pad(&udpsink_id, "sink"),
             ),
         ];
@@ -872,6 +893,7 @@ impl BlockBuilder for AES67OutputBuilder {
                 (audioresample_id, audioresample),
                 (capsfilter_id, capsfilter),
                 (payloader_id, payloader),
+                (udpsink_queue_id, udpsink_queue),
                 (udpsink_id, udpsink),
             ],
             internal_links,
@@ -1287,6 +1309,9 @@ fn write_temp_file(content: &str) -> Result<String, BlockBuildError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn test_parse_dscp_value_hex() {
@@ -1424,5 +1449,375 @@ mod tests {
                 Ok(_) => panic!("payload type {} was accepted", pt),
             }
         }
+    }
+
+    // ---- The queue in front of udpsink (#926) ----
+
+    /// Elements the tests below need beyond core GStreamer.
+    const QUEUE_TEST_ELEMENTS: &[&str] = &[
+        "queue",
+        "udpsink",
+        "rtpL24pay",
+        "audioconvert",
+        "audioresample",
+        "capsfilter",
+        "audiotestsrc",
+        "audiomixer",
+        "fakesink",
+    ];
+
+    /// Whether this runner has the elements; says so on stderr when it has not.
+    fn have_elements(names: &[&str]) -> bool {
+        let missing: Vec<&&str> = names
+            .iter()
+            .filter(|n| gst::ElementFactory::find(n).is_none())
+            .collect();
+        if !missing.is_empty() {
+            eprintln!("skipping: GStreamer elements missing: {:?}", missing);
+        }
+        missing.is_empty()
+    }
+
+    /// A free UDP port on loopback for the output to send to.
+    fn free_udp_port() -> i64 {
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .and_then(|s| s.local_addr())
+            .expect("a free UDP port")
+            .port() as i64
+    }
+
+    /// AES67 Output properties that send to loopback from any local port.
+    fn loopback_output_props() -> HashMap<String, PropertyValue> {
+        let mut props = HashMap::new();
+        props.insert(
+            "host".to_string(),
+            PropertyValue::String("127.0.0.1".to_string()),
+        );
+        props.insert("port".to_string(), PropertyValue::Int(free_udp_port()));
+        // 0 lets the OS pick: the default 5004 would collide between tests.
+        props.insert("source_port".to_string(), PropertyValue::Int(0));
+        props
+    }
+
+    /// Add a block's elements to `pipeline` and make its internal links the
+    /// way the pipeline manager does (named pads pad to pad, element refs by
+    /// `Element::link`). Returns the elements by id.
+    fn add_block(
+        pipeline: &gst::Pipeline,
+        result: &BlockBuildResult,
+    ) -> HashMap<String, gst::Element> {
+        let mut by_id = HashMap::new();
+        for (id, element) in &result.elements {
+            pipeline.add(element).expect("add block element");
+            by_id.insert(id.clone(), element.clone());
+        }
+        for (from, to) in &result.internal_links {
+            let src = &by_id[&from.element_id];
+            let dst = &by_id[&to.element_id];
+            match (&from.pad_name, &to.pad_name) {
+                (Some(sp), Some(dp)) => {
+                    resolve_pad(src, sp)
+                        .link(&resolve_pad(dst, dp))
+                        .unwrap_or_else(|e| panic!("link {:?} -> {:?}: {:?}", from, to, e));
+                }
+                (sp, dp) => src
+                    .link_pads(sp.as_deref(), dst, dp.as_deref())
+                    .unwrap_or_else(|e| panic!("link {:?} -> {:?}: {}", from, to, e)),
+            }
+        }
+        by_id
+    }
+
+    /// A static pad, an existing request pad, or a new request pad.
+    fn resolve_pad(element: &gst::Element, name: &str) -> gst::Pad {
+        element
+            .static_pad(name)
+            .or_else(|| element.pads().into_iter().find(|p| p.name() == name))
+            .or_else(|| element.request_pad_simple(name))
+            .unwrap_or_else(|| panic!("{} has no pad {}", element.name(), name))
+    }
+
+    /// The block puts a queue between the payloader and `udpsink`, bounded the
+    /// way "Sinks That Block" in docs/BLOCK_GUIDELINES.md requires: leaky
+    /// downstream, by time only, 3 s until the pipeline latency is known.
+    /// Fails if the queue, or any one of its limits, is removed.
+    #[test]
+    fn test_aes67_output_has_a_bounded_leaky_queue_before_udpsink() {
+        let _ = gst::init();
+        if !have_elements(QUEUE_TEST_ELEMENTS) {
+            return;
+        }
+
+        let ctx = BlockBuildContext::new(Vec::new(), "all".to_string());
+        let built = AES67OutputBuilder
+            .build("q", &loopback_output_props(), &ctx)
+            .expect("AES67 Output builds");
+
+        let queue = built
+            .elements
+            .iter()
+            .find(|(id, _)| id == "q:udpsink_queue")
+            .map(|(_, e)| e.clone())
+            .expect("udpsink has a queue in front of it");
+        let leaky = queue.property_value("leaky");
+        assert!(
+            gst::glib::EnumValue::from_value(&leaky).is_some_and(|(_, v)| v.nick() == "downstream"),
+            "the queue must be leaky=downstream, got {leaky:?}"
+        );
+        assert_eq!(queue.property::<u32>("max-size-buffers"), 0);
+        assert_eq!(queue.property::<u32>("max-size-bytes"), 0);
+        assert_eq!(
+            queue.property::<u64>("max-size-time"),
+            super::super::srt_sink::QUEUE_MIN_SIZE_TIME.nseconds()
+        );
+
+        let has_link = |from: &str, to: &str| {
+            built
+                .internal_links
+                .iter()
+                .any(|(f, t)| f.element_id == from && t.element_id == to)
+        };
+        assert!(has_link("q:payloader", "q:udpsink_queue"));
+        assert!(has_link("q:udpsink_queue", "q:udpsink"));
+        assert!(
+            !has_link("q:payloader", "q:udpsink"),
+            "the payloader must not feed udpsink directly"
+        );
+    }
+
+    /// With the pipeline latency far above the queue's 3 s floor, the queue
+    /// must follow it and drop nothing while the sink keeps up: a syncing sink
+    /// holds each buffer for the latency, so the queue holds that much media.
+    /// Asserts that the queue never overran (an `overrun` counter, read after
+    /// the run), that buffers reached `udpsink` at the expected rate, and that
+    /// `max-size-time` followed the latency. A limit stuck at the 3 s floor
+    /// overruns after 3 s and fails the overrun assertion. Without the queue
+    /// at all the test fails at the queue lookup, before the pipeline starts;
+    /// that lookup is the only part that fails on revert. The guard for the
+    /// behaviour (`monitor_out` audible) is the monitor_out test below.
+    #[test]
+    fn test_aes67_output_queue_does_not_drop_at_high_pipeline_latency() {
+        let _ = gst::init();
+        if !have_elements(QUEUE_TEST_ELEMENTS) {
+            return;
+        }
+
+        let ctx = BlockBuildContext::new(Vec::new(), "all".to_string());
+        let built = AES67OutputBuilder
+            .build("q", &loopback_output_props(), &ctx)
+            .expect("AES67 Output builds");
+        let pipeline = gst::Pipeline::new();
+        let by_id = add_block(&pipeline, &built);
+
+        let src = gst::ElementFactory::make("audiotestsrc")
+            .property("is-live", true)
+            .build()
+            .expect("audiotestsrc");
+        pipeline.add(&src).expect("add source");
+        src.link_pads(None, &by_id["q:audioconvert"], Some("sink"))
+            .expect("link source to AES67 Output");
+
+        // Another branch of a real flow would raise this; the output does not.
+        pipeline.set_latency(gst::ClockTime::from_seconds(4));
+
+        // Overruns of the queue: it leaks only when full. The handler captures
+        // an atomic only, no GStreamer object.
+        let queue = by_id
+            .get("q:udpsink_queue")
+            .expect("udpsink has a queue in front of it");
+        let overruns = Arc::new(AtomicUsize::new(0));
+        let overruns_seen = overruns.clone();
+        queue.connect("overrun", false, move |_| {
+            overruns_seen.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+
+        // Test-only BUFFER probes (they only touch atomics): buffers the
+        // payloader produced, and buffers that reached udpsink.
+        let produced = Arc::new(AtomicUsize::new(0));
+        let at_sink = Arc::new(AtomicUsize::new(0));
+        for (element, counter) in [
+            ("q:payloader", produced.clone()),
+            ("q:udpsink", at_sink.clone()),
+        ] {
+            let pad_name = if element == "q:payloader" {
+                "src"
+            } else {
+                "sink"
+            };
+            by_id[element]
+                .static_pad(pad_name)
+                .expect("pad to count on")
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    gst::PadProbeReturn::Ok
+                });
+        }
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline to PLAYING");
+        std::thread::sleep(Duration::from_millis(5500));
+        let produced = produced.load(Ordering::Relaxed);
+        let at_sink = at_sink.load(Ordering::Relaxed);
+        let overruns = overruns.load(Ordering::Relaxed);
+        let limit: u64 = queue.property("max-size-time");
+        let _ = pipeline.set_state(gst::State::Null);
+
+        // After 5.5 s with 4 s latency about 1.5 s of the 5.5 s produced has
+        // been released to udpsink (about 27%). Take 18% as the bound: a queue
+        // that overran at 3 s leaks the oldest media, and then only a couple
+        // of buffers reached the sink by now.
+        assert!(
+            produced >= 100,
+            "the payloader produced only {produced} buffers in 5.5 s: the source was held up"
+        );
+        assert!(
+            at_sink * 100 >= produced * 18,
+            "only {at_sink} of {produced} buffers reached udpsink: the queue dropped media \
+             while the pipeline latency was 4 s"
+        );
+
+        assert_eq!(
+            overruns, 0,
+            "the queue overran {overruns} time(s) while the pipeline latency was 4 s"
+        );
+        assert!(
+            limit >= 6_000_000_000,
+            "max-size-time {limit} ns did not follow the 4 s pipeline latency"
+        );
+    }
+
+    /// Count the audible buffers on `monitor_out` while AES67 Output is linked
+    /// to the real mixer's `main_out` (#926). Without the queue, `udpsink`
+    /// holds the thread that pushes Main for the pipeline latency; the mixer
+    /// links `main_out_tee` to several branches without queues, so the
+    /// monitor branch gets Main late and the monitor mixer drops it:
+    /// `monitor_out` is silent.
+    ///
+    /// The pipeline latency is 4 s and `udpsink` keeps `sync=true`, as in a
+    /// flow where another branch raises the latency. This is the guard for
+    /// the behaviour: it fails with the queue links removed.
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
+    fn test_monitor_out_stays_audible_when_main_out_feeds_aes67_output() {
+        let _ = gst::init();
+        crate::gst::register_dsp_plugins();
+        if !have_elements(QUEUE_TEST_ELEMENTS) {
+            return;
+        }
+
+        let ctx = BlockBuildContext::new(Vec::new(), "all".to_string());
+        let mut mixer_props: HashMap<String, PropertyValue> = HashMap::new();
+        mixer_props.insert("num_channels".to_string(), PropertyValue::UInt(2));
+        mixer_props.insert("num_aux_buses".to_string(), PropertyValue::UInt(0));
+        mixer_props.insert("num_groups".to_string(), PropertyValue::UInt(0));
+        mixer_props.insert(
+            "dsp_backend".to_string(),
+            PropertyValue::String("stromdsp".to_string()),
+        );
+        let mixer = crate::blocks::builtin::mixer::MixerBuilder
+            .build("mx", &mixer_props, &ctx)
+            .expect("mixer builds");
+        let output = AES67OutputBuilder
+            .build("out", &loopback_output_props(), &ctx)
+            .expect("AES67 Output builds");
+
+        let pipeline = gst::Pipeline::new();
+        // Latency another branch of a real flow would set; udpsink holds each
+        // buffer this long when nothing decouples it from the mixer thread.
+        pipeline.set_latency(gst::ClockTime::from_seconds(4));
+        let mixer_els = add_block(&pipeline, &mixer);
+        let output_els = add_block(&pipeline, &output);
+
+        // A live tone into channel 1; channel 2 stays unconnected.
+        let src = gst::ElementFactory::make("audiotestsrc")
+            .property("is-live", true)
+            .property("volume", 0.5f64)
+            .build()
+            .expect("audiotestsrc");
+        pipeline.add(&src).expect("add source");
+        src.link_pads(None, &mixer_els["mx:convert_0"], Some("sink"))
+            .expect("link source to mixer");
+
+        // main_out -> AES67 Output, as the flow links a block output.
+        mixer_els["mx:main_out_tee"]
+            .link_pads(
+                Some("src_%u"),
+                &output_els["out:audioconvert"],
+                Some("sink"),
+            )
+            .expect("link main_out to AES67 Output");
+
+        // Counters on main_out and monitor_out. Test-only BUFFER probes on
+        // fakesink pads: the monitor one maps each buffer and scans it for a
+        // non-silent sample, which is more than the atomics-only rule for
+        // production probes allows; acceptable here, the tap is a fakesink
+        // with sync=false and nothing else waits on it.
+        let main_buffers = Arc::new(AtomicUsize::new(0));
+        let monitor_audible = Arc::new(AtomicUsize::new(0));
+        for (tee, audible_only, counter) in [
+            ("mx:main_out_tee", false, main_buffers.clone()),
+            ("mx:monitor_out_tee", true, monitor_audible.clone()),
+        ] {
+            let filter = gst::ElementFactory::make("capsfilter")
+                .property(
+                    "caps",
+                    gst::Caps::builder("audio/x-raw")
+                        .field("format", "F32LE")
+                        .field("channels", 2i32)
+                        .build(),
+                )
+                .build()
+                .expect("capsfilter");
+            let sink = gst::ElementFactory::make("fakesink")
+                .property("sync", false)
+                .property("async", false)
+                .build()
+                .expect("fakesink");
+            pipeline.add_many([&filter, &sink]).expect("add tap");
+            mixer_els[tee]
+                .link_pads(Some("src_%u"), &filter, None)
+                .expect("link tap");
+            filter.link(&sink).expect("link tap sink");
+            sink.static_pad("sink").expect("sink pad").add_probe(
+                gst::PadProbeType::BUFFER,
+                move |_, info| {
+                    if let Some(buffer) = info.buffer() {
+                        let audible = !audible_only
+                            || buffer.map_readable().is_ok_and(|map| {
+                                map.as_slice()
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .any(|b| f32::from_le_bytes(*b).abs() > 0.01)
+                            });
+                        if audible {
+                            counter.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    gst::PadProbeReturn::Ok
+                },
+            );
+        }
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline to PLAYING");
+        // Settle past the latency, then measure over a fixed window.
+        std::thread::sleep(Duration::from_secs(5));
+        let main_start = main_buffers.load(Ordering::Relaxed);
+        let monitor_start = monitor_audible.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_secs(3));
+        let main = main_buffers.load(Ordering::Relaxed) - main_start;
+        let monitor = monitor_audible.load(Ordering::Relaxed) - monitor_start;
+        let _ = pipeline.set_state(gst::State::Null);
+
+        assert!(main >= 20, "main_out produced only {main} buffers in 3 s");
+        assert!(
+            monitor * 100 >= main * 95,
+            "monitor_out had {monitor} audible buffers against {main} on main_out: \
+             AES67 Output on main_out held up the mixer's monitor branch"
+        );
     }
 }

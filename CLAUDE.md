@@ -16,6 +16,7 @@
 - Always anonymize sensitive data (IP addresses, hostnames, credentials, internal server names) before including in commits, PRs, or documentation
 - Use `example.com`, `192.0.2.x`, or placeholder values instead of real infrastructure data
 - Never log, or show unasked in the GUI, a URI that can carry a secret as it is. SRT URIs go through `strom_types::srt_relay::redact_srt_uri` (logs) or `mask_srt_uri` / `strip_srt_uri_secrets` (GUI); RTMP locations through the RTMP block's `redact_location`. The SRT blocks once logged the relay passphrase at info level (SRT relay review on `feat/srt-relay`).
+- A new feature that brings its own credential or listener must be closed and safe with every setting at its default: an opt-in switch, a loopback bind, auth required for that feature. A setting an operator sets on purpose, such as a flag in an extra-flags variable, is theirs: do not add code that refuses it. At most, note the risk in the docs. This does not cover Strom's main API; whether its login is on by default is a separate question. Blocking an operator's flag protects nothing on a default install and only adds code and surprise (CEF debug port review, #879, #1235, #1246). Checked in review.
 
 ## Code Style
 - Do not add emojis to log macros (`info!`, `debug!`, `trace!`, `warn!`, `error!`)
@@ -28,6 +29,9 @@
 - For rate-limiting inside a BUFFER probe, use `AtomicU64` with `Instant`-based epoch offsets rather than `Mutex<Instant>`.
 - EVENT_DOWNSTREAM probes (for caps detection, one-time setup) are fine — they fire infrequently.
 - When reviewing or adding a probe, always ask: "Does this fire per-buffer or per-event?" and treat per-buffer probes as performance-critical code.
+
+## GStreamer Pad Offsets
+- `gst_pad_set_offset` on a pad that already carries data makes the pad send all its sticky events again before the next buffer: stream-start, caps and tags as well as the new segment. A video decoder downstream takes the repeated stream-start as a new stream, drains, and decodes gray until the next keyframe (#1325). Code that changes an offset mid-stream drops those repeats, as `ts_arrival_clock::ResentStickyFilter` does; `mpegtssrt_arrival_retiming_test` checks it for the SRT input.
 
 ## GStreamer Object References in Closures
 - **NEVER capture a strong reference (`clone()`) to a `gst::Pipeline`, `gst::Element`, or `gst::Bin` inside a signal handler closure** (e.g. `connect_pad_added`, `connect_element_added`, `connect("deep-element-added", ...)`). Elements own their signal handlers — capturing the pipeline or sibling elements creates a circular reference that prevents GStreamer from ever finalizing the pipeline. All OS resources (UDP sockets, threads, file descriptors) will leak on every pipeline restart.
@@ -50,6 +54,7 @@
 
 ## GStreamer Queues
 - Leave `queue`, `queue2`, and `multiqueue` elements with default property values unless there is a documented latency requirement that justifies overriding them.
+- Exceptions, each said and linked where the queue is created: a leaky queue (`leaky=downstream`) behind an `input-selector` source pad, to keep the selector's push lock out of a deadlock cycle (`docs/UPSTREAM_NOTES.md`, Switching); a leaky queue in front of a selector sink pad, so an input that is not selected, and so not read, cannot hold back the tee that feeds the other branches (on video it is short, three buffers, because it is only there to be dropped from; on audio it keeps the queue's default size, since a drop on the active path would be heard); a leaky queue with a time bound taken from the pipeline latency in front of a clock-synced sink (`udpsink sync=true` in AES67 Output, the SRT callers), since the sink holds the pushing thread for the latency and the queue must hold that much without dropping (`docs/BLOCK_GUIDELINES.md`, "Sinks That Block"; #926); and `flush-on-eos` on an input queue, as the `compositor` block does. None is a latency tool: do not use one to hide a slow consumer.
 
 ## Block Guidelines
 @docs/BLOCK_GUIDELINES.md
@@ -82,6 +87,7 @@ The block contract (what a block emits and accepts, memory formats, output block
 ## API Contract
 - Every new endpoint must have a `#[utoipa::path(...)]` annotation AND be registered in `openapi.rs`. Both are required — an annotation without registration does not appear in the schema.
 - After changes to API types or endpoints, run the snapshot test (`cargo test --test it openapi_test`). If it fails, update `openapi.json` in the repo root intentionally — do not silently let the schema drift.
+- `GET /health` is liveness only: it answers 200 `"OK"` while the process serves requests, whatever the GPU, storage, PTP or any dependency is doing. A non-200 makes whatever probes it restart the process and drop every flow, including flows that need nothing that failed (#1335, decided by the maintainers). Capability and dependency state goes in `SystemInfo` (`GET /api/version`), as `gpu_session` does, or in a separate readiness endpoint. Checked by `backend/tests/it/gpu_session_health_test.rs`.
 
 ## WebSocket Contract
 - Any type referenced by a new `StromEvent` variant must have a `ToSchema` annotation (`#[cfg_attr(feature = "openapi", derive(ToSchema))]`). If the variant introduces new inner types, those need `ToSchema` too.
@@ -90,7 +96,8 @@ The block contract (what a block emits and accepts, memory formats, output block
 ## Tests
 - A regression test must exercise the code it guards — it has to call the changed module, not rebuild equivalent behaviour inline. A test that reconstructs a pipeline topology by hand documents a bug; it does not stop the bug returning.
 - A regression test must fail if the fix is reverted. If it hardcodes the fixed path (e.g. a `use_queues: true` flag with no failing counterpart), it is a demonstration, not a guard — say so in the PR body and explain why a real guard is not feasible.
-- A new integration test file goes in `backend/tests/it/` as a module (`pub mod <name>;` in `tests/it/main.rs`), so `strom` is linked once and the tests run in parallel. Give a file its own `[[test]]` target in `backend/Cargo.toml` only when it changes process-global state (a stand-in element under a real name, a removed or re-ranked factory, a log handler that counts every critical) or aborts the process when the bug it guards comes back (a panic in a GObject callback, #1283), and say why next to the target. Every test must call `gst::init()` itself, not count on another test in the process having done it, and registers statically linked plugins through `common::init_static_plugins()`, never with a plugin's own `plugin_register_static()`: two threads registering one plugin at once fail.
+- A new integration test file goes in `backend/tests/it/` as a module (`pub mod <name>;` in `tests/it/main.rs`), so `strom` is linked once and the tests run in parallel. Give a file its own `[[test]]` target in `backend/Cargo.toml` only when it changes process-global state (a stand-in element under a real name, a removed or re-ranked factory, a log handler that counts every critical) or aborts or exits the process (a watchdog, #1422) when the bug it guards comes back (a panic in a GObject callback, #1283), and say why next to the target. `test_layout_test` refuses `process::exit` and `process::abort` in `tests/it/`. Every test must call `gst::init()` itself, not count on another test in the process having done it, and registers statically linked plugins through `common::init_static_plugins()`, never with a plugin's own `plugin_register_static()`: two threads registering one plugin at once fail.
+- A test never puts a file path in a `gst::parse::launch` string. It names the element and sets `location` as a property, because a Windows path does not survive the launch-string parser (#1434, #1480). Checked in review.
 - A test that requires a GStreamer element must be able to run in CI. Tests that skip on a missing element pass green and guard nothing, so check the package lists of the CI images (`.github/ci-images/`) and the build jobs in `.github/workflows/ci.yml` before relying on one, and add the missing package in the same PR.
 - Exception to the rule above: an element CI cannot have (NDI SDK, a DeckLink card, ASIO) does not hold a fix back. Test the block's own logic with a stand-in, such as its input adaptation into a `fakesink` in place of the hardware sink, and say in the PR body that CI does not run the real element (#969).
 - A test of code that reads or rewrites video timestamps feeds it video with B-frames. x264enc with `tune=zerolatency` or `speed-preset=ultrafast` makes none, and PTS that never step back hid a bug in the MPEG-TS arrival retiming: B-frames went out at the wrong time and video drifted behind audio (#1265).

@@ -3,6 +3,7 @@
 use crate::element::PropertyValue;
 use crate::system_monitor::SystemStats;
 use crate::thread_stats::ThreadStats;
+use crate::vision_mixer::{PipTransforms, Zone};
 use crate::FlowId;
 use serde::{Deserialize, Serialize};
 
@@ -299,7 +300,13 @@ pub enum StromEvent {
         #[cfg_attr(feature = "openapi", schema(value_type = String, format = Uuid))]
         flow_id: FlowId,
         block_instance_id: String,
+        /// Input the take left (0-based). On a vision mixer this is what was
+        /// on PGM, not the index in the request. A PiP has no input index, so
+        /// when PGM held or received one, both fields carry the request's
+        /// indices if it sent both, and otherwise the bus's inputs with `0`
+        /// for the PiP. `VisionMixerStateChanged` names PiPs.
         from_input: usize,
+        /// Input the take landed on (0-based). Same PiP rule as `from_input`.
         to_input: usize,
         transition_type: String,
         duration_ms: u64,
@@ -409,6 +416,25 @@ pub enum StromEvent {
         /// PiP index on PGM, or `None` if PGM is an input.
         program_pip: Option<usize>,
     },
+    /// Vision mixer PiP layout changed. Carries the values now in effect, after
+    /// rects and crops were clamped, not the values the caller sent.
+    VisionMixerPipChanged {
+        #[cfg_attr(feature = "openapi", schema(value_type = String, format = Uuid))]
+        flow_id: FlowId,
+        block_id: String,
+        /// Index of the PiP that changed.
+        pip_index: usize,
+        /// Background input of the PiP, or `None` if it has none.
+        bg: Option<usize>,
+        /// Zones of the PiP, in order.
+        zones: Vec<Zone>,
+        /// Per-source crop, keyed by input index. Sources without a crop are absent.
+        #[cfg_attr(
+            feature = "openapi",
+            schema(value_type = std::collections::HashMap<String, crate::vision_mixer::SourceCrop>)
+        )]
+        transforms: PipTransforms,
+    },
     /// Vision mixer DSK layer toggled
     VisionMixerDskChanged {
         #[cfg_attr(feature = "openapi", schema(value_type = String, format = Uuid))]
@@ -493,6 +519,28 @@ pub enum StromEvent {
         /// The program still changed, without the clip.
         program_changed: bool,
     },
+    /// An MPEG-TS/SRT input with `map_audio_by_pid` assigned its audio outputs
+    /// to the audio streams of the feed. Sent each time the demuxer finishes a
+    /// stream list, so a caller reconnecting with other PIDs sends a new one.
+    MpegTsSrtAudioMap {
+        #[cfg_attr(feature = "openapi", schema(value_type = String, format = Uuid))]
+        flow_id: FlowId,
+        block_id: String,
+        /// One entry per audio output, in output order (`audio_out_0` first).
+        outputs: Vec<AudioOutputMapping>,
+    },
+}
+
+/// What one audio output of an MPEG-TS/SRT input carries, as reported by
+/// [`StromEvent::MpegTsSrtAudioMap`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct AudioOutputMapping {
+    /// PID of the audio stream the output carries, or `None` if the stream-id
+    /// did not give one.
+    pub pid: Option<u32>,
+    /// The feed has no stream for this output, so it carries the first one.
+    pub fallback: bool,
 }
 
 impl StromEvent {
@@ -923,6 +971,21 @@ impl StromEvent {
                     block_id, flow_id, pvw, pgm
                 )
             }
+            StromEvent::VisionMixerPipChanged {
+                flow_id,
+                block_id,
+                pip_index,
+                zones,
+                ..
+            } => {
+                format!(
+                    "Vision mixer {} in flow {}: PiP {} changed ({} zones)",
+                    block_id,
+                    flow_id,
+                    pip_index,
+                    zones.len()
+                )
+            }
             StromEvent::VisionMixerDskChanged {
                 flow_id,
                 block_id,
@@ -1045,6 +1108,17 @@ impl StromEvent {
                     ""
                 }
             ),
+            StromEvent::MpegTsSrtAudioMap {
+                flow_id,
+                block_id,
+                outputs,
+            } => format!(
+                "MPEG-TS/SRT input {} in flow {}: {} audio output(s) mapped, {} fallback",
+                block_id,
+                flow_id,
+                outputs.len(),
+                outputs.iter().filter(|o| o.fallback).count()
+            ),
         }
     }
 
@@ -1097,6 +1171,7 @@ impl StromEvent {
             StromEvent::BufferAgeProbeActivated { .. } => "BufferAgeProbeActivated",
             StromEvent::BufferAgeProbeDeactivated { .. } => "BufferAgeProbeDeactivated",
             StromEvent::VisionMixerStateChanged { .. } => "VisionMixerStateChanged",
+            StromEvent::VisionMixerPipChanged { .. } => "VisionMixerPipChanged",
             StromEvent::VisionMixerDskChanged { .. } => "VisionMixerDskChanged",
             StromEvent::VisionMixerOverlayAlphaChanged { .. } => "VisionMixerOverlayAlphaChanged",
             StromEvent::VisionMixerFtbChanged { .. } => "VisionMixerFtbChanged",
@@ -1106,6 +1181,7 @@ impl StromEvent {
             StromEvent::StingerStarted { .. } => "StingerStarted",
             StromEvent::StingerCompleted { .. } => "StingerCompleted",
             StromEvent::StingerFailed { .. } => "StingerFailed",
+            StromEvent::MpegTsSrtAudioMap { .. } => "MpegTsSrtAudioMap",
         }
     }
 
@@ -1148,6 +1224,7 @@ impl StromEvent {
             | StromEvent::BufferAgeProbeActivated { flow_id, .. }
             | StromEvent::BufferAgeProbeDeactivated { flow_id, .. }
             | StromEvent::VisionMixerStateChanged { flow_id, .. }
+            | StromEvent::VisionMixerPipChanged { flow_id, .. }
             | StromEvent::VisionMixerDskChanged { flow_id, .. }
             | StromEvent::VisionMixerOverlayAlphaChanged { flow_id, .. }
             | StromEvent::VisionMixerFtbChanged { flow_id, .. }
@@ -1155,7 +1232,8 @@ impl StromEvent {
             | StromEvent::StingerCued { flow_id, .. }
             | StromEvent::StingerStarted { flow_id, .. }
             | StromEvent::StingerCompleted { flow_id, .. }
-            | StromEvent::StingerFailed { flow_id, .. } => Some(*flow_id),
+            | StromEvent::StingerFailed { flow_id, .. }
+            | StromEvent::MpegTsSrtAudioMap { flow_id, .. } => Some(*flow_id),
 
             // These only carry a source-side flow id (the flow publishing the output).
             StromEvent::SourceOutputAvailable { source_flow_id, .. }
@@ -1232,6 +1310,7 @@ impl StromEvent {
             | StromEvent::BufferAgeProbeActivated { .. }
             | StromEvent::BufferAgeProbeDeactivated { .. }
             | StromEvent::VisionMixerStateChanged { .. }
+            | StromEvent::VisionMixerPipChanged { .. }
             | StromEvent::VisionMixerDskChanged { .. }
             | StromEvent::VisionMixerOverlayAlphaChanged { .. }
             | StromEvent::VisionMixerFtbChanged { .. }
@@ -1239,7 +1318,8 @@ impl StromEvent {
             | StromEvent::StingerCued { .. }
             | StromEvent::StingerStarted { .. }
             | StromEvent::StingerCompleted { .. }
-            | StromEvent::StingerFailed { .. } => false,
+            | StromEvent::StingerFailed { .. }
+            | StromEvent::MpegTsSrtAudioMap { .. } => false,
         }
     }
 }
@@ -1583,6 +1663,14 @@ mod event_accessor_tests {
                 preview_pip: None,
                 program_pip: None,
             },
+            StromEvent::VisionMixerPipChanged {
+                flow_id: id,
+                block_id: "mix0".to_string(),
+                pip_index: 0,
+                bg: Some(1),
+                zones: vec![],
+                transforms: PipTransforms::new(),
+            },
             StromEvent::VisionMixerDskChanged {
                 flow_id: id,
                 block_id: "mix0".to_string(),
@@ -1654,6 +1742,20 @@ mod event_accessor_tests {
                 reason: "clip missing".to_string(),
                 program_changed: true,
             },
+            StromEvent::MpegTsSrtAudioMap {
+                flow_id: id,
+                block_id: "tsin".to_string(),
+                outputs: vec![
+                    AudioOutputMapping {
+                        pid: Some(0x41),
+                        fallback: false,
+                    },
+                    AudioOutputMapping {
+                        pid: None,
+                        fallback: true,
+                    },
+                ],
+            },
         ]
     }
 
@@ -1661,7 +1763,7 @@ mod event_accessor_tests {
     fn every_variant_event_type_matches_its_serde_wire_tag() {
         let events = one_of_each_variant();
 
-        let variant_count = 49;
+        let variant_count = 51;
         assert_eq!(
             events.len(),
             variant_count,
@@ -1682,6 +1784,36 @@ mod event_accessor_tests {
                 "event_type() disagrees with the serde wire tag for {event:?}"
             );
         }
+    }
+
+    #[test]
+    fn mpegts_srt_audio_map_wire_shape() {
+        let event = StromEvent::MpegTsSrtAudioMap {
+            flow_id: flow_id(),
+            block_id: "tsin".to_string(),
+            outputs: vec![
+                AudioOutputMapping {
+                    pid: Some(65),
+                    fallback: false,
+                },
+                AudioOutputMapping {
+                    pid: None,
+                    fallback: true,
+                },
+            ],
+        };
+        let wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(wire["type"], "MpegTsSrtAudioMap");
+        assert_eq!(wire["data"]["block_id"], "tsin");
+        assert_eq!(wire["data"]["outputs"][0]["pid"], 65);
+        assert_eq!(wire["data"]["outputs"][0]["fallback"], false);
+        assert!(wire["data"]["outputs"][1]["pid"].is_null());
+        assert_eq!(wire["data"]["outputs"][1]["fallback"], true);
+        assert_eq!(event.flow_id(), Some(flow_id()));
+        assert!(!event.is_high_frequency());
+
+        let back: StromEvent = serde_json::from_value(wire).unwrap();
+        assert_eq!(back.event_type(), "MpegTsSrtAudioMap");
     }
 
     #[test]

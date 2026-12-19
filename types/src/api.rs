@@ -97,17 +97,27 @@ pub struct UpdatePropertyRequest {
 }
 
 /// Request to trigger a transition on a compositor block.
+///
+/// A vision mixer holds authoritative PGM/PVW bus state and takes between
+/// those two sources, so `from_input` and `to_input` are accepted and
+/// ignored. A plain compositor holds no such state, and there the two
+/// indices are the only thing naming which pads to animate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[cfg_attr(feature = "validation", derive(garde::Validate))]
 pub struct TriggerTransitionRequest {
-    /// Index of the currently active input (0-based). Required, except for a
-    /// "stinger", which always takes the vision mixer's PGM to its PVW.
+    /// Index of the currently active input (0-based).
+    ///
+    /// Ignored by a vision mixer: an index the client computed can already
+    /// be stale when the request arrives, so honoring it would make every
+    /// take a lost-update race. Required when the block has no live
+    /// PGM/PVW state. A "stinger" never reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "validation", garde(skip))]
     pub from_input: Option<usize>,
-    /// Index of the input to transition to (0-based). Required, except for a
-    /// "stinger".
+    /// Index of the input to transition to (0-based).
+    ///
+    /// Same rule as `from_input`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "validation", garde(skip))]
     pub to_input: Option<usize>,
@@ -700,6 +710,23 @@ pub struct FlowDebugInfo {
     pub running_time_ns: Option<u64>,
     /// Human-readable running_time (how long the pipeline has been playing)
     pub running_time_formatted: Option<String>,
+    /// Wall-clock (UTC) time in nanoseconds since the UNIX epoch, sampled from an
+    /// independent realtime system clock right next to `base_time_ns` and `clock_time_ns`.
+    /// It is read whatever clock the flow itself runs on, so it is available on the
+    /// default monotonic clock too.
+    ///
+    /// Together with `running_time_ns` it anchors the pipeline's running time to the
+    /// wall clock: a buffer with running time `R` was on air at about
+    /// `wall_clock_ns - running_time_ns + R`.
+    ///
+    /// The anchor holds for one PLAYING episode only. Pause and resume, or a restart, change
+    /// the pipeline's base time and with it the offset between wall clock and running
+    /// time; a changed `base_time_ns` shows a new episode, and an anchor taken before it
+    /// must be dropped. Even within an episode the realtime clock is
+    /// slewed by NTP against the pipeline clock, so this is an observation at one
+    /// instant, not a constant: re-anchor often enough for the precision needed. It is
+    /// a single sample, not a per-buffer mapping.
+    pub wall_clock_ns: Option<u64>,
 
     // -- Clock information --
     /// Clock type being used (e.g., "PTP", "Monotonic", "Realtime")
@@ -804,6 +831,70 @@ pub struct SystemInfo {
     /// Server hostname (for generating external URLs)
     #[serde(default)]
     pub hostname: String,
+    // GPU session state (see `GpuSessionInfo`). Absent from servers that predate
+    // it, which deserialize as the default.
+    #[serde(default)]
+    pub gpu_session: GpuSessionInfo,
+}
+
+/// Whether this process can open GPU (CUDA/NVENC) sessions, judged from the
+/// session failures it has already seen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GpuSessionState {
+    /// No `nvcodec` encoder or decoder is registered. Not a fault.
+    #[default]
+    NoGpu,
+    /// No failure seen, or the re-probe after the last failure opened a session
+    /// (a transient shortage such as full VRAM).
+    Ok,
+    /// The re-probe after the last failure could not open a session: this
+    /// process cannot open GPU sessions. Cleared only by a later successful
+    /// re-probe, which runs after the next failure.
+    Failed,
+}
+
+/// The last GPU session failure seen on a flow's bus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct GpuSessionFailure {
+    /// When the failure was seen (ISO 8601 format with timezone)
+    pub at: String,
+    /// Flow whose pipeline posted the error
+    pub flow_id: String,
+    /// Name of the `nvcodec` element that posted the error
+    pub element: String,
+    /// The element's error text
+    pub error: String,
+}
+
+/// The last re-probe of GPU session creation, run after a failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct GpuReprobe {
+    /// When the re-probe finished (ISO 8601 format with timezone)
+    pub at: String,
+    /// Whether the re-probe opened a CUDA context and an NVENC session
+    pub ok: bool,
+    /// Why it failed, when it did
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// GPU session state of the process, reported in the system info. `/health`
+/// does not report it: that stays a liveness check.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct GpuSessionInfo {
+    // State, as judged from the failures seen and the re-probe after them.
+    pub state: GpuSessionState,
+    // The last failure, kept visible after a passing re-probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<GpuSessionFailure>,
+    // The last re-probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reprobe: Option<GpuReprobe>,
 }
 
 impl SystemInfo {
@@ -1387,3 +1478,98 @@ pub struct WhepEndpointResponse {
 /// Former name of [`WhepEndpointResponse`], kept for existing clients. The
 /// JSON shape is the same.
 pub type MultiviewEndpointResponse = WhepEndpointResponse;
+
+/// One input's tile in a Strip Switcher's strip, in pixels of the strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StripTile {
+    /// Input number (`video_in_<input>`) of the tile in the first strip set. With `strip_sets` above 1, while set `s` is shown (the live property `strip_set`), tile `i` shows input `s * strip_inputs + i`.
+    pub input: usize,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A Strip Switcher's strip: its canvas and where each input's tile sits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StripLayout {
+    pub width: u32,
+    pub height: u32,
+    pub columns: usize,
+    pub rows: usize,
+    pub tiles: Vec<StripTile>,
+}
+
+#[cfg(test)]
+mod gpu_session_tests {
+    use super::*;
+
+    #[test]
+    fn system_info_without_gpu_session_still_deserializes() {
+        // What an older server sends: Open Live Ingest deserializes this type
+        // from a pinned release and its test server omits the field.
+        let json = r#"{"version":"0.8.4","git_hash":"a","git_tag":"","git_branch":"main",
+            "git_dirty":false,"build_timestamp":"t"}"#;
+        let info: SystemInfo = serde_json::from_str(json).unwrap();
+        assert_eq!(info.gpu_session, GpuSessionInfo::default());
+    }
+
+    #[test]
+    fn gpu_session_state_names_are_snake_case() {
+        let names: Vec<String> = [
+            GpuSessionState::NoGpu,
+            GpuSessionState::Ok,
+            GpuSessionState::Failed,
+        ]
+        .iter()
+        .map(|s| serde_json::to_string(s).unwrap())
+        .collect();
+        assert_eq!(names, [r#""no_gpu""#, r#""ok""#, r#""failed""#]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clients written against the old schema sent both indices as required
+    /// integers. They must keep deserializing unchanged.
+    #[test]
+    fn transition_request_accepts_legacy_body() {
+        let req: TriggerTransitionRequest = serde_json::from_str(
+            r#"{"from_input":0,"to_input":1,"transition_type":"fade","duration_ms":300}"#,
+        )
+        .expect("legacy body must still deserialize");
+        assert_eq!(req.from_input, Some(0));
+        assert_eq!(req.to_input, Some(1));
+    }
+
+    /// A vision mixer client has no useful index to send, so omitting both
+    /// must be accepted rather than rejected as a missing field.
+    #[test]
+    fn transition_request_accepts_omitted_indices() {
+        let req: TriggerTransitionRequest =
+            serde_json::from_str(r#"{"transition_type":"cut"}"#).expect("indices are optional");
+        assert_eq!(req.from_input, None);
+        assert_eq!(req.to_input, None);
+        assert_eq!(req.transition_type, "cut");
+    }
+
+    /// `skip_serializing_if` keeps the omitted case off the wire entirely
+    /// instead of sending explicit nulls.
+    #[test]
+    fn transition_request_omits_absent_indices() {
+        let json = serde_json::to_string(&TriggerTransitionRequest {
+            from_input: None,
+            to_input: None,
+            transition_type: "cut".to_string(),
+            duration_ms: 0,
+            stinger_clip: None,
+        })
+        .expect("serialize");
+        assert!(!json.contains("from_input"), "got {}", json);
+        assert!(!json.contains("to_input"), "got {}", json);
+    }
+}

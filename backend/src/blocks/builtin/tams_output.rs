@@ -20,6 +20,7 @@
 //! Only pre-encoded material is accepted — raw video/audio is rejected (add an
 //! encoder block upstream). See `docs/archive/TAMS_INTEGRATION_PLAN.md`.
 
+use super::branch_guard::branch_guard_input;
 use super::refusal::{accept_input, audio_refusal, refuse_input, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use crate::tams::auth::TamsAuth;
@@ -664,6 +665,7 @@ impl BlockBuilder for TamsOutputBuilder {
                         vec![MuxStream {
                             pad_name: None,
                             language: meta.language.clone(),
+                            input: Some(format!("audio_in_{}", i)),
                         }],
                         retention,
                         &mut elements,
@@ -726,6 +728,7 @@ impl BlockBuilder for TamsOutputBuilder {
                     streams.push(MuxStream {
                         pad_name: Some(format!("sink_{}", PID_VIDEO)),
                         language: None,
+                        input: Some("video_in_0".to_string()),
                     });
                     collected.push(CollectedFlow {
                         track: Essence::Video.tag(),
@@ -746,6 +749,7 @@ impl BlockBuilder for TamsOutputBuilder {
                     streams.push(MuxStream {
                         pad_name: Some(format!("sink_{}", pid)),
                         language: meta.language.clone(),
+                        input: Some(format!("audio_in_{}", i)),
                     });
                     collected.push(CollectedFlow {
                         track: essence.tag(),
@@ -827,7 +831,7 @@ enum Essence {
 }
 
 impl Essence {
-    /// Internal `identity` input element id, matching the external pad mapping
+    /// Internal branch guard input element id, matching the external pad mapping
     /// (`video_in_0` -> `video_input_0`, `audio_in_{i}` -> `audio_input_{i}`).
     fn input_id(&self) -> String {
         match self {
@@ -848,7 +852,7 @@ impl Essence {
 /// Queue bound of each essence's `appsink` (see `build_flow_chain`).
 const APPSINK_MAX_BUFFERS: u32 = 64;
 
-/// Build one TAMS flow chain: N identity inputs -> (dynamic parsers) -> appsinks
+/// Build one TAMS flow chain: N branch guard inputs -> (dynamic parsers) -> appsinks
 /// -> segmenter (one muxer per fragment) -> segment files. For MP4 each chain has a single essence
 /// (one flow per essence); for MPEG-TS a single chain muxes all essences into one
 /// `format:multi` flow. Wires the per-fragment timerange capture + uploader at start.
@@ -956,16 +960,16 @@ fn build_flow_chain(
         }));
     }
 
-    // One identity input + caps probe per essence, each requesting its own sink pad.
+    // One branch guard input + caps probe per essence, each requesting its own sink pad.
     for (essence_idx, &essence) in inputs.iter().enumerate() {
         let input_id = format!("{}:{}", instance_id, essence.input_id());
-        let input = gst::ElementFactory::make("identity")
-            .name(&input_id)
-            .build()
-            .map_err(|e| BlockBuildError::ElementCreation(format!("identity: {}", e)))?;
-        let src_pad = input
-            .static_pad("src")
-            .ok_or_else(|| BlockBuildError::ElementCreation("identity has no src pad".into()))?;
+        // The branch guard keeps a failure of this branch (a muxer or segmenter
+        // refusing a buffer) from going back through the source's tee and stopping
+        // the source and the other branches (#1354, #962).
+        let input = branch_guard_input(&input_id)?;
+        let src_pad = input.static_pad("src").ok_or_else(|| {
+            BlockBuildError::ElementCreation("branch guard has no src pad".into())
+        })?;
 
         let parser_inserted = Arc::new(AtomicBool::new(false));
         let sink_weak = sinks[essence_idx].downgrade();

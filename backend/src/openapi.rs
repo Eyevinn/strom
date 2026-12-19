@@ -19,6 +19,7 @@ use strom_types::api::{
     UpdatePipConfigRequest, UpdatePipConfigResponse, UpdatePropertyRequest, VisionMixerState,
     WebRtcConnectionStats, WebRtcStats, WebRtcStatsResponse,
 };
+use strom_types::api::{GpuReprobe, GpuSessionFailure, GpuSessionInfo, GpuSessionState};
 use strom_types::audioprocessor::AudioProcessorGovernorState;
 use strom_types::auth::{LoginRequest, LoginResponse};
 use strom_types::block::{
@@ -54,6 +55,7 @@ use strom_types::ports::{
     AssignPortsRequest, CreateReservationRequest, PortEntry, PortInUse, PortPoolStatus,
     PortReservation, PortSpan, PortState, RenewReservationRequest,
 };
+use strom_types::process_threads::{ProcessThreadCpu, ProcessThreadStats};
 use strom_types::stats::{BlockStats, StatMetadata, StatValue, Statistic};
 use strom_types::whep::{IceServer, IceServersResponse, WhepStreamInfo, WhepStreamsResponse};
 use utoipa::openapi::schema::{Discriminator, Schema};
@@ -96,6 +98,7 @@ use utoipa::OpenApi;
         crate::api::vision_mixer_page::get_multiview_endpoint,
         crate::api::vision_mixer_page::get_pgm_endpoint,
         crate::api::whep_endpoint::get_whep_endpoint,
+        crate::api::strip_switcher::get_strip_layout,
         crate::api::flows::animate_input,
         crate::api::flows::debug_graph,
         crate::api::flows::get_flow_pad_caps,
@@ -135,6 +138,7 @@ use utoipa::OpenApi;
         crate::api::version::get_version,
         crate::api::capabilities::get_capabilities,
         crate::api::system_clock::get_system_clock,
+        crate::api::system_threads::get_system_threads,
         crate::api::logging::get_log_level,
         crate::api::logging::set_log_level,
         crate::api::logging::get_gst_log_level,
@@ -201,6 +205,7 @@ use utoipa::OpenApi;
         crate::api::replay::replay_diagnostics,
         crate::api::replay::get_source_offsets,
         crate::api::replay::patch_source_offsets,
+        crate::api::replay::replay_still,
         crate::api::mediaplayer::seek_player,
         crate::api::mediaplayer::goto_file,
         // Probe endpoints
@@ -270,7 +275,13 @@ use utoipa::OpenApi;
             ExternalPads,
             ExternalPad,
             SystemInfo,
+            GpuSessionInfo,
+            GpuSessionState,
+            GpuSessionFailure,
+            GpuReprobe,
             SystemClockInfo,
+            ProcessThreadStats,
+            ProcessThreadCpu,
             LogLevelResponse,
             SetLogLevelRequest,
             GstLogLevelResponse,
@@ -335,6 +346,8 @@ use utoipa::OpenApi;
             strom_types::vision_mixer::Zone,
             strom_types::vision_mixer::ZoneBorder,
             strom_types::api::WhepEndpointResponse,
+            strom_types::api::StripLayout,
+            strom_types::api::StripTile,
             strom_types::replay::ReplayTimeDomain,
             strom_types::replay::ReplayInstant,
             strom_types::replay::ReplayFrame,

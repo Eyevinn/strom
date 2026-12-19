@@ -110,6 +110,14 @@ pub struct DecodeRecord {
 /// State and telemetry of one player in the group.
 pub struct PlayerStats {
     pub block_id: String,
+    /// The player has an audio output (`audio` on, real time): it appears in
+    /// the state's `audio_levels`.
+    pub has_audio: AtomicBool,
+    /// Level of the audio pushed (tick thread writes).
+    pub audio_levels: super::super::audio::AudioLevels,
+    /// The labels of the audio tracks the player found in its source, one per
+    /// track (`None` where the source gives none). The length is the count.
+    pub audio_track_labels: Mutex<Vec<Option<String>>>,
     pub config: PlayerConfig,
     /// TAI extent of the player's source, `[start, end)` (source time).
     pub start_tai: AtomicI64,
@@ -172,6 +180,9 @@ pub struct PlayerStats {
     pub frame_rate_missing: AtomicBool,
     /// [`TimeDomain`] of the source, as u8.
     time_domain: AtomicU8,
+    /// Duration of the source's newest segment, ns, or [`UNKNOWN`]: the step
+    /// its live edge makes.
+    segment_ns: AtomicI64,
     index_view: Mutex<IndexView>,
     /// The source shown now (the build's, or the last one switched to).
     ident: Mutex<SourceIdent>,
@@ -185,6 +196,24 @@ pub struct PlayerStats {
 }
 
 impl PlayerStats {
+    /// The player decoded a segment with `count` audio tracks. The labels
+    /// stay as they were for the tracks that were there, and are `None` for
+    /// new ones.
+    pub fn note_audio_tracks(&self, count: usize) {
+        lock(&self.audio_track_labels).resize(count, None);
+    }
+
+    /// The labels of the tracks the source names (see
+    /// [`TrackIds::label`](super::super::track_ids::TrackIds::label)), for
+    /// the tracks found. A track the source names no label for keeps its.
+    pub fn note_audio_labels(&self, ids: &super::super::track_ids::TrackIds) {
+        for (k, slot) in lock(&self.audio_track_labels).iter_mut().enumerate() {
+            if let Some(l) = ids.label(k) {
+                *slot = Some(l.to_string());
+            }
+        }
+    }
+
     pub fn new(block_id: &str) -> Self {
         Self::with_config(block_id, PlayerConfig::default())
     }
@@ -198,6 +227,9 @@ impl PlayerStats {
         let offset_ns = source_offsets::lookup(config.flow_id, &ident).unwrap_or(config.offset_ns);
         Self {
             block_id: block_id.to_string(),
+            has_audio: AtomicBool::new(false),
+            audio_levels: Default::default(),
+            audio_track_labels: Mutex::new(Vec::new()),
             ident: Mutex::new(ident),
             offset_ns: AtomicI64::new(offset_ns),
             pending_source: Mutex::new(None),
@@ -239,6 +271,7 @@ impl PlayerStats {
             decode_log: Mutex::new(std::collections::VecDeque::new()),
             frame_rate_missing: AtomicBool::new(false),
             time_domain: AtomicU8::new(TimeDomain::Unknown as u8),
+            segment_ns: AtomicI64::new(UNKNOWN),
             index_view: Mutex::new(IndexView::default()),
         }
     }
@@ -292,6 +325,8 @@ impl PlayerStats {
         *lock(&self.grid) = from.grid();
         self.time_domain
             .store(from.time_domain.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.segment_ns
+            .store(from.segment_ns.load(Ordering::Relaxed), Ordering::Relaxed);
         *lock(&self.index_view) = from.index_view();
         self.frame_rate_missing.store(
             from.frame_rate_missing.load(Ordering::Relaxed),
@@ -408,6 +443,17 @@ impl PlayerStats {
         } else {
             ReplayReady::Warming
         }
+    }
+
+    /// The duration of the source's newest segment.
+    pub fn set_segment_ns(&self, ns: i64) {
+        self.segment_ns.store(ns, Ordering::Relaxed);
+    }
+
+    /// The duration of the source's newest segment, if known.
+    pub fn segment_ns(&self) -> Option<i64> {
+        let v = self.segment_ns.load(Ordering::Relaxed);
+        (v != UNKNOWN && v > 0).then_some(v)
     }
 
     pub fn set_index_view(&self, v: IndexView) {

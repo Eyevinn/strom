@@ -162,6 +162,19 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSProcessInfo",
     "NSString",
 ] }
+# Keeps headless Strom out of the Dock: see backend/src/macos_dock.rs. Also
+# already in the tree via eframe/winit.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSResponder",
+    "NSRunningApplication",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFRunLoop",
+] }
 
 [target.'cfg(windows)'.dependencies]
 # Intel graphics driver version via DXGI (gst::demote_qsv_plugin, #1163).
@@ -206,6 +219,11 @@ path = "tests/api_tests.rs"
 name = "bus_signal_watch_balance_test"
 path = "tests/bus_signal_watch_balance_test.rs"
 
+# Registers a cudadownload stand-in under the real name.
+[[test]]
+name = "gpu_session_bus_error_test"
+path = "tests/gpu_session_bus_error_test.rs"
+
 # The GStreamer floor job (check-floor) builds and runs only this one.
 [[test]]
 name = "gst_floor_smoke_test"
@@ -221,6 +239,23 @@ path = "tests/ice_preflight_test.rs"
 name = "isobmff_plugin_test"
 path = "tests/isobmff_plugin_test.rs"
 
+# Counts the open file descriptors of the whole process, which other tests in a shared
+# process open and close while it counts (#1044).
+[[test]]
+name = "media_player_fd_test"
+path = "tests/media_player_fd_test.rs"
+
+# Ends the process with a watchdog if the player hangs (#963, #1422): in the shared `it` binary
+# that would take every other test down with it.
+[[test]]
+name = "media_player_control_test"
+path = "tests/media_player_control_test.rs"
+
+# Sets GST_TRACERS=leaks, which GStreamer reads once in gst::init() for the whole process.
+[[test]]
+name = "media_player_stream_leak_test"
+path = "tests/media_player_stream_leak_test.rs"
+
 # Registers stand-ins under the real ndisrc and ndisrcdemux names.
 [[test]]
 name = "ndi_input_native_video_test"
@@ -230,12 +265,6 @@ path = "tests/ndi_input_native_video_test.rs"
 [[test]]
 name = "ndi_output_input_memory_test"
 path = "tests/ndi_output_input_memory_test.rs"
-
-# Its raw-video refusal never fires in the shared process (Windows 3/3, Linux
-# 2/4), though it passes on its own. The cause is not found: #1254.
-[[test]]
-name = "mpegtssrt_multi_video_test"
-path = "tests/mpegtssrt_multi_video_test.rs"
 
 # Counts every GStreamer critical in the process.
 [[test]]
@@ -302,11 +331,33 @@ path = "tests/vision_mixer_input_format_test.rs"
 name = "whep_fanout_bench"
 path = "tests/whep_fanout_bench.rs"
 
+# Counts the memory, threads and open file descriptors of the whole process, which other
+# tests in a shared process change while it counts, and shortens the reconnect schedule of
+# every WHEP Input in its process (#1356).
+[[test]]
+name = "whep_input_failed_attempts_test"
+path = "tests/whep_input_failed_attempts_test.rs"
+
+# The acceptance guard of #1356 (media returns after two server restarts). It shortens the
+# reconnect schedule of every WHEP Input in its process, and it has to report on its own:
+# the shared `it` binary was ended by its 300 s watchdog before this late-sorting test
+# printed a result (#1422). Maintainers decided on #1356 (2026-12-18) that it gets its own
+# target until #1422 is settled.
+[[test]]
+name = "whep_input_reconnect_test"
+path = "tests/whep_input_reconnect_test.rs"
+
 # Aborts the process if its guard regresses (#1283); an abort would end every
 # test in its binary and not name this one.
 [[test]]
 name = "whep_output_repeated_ice_complete_test"
 path = "tests/whep_output_repeated_ice_complete_test.rs"
+
+# Aborts the process if its guard regresses (#1289); an abort would end every
+# test in its binary and not name this one.
+[[test]]
+name = "whip_input_repeated_ice_complete_test"
+path = "tests/whip_input_repeated_ice_complete_test.rs"
 
 # Re-ranks a factory to NONE and counts every GStreamer critical in the process.
 [[test]]

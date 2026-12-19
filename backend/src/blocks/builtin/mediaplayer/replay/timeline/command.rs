@@ -213,9 +213,55 @@ impl ReplayTimeline {
             command: cmd,
             client_ref,
         } = req;
-        let b = self
-            .bounds()
-            .ok_or_else(|| conflict("the group has no media yet"))?;
+        let b = self.bounds();
+        match &cmd {
+            Command::Follow {
+                group,
+                offset_ms,
+                live_while_held,
+            } => {
+                if b.is_none() {
+                    return Err(conflict("the group has no media yet"));
+                }
+                return self.apply_follow(
+                    group,
+                    offset_ms.unwrap_or(0),
+                    live_while_held.unwrap_or(false),
+                    client_ref,
+                    now,
+                );
+            }
+            // Ending a follow needs no media of the group's own: a follower whose
+            // media is gone must still be able to leave.
+            Command::Unfollow {} => return self.apply_unfollow(client_ref, now, b.as_ref()),
+            // The audio switch is not motion: a follower takes it too (its
+            // players read it), and answers with its leader's cursor.
+            Command::Audio { on, audio_tracks } if self.following().is_some() => {
+                self.set_audio_tracks(audio_tracks)?;
+                self.audio_on.store(*on, Ordering::Relaxed);
+                let (tai, speed) = self
+                    .cursor_tai(now)
+                    .ok_or_else(|| conflict("the leader has no media"))?;
+                return Ok(Applied {
+                    tai,
+                    speed,
+                    region: None,
+                    live: false,
+                    ramp: None,
+                    mark: None,
+                    client_ref,
+                });
+            }
+            _ => {
+                if let Some(f) = self.following() {
+                    return Err(conflict(format!(
+                        "following group '{}': unfollow first",
+                        f.group
+                    )));
+                }
+            }
+        }
+        let b = b.ok_or_else(|| conflict("the group has no media yet"))?;
         let reference = self.reference();
         let domain = self.time_domain();
         if let Command::Mark { label, at } = cmd {
@@ -231,7 +277,7 @@ impl ReplayTimeline {
             // Before the anchor is locked: a mark reads the players.
             let at = {
                 let a = lock(&self.anchor);
-                let cur = eval(&a, now, &b, self.live_params(&b)).tai;
+                let cur = eval(&a, now, &b, self.live_params(&b, now)).tai;
                 let output = self.output_grid();
                 at.map(|at| self.resolve(&at, &b, cur, domain, output, "mark at"))
                     .transpose()?
@@ -254,6 +300,23 @@ impl ReplayTimeline {
         }
         if let Command::CueNext { .. } | Command::ClearQueue {} = cmd {
             return self.apply_queue(cmd, client_ref, now, &b, self.output_grid());
+        }
+        if let Command::Audio { on, audio_tracks } = &cmd {
+            // Not motion: the switch and the track choice are read by the
+            // players' audio output. A bad index refuses the whole command.
+            self.set_audio_tracks(audio_tracks)?;
+            self.audio_on.store(*on, Ordering::Relaxed);
+            let mut a = lock(&self.anchor);
+            let (cur, cur_speed) = self.advance(&mut a, now, &b);
+            return Ok(Applied {
+                tai: cur,
+                speed: cur_speed,
+                region: a.region,
+                live: a.live,
+                ramp: ramp_view(&a, now),
+                mark: None,
+                client_ref,
+            });
         }
         if let Command::Source { .. } = cmd {
             // The switch is the player's (see `apply`): the motion stays.
@@ -442,7 +505,7 @@ impl ReplayTimeline {
                     }
                     self.margin_set_ns.store(ms_to_ns(*ms), Ordering::Relaxed);
                 }
-                (self.live_target(&b), 1.0, Cue::Drop)
+                (self.live_target(&b, now), 1.0, Cue::Drop)
             }
             Command::Cue {
                 in_point,
@@ -476,9 +539,12 @@ impl ReplayTimeline {
                 (cur, cur_speed, Cue::Keep)
             }
             Command::Mark { .. }
+            | Command::Audio { .. }
             | Command::Source { .. }
             | Command::CueNext { .. }
-            | Command::ClearQueue {} => unreachable!("handled above"),
+            | Command::ClearQueue {}
+            | Command::Follow { .. }
+            | Command::Unfollow {} => unreachable!("handled above"),
         };
         // Clamp to the media, so later moves start from what is shown, then
         // keep the cue only if it holds the cursor.
@@ -497,7 +563,7 @@ impl ReplayTimeline {
             ramp,
             region,
             live,
-            catch_up: tai < self.live_target(&b),
+            catch_up: tai < self.live_target(&b, now),
         };
         // The cue's ref: a new cue takes the command's; a play of the held
         // cue with a ref takes that; a queued clip a play starts, the clip's;

@@ -1459,6 +1459,214 @@ fn reverse_play_until_the_cursor_is_refused_as_forward_is() {
 }
 
 #[test]
+fn audio_levels_are_keyed_by_block_id_and_only_for_players_with_audio() {
+    let (tl, p) = one_player(INGEST, TimeDomain::Tai);
+    // No audio output: nothing listed.
+    let s = tl.state();
+    assert!(s.audio_levels.is_empty());
+    assert_eq!(
+        serde_json::to_value(&s).unwrap()["audio_levels"],
+        serde_json::json!({})
+    );
+    // An audio output, silent: -120, never null.
+    p.has_audio.store(true, Ordering::Relaxed);
+    let v = serde_json::to_value(tl.state()).unwrap();
+    assert_eq!(
+        v["audio_levels"][p.block_id.as_str()],
+        serde_json::json!({"peak": [-120.0, -120.0], "rms": [-120.0, -120.0]})
+    );
+    // A tick of full-scale audio, then a silent one (muted, paused...).
+    p.audio_levels.update(Some(&vec![1.0; 1920]), 20_000_000);
+    let l = &tl.state().audio_levels[&p.block_id];
+    assert!(l.peak[0] > -0.1 && l.rms[1] > -0.1);
+    p.audio_levels.update(None, 20_000_000);
+    let l = &tl.state().audio_levels[&p.block_id];
+    assert_eq!(l.rms, [-120.0, -120.0]);
+    assert!(
+        l.peak[0] < -1.0 && l.peak[0] > -3.0,
+        "peak decays: {:?}",
+        l.peak
+    );
+}
+
+#[test]
+fn the_audio_switch_is_on_by_default_and_does_not_move_the_group() {
+    let p = player("cam0", BASE, BASE + 60 * S, Some((50, 1)));
+    let tl = timeline_of(std::slice::from_ref(&p));
+    assert!(tl.state().audio);
+    let before = tl.apply_at(Command::Speed { speed: 0.5 }, 0).unwrap();
+    let r = tl
+        .apply_at(
+            Command::Audio {
+                on: false,
+                audio_tracks: None,
+            },
+            0,
+        )
+        .unwrap();
+    assert_eq!(r.speed, before.speed);
+    assert!(!tl.state().audio);
+    tl.apply_at(
+        Command::Audio {
+            on: true,
+            audio_tracks: None,
+        },
+        0,
+    )
+    .unwrap();
+    assert!(tl.state().audio);
+    tl.apply_at(
+        Command::Audio {
+            on: false,
+            audio_tracks: None,
+        },
+        0,
+    )
+    .unwrap();
+    tl.unregister_player(&p);
+    tl.register_player(&p);
+    assert!(tl.audio_on(), "a new run starts with audio on");
+}
+
+fn audio_cmd(on: bool, tracks: Option<Vec<u32>>) -> Command {
+    Command::Audio {
+        on,
+        audio_tracks: tracks,
+    }
+}
+
+#[test]
+fn audio_tracks_command_sets_the_selection_and_absent_means_all() {
+    let p = player("cam0", BASE, BASE + 60 * S, Some((50, 1)));
+    let tl = timeline_of(std::slice::from_ref(&p));
+    assert_eq!(tl.state().audio_tracks, None);
+    assert_eq!(tl.audio_track_mask(), super::super::audio::TrackMask::ALL);
+    // A subset, sorted and without repeats.
+    let before = tl.apply_at(Command::Speed { speed: 0.5 }, 0).unwrap();
+    let r = tl
+        .apply_at(audio_cmd(true, Some(vec![2, 0, 2])), 0)
+        .unwrap();
+    assert_eq!(r.speed, before.speed, "not motion");
+    assert_eq!(tl.state().audio_tracks, Some(vec![0, 2]));
+    assert!(tl.audio_track_mask().has(0) && !tl.audio_track_mask().has(1));
+    // Empty is silence, and is reported as such (not as all).
+    tl.apply_at(audio_cmd(true, Some(vec![])), 0).unwrap();
+    assert_eq!(tl.state().audio_tracks, Some(vec![]));
+    assert!(!tl.audio_track_mask().has(0));
+    let v = serde_json::to_value(tl.state()).unwrap();
+    assert_eq!(v["audio_tracks"], serde_json::json!([]));
+    // Absent means all again.
+    tl.apply_at(audio_cmd(true, Some(vec![1])), 0).unwrap();
+    tl.apply_at(audio_cmd(false, None), 0).unwrap();
+    assert_eq!(tl.state().audio_tracks, None);
+    assert_eq!(
+        serde_json::to_value(tl.state()).unwrap()["audio_tracks"],
+        serde_json::Value::Null
+    );
+    // A new run starts with all.
+    tl.apply_at(audio_cmd(true, Some(vec![1])), 0).unwrap();
+    tl.unregister_player(&p);
+    tl.register_player(&p);
+    assert_eq!(tl.audio_tracks(), None, "a new run starts with all tracks");
+}
+
+#[test]
+fn an_audio_tracks_index_over_the_cap_is_refused_and_changes_nothing() {
+    let p = player("cam0", BASE, BASE + 60 * S, Some((50, 1)));
+    let tl = timeline_of(std::slice::from_ref(&p));
+    tl.apply_at(audio_cmd(true, Some(vec![1])), 0).unwrap();
+    let cap = strom_types::replay::MAX_AUDIO_TRACKS as u32;
+    // The last valid index is accepted.
+    tl.apply_at(audio_cmd(true, Some(vec![cap - 1])), 0)
+        .unwrap();
+    for bad in [vec![0, cap], vec![u32::MAX]] {
+        let e = tl.apply_at(audio_cmd(false, Some(bad)), 0).unwrap_err();
+        assert!(matches!(e, CommandError::OutOfRange(_)), "{e:?}");
+        assert!(matches!(
+            e.code(),
+            strom_types::replay::ReplayErrorCode::OutOfRange
+        ));
+    }
+    assert_eq!(tl.state().audio_tracks, Some(vec![cap - 1]));
+    assert!(tl.state().audio, "the switch was not changed either");
+}
+
+#[test]
+fn audio_tracks_parses_from_the_wire_and_a_typo_is_still_refused() {
+    let r = parse_command(serde_json::json!({
+        "cmd": "audio", "on": true, "audio_tracks": [1, 3], "client_ref": "x"
+    }))
+    .unwrap();
+    assert_eq!(r.command, audio_cmd(true, Some(vec![1, 3])));
+    let r = parse_command(serde_json::json!({"cmd": "audio", "on": true})).unwrap();
+    assert_eq!(r.command, audio_cmd(true, None));
+    assert!(
+        parse_command(serde_json::json!({"cmd": "audio", "on": true, "audio_track": [1]})).is_err()
+    );
+}
+
+#[test]
+fn the_state_reports_track_count_and_labels_per_player() {
+    let (tl, p) = one_player(INGEST, TimeDomain::Tai);
+    // No audio output: nothing listed.
+    assert!(tl.state().audio_track_info.is_empty());
+    assert_eq!(
+        serde_json::to_value(tl.state()).unwrap()["audio_track_info"],
+        serde_json::json!({})
+    );
+    // An audio output that has found nothing yet: zero, never missing.
+    p.has_audio.store(true, Ordering::Relaxed);
+    let v = serde_json::to_value(tl.state()).unwrap();
+    assert_eq!(
+        v["audio_track_info"][p.block_id.as_str()],
+        serde_json::json!({"count": 0, "labels": []})
+    );
+    // Three tracks found: no labels yet, `null` each.
+    p.note_audio_tracks(3);
+    let v = serde_json::to_value(tl.state()).unwrap();
+    assert_eq!(
+        v["audio_track_info"][p.block_id.as_str()],
+        serde_json::json!({"count": 3, "labels": [null, null, null]})
+    );
+    // A later segment with fewer tracks.
+    p.note_audio_tracks(1);
+    assert_eq!(tl.state().audio_track_info[&p.block_id].count, 1);
+}
+
+#[test]
+fn audio_track_labels_come_from_the_source_members() {
+    use crate::blocks::builtin::mediaplayer::replay::track_ids::{AudioMember, TrackIds};
+    let (tl, p) = one_player(INGEST, TimeDomain::Tai);
+    p.has_audio.store(true, Ordering::Relaxed);
+    let member = |role: &str, pid: u32, k: usize| AudioMember {
+        role: role.to_string(),
+        pid: Some(pid),
+        format_track_index: Some(k),
+    };
+    let ids = TrackIds::from_members(&[member("Commentary", 0x43, 1), member("audio-0", 0x42, 0)])
+        .unwrap();
+    p.note_audio_tracks(3);
+    p.note_audio_labels(&ids);
+    let v = serde_json::to_value(tl.state()).unwrap();
+    assert_eq!(
+        v["audio_track_info"][p.block_id.as_str()],
+        serde_json::json!({"count": 3, "labels": [null, "Commentary", null]})
+    );
+}
+
+#[test]
+fn an_older_state_without_the_new_fields_still_deserializes() {
+    let (tl, _p) = one_player(INGEST, TimeDomain::Tai);
+    let mut v = serde_json::to_value(tl.state()).unwrap();
+    let o = v.as_object_mut().unwrap();
+    o.remove("audio_tracks");
+    o.remove("audio_track_info");
+    let s: strom_types::replay::ReplayState = serde_json::from_value(v).unwrap();
+    assert_eq!(s.audio_tracks, None);
+    assert!(s.audio_track_info.is_empty());
+}
+
+#[test]
 fn a_new_run_resets_margin_follow_live_edge_and_latency() {
     let old = player("cam0", BASE, BASE + 60 * S, Some((50, 1)));
     let tl = timeline_of(std::slice::from_ref(&old));
@@ -1815,4 +2023,235 @@ fn a_clip_in_point_in_utc_starts_on_the_frame_that_covers_it() {
 
 mod v2;
 
+mod follow;
 mod queue;
+
+thread_local! {
+    /// The wall clock (TAI ns) of a test that simulates one.
+    pub(crate) static TEST_WALL: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// One flow of a simulated live recording: its polls see the index at a
+/// phase of their own.
+struct SimFlow {
+    tl: ReplayTimeline,
+    p: Arc<PlayerStats>,
+    /// Wall time (ns since the simulation's start) the flow started at.
+    started: i64,
+    /// Phase of its polls within a segment.
+    phase: i64,
+    polled: i64,
+}
+
+pub(crate) const WALL0: i64 = 1_800_000_000_000_000_000;
+const SEG: i64 = 500 * MS;
+/// A segment ending at `e` is in the index `UPLOAD` after `e`.
+const UPLOAD: i64 = 300 * MS;
+/// The recorder's segment ends sit at this phase on the wall clock.
+const REC_PHASE: i64 = 123 * MS;
+
+impl SimFlow {
+    fn new(store: &str, started: i64, phase: i64, margin_ms: u64) -> Self {
+        let p = player_with(
+            "cam",
+            WALL0 - 100 * S,
+            WALL0 - 100 * S + SEG,
+            Some((25, 1)),
+            PlayerConfig {
+                live_margin_ms: Some(margin_ms),
+                store: Some(store.to_string()),
+                ..Default::default()
+            },
+        );
+        p.set_time_domain(TimeDomain::Tai);
+        p.set_segment_ns(SEG);
+        let tl = timeline_of(std::slice::from_ref(&p));
+        tl.wall_k.store(WALL0 + started, Ordering::Relaxed);
+        Self {
+            tl,
+            p,
+            started,
+            phase,
+            polled: 0,
+        }
+    }
+
+    /// The flow's running time at simulation time `t`.
+    fn rt(&self, t: i64) -> i64 {
+        t - self.started
+    }
+
+    /// The poll at simulation time `t` (one per segment): the newest segment
+    /// in the index then.
+    fn poll(&mut self, t: i64) {
+        TEST_WALL.with(|w| w.set(Some(WALL0 + t)));
+        let newest = (WALL0 + t - UPLOAD - REC_PHASE).div_euclid(SEG) * SEG + REC_PHASE;
+        self.p.end_tai.store(newest, Ordering::Relaxed);
+        self.polled = t;
+        self.tl.bounds();
+    }
+}
+
+/// What a simulated run saw.
+struct SimRun {
+    /// Largest step of a cursor from one 10 ms sample to the next, less the
+    /// 10 ms it should move.
+    step: i64,
+    /// Largest distance between the two flows' cursors.
+    apart: i64,
+}
+
+/// Two flows of one store: A starts at 10.0 s, B at `b_start`; A polls the
+/// index 100 ms and B `b_phase` after each segment boundary. `skip(flow, k)`
+/// says the k-th poll of a flow (counted from t = 0) finds nothing new (late,
+/// or failed). The cursors are sampled every 10 ms from `from` to `until`.
+fn simulate(
+    store: &str,
+    b_start: i64,
+    b_phase: i64,
+    margin_ms: u64,
+    from: i64,
+    until: i64,
+    skip: impl Fn(usize, i64) -> bool,
+) -> SimRun {
+    let mut flows = [
+        SimFlow::new(store, 10 * S, 100 * MS, margin_ms),
+        SimFlow::new(store, b_start, b_phase, margin_ms),
+    ];
+    let mut run = SimRun { step: 0, apart: 0 };
+    let mut last: [Option<i64>; 2] = [None, None];
+    let mut t = 10 * S;
+    while t <= until {
+        TEST_WALL.with(|w| w.set(Some(WALL0 + t)));
+        for (i, f) in flows.iter_mut().enumerate() {
+            if t < f.started {
+                continue;
+            }
+            let due = (t - f.phase).rem_euclid(SEG) == 0;
+            if (due && !skip(i, t.div_euclid(SEG))) || t == f.started {
+                f.poll(t);
+            }
+            TEST_WALL.with(|w| w.set(Some(WALL0 + t)));
+            if t == f.started {
+                f.tl.apply_at(Command::Live { margin_ms: None }, f.rt(t))
+                    .unwrap();
+            }
+        }
+        if t % (10 * MS) == 0 {
+            let c: Vec<Option<i64>> = flows
+                .iter()
+                .map(|f| (t >= f.started).then(|| f.tl.tai_at(f.rt(t)).unwrap()))
+                .collect();
+            for i in 0..2 {
+                if let (Some(now), Some(before)) = (c[i], last[i]) {
+                    run.step = run.step.max((now - before - 10 * MS).abs());
+                }
+                last[i] = c[i];
+            }
+            if t >= from {
+                if let (Some(a), Some(b)) = (c[0], c[1]) {
+                    run.apart = run.apart.max((a - b).abs());
+                }
+            }
+        }
+        t += 10 * MS;
+    }
+    TEST_WALL.with(|w| w.set(None));
+    run
+}
+
+/// Two flows of one store that start at different moments, polling at
+/// different phases, follow the same live edge: where each on the edge it
+/// knew at its start would stay a step apart.
+#[test]
+fn two_flows_of_one_store_follow_the_same_live_edge() {
+    let r = simulate(
+        "sim://two-flows",
+        13_300 * MS,
+        400 * MS,
+        800,
+        16 * S,
+        40 * S,
+        |_, _| false,
+    );
+    assert!(r.apart < 40 * MS, "cursors {} ms apart", r.apart / MS);
+    assert!(r.step < 40 * MS, "a step of {} ms", r.step / MS);
+}
+
+/// A flow that starts with a lag another flow later beats: the shared lag
+/// moves slowly, so the cursor drifts to the new line (no step) and the two
+/// flows agree throughout.
+#[test]
+fn a_lag_change_from_a_second_flow_is_a_drift() {
+    let r = simulate(
+        "sim://lag-change",
+        13_300 * MS,
+        300 * MS,
+        800,
+        14 * S,
+        120 * S,
+        |_, _| false,
+    );
+    assert!(r.apart < 40 * MS, "cursors {} ms apart", r.apart / MS);
+    assert!(r.step < 40 * MS, "a step of {} ms", r.step / MS);
+}
+
+/// A poll that is a segment late (the index is stale for a while): the
+/// cursor goes on, it is not moved.
+#[test]
+fn a_late_poll_does_not_move_the_cursor() {
+    let r = simulate(
+        "sim://late-poll",
+        13_300 * MS,
+        400 * MS,
+        1500,
+        16 * S,
+        40 * S,
+        |_, k| k == 60,
+    );
+    assert!(r.apart < 40 * MS, "cursors {} ms apart", r.apart / MS);
+    assert!(r.step < 40 * MS, "a step of {} ms", r.step / MS);
+}
+
+/// The index gets nothing for two polls on both flows (a failed segment
+/// fetch or list, as the real run showed): the cursor holds at the edge of
+/// the media at most, and goes on from there; no step either way.
+#[test]
+fn failed_polls_hold_the_cursor_and_do_not_jump_it() {
+    let r = simulate(
+        "sim://failed-poll",
+        13_300 * MS,
+        400 * MS,
+        800,
+        16 * S,
+        40 * S,
+        |_, k| (60..=61).contains(&k),
+    );
+    assert!(r.step < 40 * MS, "a step of {} ms", r.step / MS);
+}
+
+/// The wall clock's edge is used only where the index has media: with a
+/// segment not uploaded yet, or the store down, the cursor stays on media.
+#[test]
+fn the_wall_clock_edge_never_points_past_the_media() {
+    let store = "sim://store-down";
+    let mut f = SimFlow::new(store, 10 * S, 100 * MS, 800);
+    let mut t = 10 * S;
+    while t <= 12 * S {
+        if (t - f.phase).rem_euclid(SEG) == 0 || t == f.started {
+            f.poll(t);
+        }
+        t += 10 * MS;
+    }
+    TEST_WALL.with(|w| w.set(Some(WALL0 + 12 * S)));
+    f.tl.apply_at(Command::Live { margin_ms: None }, f.rt(12 * S))
+        .unwrap();
+    // The store goes down: no more polls, the wall clock goes on.
+    let live_end = f.p.end_tai.load(Ordering::Relaxed);
+    for t in (12 * S..40 * S).step_by(100 * MS as usize) {
+        TEST_WALL.with(|w| w.set(Some(WALL0 + t)));
+        let c = f.tl.tai_at(f.rt(t)).unwrap();
+        assert!(c < live_end, "t {}: cursor past the media", t / S);
+    }
+    TEST_WALL.with(|w| w.set(None));
+}

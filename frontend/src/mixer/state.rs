@@ -28,7 +28,7 @@ impl MixerEditor {
             main_comp_knee: DEFAULT_COMP_KNEE,
             main_eq_enabled: false,
             main_eq_bands: DEFAULT_EQ_BANDS,
-            main_limiter_enabled: false,
+            main_limiter_enabled: true,
             main_limiter_threshold: DEFAULT_LIMITER_THRESHOLD,
             api,
             status: String::new(),
@@ -550,7 +550,7 @@ impl MixerEditor {
         self.main_comp_knee = DEFAULT_COMP_KNEE;
         self.main_eq_enabled = false;
         self.main_eq_bands = DEFAULT_EQ_BANDS;
-        self.main_limiter_enabled = false;
+        self.main_limiter_enabled = true;
         self.main_limiter_threshold = DEFAULT_LIMITER_THRESHOLD;
 
         // Aux masters

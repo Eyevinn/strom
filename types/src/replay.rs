@@ -9,6 +9,7 @@
 //! lengths milliseconds, and frames only relative steps (`jog`).
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[cfg(feature = "openapi")]
 use utoipa::ToSchema;
@@ -29,6 +30,11 @@ pub const REPLAY_FEATURES: &[&str] = &[
     "source_switch",
     "cue_next",
     "source_offsets",
+    "follow",
+    "audio",
+    "audio_levels",
+    "audio_tracks",
+    "still",
 ];
 
 /// Largest time offset of a source (or a player), ms: 24 h either way.
@@ -36,6 +42,10 @@ pub const MAX_SOURCE_OFFSET_MS: i64 = 86_400_000;
 
 /// Most clips a group's queue holds (`cue_next`).
 pub const MAX_QUEUE_LEN: usize = 64;
+
+/// Most audio tracks a replay source keeps (0-based indices `0..8`); an
+/// `audio_tracks` index at or above it is refused.
+pub const MAX_AUDIO_TRACKS: usize = 8;
 
 /// Longest `client_ref` a command may carry.
 pub const MAX_CLIENT_REF_LEN: usize = 64;
@@ -282,6 +292,25 @@ pub enum ReplayCommand {
     },
     /// Empty the queue. The clip playing goes on to its out point.
     ClearQueue {},
+    /// Take this group's cursor and speed from another group of the same
+    /// flow, `offset_ms` later on the time axis. The group's own motion is
+    /// not used while it follows, and every command but `follow` and
+    /// `unfollow` is refused (409).
+    Follow {
+        group: String,
+        /// Added to the leader's cursor; default 0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset_ms: Option<i64>,
+        /// While the leader is held on the first frame of its cue (cued, not
+        /// rolled), show the live picture instead of that frame. The group
+        /// follows the leader from the first moment it plays or is
+        /// moved. Default false.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_while_held: Option<bool>,
+    },
+    /// Stop following. The cursor and the speed go on from where they were,
+    /// with no cue, and not live.
+    Unfollow {},
     /// Drop the cue. The cursor, the speed and a running ramp stay.
     Uncue {},
     /// Play at 1x from the live edge minus the margin. `margin_ms` sets the
@@ -302,6 +331,21 @@ pub enum ReplayCommand {
     /// Whether the group goes live by itself when forward play reaches the
     /// live point.
     FollowLive { on: bool },
+    /// The group's audio switch (default on). Audio plays only while the
+    /// switch is on and the group plays forward at exactly 1x; otherwise the
+    /// audio outputs are silent. Changes nothing about the motion; a playlist
+    /// sends it with each play.
+    Audio {
+        on: bool,
+        /// The audio tracks that are heard, as 0-based indices (the k-th
+        /// audio pad of a segment's demuxer), for every player of the group.
+        /// Absent means all tracks (so a command without it also undoes an
+        /// earlier choice); `[]` means silence. A player that lacks an index
+        /// plays nothing for it. An index of 8 or more is refused
+        /// (`out_of_range`). The chosen tracks are summed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_tracks: Option<Vec<u32>>,
+    },
 }
 
 impl ReplayCommand {
@@ -320,9 +364,12 @@ impl ReplayCommand {
             Self::End {} => "end",
             Self::Mark { .. } => "mark",
             Self::FollowLive { .. } => "follow_live",
+            Self::Audio { .. } => "audio",
             Self::Source { .. } => "source",
             Self::CueNext { .. } => "cue_next",
             Self::ClearQueue {} => "clear_queue",
+            Self::Follow { .. } => "follow",
+            Self::Unfollow {} => "unfollow",
         }
     }
 
@@ -341,9 +388,12 @@ impl ReplayCommand {
             Self::End {} => ReplayCause::End,
             Self::Mark { .. } => ReplayCause::Mark,
             Self::FollowLive { .. } => ReplayCause::FollowLive,
+            Self::Audio { .. } => ReplayCause::Audio,
             Self::Source { .. } => ReplayCause::Source,
             Self::CueNext { .. } => ReplayCause::CueNext,
             Self::ClearQueue {} => ReplayCause::ClearQueue,
+            Self::Follow { .. } => ReplayCause::Follow,
+            Self::Unfollow {} => ReplayCause::Unfollow,
         }
     }
 }
@@ -513,6 +563,31 @@ pub struct ReplayAngleState {
     pub gaps: Vec<ReplaySpan>,
 }
 
+/// The level of one player's audio, per channel `[left, right]`, in dBFS
+/// (floor -120; mono is repeated). `peak` is the loudest sample of the last
+/// tick(s), falling about 20 dB in 300 ms; `rms` is of the last tick.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReplayAudioLevel {
+    pub peak: [f32; 2],
+    pub rms: [f32; 2],
+}
+
+/// The audio tracks one player found in its source (the latest segment it
+/// decoded with audio).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReplayAudioTracks {
+    /// Tracks found; valid `audio_tracks` indices for this player are
+    /// `0..count`.
+    #[serde(default)]
+    pub count: u32,
+    /// One label per track, in index order; `null` where the source gives
+    /// none (always, for now).
+    #[serde(default)]
+    pub labels: Vec<Option<String>>,
+}
+
 /// The state of a replay group. Unknown values are `null`, never `0`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -522,6 +597,22 @@ pub struct ReplayState {
     pub grid: ReplayGrid,
     pub jog_grid: ReplayJogGrid,
     pub follow_live: bool,
+    /// The audio switch (`audio` command; default true). Audio is heard when
+    /// it is on and the group plays forward at 1x.
+    #[serde(default = "default_audio")]
+    pub audio: bool,
+    /// The audio level of each player with `audio` on, by block id (`{}`
+    /// when none has). Of the audio actually pushed, so -120 whenever it is
+    /// silent (below 1x, paused, reverse, the switch off, a gap).
+    #[serde(default)]
+    pub audio_levels: BTreeMap<String, ReplayAudioLevel>,
+    /// The tracks the `audio` command chose, 0-based; `null` = all tracks.
+    #[serde(default)]
+    pub audio_tracks: Option<Vec<u32>>,
+    /// The audio tracks found by each player with an audio output, by block
+    /// id (`{}` when none has).
+    #[serde(default)]
+    pub audio_track_info: BTreeMap<String, ReplayAudioTracks>,
     pub live_margin: ReplayLiveMargin,
     /// `null` until the group has media.
     pub motion: Option<ReplayMotion>,
@@ -531,6 +622,21 @@ pub struct ReplayState {
     pub range: Option<ReplayRange>,
     pub angles: Vec<ReplayAngleState>,
     pub queue: ReplayQueueState,
+    /// The group this one takes its cursor from (`follow`), if any.
+    #[serde(default)]
+    pub following: Option<ReplayFollowing>,
+}
+
+fn default_audio() -> bool {
+    true
+}
+
+/// The leader of a group that follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReplayFollowing {
+    pub group: String,
+    pub offset_ms: i64,
 }
 
 /// The group's clip queue (`cue_next`).
@@ -672,9 +778,12 @@ pub enum ReplayCause {
     End,
     Mark,
     FollowLive,
+    Audio,
     Source,
     CueNext,
     ClearQueue,
+    Follow,
+    Unfollow,
     /// Bounded play reached the end of its cue (and, with a clip queued,
     /// the queue started it).
     CueEnd,
@@ -856,6 +965,24 @@ pub struct ReplaySourceOffsetsPatch {
     pub offsets_ms: std::collections::BTreeMap<String, Option<i64>>,
 }
 
+/// The query of `GET /api/flows/{id}/replay-still/{source_id}`: the time of
+/// the frame, on the group's time axis. Exactly one of the two.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayStillQuery {
+    /// Group time, integer nanoseconds as a decimal string (as `t` in a
+    /// [`ReplayTarget`]).
+    #[serde(default)]
+    pub t: Option<String>,
+    /// RFC 3339 UTC (as `utc` in a [`ReplayTarget`]); the source's media is
+    /// taken as real TAI.
+    #[serde(default)]
+    pub utc: Option<String>,
+}
+
+/// Width of a replay still, in pixels; the height follows the picture's
+/// aspect.
+pub const REPLAY_STILL_WIDTH: u32 = 320;
+
 /// The replay groups of the server (or of a flow).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -897,6 +1024,32 @@ mod tests {
     }
 
     #[test]
+    fn audio_tracks_is_optional_and_additive() {
+        // Absent stays absent on the wire (older clients see no new field).
+        let c: ReplayCommand =
+            serde_json::from_value(json!({"cmd": "audio", "on": false})).unwrap();
+        assert_eq!(
+            c,
+            ReplayCommand::Audio {
+                on: false,
+                audio_tracks: None
+            }
+        );
+        // A negative index is not a track.
+        assert!(serde_json::from_value::<ReplayCommand>(
+            json!({"cmd": "audio", "on": true, "audio_tracks": [-1]})
+        )
+        .is_err());
+        // Other unknown fields are still refused.
+        assert!(serde_json::from_value::<ReplayCommand>(
+            json!({"cmd": "audio", "on": true, "tracks": [0]})
+        )
+        .is_err());
+        assert!(REPLAY_FEATURES.contains(&"audio_tracks"));
+        assert!(REPLAY_FEATURES.contains(&"still"));
+    }
+
+    #[test]
     fn v1_commands_and_targets_are_gone() {
         for bad in [
             json!({"cmd": "seek_rel", "ms": 100}),
@@ -923,6 +1076,9 @@ mod tests {
             json!({"cmd": "play", "until": {"rel_ms": 3000}, "end_action": "live"}),
             json!({"cmd": "mark", "label": "goal", "at": {"t": "5"}}),
             json!({"cmd": "follow_live", "on": false}),
+            json!({"cmd": "audio", "on": true}),
+            json!({"cmd": "audio", "on": true, "audio_tracks": [0, 2]}),
+            json!({"cmd": "audio", "on": true, "audio_tracks": []}),
             json!({"cmd": "live", "margin_ms": 900}),
             json!({"cmd": "ramp", "to": 0.25, "duration_ms": 800}),
             json!({"cmd": "cue", "in": {"t": "1"}, "out": {"t": "2"},

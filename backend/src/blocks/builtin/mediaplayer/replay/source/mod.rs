@@ -135,6 +135,10 @@ pub struct SourceInfo {
     /// Whether the index times are real TAI (a clock on the wall), so they
     /// convert to UTC. False for material on an arbitrary TAI base.
     pub absolute_time: bool,
+    /// How the audio tracks are told apart by the PID of their demuxer pad,
+    /// when the source says (a TAMS multi flow of MPEG-TS with a
+    /// `flow_collection`). `None`: tracks are numbered by pad order.
+    pub audio_ids: Option<std::sync::Arc<super::track_ids::TrackIds>>,
 }
 
 /// An index of media on the TAI timeline, and access to its bytes.
@@ -163,6 +167,20 @@ pub trait SourceIndex: Send + Sync {
         let _ = (page, max_pages);
         let segs = self.list(after_ns, i64::MAX).await?;
         Ok(Since { segs, more: false })
+    }
+    /// As [`Self::newest`] for the live poll: when the source can hold the
+    /// request until it has something newer than `after_ns` (a TAMS gateway
+    /// with the long-poll extension), it holds it up to `wait_ms`. The
+    /// default does not hold and answers at once.
+    async fn newest_live(
+        &self,
+        after_ns: i64,
+        page: usize,
+        max_pages: usize,
+        wait_ms: u32,
+    ) -> Result<Since> {
+        let _ = wait_ms;
+        self.newest(after_ns, page, max_pages).await
     }
     /// The bytes of a segment. An error that [`is_gone`] says the store
     /// no longer has it.
