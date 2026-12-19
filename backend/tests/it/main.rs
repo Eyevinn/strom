@@ -26,6 +26,7 @@ pub mod aes67_buffersplit_queue_test;
 pub mod api_not_found_test;
 pub mod audioprocessor_test;
 pub mod bare_link_pads_test;
+pub mod block_health_test;
 pub mod block_properties_persist_test;
 pub mod block_property_range_test;
 pub mod build_version_test;
