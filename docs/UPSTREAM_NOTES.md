@@ -180,6 +180,22 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** [#747](https://github.com/Eyevinn/strom/pull/747).
 
+### `vtenc` and `x265enc` drop the input's `chroma-site`
+- **Seen on:** GStreamer 1.28.8, x265 4.3 (Homebrew), macOS 27.2.1, Apple M4 Max.
+- **Symptom:** with `chroma-site=jpeg` on the input caps, `vtenc_h264_hw`, `vtenc_h265_hw` and
+  `x265enc` write `chroma_loc_info_present_flag = 0`, so a decoder assumes left-sited chroma.
+  `vtenc`'s output caps still say `jpeg`. `x264enc` writes the siting.
+- **Repro:** `gst-launch-1.0 videotestsrc num-buffers=10 !
+  video/x-raw,format=NV12,width=1920,height=1080,chroma-site=jpeg ! vtenc_h264_hw !
+  h264parse ! video/x-h264,stream-format=byte-stream ! filesink location=a.h264`, then
+  `ffmpeg -i a.h264 -c copy -bsf:v trace_headers -f null -`.
+- **Hint:** neither element seems to map the caps field to the encoder's setting. Guess, the
+  sources were not read.
+- **Tests:** none reads the bitstream. Strom writes left-sited chroma, which is what such a
+  stream implies (`rgb_to_yuv_output_is_left_sited`).
+- **Upstream:** not searched.
+- **Found in:** [#747](https://github.com/Eyevinn/strom/pull/747).
+
 ### `vtenc`: ABR rate control ignores the bitrate target
 - **Seen on:** GStreamer 1.28 on Apple Silicon (720p30, 5 Mbit/s target).
 - **Symptom:** in ABR mode the encoder ran at about 95 Mbit/s against a 5 Mbit/s target.
