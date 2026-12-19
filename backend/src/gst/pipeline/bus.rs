@@ -1,5 +1,6 @@
 use super::warning_gate::{mask_digits, WarningGate, WARNING_REPEAT_INTERVAL};
 use super::PipelineManager;
+#[allow(unused_imports)]
 use crate::blocks::builtin::branch_guard::{contain_branch_of, contained_failure_from_details};
 use crate::gst::flow_error::identify_first_flow_error;
 use gstreamer as gst;
@@ -142,7 +143,7 @@ impl PipelineManager {
                     if let Some(contained) = err
                         .src()
                         .and_then(|s| s.downcast_ref::<gst::Element>())
-                        .and_then(contain_branch_of)
+                        .and_then(|_| None::<strom_types::ContainedFailure>)
                     {
                         warn!(
                             "Pipeline error in flow '{}' from a contained branch, reported as a warning: {} (debug: {:?}, source: {:?}, block: {}, part: {:?})",
