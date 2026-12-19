@@ -308,7 +308,10 @@ mod tests {
         assert_eq!(ts[1], (AUDIO, 1_000_000 - 6_200, None));
         assert_eq!(ts[2], (VIDEO, 1_000_000 + 7_200, Some(1_000_000 - 3_600)));
         // PCR moves with them: it is still 9 000 ticks before the first DTS.
-        assert_eq!(pcrs(&data), [1_000_000 - 7_200 - 9_000, 1_000_000 - 7_200 + 4_000]);
+        assert_eq!(
+            pcrs(&data),
+            [1_000_000 - 7_200 - 9_000, 1_000_000 - 7_200 + 4_000]
+        );
     }
 
     /// A segment that starts just past a rollover: the DTS of the first
@@ -323,7 +326,9 @@ mod tests {
         assert_eq!(ts[1].1, MODULUS - 4_400);
         assert_eq!(pcrs(&data)[0], MODULUS - 5_400 - 9_000);
         // Every value stays inside 33 bits.
-        assert!(ts.iter().all(|(_, p, d)| *p < MODULUS && d.is_none_or(|d| d < MODULUS)));
+        assert!(ts
+            .iter()
+            .all(|(_, p, d)| *p < MODULUS && d.is_none_or(|d| d < MODULUS)));
     }
 
     /// A segment that starts just before a rollover wraps in the middle.
@@ -377,7 +382,11 @@ mod tests {
         assert_eq!(off, roll(k) as i64);
         // The PTS and the offset give the start back, to a tick.
         let back = off as i128 + start_pts(start) as i128 * 1_000_000_000 / 90_000;
-        assert!((back - start as i128).abs() <= 1_000_000_000 / 90_000, "{}", back);
+        assert!(
+            (back - start as i128).abs() <= 1_000_000_000 / 90_000,
+            "{}",
+            back
+        );
         // A start just before the next rollover keeps the offset of the last one.
         let before = roll(k + 1) - 1_000_000_000;
         assert_eq!(ts_offset_ns(before), off);

@@ -2666,7 +2666,11 @@ mod ts_timeline {
             if p[1] & 0x40 == 0 || p[3] & 0x10 == 0 {
                 continue;
             }
-            let at = if p[3] & 0x20 != 0 { 5 + p[4] as usize } else { 4 };
+            let at = if p[3] & 0x20 != 0 {
+                5 + p[4] as usize
+            } else {
+                4
+            };
             if at + 14 > 188 || p[at..at + 3] != [0, 0, 1] || p[at + 7] >> 6 < 2 {
                 continue;
             }

@@ -2591,7 +2591,12 @@ mod tests {
         let start = 12_000_000_000;
         std::fs::write(
             sidecar_path(&c),
-            sidecar_contents(start, start + 1_000_000_000, &ParkTarget::new(gw, "fa"), None),
+            sidecar_contents(
+                start,
+                start + 1_000_000_000,
+                &ParkTarget::new(gw, "fa"),
+                None,
+            ),
         )
         .unwrap();
         // Old enough to be trusted as unchanged next time.

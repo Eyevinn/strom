@@ -1910,7 +1910,9 @@ mod tests {
             let c = osc_client(&gw, token_url);
 
             // Writer path: registering a segment survives the stale SAT.
-            c.register_segment("f", "o1", "[0:0_1:0)", None, 0).await.unwrap();
+            c.register_segment("f", "o1", "[0:0_1:0)", None, 0)
+                .await
+                .unwrap();
             assert_eq!(
                 auths(&seen),
                 vec![Some("Bearer sat-1".into()), Some("Bearer sat-2".into())]
@@ -1951,8 +1953,12 @@ mod tests {
                 )
                 .with_state(keys.clone());
             let c = osc_client(&serve(app).await, token_url);
-            c.register_segment("f", "o1", "[0:0_1:0)", None, 0).await.unwrap();
-            c.register_segment("f", "o2", "[1:0_2:0)", None, 0).await.unwrap();
+            c.register_segment("f", "o1", "[0:0_1:0)", None, 0)
+                .await
+                .unwrap();
+            c.register_segment("f", "o2", "[1:0_2:0)", None, 0)
+                .await
+                .unwrap();
             let k = keys.lock().unwrap().clone();
             assert_eq!(k.len(), 3, "{:?}", k);
             assert_eq!(k[0].1.as_deref(), Some("Bearer sat-1"));
