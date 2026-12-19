@@ -704,6 +704,33 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** TAMS Output now cuts segments itself (`backend/src/tams/segmenter.rs`).
 
+### gst-libav `avenc_*`: `AudioClippingMeta` holds bytes of the compressed packet (FFmpeg 9.1)
+- **Seen on:** GStreamer 1.28.8 with FFmpeg 9.1 (Homebrew, macOS arm64); CI had 1.28.9 with
+  FFmpeg 9.1. The same Strom commit passes with FFmpeg 9.0.2.
+- **Symptom:** the first AAC packet carries a clipping meta with start 1275069150 and end
+  912488033 samples. These are its first eight bytes, `de 02 00 4c 61 76 63 36`
+  (the encoder's `Lavc6...` tag). `isofmp4mux` turns them into an edit list: with overflow
+  checks it panics ("subtract with overflow" in `add_elst_info`); without, a non-live
+  muxer writes the file and FFmpeg decodes no audio from it. A live muxer writes no edit
+  list by default (`write-edts-mode=auto`). `mp4mux` and `matroskamux` output was
+  unaffected.
+- **Repro:** `GST_DEBUG=libav:6 gst-launch-1.0 audiotestsrc num-buffers=200 !
+  audio/x-raw,rate=48000,channels=2 ! audioconvert ! avenc_aac ! aacparse !
+  isofmp4mux fragment-duration=1000000000 ! filesink location=out.mp4`, then look for
+  "got skip samples side data" and run `ffmpeg -i out.mp4 -f f32le -`.
+- **Hint:** read in `ext/libav/gstavaudenc.c`: `gst_ffmpegaudenc_receive_packet` gets the
+  skip-samples side data and then builds its `GstByteReader` over `pkt->data, pkt->size`.
+  FFmpeg 9.1 (`libavcodec/audio_frame_queue.c`, commit c31a781412) is the first to attach
+  that side data to encoded packets. Other `avenc_*` encoders that use that frame queue,
+  `avenc_ac3` among them, are probably affected too (not run).
+- **Tests:** `live_recorder_test::a_corrupt_audio_trim_does_not_reach_the_muxer`.
+- **Upstream:** not reported. The reader is the same on `main` and 1.28.10. Open MR
+  gstreamer!13380 changes the encoder's timestamps but not this read. Separately, the
+  `0.15` and `main` branches of gst-plugins-rs saturate the subtraction instead of
+  panicking; release 0.15.4 does not (read, not run). The edit list is still wrong.
+- **Found in:** Strom CI on macOS; Live Recorder removes impossible trims in front of the
+  muxer.
+
 ### `gst_element_link`: `appsrc` with H.264 caps links to `mp4mux`'s `audio_%u` pad
 - **Seen on:** GStreamer 1.28.6 (Homebrew, macOS).
 - **Symptom:** `appsrc` (caps `video/x-h264, stream-format=avc`) linked to `mp4mux` with

@@ -9,7 +9,7 @@ use crate::recorder;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::live_recorder::LiveRecorderBuilder;
@@ -347,6 +347,87 @@ fn av_recorder(
     aenc.link(&rec.input("audio_input_0")).unwrap();
     rec.run_setups();
     (rec, venc, aenc)
+}
+
+/// Record two seconds of AAC whose first buffer asks the muxer to trim `start`
+/// and `end` samples, and return the trim that buffer carries into the muxer.
+fn trim_at_the_muxer(start: u64, end: u64) -> Option<(u64, u64)> {
+    let dir = tempfile::tempdir().unwrap();
+    let pipeline = gst::Pipeline::new();
+    let rec = add_live_recorder(
+        &pipeline,
+        "rec",
+        dir.path(),
+        &[
+            ("num_video_tracks", PropertyValue::UInt(0)),
+            ("num_audio_tracks", PropertyValue::UInt(1)),
+        ],
+    );
+    let aenc = recorder::audio_source(&pipeline, -1, true);
+    let first = AtomicBool::new(true);
+    aenc.static_pad("src")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
+            if let Some(buffer) = info.buffer_mut() {
+                let buffer = buffer.make_mut();
+                // Replace the encoder's own, which FFmpeg 9.1 attaches here.
+                if let Some(meta) = buffer.meta_mut::<gstreamer_audio::AudioClippingMeta>() {
+                    meta.remove().unwrap();
+                }
+                if first.swap(false, Ordering::Relaxed) {
+                    gstreamer_audio::AudioClippingMeta::add(
+                        buffer,
+                        gst::format::Default::from_u64(start),
+                        gst::format::Default::from_u64(end),
+                    );
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    aenc.link(&rec.input("audio_input_0")).unwrap();
+    rec.run_setups();
+
+    let seen = Arc::new(Mutex::new(None));
+    let first_at_mux = Arc::clone(&seen);
+    rec.mux().sink_pads()[0].add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
+        let trim = info
+            .buffer()
+            .and_then(|b| b.meta::<gstreamer_audio::AudioClippingMeta>())
+            .map(|meta| {
+                let samples = |v| match v {
+                    gst::GenericFormattedValue::Default(Some(v)) => u64::from(v),
+                    other => panic!("trim not in samples: {:?}", other),
+                };
+                (samples(meta.start()), samples(meta.end()))
+            });
+        first_at_mux.lock().unwrap().get_or_insert(trim);
+        gst::PadProbeReturn::Ok
+    });
+
+    pipeline.set_state(gst::State::Playing).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    no_errors(&pipeline);
+    finish(&pipeline);
+    let files = recorder::recordings(dir.path(), "rec");
+    assert_eq!(files.len(), 1, "{:?}", files);
+    assert!(!demux(&files[0])["audio/mpeg"].is_empty());
+    let trim = seen.lock().unwrap().expect("audio reached the muxer");
+    trim
+}
+
+/// The counts gst-libav reads from the packet's own bytes with FFmpeg 9.1.
+/// `isofmp4mux` panics on them in a build with overflow checks.
+#[test]
+fn a_corrupt_audio_trim_does_not_reach_the_muxer() {
+    init();
+    assert_eq!(trim_at_the_muxer(1_275_069_150, 912_488_033), None);
+}
+
+/// An encoder's real priming trim is left alone.
+#[test]
+fn a_real_audio_trim_reaches_the_muxer() {
+    init();
+    assert_eq!(trim_at_the_muxer(1024, 0), Some((1024, 0)));
 }
 
 /// A stalled audio track must not stop the video reaching the muxer, and must
