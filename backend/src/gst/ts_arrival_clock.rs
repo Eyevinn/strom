@@ -517,8 +517,12 @@ fn stream_start_ident(event: &gst::EventRef) -> u64 {
     };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     e.stream_id().hash(&mut h);
-    // `GroupId` has no `Hash`; hash its raw value.
-    e.group_id().map(|g| g.into_glib()).hash(&mut h);
+    // `GroupId` has neither `Hash` nor a raw getter; read the event's own
+    // `group-id` field (a `u32`) instead.
+    event
+        .structure()
+        .and_then(|s| s.get::<u32>("group-id").ok())
+        .hash(&mut h);
     h.finish().max(1)
 }
 
