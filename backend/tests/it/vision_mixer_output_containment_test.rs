@@ -70,6 +70,8 @@ const DEADLINE: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct Seen {
     warnings: Vec<(String, String)>,
+    /// The `contained` field of each warning, in step with `warnings`.
+    contained: Vec<Option<strom_types::ContainedFailure>>,
     errors: Vec<String>,
 }
 
@@ -77,8 +79,14 @@ fn drain(rx: &mut tokio::sync::broadcast::Receiver<StromEvent>, seen: &mut Seen)
     loop {
         match rx.try_recv() {
             Ok(StromEvent::PipelineWarning {
-                warning, source, ..
-            }) => seen.warnings.push((source.unwrap_or_default(), warning)),
+                warning,
+                source,
+                contained,
+                ..
+            }) => {
+                seen.warnings.push((source.unwrap_or_default(), warning));
+                seen.contained.push(contained);
+            }
             Ok(StromEvent::PipelineError { error, source, .. }) => {
                 seen.errors.push(format!("{} (from {:?})", error, source))
             }
@@ -365,6 +373,22 @@ fn run(block_id: &str, backend: Backend, shape: Shape) {
         own[0].1.contains("stays off until the flow restarts"),
         "the warning does not say the input stays off: {:?}",
         own[0].1
+    );
+
+    // The warning says, as data, that the consumer was contained, not the
+    // mixer.
+    let index = seen
+        .warnings
+        .iter()
+        .position(|(src, _)| from_consumer(src))
+        .expect("the consumer's warning");
+    assert_eq!(
+        seen.contained[index],
+        Some(strom_types::ContainedFailure {
+            block_id: bad.to_string(),
+            part: None,
+        }),
+        "the consumer's warning has the wrong contained field"
     );
 
     // Nothing is attributed to the mixer's block, which Open Live would end the
