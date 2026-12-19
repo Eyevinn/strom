@@ -26,6 +26,24 @@ workaround can go once we move past that version.
 
 ---
 
+## Core
+
+### A pause sent to a changing pipeline does not reach its elements
+- **Seen on:** GStreamer 1.28.8 (Homebrew, macOS).
+- **Symptom:** `set_state(Paused)` on a pipeline that is on its way to PLAYING, or that lost
+  its state because a sink was added while it played, returns without error and leaves sinks
+  PLAYING: data keeps flowing with the pipeline reporting its target as PAUSED. The player
+  pauses its appsinks itself.
+- **Repro:** not possible with `gst-launch-1.0`; the two tests below.
+- **Hint:** read in `gstelement.c` at 1.28.8, not traced: while a change is under way,
+  `gst_element_set_state_func` returns after updating the target and pending state (`was_busy`)
+  if the pending state is at or below the requested one, or the next state is already the
+  requested one. A pause after a sink was added while playing is the first case.
+- **Tests:** `media_player_stop_test::stop_right_after_a_load_stops_both_streams` and
+  `bridge::tests::a_pause_after_a_late_link_reaches_every_appsink`.
+- **Upstream:** not searched.
+- **Found in:** #1341.
+
 ## Clocks
 
 ### `GstSystemClock` with `clock-type=tai` reads monotonic time on macOS
