@@ -222,54 +222,53 @@ jobs:
   # or touching the gstcefsrc pin, and on demand. It downloads a ~450 MB plugin
   # tarball and starts Chromium, which most diffs have no reason to pay for.
   #
-  # The container is ubuntu:26.04 because that is what strom-full ships, with
-  # GStreamer 1.28, not the runner's 1.24. The plugin assets published so far
-  # (gstcefsrc-deps 144.0.21-strom5) were built on ubuntu:questing and load on
-  # 26.04; build-gstcefsrc builds on 26.04 from the next rebuild.
+  # It runs in the image check-linux runs in (see ci-images): ubuntu:26.04 is
+  # what strom-full ships, with GStreamer 1.28. The plugin assets published so
+  # far (gstcefsrc-deps 144.0.21-strom5) were built on ubuntu:questing and load
+  # on 26.04; build-gstcefsrc builds on 26.04 from the next rebuild.
   test-cef:
     name: Test (Linux, cefsrc)
-    needs: [preflight, cef-changes]
+    needs: [preflight, ci-images, cef-changes]
     if: >-
       !cancelled()
       && needs.preflight.result == 'success'
+      && needs.ci-images.result == 'success'
       && (github.event_name == 'push'
           || (github.event_name == 'pull_request'
               && (contains(github.event.pull_request.labels.*.name, 'ci:cef')
                   || needs.cef-changes.outputs.touched == 'true'))
           || (github.event_name == 'workflow_dispatch' && inputs.cef))
     runs-on: ubuntu-24.04
-    container: ubuntu:26.04
+    container:
+      image: ${{ needs.ci-images.outputs.linux }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     timeout-minutes: 45
     env:
       RUSTC_WRAPPER: ${{ needs.preflight.outputs.cache_ok == 'true' && 'sccache' || '' }}
       # Line tables keep panic locations; full debuginfo only costs disk here.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      - name: Install build and GStreamer packages
+      # The one package this job needs that the image lacks: CEF wants a display.
+      - name: Install Xvfb
         run: |
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl git pkg-config cmake libclang-dev \
-            libunwind-dev libssl-dev libcairo2-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-            gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-nice gstreamer1.0-tools \
-            xvfb zstd
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb
 
       - uses: actions/checkout@v6
 
-      # The container starts with no Rust. With no argument, `rustup toolchain
-      # install` installs the toolchain pinned in rust-toolchain.toml.
-      - name: Install Rust
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain none
-          "$HOME/.cargo/bin/rustup" toolchain install
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Check GStreamer is the baseline
+        run: .github/scripts/check-gst-baseline.sh
 
       - name: Setup sccache
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
+
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
 
       # One pin for the image and CI: the ARGs in the strom-full Dockerfile.
       - name: Read gstcefsrc version
