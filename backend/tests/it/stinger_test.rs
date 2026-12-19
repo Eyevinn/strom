@@ -277,14 +277,10 @@ async fn fade_to_black_waits_for_a_stinger() {
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
-    let r = start("ftb", "cpu").await;
-    r.state
-        .stinger_take(&r.flow_id, &r.mixer(), Some(0), None)
-        .await
-        .expect("take");
+    let r = bounded_for("start", START_LIMIT, start("ftb", "cpu")).await;
+    r.take(0).await.expect("take");
     let err = r
-        .state
-        .fade_to_black(&r.flow_id, &r.mixer(), 0)
+        .fade_to_black()
         .await
         .expect_err("fade-to-black during a stinger");
     assert!(err.to_string().contains("stinger"), "{err}");
@@ -306,12 +302,8 @@ async fn fade_to_black_waits_for_a_stinger() {
         "the take's new source is on air"
     );
     // Once the take is over, fade-to-black works.
-    assert!(r
-        .state
-        .fade_to_black(&r.flow_id, &r.mixer(), 0)
-        .await
-        .unwrap());
-    r.state.stop_flow(&r.flow_id).await.unwrap();
+    assert!(r.fade_to_black().await.unwrap());
+    r.stop().await;
 }
 
 /// The park probe on a stinger clip's video path catches the one frame that
@@ -327,7 +319,7 @@ async fn a_take_plays_with_no_park_probe_on_its_path() {
         return;
     }
     let tag = "oneshot";
-    let r = start(tag, "cpu").await;
+    let r = bounded_for("start", START_LIMIT, start(tag, "cpu")).await;
     let player = strom::blocks::builtin::mediaplayer::MEDIA_PLAYER_REGISTRY
         .get(&strom::blocks::builtin::mediaplayer::MediaPlayerKey {
             flow_id: r.flow_id,
@@ -342,10 +334,7 @@ async fn a_take_plays_with_no_park_probe_on_its_path() {
             .load(std::sync::atomic::Ordering::Acquire)
     };
     let before = parked();
-    r.state
-        .stinger_take(&r.flow_id, &r.mixer(), Some(0), None)
-        .await
-        .expect("take");
+    r.take(0).await.expect("take");
     let report = r.wait_for_report(0).await;
     let n = r.clip_frames(0).await;
     assert_eq!(report.frames_arrived, n, "{report:?}");
@@ -358,7 +347,7 @@ async fn a_take_plays_with_no_park_probe_on_its_path() {
         "the park probe saw {moved} frames over a take of {n}: it stayed on the clip's path"
     );
 
-    r.state.stop_flow(&r.flow_id).await.unwrap();
+    r.stop().await;
 }
 
 /// A clip whose first load never delivers a frame is loaded again, and then
@@ -413,24 +402,15 @@ async fn stopping_mid_take_releases_the_pipeline() {
     } else {
         "cpu"
     };
-    let r = start("stop", backend).await;
+    let r = bounded_for("start", START_LIMIT, start("stop", backend)).await;
     let pipeline = {
-        let pipelines = r.state.pipelines_read().await;
+        let pipelines = bounded("pipelines_read", r.state.pipelines_read()).await;
         pipelines.get(&r.flow_id).unwrap().pipeline().downgrade()
     };
-    r.state
-        .stinger_take(&r.flow_id, &r.mixer(), Some(1), None)
-        .await
-        .expect("take");
+    r.take(1).await.expect("take");
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    assert!(
-        r.state
-            .stinger_state(&r.flow_id, &r.mixer())
-            .await
-            .unwrap()
-            .running
-    );
-    r.state.stop_flow(&r.flow_id).await.unwrap();
+    assert!(r.stinger_state_now().await.running);
+    r.stop().await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while pipeline.upgrade().is_some() {
         assert!(
@@ -441,22 +421,13 @@ async fn stopping_mid_take_releases_the_pipeline() {
     }
 
     // The next run takes stingers as if nothing had happened.
-    r.state.start_flow(&r.flow_id).await.unwrap();
+    r.restart().await;
     r.wait_until_parked().await;
-    assert!(
-        !r.state
-            .stinger_state(&r.flow_id, &r.mixer())
-            .await
-            .unwrap()
-            .running
-    );
-    r.state
-        .stinger_take(&r.flow_id, &r.mixer(), Some(0), None)
-        .await
-        .expect("take after restart");
+    assert!(!r.stinger_state_now().await.running);
+    r.take(0).await.expect("take after restart");
     let report = r.wait_for_report(0).await;
     assert_eq!(report.frames_arrived, r.clip_frames(0).await, "{report:?}");
-    r.state.stop_flow(&r.flow_id).await.unwrap();
+    r.stop().await;
 }
 
 /// A take whose flow restarts while it cues and analyses its clip gives up
@@ -889,4 +860,60 @@ async fn a_failed_analysis_is_kept_and_shown_until_a_reload() {
     }
 
     r.state.stop_flow(&r.flow_id).await.unwrap();
+}
+
+/// The deadline helper the stinger tests wrap their awaited calls in fails a
+/// stalled call with the test's and the call's name and the deadline (#1339).
+/// Without it a stalled test ends only when the whole binary is killed, with
+/// nothing saying which call it was in. A helper that dropped the deadline
+/// would let the future run forever, so the guard here fails that case rather
+/// than hanging. No GStreamer in it, so no `gst::init`.
+#[tokio::test]
+async fn a_stalled_call_is_reported_with_its_name_and_deadline() {
+    let limit = std::time::Duration::from_millis(100);
+    let guard = std::time::Duration::from_secs(30);
+
+    let stalled = tokio::time::timeout(
+        guard,
+        within("never_returns", limit, std::future::pending::<()>()),
+    )
+    .await
+    .expect("`within` did not apply its deadline to a call that never completes")
+    .expect_err("a call that never completes cannot succeed");
+    let message = stalled.to_string();
+    assert!(message.contains("never_returns"), "no call name: {message}");
+    assert!(message.contains("100ms"), "no deadline: {message}");
+    // The test's name is the name of the thread the harness runs it on.
+    if let Some(test) = std::thread::current().name() {
+        assert!(message.contains(test), "no test name: {message}");
+    }
+
+    // A call that finishes in time passes its value through.
+    let value = within("ready", limit, async { 7 }).await;
+    assert_eq!(value.unwrap(), 7);
+}
+
+/// [`bounded_for`], the form the tests call, turns a stall into a panic
+/// whose message names the call.
+#[tokio::test]
+async fn a_stalled_bounded_call_panics_with_its_name() {
+    let limit = std::time::Duration::from_millis(100);
+    let guard = std::time::Duration::from_secs(30);
+
+    let task = tokio::spawn(bounded_for(
+        "never_returns",
+        limit,
+        std::future::pending::<()>(),
+    ));
+    let error = tokio::time::timeout(guard, task)
+        .await
+        .expect("`bounded_for` did not apply its deadline")
+        .expect_err("a call that never completes must not return");
+    assert!(error.is_panic(), "the stall was not a panic: {error}");
+    let payload = error.into_panic();
+    let message = payload
+        .downcast_ref::<String>()
+        .expect("a formatted panic message");
+    assert!(message.contains("never_returns"), "no call name: {message}");
+    assert!(message.contains("100ms"), "no deadline: {message}");
 }
