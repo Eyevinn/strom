@@ -11,14 +11,25 @@
 //! warning on the bus.
 //!
 //! The mixer is built through the real `VisionMixerBuilder`, in a flow run by a
-//! real `PipelineManager`. Each of the two outputs has two `fakesink`
-//! consumers, `<output>_ok` and `<output>_bad`. The failure is forced at the
-//! `_bad` sink: a BUFFER probe on its sink pad refuses every buffer with
-//! `ERROR`. Test-only probe, so it may refuse as it likes.
+//! real `PipelineManager`. The failing consumer fails by itself: it is an
+//! `appsink` (`async=false`, so it needs no preroll) whose `new_sample`
+//! callback answers `ERROR` after `PASS_FIRST` samples. Nothing in the test
+//! looks for the guard or injects the failure into it, so with no guard the
+//! `ERROR` goes back through the tee (or, with one consumer, straight into the
+//! mixer's output queue) as a real consumer's would. The guards in the pipeline
+//! are only listed in the failure message.
 //!
-//! The tests fail with the guards left out of `construction.rs`: the tee returns
-//! the `ERROR`, the mixer's output stops and so do the other consumers, and no
-//! warning from the consumer's guard arrives.
+//! Three shapes: PGM with two consumers (`pgm_ok`, `pgm_bad`) and multiview with
+//! two (`mv_ok`, `mv_bad`) where the PGM one fails; the same where a multiview
+//! one fails; and one consumer on each output (`pgm_ok`, `mv_bad`) where the
+//! multiview one fails, so no tee is involved. Input 0 also feeds `rec`, a
+//! counting leg that stands in for a recording; input 1 is counted on its
+//! source's src pad. All of them must keep receiving buffers in the same window
+//! as the other consumers.
+//!
+//! The tests are meant to fail with the guards left out of `construction.rs`:
+//! the `ERROR` stops the mixer's output, the other consumers, the inputs and
+//! the recording leg, and no warning from the consumer arrives.
 //!
 //! The warning is read from the `StromEvent` stream of the flow's own bus
 //! handler, so it also shows the repeat gate in the handler lets it through.
@@ -106,7 +117,8 @@ fn count_buffers(pad: &gst::Pad) -> Arc<AtomicU64> {
     count
 }
 
-/// The names of the `*:mixer_out_guard_*` elements in the pipeline.
+/// The names of the `*:mixer_out_guard_*` elements in the pipeline. Only for
+/// the failure message: no assertion depends on finding one.
 fn guard_names(pipeline: &gst::Pipeline) -> Vec<String> {
     pipeline
         .iterate_recurse()
@@ -117,64 +129,99 @@ fn guard_names(pipeline: &gst::Pipeline) -> Vec<String> {
         .collect()
 }
 
-/// Which output of the mixer has the failing consumer.
+/// Which consumers the flow has and which one fails.
 #[derive(Clone, Copy)]
-enum Failing {
-    Pgm,
-    Multiview,
+enum Shape {
+    /// Two consumers on each output; the PGM `_bad` one fails.
+    SharedPgm,
+    /// Two consumers on each output; the multiview `_bad` one fails.
+    SharedMultiview,
+    /// One consumer on each output (no tee); the multiview one fails.
+    SingleMultiview,
 }
 
-impl Failing {
-    fn prefix(self) -> &'static str {
+impl Shape {
+    fn consumers(self) -> &'static [&'static str] {
+        const SHARED: &[&str] = &["pgm_ok", "pgm_bad", "mv_ok", "mv_bad"];
+        const SINGLE: &[&str] = &["pgm_ok", "mv_bad"];
         match self {
-            Failing::Pgm => "pgm",
-            Failing::Multiview => "mv",
+            Shape::SharedPgm | Shape::SharedMultiview => SHARED,
+            Shape::SingleMultiview => SINGLE,
+        }
+    }
+
+    fn bad(self) -> &'static str {
+        match self {
+            Shape::SharedPgm => "pgm_bad",
+            Shape::SharedMultiview | Shape::SingleMultiview => "mv_bad",
         }
     }
 }
 
-/// Two live sources feed the two inputs. PGM goes to `pgm_ok` and `pgm_bad`,
-/// multiview to `mv_ok` and `mv_bad`, so Strom puts a tee on each output.
-fn containment_flow(block_id: &str, backend: Backend) -> Flow {
+/// Two live sources feed the two inputs, and source 0 also feeds `rec`.
+/// Each consumer is linked to PGM (`pgm_*`) or multiview (`mv_*`), so Strom
+/// puts a tee on an output with two of them.
+fn containment_flow(block_id: &str, backend: Backend, shape: Shape) -> Flow {
     let mut flow = Flow::new(format!("vm_out_containment_{block_id}"));
     flow.blocks.push(mixer_block(block_id, backend));
     for src in ["src0", "src1"] {
         let source = elem(src, "videotestsrc", vec![("is-live", PV::Bool(true))]);
         flow.elements.push(source);
     }
-    // Each consumer is a queue and a fakesink, as a real consumer has an input
-    // queue. Without the queue a tee blocks in the first branch's preroll and
-    // the other branches never get a buffer, so the flow cannot reach PLAYING.
-    for sink in ["pgm_ok", "pgm_bad", "mv_ok", "mv_bad"] {
-        let fakesink = elem(sink, "fakesink", vec![("sync", PV::Bool(false))]);
-        flow.elements.push(fakesink);
-        flow.elements
-            .push(elem(&format!("{sink}_q"), "queue", vec![]));
-        link(&mut flow, &format!("{sink}_q:src"), &format!("{sink}:sink"));
-    }
+    // The recording leg: a queue and a counting sink behind source 0, which
+    // Strom tees between the mixer input and this leg.
+    flow.elements
+        .push(elem("rec", "fakesink", vec![("sync", PV::Bool(false))]));
+    flow.elements.push(elem("rec_q", "queue", vec![]));
+    link(&mut flow, "rec_q:src", "rec:sink");
+    link(&mut flow, "src0:src", "rec_q:sink");
     link(&mut flow, "src0:src", &format!("{block_id}:video_in_0"));
     link(&mut flow, "src1:src", &format!("{block_id}:video_in_1"));
-    for sink in ["pgm_ok", "pgm_bad"] {
-        link(
-            &mut flow,
-            &format!("{block_id}:pgm_out"),
-            &format!("{sink}_q:sink"),
-        );
-    }
-    for sink in ["mv_ok", "mv_bad"] {
-        link(
-            &mut flow,
-            &format!("{block_id}:multiview_out"),
-            &format!("{sink}_q:sink"),
-        );
+    for sink in shape.consumers().iter().copied() {
+        let output = if sink.starts_with("pgm") {
+            "pgm_out"
+        } else {
+            "multiview_out"
+        };
+        if sink == shape.bad() {
+            // The failing consumer is linked directly: its own element fails,
+            // and `async=false` means it does not wait for a first buffer, so
+            // it does not hold the flow in PAUSED. Its callbacks are set on
+            // the built element before the flow starts.
+            let appsink = elem(
+                sink,
+                "appsink",
+                vec![("sync", PV::Bool(false)), ("async", PV::Bool(false))],
+            );
+            flow.elements.push(appsink);
+            link(
+                &mut flow,
+                &format!("{block_id}:{output}"),
+                &format!("{sink}:sink"),
+            );
+        } else {
+            // Each other consumer is a queue and a fakesink, as a real consumer
+            // has an input queue. Without the queue a tee blocks in the first
+            // branch's preroll and the other branches never get a buffer.
+            let fakesink = elem(sink, "fakesink", vec![("sync", PV::Bool(false))]);
+            flow.elements.push(fakesink);
+            flow.elements
+                .push(elem(&format!("{sink}_q"), "queue", vec![]));
+            link(&mut flow, &format!("{sink}_q:src"), &format!("{sink}:sink"));
+            link(
+                &mut flow,
+                &format!("{block_id}:{output}"),
+                &format!("{sink}_q:sink"),
+            );
+        }
     }
     flow
 }
 
-fn run(block_id: &str, backend: Backend, failing: Failing) {
+fn run(block_id: &str, backend: Backend, shape: Shape) {
     gst::init().unwrap();
     common::init_static_plugins();
-    if !ready(backend) || !common::plugins_available(&["fakesink", "queue", "tee"]) {
+    if !ready(backend) || !common::plugins_available(&["fakesink", "queue", "tee", "appsink"]) {
         return;
     }
     strom::gpu::detect_gpu_capabilities();
@@ -189,7 +236,7 @@ fn run(block_id: &str, backend: Backend, failing: Failing) {
 
     let events = EventBroadcaster::with_capacity(4096);
     let mut rx = events.subscribe();
-    let flow = containment_flow(block_id, backend);
+    let flow = containment_flow(block_id, backend, shape);
     let manager = common::manager::build_with(&flow, events, std::env::temp_dir())
         .expect("build the flow with the vision mixer");
     let mut started = Started {
@@ -206,46 +253,53 @@ fn run(block_id: &str, backend: Backend, failing: Failing) {
             .static_pad("sink")
             .unwrap_or_else(|| panic!("{element} has no sink pad"))
     };
-    let bad = format!("{}_bad", failing.prefix());
-    // Every consumer but the failing one is watched.
-    let watched: Vec<(String, Arc<AtomicU64>)> = ["pgm_ok", "pgm_bad", "mv_ok", "mv_bad"]
-        .into_iter()
+    let bad = shape.bad();
+    // The failing consumer fails by itself: after PASS_FIRST samples its
+    // callback answers ERROR to whoever pushed. The first buffers pass so the
+    // flow is running before it refuses. The callback holds no GStreamer
+    // object: it gets the appsink as its argument.
+    let passed = AtomicU64::new(0);
+    pipeline
+        .by_name(bad)
+        .and_then(|element| element.downcast::<gstreamer_app::AppSink>().ok())
+        .expect("the failing consumer is an appsink")
+        .set_callbacks(
+            gstreamer_app::AppSinkCallbacks::builder()
+                .new_sample(move |sink| {
+                    let _ = sink.pull_sample();
+                    if passed.fetch_add(1, Ordering::Relaxed) < PASS_FIRST {
+                        Ok(gst::FlowSuccess::Ok)
+                    } else {
+                        Err(gst::FlowError::Error)
+                    }
+                })
+                .build(),
+        );
+    // The consumer's warning is named for the consumer: `<id>:...`, or
+    // `<id>_q:...` when the consumer's input is a queue.
+    let consumer_prefix = format!("{bad}:");
+    let consumer_q_prefix = format!("{bad}_q:");
+    let from_consumer =
+        |src: &str| src.starts_with(&consumer_prefix) || src.starts_with(&consumer_q_prefix);
+    // Watched: every consumer but the failing one, the recording leg on input
+    // 0, and input 1 at its source.
+    let mut watched: Vec<(String, Arc<AtomicU64>)> = shape
+        .consumers()
+        .iter()
+        .copied()
         .filter(|name| *name != bad)
         .map(|name| (name.to_string(), count_buffers(&sink_pad(name))))
         .collect();
-    // The failure, outside the mixer: every buffer on its way to the consumer
-    // is refused with ERROR. The probe sits on the src pad of the guard in
-    // front of the consumer, the pad that pushes into it, so the refusal is the
-    // return of that push, as a consumer's own `ERROR` would be. (A first version
-    // put the probe on the consumer's sink pad; in CI no guard latched and no
-    // warning came. The likely cause, UNVERIFIED, is that a flow return set by a
-    // probe on a sink pad does not reach the pusher, while it does on the
-    // pushing pad, which is how the vision mixer input test forces its failure.)
-    let guard_prefix = format!("{bad}_q:");
-    let guards = guard_names(&pipeline);
-    let guard_of_bad = guards
+    watched.push(("rec".to_string(), count_buffers(&sink_pad("rec"))));
+    let src1_pad = pipeline
+        .by_name("src1")
+        .and_then(|element| element.static_pad("src"))
+        .expect("src1 has a src pad");
+    watched.push(("src1".to_string(), count_buffers(&src1_pad)));
+    let all_sinks: Vec<(String, Arc<AtomicU64>)> = shape
+        .consumers()
         .iter()
-        .find(|name| name.starts_with(&guard_prefix))
-        .unwrap_or_else(|| {
-            panic!("no guard named {guard_prefix}* was built; guards in the pipeline: {guards:?}")
-        });
-    let passed = AtomicU64::new(0);
-    pipeline
-        .by_name(guard_of_bad)
-        .and_then(|guard| guard.static_pad("src"))
-        .expect("the guard has a src pad")
-        .add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
-            // Let the first buffers through so the flow prerolls and reaches
-            // PLAYING: a consumer that never gets a buffer never prerolls.
-            if passed.fetch_add(1, Ordering::Relaxed) < PASS_FIRST {
-                return gst::PadProbeReturn::Ok;
-            }
-            let _ = info.data.take();
-            info.flow_res = Err(gst::FlowError::Error);
-            gst::PadProbeReturn::Handled
-        });
-    let all_sinks: Vec<(String, Arc<AtomicU64>)> = ["pgm_ok", "pgm_bad", "mv_ok", "mv_bad"]
-        .into_iter()
+        .copied()
         .map(|name| (name.to_string(), count_buffers(&sink_pad(name))))
         .collect();
     let report = |seen: &Seen| {
@@ -268,14 +322,10 @@ fn run(block_id: &str, backend: Backend, failing: Failing) {
     // the consumer's id.
     let mut seen = Seen::default();
     let deadline = Instant::now() + DEADLINE;
-    while !seen
-        .warnings
-        .iter()
-        .any(|(src, _)| src.starts_with(&guard_prefix))
-    {
+    while !seen.warnings.iter().any(|(src, _)| from_consumer(src)) {
         assert!(
             Instant::now() < deadline,
-            "no PipelineWarning from {guard_prefix}* in {DEADLINE:?}; {}",
+            "no PipelineWarning from {bad} in {DEADLINE:?}; {}",
             report(&seen)
         );
         std::thread::sleep(Duration::from_millis(20));
@@ -300,23 +350,21 @@ fn run(block_id: &str, backend: Backend, failing: Failing) {
     }
 
     // One warning, from the failing consumer's guard, saying what happened.
-    let from_consumer: Vec<_> = seen
+    let own: Vec<_> = seen
         .warnings
         .iter()
-        .filter(|(src, _)| src.starts_with(&guard_prefix))
+        .filter(|(src, _)| from_consumer(src))
         .collect();
     assert_eq!(
-        from_consumer.len(),
+        own.len(),
         1,
-        "expected one warning from {guard_prefix}*, got {:?}",
+        "expected one warning from {bad}, got {:?}",
         seen.warnings
     );
     assert!(
-        from_consumer[0]
-            .1
-            .contains("stays off until the flow restarts"),
+        own[0].1.contains("stays off until the flow restarts"),
         "the warning does not say the input stays off: {:?}",
-        from_consumer[0].1
+        own[0].1
     );
 
     // Nothing is attributed to the mixer's block, which Open Live would end the
@@ -339,22 +387,33 @@ fn run(block_id: &str, backend: Backend, failing: Failing) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failing_pgm_consumer_does_not_stop_the_cpu_mixer_or_the_others() {
-    run("vm_outc_cpu_pgm", Backend::Cpu, Failing::Pgm);
+    run("vm_outc_cpu_pgm", Backend::Cpu, Shape::SharedPgm);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failing_multiview_consumer_does_not_stop_the_cpu_mixer_or_the_others() {
-    run("vm_outc_cpu_mv", Backend::Cpu, Failing::Multiview);
+    run("vm_outc_cpu_mv", Backend::Cpu, Shape::SharedMultiview);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_single_multiview_consumer_does_not_stop_the_cpu_mixer_or_the_inputs() {
+    run("vm_outc_cpu_single", Backend::Cpu, Shape::SingleMultiview);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(gl)]
 async fn a_failing_pgm_consumer_does_not_stop_the_gpu_mixer_or_the_others() {
-    run("vm_outc_gpu_pgm", Backend::Gpu, Failing::Pgm);
+    run("vm_outc_gpu_pgm", Backend::Gpu, Shape::SharedPgm);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(gl)]
 async fn a_failing_multiview_consumer_does_not_stop_the_gpu_mixer_or_the_others() {
-    run("vm_outc_gpu_mv", Backend::Gpu, Failing::Multiview);
+    run("vm_outc_gpu_mv", Backend::Gpu, Shape::SharedMultiview);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
+async fn a_failing_single_multiview_consumer_does_not_stop_the_gpu_mixer_or_the_inputs() {
+    run("vm_outc_gpu_single", Backend::Gpu, Shape::SingleMultiview);
 }
