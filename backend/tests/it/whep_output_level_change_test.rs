@@ -89,21 +89,11 @@ fn whep_output_starts_and_follows_a_size_change_vp9() {
 /// av1parse refines its caps the same way as vp9parse.
 #[test]
 fn whep_output_starts_and_follows_a_size_change_av1() {
-    // Open on Linux (#1252): the 360p to 1080p switch ends in an error from
-    // whepserversink. The cause is not located. webrtcsink's renegotiation check
-    // (it lets only size, frame rate and colorimetry change for AV1) would reject
-    // a level or tier change, but the block strips both before the sink
-    // (`whep/output/caps_change.rs`) and that check logs a different message; no
-    // source of this message was found in gst-plugins-rs main. Seen with SVT-AV1
-    // 2.3 and GStreamer 1.28 in the ubuntu:26.04 CI image; passes on Windows.
-    if common::skip_known_ci_failure(
-        &["linux"],
-        "whepserversink posts \"There is no codec present that can handle the stream's type\" \
-         on the 360p to 1080p switch with SVT-AV1 2.3 on the Linux runner; the cause is not \
-         found yet (#1252)",
-    ) {
-        return;
-    }
+    // #1252: on Linux this failed with "There is no codec present that can handle
+    // the stream's type" on the first AV1 caps. webrtcsink builds its codec table
+    // when its elements are registered, and Strom registered the RTP plugin (the
+    // only `rtpav1pay`) after it, so the table had no AV1 payloader. The test now
+    // guards `register_static_plugins()` order; do not skip it on Linux.
     // #1328 adds the SVT-AV1 version lookup (`svtav1_version.rs`); this skip comes out
     // once a macOS run shows the lookup returns 4.x and the test passes repeatedly.
     if common::skip_known_ci_failure(
@@ -311,6 +301,17 @@ fn size_change_in(
             &[gst::MessageType::Error],
         ) {
             if let gst::MessageView::Error(err) = msg.view() {
+                // #1252 diagnostics: where the error comes from, in full.
+                let path = msg
+                    .src()
+                    .map(|s| s.path_string().to_string())
+                    .unwrap_or_default();
+                eprintln!(
+                    "error message from {path}\n  error: {:?}\n  debug: {:?}\n  details: {:?}",
+                    err.error(),
+                    err.debug(),
+                    err.details()
+                );
                 errors.push(format!(
                     "{}: {}",
                     msg.src().map(|s| s.name().to_string()).unwrap_or_default(),
@@ -325,6 +326,7 @@ fn size_change_in(
         .and_then(|p| p.current_caps())
         .map(|c| c.to_string())
         .unwrap_or_default();
+    eprintln!("{codec}: whepserversink video_0 caps at the end: {sink_caps}");
     stop_within(&pipeline, Duration::from_secs(30), &sink_caps);
     pusher.join().unwrap();
 

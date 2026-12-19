@@ -333,6 +333,39 @@ workaround can go once we move past that version.
 - **Found in:** [#1101](https://github.com/Eyevinn/strom/issues/1101),
   [#1132](https://github.com/Eyevinn/strom/pull/1132)
 
+### `tsdemux`: a second stream-start with the same stream id and group id on macOS
+- **Seen on:** the `Build (macOS)` CI runner, image `macos-26-arm64`, GStreamer from Homebrew:
+  1.28.9 in the failing job, 1.28.10_2 in the passing diagnostic job (both from the job logs).
+  Not seen on Linux CI.
+- **Symptom:** measured at `837ab108` (job 155708839120): during the start-up offset changes the
+  video pad's output carries a second stream-start with a new seqnum (28311, the first was
+  28086) but the same stream id and the same group id as the first. It reaches the output at
+  video buffer 1. Two fixes to Strom's repeat filter (`ccf54062`, `837ab108`) both still failed the test. The
+  decoder `decodebin` picked was `vtdec_hw`, but the second stream-start was already on the
+  demuxer pad. Not measured: why this happens only on macOS. A diagnostic run at `699d0a77`
+  (run 50480487506, job 155762038244, debug target and link trace on) passed all three
+  `offset_changes_*` tests, and its trace shows the filter dropping every repeat, so the
+  failure did not reproduce there and the cause is not shown.
+- **Repro:** the Strom test below, on a macOS runner. Not reduced to `gst-launch-1.0`, and not
+  run on a Mac by hand. It streams MPEG-TS over SRT into the MPEG-TS SRT input block in decode
+  mode, makes the sender stall so the block changes the pad offset, and counts stream-starts
+  after the demuxer.
+- **Hint:** all UNVERIFIED. Related to the entry above: `gst_pad_set_offset` re-sends the sticky
+  events, and Strom's `ResentStickyFilter` is meant to drop that repeat. One reading is that
+  `on_linked()` clears the filter's remembered identity when decodebin links or re-links the
+  demux pad between the two stream-starts, so the repeat looks new
+  (`strom:backend/src/gst/ts_arrival_clock.rs:542-547,640 @ 837ab108`). If so this is a Strom
+  ordering problem on that runner, not a `tsdemux` bug; it is filed here until someone with a
+  Mac can show which.
+- **Tests:** `mpegtssrt_arrival_retiming_test::offset_changes_do_not_restart_the_decoder` is
+  skipped on macOS (`backend/tests/it/mpegtssrt_arrival_retiming_test.rs:642` on `main`).
+  Its B-frame and passthrough variants run there and pass.
+- **Upstream:** not reported.
+- **Found in:** [#1484](https://github.com/Eyevinn/strom/issues/1484), tried in
+  [#1496](https://github.com/Eyevinn/strom/pull/1496) (not merged). Runs: 50480487506 (job
+  155762038244, passed); job 155708839120 (failed). Related entry: "`gst_pad_set_offset`
+  re-sends stream-start, and `GstVideoDecoder` drains on it" ([#1325](https://github.com/Eyevinn/strom/issues/1325)).
+
 ### `tsdemux`: `ignore-pcr` anchors every stream once, on the first PES parsed
 - **Seen on:** GStreamer 1.28.6 (macOS, Homebrew), read in the 1.28 source. Linux not run.
 - **Symptom:** with `ignore-pcr=true`, the running time of every stream is the arrival of
@@ -671,6 +704,28 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** [#1414](https://github.com/Eyevinn/strom/pull/1414), for
   [#1356](https://github.com/Eyevinn/strom/issues/1356).
+
+### webrtcsink fixes its payloader table at registration, so plugin order decides AV1
+- **Seen on:** gst-plugin-webrtc 0.15.4 and gst-plugin-rtp 0.15.4 linked statically,
+  GStreamer 1.28 (ubuntu:26.04 CI image). Not seen where `rtpav1pay` is already in the
+  registry when the webrtc plugin registers (probably Windows and macOS, UNVERIFIED).
+- **Symptom:** `whepserversink` with AV1 input posts "There is no codec present that can
+  handle the stream's type" on the first caps: "Failed to look up output caps: Unsupported
+  caps: video/x-av1 ...". H.264, H.265 and VP9 work (their payloaders are in
+  gst-plugins-good). Measured, CI run 50491628319.
+- **Repro:** register `gstrswebrtc` before `gstrsrtp` in one process, then run a WHEP output
+  with `video/x-av1` input. Untested as `gst-launch`.
+- **Hint (read in the source, not run):** `utils.rs` `CODECS` is a `LazyLock` that lists
+  payloaders once (`Codec::new` -> `get_payloader_for_codec`, utils.rs:465-475, 587, 1002-1021). The
+  first element registration reaches it, through `ObjectImpl::properties()` (webrtcsink/imp.rs:5061)
+  and the pad template (imp.rs:5851); that this happens inside `gst_element_register` is
+  UNVERIFIED. `rtpav1pay` (gst-plugin-rtp av1/pay/imp.rs:585, rank MARGINAL) is then missing,
+  AV1 has no `encoding_info`, `list_encoders_and_payloaders` (utils.rs:1108) drops it and
+  `lookup_caps` (imp.rs:4532, 4555) bails with "Unsupported caps".
+- **Tests:** `whep_output_starts_and_follows_a_size_change_av1`.
+- **Upstream:** not searched, not reported.
+- **Found in:** #1252, #1514. Strom registers the RTP plugin first
+  (`strom::gst::register_static_plugins`).
 
 ## Muxing
 
