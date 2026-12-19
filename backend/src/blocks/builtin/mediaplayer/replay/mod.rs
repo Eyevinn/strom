@@ -2485,13 +2485,11 @@ mod tests {
              x264enc bframes=2 key-int-max=25 ! h264parse ! \
              video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false",
         );
-        let audio = collect(
-            &format!(
-                "audiotestsrc num-buffers=190 samplesperbuffer=1024 wave=sine freq={hz} \
+        let audio = collect(&format!(
+            "audiotestsrc num-buffers=190 samplesperbuffer=1024 wave=sine freq={hz} \
                  volume=0.5 ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! \
                  audio/mpeg,mpegversion=4,stream-format=adts ! appsink name=sink sync=false"
-            ),
-        );
+        ));
         // GOPs: from each picture that is not a delta unit.
         let mut gops: Vec<Vec<gst::Buffer>> = Vec::new();
         for b in video {
