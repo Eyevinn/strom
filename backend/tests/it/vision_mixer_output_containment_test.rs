@@ -45,6 +45,9 @@ use tokio::sync::broadcast::error::TryRecvError;
 /// none.
 const MIN_IN_WINDOW: u64 = 10;
 
+/// Buffers the failing consumer takes before it starts to refuse.
+const PASS_FIRST: u64 = 5;
+
 /// How long the consumers are watched after the failure was reported.
 const WINDOW: Duration = Duration::from_secs(3);
 
@@ -139,9 +142,14 @@ fn containment_flow(block_id: &str, backend: Backend) -> Flow {
         let source = elem(src, "videotestsrc", vec![("is-live", PV::Bool(true))]);
         flow.elements.push(source);
     }
+    // Each consumer is a queue and a fakesink, as a real consumer has an input
+    // queue. Without the queue a tee blocks in the first branch's preroll and
+    // the other branches never get a buffer, so the flow cannot reach PLAYING.
     for sink in ["pgm_ok", "pgm_bad", "mv_ok", "mv_bad"] {
         let fakesink = elem(sink, "fakesink", vec![("sync", PV::Bool(false))]);
         flow.elements.push(fakesink);
+        flow.elements.push(elem(&format!("{sink}_q"), "queue", vec![]));
+        link(&mut flow, &format!("{sink}_q:src"), &format!("{sink}:sink"));
     }
     link(&mut flow, "src0:src", &format!("{block_id}:video_in_0"));
     link(&mut flow, "src1:src", &format!("{block_id}:video_in_1"));
@@ -149,14 +157,14 @@ fn containment_flow(block_id: &str, backend: Backend) -> Flow {
         link(
             &mut flow,
             &format!("{block_id}:pgm_out"),
-            &format!("{sink}:sink"),
+            &format!("{sink}_q:sink"),
         );
     }
     for sink in ["mv_ok", "mv_bad"] {
         link(
             &mut flow,
             &format!("{block_id}:multiview_out"),
-            &format!("{sink}:sink"),
+            &format!("{sink}_q:sink"),
         );
     }
     flow
@@ -212,7 +220,7 @@ fn run(block_id: &str, backend: Backend, failing: Failing) {
     // warning came. The likely cause, UNVERIFIED, is that a flow return set by a
     // probe on a sink pad does not reach the pusher, while it does on the
     // pushing pad, which is how the vision mixer input test forces its failure.)
-    let guard_prefix = format!("{bad}:");
+    let guard_prefix = format!("{bad}_q:");
     let guards = guard_names(&pipeline);
     let guard_of_bad = guards
         .iter()
@@ -220,11 +228,17 @@ fn run(block_id: &str, backend: Backend, failing: Failing) {
         .unwrap_or_else(|| {
             panic!("no guard named {guard_prefix}* was built; guards in the pipeline: {guards:?}")
         });
+    let passed = AtomicU64::new(0);
     pipeline
         .by_name(guard_of_bad)
         .and_then(|guard| guard.static_pad("src"))
         .expect("the guard has a src pad")
         .add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
+            // Let the first buffers through so the flow prerolls and reaches
+            // PLAYING: a consumer that never gets a buffer never prerolls.
+            if passed.fetch_add(1, Ordering::Relaxed) < PASS_FIRST {
+                return gst::PadProbeReturn::Ok;
+            }
             let _ = info.data.take();
             info.flow_res = Err(gst::FlowError::Error);
             gst::PadProbeReturn::Handled
