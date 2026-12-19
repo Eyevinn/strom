@@ -503,6 +503,22 @@ pub struct ResentStickyFilter {
     /// Sequence number of the last event of each kind in [`RESENT_KINDS`]
     /// that passed. 0 is never a valid sequence number.
     passed: [AtomicU32; RESENT_KINDS.len()],
+    /// Hash of the stream id and group id of the last stream-start that
+    /// passed. 0 means none (see [`stream_start_ident`]).
+    passed_ident: AtomicU64,
+}
+
+/// A hash of a stream-start's stream id and group id, never 0; 0 for any
+/// other event. No allocation, no lock: it runs in a pad probe.
+fn stream_start_ident(event: &gst::EventRef) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let gst::EventView::StreamStart(e) = event.view() else {
+        return 0;
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    e.stream_id().hash(&mut h);
+    e.group_id().hash(&mut h);
+    h.finish().max(1)
 }
 
 impl ResentStickyFilter {
@@ -526,15 +542,32 @@ impl ResentStickyFilter {
 
     /// Whether this event, leaving the pad, is a re-send to drop.
     pub fn is_resent(&self, kind: gst::EventType, seqnum: u32) -> bool {
+        self.is_resent_ident(kind, seqnum, 0)
+    }
+
+    /// As [`Self::is_resent`], with the stream-start's identity (stream id and
+    /// group id, see [`stream_start_ident`]; 0 if unknown). tsdemux re-sends
+    /// its stream-start with a new sequence number but the same stream id and
+    /// group id while the offset settles (#1484): while the offset has moved,
+    /// that is a repeat too. A new caller or a new resolution is a new stream
+    /// and is expected to carry a new stream id or group id (UNVERIFIED in
+    /// code); the `offset_moved` gate keeps the rule to the re-send window.
+    pub fn is_resent_ident(&self, kind: gst::EventType, seqnum: u32, ident: u64) -> bool {
         let Some(i) = RESENT_KINDS.iter().position(|k| *k == kind) else {
             return false;
         };
+        let same_stream = kind == gst::EventType::StreamStart
+            && ident != 0
+            && self.passed_ident.load(Ordering::Relaxed) == ident;
         if self.offset_moved.load(Ordering::Relaxed)
-            && self.passed[i].load(Ordering::Relaxed) == seqnum
+            && (self.passed[i].load(Ordering::Relaxed) == seqnum || same_stream)
         {
             return true;
         }
         self.passed[i].store(seqnum, Ordering::Relaxed);
+        if kind == gst::EventType::StreamStart {
+            self.passed_ident.store(ident, Ordering::Relaxed);
+        }
         false
     }
 }
@@ -593,7 +626,9 @@ pub fn retime_demuxer(tsdemux: &gst::Element, clock: &Arc<ArrivalClock>, label: 
             let Some(event) = info.event() else {
                 return gst::PadProbeReturn::Ok;
             };
-            if !resent_events.is_resent(event.type_(), event.seqnum().into_glib()) {
+            let ident = stream_start_ident(event);
+            let seqnum = event.seqnum().into_glib();
+            if !resent_events.is_resent_ident(event.type_(), seqnum, ident) {
                 return gst::PadProbeReturn::Ok;
             }
             debug!(
@@ -1105,6 +1140,45 @@ mod tests {
             "a linked peer gets stream-start"
         );
         assert!(!f.is_resent(Caps, 6), "a linked peer gets caps");
+    }
+
+    #[test]
+    fn a_resent_stream_start_with_a_new_seqnum_is_dropped_when_it_is_the_same_stream() {
+        use gst::EventType::StreamStart;
+        let f = ResentStickyFilter::default();
+        assert!(!f.is_resent_ident(StreamStart, 1, 7), "first passes");
+        f.on_offset_change();
+        assert!(
+            f.is_resent_ident(StreamStart, 2, 7),
+            "same stream id and group id, new seqnum: a repeat"
+        );
+        assert!(f.is_resent_ident(StreamStart, 3, 7), "and again");
+        assert!(
+            !f.is_resent_ident(StreamStart, 4, 8),
+            "a different stream id or group id passes"
+        );
+        assert!(f.is_resent_ident(StreamStart, 5, 8), "and is then the reference");
+        f.on_buffer();
+        assert!(
+            !f.is_resent_ident(StreamStart, 6, 8),
+            "after a buffer a repeat is a relink and passes"
+        );
+    }
+
+    #[test]
+    fn stream_start_ident_follows_stream_id_and_group_id() {
+        gst::init().unwrap();
+        let ev = |id: &str, g: gst::GroupId| {
+            gst::event::StreamStart::builder(id).group_id(g).build()
+        };
+        let g1 = gst::GroupId::next();
+        let g2 = gst::GroupId::next();
+        let a = stream_start_ident(&*ev("a", g1));
+        assert_ne!(a, 0);
+        assert_eq!(a, stream_start_ident(&*ev("a", g1)), "new seqnum, same ident");
+        assert_ne!(a, stream_start_ident(&*ev("b", g1)));
+        assert_ne!(a, stream_start_ident(&*ev("a", g2)));
+        assert_eq!(stream_start_ident(&gst::event::Eos::new()), 0);
     }
 
     #[test]
