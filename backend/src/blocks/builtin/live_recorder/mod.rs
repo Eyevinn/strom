@@ -33,7 +33,7 @@ mod mkv_cluster;
 mod mp4_boxes;
 
 use super::branch_guard::branch_guard_input;
-use super::refusal::{audio_refusal, refuse_input, refuse_video_codec_change, video_refusal};
+use super::refusal::{audio_refusal, refuse_input, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use fragment_sink::{Format, FragmentFileSink, SplitPolicy};
 use gstreamer as gst;
@@ -394,17 +394,6 @@ fn build_track(
 
     let track = Track::new(label, kind, &input, &queue);
     track.install_probes();
-    if kind == TrackKind::Video {
-        // A codec change needs another parser and another file. The track is
-        // refused with a message and taken out of the muxer's wait (#931).
-        let refused_track = Arc::clone(&track);
-        let refused_mux = mux.downgrade();
-        refuse_video_codec_change(&input, BLOCK_NAME, &track.label, move |_input| {
-            if let Some(mux) = refused_mux.upgrade() {
-                refused_track.release_from_muxer(&mux);
-            }
-        });
-    }
 
     let src_pad = input
         .static_pad("src")

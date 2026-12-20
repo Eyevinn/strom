@@ -4,11 +4,10 @@
 //! caps probe on their input `identity`. When the answer is "this cannot go
 //! out", the operator has to be told why, in words that say what to change.
 
-use super::branch_guard::latch_input;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// Refuse the stream arriving at `input`, an output block's input `identity`.
 ///
@@ -85,75 +84,6 @@ pub(crate) fn drop_gaps_while_refused(src: &gst::Pad, refused: Arc<AtomicBool>) 
             _ => gst::PadProbeReturn::Ok,
         },
     );
-}
-
-/// Refuse a video track of a recording block that changes codec after it was
-/// opened (H.264 then H.265), at `input`, the track's branch guard.
-///
-/// The parser linked behind the input was chosen for the first caps and cannot
-/// take another codec, and neither can the file open for the recording. Letting
-/// the new caps through ends in `not-negotiated` from the old parser, which
-/// says nothing about why. Instead the Caps event is stopped at the guard's
-/// sink pad, before the parser sees it, and an element error names the track,
-/// what arrived and what the track was opened with. The guard is latched, so it
-/// drops the track's buffers and the source keeps running (ADR-020). The track
-/// stays off until the flow restarts: starting a new file is not decided.
-/// `on_refused` takes the track out of the muxer's wait, which is the block's
-/// own business.
-///
-/// A Caps event with the codec the track was opened with, whatever its other
-/// fields, passes. Only video codecs a recording block carries (H.264, H.265)
-/// count as an opening, so a track whose first caps were refused is left to
-/// that refusal. The probe is EVENT_DOWNSTREAM and looks at Caps only, so it
-/// fires per event, never per buffer. It holds the input by `WeakRef`.
-pub(crate) fn refuse_video_codec_change(
-    input: &gst::Element,
-    block: &str,
-    track: &str,
-    on_refused: impl Fn(&gst::Element) + Send + Sync + 'static,
-) {
-    let Some(sink) = input.static_pad("sink") else {
-        return;
-    };
-    let opened: OnceLock<String> = OnceLock::new();
-    let input_weak = input.downgrade();
-    let block = block.to_string();
-    let track = track.to_string();
-    sink.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_pad, info| {
-        let Some(gst::PadProbeData::Event(event)) = info.data.as_ref() else {
-            return gst::PadProbeReturn::Ok;
-        };
-        let gst::EventView::Caps(caps_event) = event.view() else {
-            return gst::PadProbeReturn::Ok;
-        };
-        let Some(arrived) = caps_event.caps().structure(0).map(|s| s.name().to_string()) else {
-            return gst::PadProbeReturn::Ok;
-        };
-        let Some(first) = opened.get() else {
-            if arrived == "video/x-h264" || arrived == "video/x-h265" {
-                let _ = opened.set(arrived);
-            }
-            return gst::PadProbeReturn::Ok;
-        };
-        if *first == arrived {
-            return gst::PadProbeReturn::Ok;
-        }
-        let Some(input) = input_weak.upgrade() else {
-            return gst::PadProbeReturn::Ok;
-        };
-        if latch_input(&input) {
-            let reason = format!(
-                "{} {} was opened with {} and now carries {}. A recording cannot change codec, \
-                 so this track is not recorded any more until the flow restarts",
-                block, track, first, arrived
-            );
-            gst::element_error!(&input, gst::StreamError::Format, ("{}", reason));
-            on_refused(&input);
-        }
-        // Handled, not Drop: before GStreamer 1.24.8 a probe that drops an
-        // event has it freed twice.
-        gst::PadProbeReturn::Handled
-    });
 }
 
 /// The reason to give when an output block that needs encoded video gets
