@@ -27,6 +27,7 @@
 //!
 //! Output files: {media_path}/{output_dir}/{filename_prefix}_{timestamp}_%05d.{mp4,mkv,ts}
 
+mod clipping;
 pub mod fragment_sink;
 mod keepalive;
 mod mkv_cluster;
@@ -394,6 +395,11 @@ fn build_track(
 
     let track = Track::new(label, kind, &input, &queue);
     track.install_probes();
+    // Behind the queue, so it covers both the block's own encoder and audio
+    // that arrives already encoded.
+    if kind == TrackKind::Audio {
+        clipping::remove_impossible_trim(&queue);
+    }
 
     let src_pad = input
         .static_pad("src")
