@@ -848,6 +848,13 @@ impl BlockBuilder for RecorderBuilder {
             // would fail with not-negotiated. Answer the queries here, and refuse a
             // codec change with a message when its caps arrive (#931).
             accept_any_caps(&sink_pad_for_drops);
+            let refused_activity = Arc::clone(&activity);
+            refuse_video_codec_change(
+                &video_input,
+                BLOCK_NAME,
+                &format!("video track {}", vi),
+                move |input| end_stalled_track(input, &refused_activity),
+            );
             let probe_activity = Arc::clone(&activity);
             video_activities.push(activity);
 
