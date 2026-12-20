@@ -186,11 +186,13 @@ fn assert_first_stream_wins(decode: bool) {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn passthrough_input_plays_the_first_of_two_audio_streams() {
     assert_first_stream_wins(false);
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn decode_input_plays_the_first_of_two_audio_streams() {
     assert_first_stream_wins(true);
 }

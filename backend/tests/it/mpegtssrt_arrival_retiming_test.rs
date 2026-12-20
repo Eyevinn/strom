@@ -366,6 +366,7 @@ fn early_caller_is_retimed(decode: bool) {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn a_caller_that_encoded_before_connecting_is_retimed_passthrough() {
     if common::skip_known_ci_failure(
         &["macos"],
@@ -377,6 +378,7 @@ fn a_caller_that_encoded_before_connecting_is_retimed_passthrough() {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn a_caller_that_encoded_before_connecting_is_retimed_decoded() {
     if common::skip_known_ci_failure(
         &["macos"],
@@ -392,6 +394,7 @@ fn a_caller_that_encoded_before_connecting_is_retimed_decoded() {
 /// raw arrival put it `+MARGIN_MS` after arrival, on top of the SRT latency
 /// the block reports (#1265).
 #[test]
+#[serial_test::serial(srt)]
 fn a_clean_caller_stays_within_the_margin() {
     if common::skip_known_ci_failure(
         &["macos"],
@@ -442,6 +445,7 @@ fn a_clean_caller_stays_within_the_margin() {
 /// the `caller-added` signal its first ~100 ms go out late until the lateness
 /// is confirmed.
 #[test]
+#[serial_test::serial(srt)]
 fn a_clean_caller_after_a_corrected_one_is_not_late() {
     if common::skip_known_ci_failure(
         &["macos"],
@@ -490,6 +494,7 @@ fn a_clean_caller_after_a_corrected_one_is_not_late() {
 /// lowered it, so B-frames went out at the wrong time and video drifted 40 to
 /// 120 ms behind audio.
 #[test]
+#[serial_test::serial(srt)]
 fn b_frames_get_the_offset_of_every_other_stream() {
     if common::skip_known_ci_failure(
         &["macos"],
@@ -672,6 +677,7 @@ fn offset_changes_do_not_restart_the_stream(decode: bool, x264: &str) {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn offset_changes_do_not_restart_the_decoder() {
     if common::skip_known_ci_failure(
         &["macos"],
@@ -683,11 +689,13 @@ fn offset_changes_do_not_restart_the_decoder() {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn offset_changes_do_not_restart_the_decoder_with_b_frames() {
     offset_changes_do_not_restart_the_stream(true, B_FRAMES);
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn offset_changes_do_not_restart_the_stream_passthrough() {
     offset_changes_do_not_restart_the_stream(false, B_FRAMES);
 }
@@ -696,6 +704,7 @@ fn offset_changes_do_not_restart_the_stream_passthrough() {
 /// stream-start and caps are new events and must reach the output, while the
 /// re-sends of its offset changes do not.
 #[test]
+#[serial_test::serial(srt)]
 fn a_new_caller_with_another_resolution_gets_through() {
     if common::skip_known_ci_failure(
         &["macos"],
@@ -754,6 +763,7 @@ fn a_new_caller_with_another_resolution_gets_through() {
 /// re-sends them for the link, with the sequence numbers of the re-sends the
 /// offset change dropped.
 #[test]
+#[serial_test::serial(srt)]
 fn a_pad_linked_right_after_an_offset_change_gets_its_caps() {
     gst::init().unwrap();
     common::init_static_plugins();

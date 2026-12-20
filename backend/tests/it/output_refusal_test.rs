@@ -193,6 +193,7 @@ fn scratch_dir(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn mpegtssrt_output_refuses_raw_video_by_failing_the_flow() {
     if !common::plugins_available(REQUIRED) {
         return;
@@ -243,6 +244,7 @@ fn recorder_refuses_raw_audio_by_failing_the_flow() {
 
 #[cfg(feature = "efp")]
 #[test]
+#[serial_test::serial(srt)]
 fn efpsrt_output_refuses_raw_video_by_failing_the_flow() {
     use strom::blocks::builtin::efpsrt::EfpSrtOutputBuilder;
     if !common::plugins_available(REQUIRED) {

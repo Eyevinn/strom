@@ -143,6 +143,7 @@ fn drain_errors(pipeline: &gst::Pipeline, label: &str) {
 /// Bytes pushed at `data_in_0` come out of `data_out_0` on the far side of an
 /// SRT hop, carrying the data type and stream ID they were addressed with.
 #[test]
+#[serial_test::serial(srt)]
 fn embedded_data_survives_the_trip_between_the_blocks() {
     init();
     if !common::plugins_available(REQUIRED) {
@@ -343,6 +344,7 @@ fn embedded_data_survives_the_trip_between_the_blocks() {
 /// deliberately reversed — track 0 is pinned to stream 2 — so arrival order
 /// cannot produce this result by luck.
 #[test]
+#[serial_test::serial(srt)]
 fn data_stream_ids_pins_each_track_to_its_sender_stream() {
     init();
     if !common::plugins_available(REQUIRED) {

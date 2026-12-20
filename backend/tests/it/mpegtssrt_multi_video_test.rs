@@ -247,6 +247,7 @@ fn start(flow: &Flow) -> PipelineManager {
 /// names the Video Encoder block. Before the fix the flow ran with no error at
 /// all, because no video link was ever made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn four_raw_video_tracks_fail_the_flow_naming_the_video_encoder() {
     gst::init().expect("gstreamer init");
     if !common::plugins_available(REQUIRED) {
@@ -299,6 +300,7 @@ async fn four_raw_video_tracks_fail_the_flow_naming_the_video_encoder() {
 /// muxer, and a receiving MPEG-TS/SRT Input decodes frames on all four video
 /// outputs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn four_encoded_video_tracks_reach_the_receiver() {
     gst::init().expect("gstreamer init");
     if !common::plugins_available(REQUIRED) {

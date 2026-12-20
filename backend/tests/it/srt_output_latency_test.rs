@@ -370,12 +370,14 @@ fn assert_no_drops(definition_id: &str) {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn mpegtssrt_connected_caller_drops_nothing_at_high_latency_and_bitrate() {
     assert_no_drops("builtin.mpegtssrt_output");
 }
 
 #[cfg(feature = "efp")]
 #[test]
+#[serial_test::serial(srt)]
 fn efpsrt_connected_caller_drops_nothing_at_high_latency_and_bitrate() {
     assert_no_drops("builtin.efpsrt_output");
 }
