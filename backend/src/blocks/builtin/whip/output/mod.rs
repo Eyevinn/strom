@@ -176,16 +176,30 @@ pub(super) enum Sink {
 /// payloaders' default, so an audio-only flow sends what it always did.
 const FIRST_DYNAMIC_PT: u32 = 96;
 
+/// Prefix of the valve a wrapped sink gets in front of each of its pads. The
+/// rest of the name is the sink's pad name; see [`register_sink_pad_requests`].
+pub(super) const VALVE_INFIX: &str = "_valve_";
+
 /// Request a sink pad for every linked track and link the track into it, from
 /// the setup hook. See the module docs for why it waits until then.
+///
+/// With `wrapper`, `sink_element` lives inside that bin and the block exposes
+/// the bin instead, so the sink can be replaced while the flow runs
+/// (`whipsink`, see [`whipsink`]). Each track then reaches the sink through
+/// its own `valve` named `<wrapper name>_valve_<pad name>`, and the bin gets a
+/// ghost pad named like the sink's pad. The valve is what lets the session be
+/// down without upstream seeing a pad that is not linked: it drops while there
+/// is no session and returns OK to upstream.
 pub(super) fn register_sink_pad_requests(
     ctx: &BlockBuildContext,
     instance_id: &str,
     sink_element: &gst::Element,
     sink: Sink,
     tracks: Vec<Track>,
+    wrapper: Option<&gst::Bin>,
 ) {
     let sink_weak = sink_element.downgrade();
+    let wrapper_weak = wrapper.map(|w| w.downgrade());
     let instance_id = instance_id.to_string();
     let link_targets = ctx.flow_link_targets();
     ctx.register_element_setup(Box::new(move |_flow_id, _events| {
@@ -229,7 +243,27 @@ pub(super) fn register_sink_pad_requests(
                 sink_element.release_request_pad(&sink_pad);
                 continue;
             };
-            if let Err(e) = src_pad.link(&sink_pad) {
+            // Behind a wrapper the track enters through a valve and a ghost
+            // pad, and `sink_pad` is reached from the valve.
+            let mut link_target = sink_pad.clone();
+            if let Some(wrapper) = wrapper_weak.as_ref().and_then(|w| w.upgrade()) {
+                match wrap_pad(&wrapper, &sink_pad, &pad_name) {
+                    Ok(ghost) => link_target = ghost,
+                    Err(e) => {
+                        error!(
+                            "WHIP Output {}: could not wrap {} track {} for {}: {}",
+                            instance_id,
+                            track.kind.as_str(),
+                            track.slot,
+                            pad_name,
+                            e
+                        );
+                        sink_element.release_request_pad(&sink_pad);
+                        continue;
+                    }
+                }
+            }
+            if let Err(e) = src_pad.link(&link_target) {
                 error!(
                     "WHIP Output {}: could not link {} track {} to {}: {:?}",
                     instance_id,
@@ -238,6 +272,9 @@ pub(super) fn register_sink_pad_requests(
                     pad_name,
                     e
                 );
+                if let Some(wrapper) = wrapper_weak.as_ref().and_then(|w| w.upgrade()) {
+                    unwrap_pad(&wrapper, &pad_name);
+                }
                 sink_element.release_request_pad(&sink_pad);
                 continue;
             }
@@ -271,6 +308,52 @@ pub(super) fn register_sink_pad_requests(
             );
         }
     }));
+}
+
+/// Put a valve and a ghost pad in front of `sink_pad`, a request pad of an
+/// element in `wrapper`. Returns the ghost pad, named `pad_name`, for the
+/// track to link to.
+fn wrap_pad(wrapper: &gst::Bin, sink_pad: &gst::Pad, pad_name: &str) -> Result<gst::Pad, String> {
+    let valve = gst::ElementFactory::make("valve")
+        .name(format!("{}{}{}", wrapper.name(), VALVE_INFIX, pad_name))
+        .build()
+        .map_err(|e| format!("valve: {}", e))?;
+    wrapper
+        .add(&valve)
+        .map_err(|e| format!("could not add the valve: {}", e))?;
+    let linked = valve
+        .static_pad("src")
+        .ok_or("the valve has no src pad")?
+        .link(sink_pad)
+        .map_err(|e| format!("could not link the valve: {:?}", e));
+    let ghost = linked.and_then(|_| {
+        let target = valve
+            .static_pad("sink")
+            .ok_or("the valve has no sink pad")?;
+        let ghost = gst::GhostPad::builder_with_target(&target)
+            .map_err(|e| format!("could not make the ghost pad: {}", e))?
+            .name(pad_name)
+            .build();
+        wrapper
+            .add_pad(&ghost)
+            .map_err(|e| format!("could not add the ghost pad: {}", e))?;
+        Ok(ghost.upcast::<gst::Pad>())
+    });
+    if ghost.is_err() {
+        let _ = wrapper.remove(&valve);
+    }
+    ghost
+}
+
+/// Undo [`wrap_pad`] for `pad_name`.
+fn unwrap_pad(wrapper: &gst::Bin, pad_name: &str) {
+    if let Some(ghost) = wrapper.static_pad(pad_name) {
+        let _ = wrapper.remove_pad(&ghost);
+    }
+    let name = format!("{}{}{}", wrapper.name(), VALVE_INFIX, pad_name);
+    if let Some(valve) = wrapper.by_name(&name) {
+        let _ = wrapper.remove(&valve);
+    }
 }
 
 /// Make `factory` named `id`, or say which element could not be made.

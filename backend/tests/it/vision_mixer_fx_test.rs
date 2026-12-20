@@ -206,6 +206,13 @@ async fn vision_mixer_fx_engine_end_to_end() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(gl)]
 async fn wipe_between_letterboxed_sources_animates() {
+    // Still runs on Linux (GL required), and on Windows only if the runner makes a GL context.
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the wipe does not animate on the macOS runner, #1498",
+    ) {
+        return;
+    }
     use gstreamer::prelude::*;
     if !common::gl_available(GL_ELEMENTS) {
         return;

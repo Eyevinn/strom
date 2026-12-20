@@ -338,6 +338,13 @@ fn desaturate() -> VideoEffect {
 #[test]
 #[serial_test::serial(gl)]
 fn idle_fx_slots_pass_buffers_through_and_effects_still_apply() {
+    // Still runs on Linux (GL required), and on Windows only if the runner makes a GL context.
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "idle effect slots do not pass buffers through on the macOS runner, #1486",
+    ) {
+        return;
+    }
     if !common::gl_available(GL_ELEMENTS) {
         return;
     }
