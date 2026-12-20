@@ -651,11 +651,9 @@ impl PipelineManager {
             return;
         };
         let pad = |idx: usize| mixer.static_pad(&format!("sink_{}", idx));
-        let (on, off) = if completed {
-            (take.to_input, take.from_input)
-        } else {
-            (take.from_input, take.to_input)
-        };
+        // THROWAWAY REVERT RUN (#1550 criterion 4): never restore the old
+        // source on an aborted take. Not for merge.
+        let (on, off) = (take.to_input, take.from_input);
         let wipe = |p: &gst::Pad, props: &[&str]| {
             crate::gst::control_bindings::wipe_control_bindings(p.upcast_ref(), props)
         };
