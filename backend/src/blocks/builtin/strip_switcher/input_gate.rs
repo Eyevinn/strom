@@ -59,6 +59,8 @@ pub struct InputGates {
     /// The changes that are opened and not yet committed. Also serializes live
     /// changes; the probe never takes it.
     changes: Mutex<Vec<Change>>,
+    /// Held for the whole of one live cut (see [`InputGates::cut`]).
+    cut_lock: Mutex<()>,
 }
 
 impl InputGates {
@@ -80,6 +82,7 @@ impl InputGates {
             preview: AtomicUsize::new(preview.unwrap_or(NONE)),
             strip_set: AtomicUsize::new(strip_set),
             changes: Mutex::new(Vec::new()),
+            cut_lock: Mutex::new(()),
         });
         gates.apply(gates.state(None), false);
         gates
@@ -156,6 +159,24 @@ impl InputGates {
                 self.shown(i, now) || pending.iter().any(|p| self.shown(i, self.state(Some(*p))));
             self.open[i].store(open, Ordering::Relaxed);
         }
+    }
+
+    /// One whole live cut: [`open_for`](Self::open_for), `apply` (the selector
+    /// switches), [`commit`](Self::commit), with no other cut of the block
+    /// between them. `apply` must not call `cut`.
+    ///
+    /// Pending changes alone keep every gate a selector may point at open, but
+    /// not the order: with two cuts on one bus, A and B can open, B's selector
+    /// switch can run before A's, and the commits can run in the other order,
+    /// so the bus ends on A's input while the state says B and A's gate is shut
+    /// (#1566). One cut at a time makes the selector's last switch and the last
+    /// commit the same cut. The lock is never taken by the probe.
+    pub fn cut<R>(&self, change: Change, apply: impl FnOnce() -> R) -> R {
+        let _one_at_a_time = self.cut_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.open_for(change);
+        let r = apply();
+        self.commit(change);
+        r
     }
 
     /// Whether input `i`'s gate is open (for tests).
@@ -260,6 +281,63 @@ mod tests {
         assert!(g.is_open(4), "A's input is on program");
         g.commit(Change::Program(5));
         assert_eq!(open_set(&g), [0, 1, 5]);
+    }
+
+    /// Two threads cut one bus at once, 200 pairs, to two different inputs. The
+    /// "selector" is an atomic the cut sets; after each pair the input it
+    /// holds must be the one the gates report as program, and its gate open.
+    /// `cut` must not let two cuts overlap: the apply step of one that runs
+    /// inside the other's is the race (#1566).
+    #[test]
+    fn two_cuts_at_once_on_one_bus_leave_the_selected_input_open() {
+        for round in 0..200 {
+            let g = InputGates::new(6, 2, 1, 0, Some(1), 0);
+            let selector = AtomicUsize::new(0);
+            let inside = AtomicBool::new(false);
+            let overlapped = AtomicBool::new(false);
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                for input in [4usize, 5] {
+                    let (g, selector, inside, overlapped, barrier) =
+                        (&g, &selector, &inside, &overlapped, &barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        g.cut(Change::Program(input), || {
+                            if inside.swap(true, Ordering::SeqCst) {
+                                overlapped.store(true, Ordering::SeqCst);
+                            }
+                            // Widen the window in which the other cut could
+                            // run if it were let in.
+                            for _ in 0..(round % 5) {
+                                std::thread::yield_now();
+                            }
+                            selector.store(input, Ordering::SeqCst);
+                            inside.store(false, Ordering::SeqCst);
+                        });
+                    });
+                }
+            });
+            assert!(!overlapped.load(Ordering::SeqCst), "cuts overlapped");
+            let on_air = selector.load(Ordering::SeqCst);
+            assert_eq!(g.state(None).0, on_air, "state names another input");
+            assert!(g.is_open(on_air), "round {}: program has no frames", round);
+            assert_eq!(open_set(&g).len(), 3, "0 and 1 (strip) and {}", on_air);
+        }
+    }
+
+    /// The interleaving that left program shut, played by hand: B's selector
+    /// switch first, A's last, commits B-last. Documents why a cut must hold
+    /// the lock for its whole length: this order is what `cut` rules out.
+    #[test]
+    fn the_interleaving_that_needs_the_cut_lock() {
+        let g = InputGates::new(6, 2, 1, 0, Some(1), 0);
+        g.open_for(Change::Program(4)); // A
+        g.open_for(Change::Program(5)); // B
+                                        // B's selector switch runs first, A's last: the selector ends on 4.
+        let selector = 4;
+        g.commit(Change::Program(4));
+        g.commit(Change::Program(5)); // state says 5, selector says 4
+        assert!(!g.is_open(selector), "the hand-made order is the bad one");
     }
 
     #[test]
