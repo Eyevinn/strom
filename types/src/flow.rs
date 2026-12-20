@@ -612,11 +612,6 @@ pub struct BlockHealth {
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BlockHealthCause {
-    /// A `kind` this build does not know, from a newer server. Never sent.
-    // Without it, a client built from these types could not read any flow or
-    // event that carries a newer cause.
-    #[serde(other)]
-    Unknown,
     /// One medium of a WHIP Input slot has stopped producing usable media.
     ///
     /// Sent only for a session that has carried audio, and never for a
@@ -630,6 +625,11 @@ pub enum BlockHealthCause {
         /// Whether the publisher or the flow is the suspect.
         fault: WhipStallFault,
     },
+    /// A `kind` this build does not know, from a newer server. Never sent.
+    // Without it, a client built from these types could not read any flow or
+    // event that carries a newer cause.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A medium of a WHIP Input slot.

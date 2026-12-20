@@ -7237,20 +7237,6 @@
         "oneOf": [
           {
             "type": "object",
-            "required": [
-              "kind"
-            ],
-            "properties": {
-              "kind": {
-                "type": "string",
-                "enum": [
-                  "unknown"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
             "description": "One medium of a WHIP Input slot has stopped producing usable media.\n\nSent only for a session that has carried audio, and never for a\nmedium the publisher stopped sending on purpose. It goes away when the\nmedium produces again or the session ends.",
             "required": [
               "fault",
@@ -7278,6 +7264,20 @@
                 "format": "int32",
                 "description": "Slot index within the WHIP Input block, counted from 0.",
                 "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "unknown"
+                ]
               }
             }
           }
