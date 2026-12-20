@@ -161,6 +161,7 @@ fn decodebin_state(receiver: &Receiver) -> String {
 /// No caller ever connects: the pipeline must still reach PLAYING and the
 /// other branch must run.
 #[test]
+#[serial_test::serial(srt)]
 fn absent_srt_caller_does_not_block_playing() {
     gst::init().expect("gstreamer init");
     if !common::plugins_available(REQUIRED) {
@@ -201,6 +202,7 @@ fn absent_srt_caller_does_not_block_playing() {
 /// every sink in the flow drops to PAUSED and back, a program-wide glitch on
 /// each late connect that a final state check would not see.
 #[test]
+#[serial_test::serial(srt)]
 fn late_srt_caller_is_decoded() {
     gst::init().expect("gstreamer init");
     if !common::plugins_available(REQUIRED) {

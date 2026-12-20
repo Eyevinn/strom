@@ -287,17 +287,20 @@ fn flow_keeps_running_after_the_listener_goes_away(definition_id: &str) {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn mpegtssrt_output_flow_keeps_running_with_no_listener() {
     flow_keeps_running_with_no_listener("builtin.mpegtssrt_output");
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn mpegtssrt_output_flow_keeps_running_after_the_listener_goes_away() {
     flow_keeps_running_after_the_listener_goes_away("builtin.mpegtssrt_output");
 }
 
 #[cfg(feature = "efp")]
 #[test]
+#[serial_test::serial(srt)]
 fn efpsrt_output_flow_keeps_running_with_no_listener() {
     flow_keeps_running_with_no_listener("builtin.efpsrt_output");
 }

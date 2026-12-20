@@ -602,6 +602,9 @@ async fn a_take_that_fails_to_program_leaves_the_old_source_on_air() {
         )
         .await
         .unwrap();
+    // The old source on air first: a flow's first output frames show the
+    // background, not the old source (#1143, #1550).
+    r.wait_for_program(Colour::Red).await;
     assert!(r
         .state
         .fade_to_black(&r.flow_id, &r.mixer(), 0)
@@ -610,7 +613,6 @@ async fn a_take_that_fails_to_program_leaves_the_old_source_on_air() {
     let mut events = r.state.events().subscribe();
 
     strom::state::fail_stinger_programming_for_tests(r.flow_id, true);
-    r.drain().await;
     let err = r
         .state
         .stinger_take(&r.flow_id, &r.mixer(), Some(0), None)
@@ -619,21 +621,55 @@ async fn a_take_that_fails_to_program_leaves_the_old_source_on_air() {
     strom::state::fail_stinger_programming_for_tests(r.flow_id, false);
     assert!(err.to_string().contains("on purpose"), "{err}");
 
+    // The rollback has run. Frames the mixer made while the fade-to-black
+    // held the program black, up to this point and one more frame (the one
+    // it may have been making as the pads changed), are black on purpose:
+    // they are not the old source and not a failure. Everything after is.
+    let rolled_back_at = r
+        .mixer_position_ns()
+        .await
+        .expect("the mixer's position after the failed take");
+    let last_before = rolled_back_at + FRAME_NS;
+    r.drain().await;
+
     // Past where the clip and its cut would have aired: the old source alone,
     // out of black, with no graphic and no cut.
     let frames = r.collect(1800).await;
+    let mut checked = 0;
     for (t, f) in &frames {
+        let right = px(f, 3 * W / 4, H / 2);
+        let left = px(f, W / 4, H / 2);
+        if *t <= last_before {
+            // Names the case when it fails: a frame before the rollback
+            // (a start-up or black frame) against one after it.
+            if colour(right) != Colour::Red || colour(left) != Colour::Red {
+                common::skip_notice(&format!(
+                    "stinger 1550: frame at {t} is not the old source but was made before \
+                     the rollback (mixer position {rolled_back_at}): right {right:?}, left {left:?}"
+                ));
+            }
+            continue;
+        }
+        checked += 1;
         assert_eq!(
-            colour(px(f, 3 * W / 4, H / 2)),
+            colour(right),
             Colour::Red,
-            "frame at {t}: the old source must stay on air"
+            "frame at {t}: the old source must stay on air; right {right:?}, left {left:?}, \
+             the failed take returned at mixer position {rolled_back_at}"
         );
         assert_eq!(
-            colour(px(f, W / 4, H / 2)),
+            colour(left),
             Colour::Red,
-            "frame at {t}: no graphic after a failed take"
+            "frame at {t}: no graphic after a failed take; right {right:?}, left {left:?}, \
+             the failed take returned at mixer position {rolled_back_at}"
         );
     }
+    assert!(
+        checked >= 30,
+        "only {checked} of {} frames came after the rollback (mixer position \
+         {rolled_back_at})",
+        frames.len()
+    );
     let mut ftb_ended = false;
     while let Ok(event) = events.try_recv() {
         if let strom_types::StromEvent::VisionMixerFtbChanged { active: false, .. } = event {

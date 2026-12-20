@@ -399,11 +399,13 @@ fn assert_outputs_follow_pid_order(decode: bool) {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn passthrough_audio_outputs_follow_pid_order() {
     assert_outputs_follow_pid_order(false);
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn decode_audio_outputs_follow_pid_order() {
     assert_outputs_follow_pid_order(true);
 }

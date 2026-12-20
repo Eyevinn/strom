@@ -48,7 +48,10 @@
 //! that posted an error sits in such a branch, and if it does, latches the
 //! guards in front of it. The bus handler then reports that error as a
 //! warning. The mixer's own input guards do not do this: the mixer is not a
-//! contained branch, and its errors stay errors.
+//! contained branch, and its errors stay errors. The guards of the mixer's
+//! multiview ([`branch_guard_multiviewer`]) do: the multiview is a branch of
+//! the mixer, fed through them from the program tee, the input tees, the
+//! overlay and the border underlays (#1431).
 
 use crate::blocks::BlockBuildError;
 use gst::glib;
@@ -61,6 +64,9 @@ use strom_types::ContainedFailure;
 
 /// Name of the structure in the details of a guard's warning.
 const DETAILS_NAME: &str = "strom-contained-failure";
+
+/// The `part` of a guard that stands for the vision mixer's multiview.
+pub(crate) const MULTIVIEWER_PART: &str = "multiviewer";
 
 /// How many elements upstream [`contain_branch_of`] looks. A real pipeline is
 /// far shallower; past it the answer is "not contained".
@@ -134,6 +140,33 @@ pub(crate) fn branch_guard_mixer_output(name: &str) -> Result<gst::Element, Bloc
     Ok(guard)
 }
 
+/// A guard in front of one input of the vision mixer's multiview (#1431): at
+/// each pad a tee, the overlay or an underlay feeds into it. It is a branch
+/// guard, so an error from an element of the multiview is a contained failure
+/// of part `multiviewer` (see [`contain_branch_of`]), and the buffers it holds
+/// back are what keeps the program, the inputs and their recordings running
+/// when the multiview fails. `name` starts with the mixer's block id.
+pub(crate) fn branch_guard_multiviewer(name: &str) -> Result<gst::Element, BlockBuildError> {
+    let guard = branch_guard_input_reporting_part(name, MULTIVIEWER_PART)?;
+    if let Some(guard) = guard.downcast_ref::<BranchGuard>() {
+        guard.imp().branch.store(true, Ordering::Relaxed);
+    }
+    Ok(guard)
+}
+
+/// Latch `element`, a branch guard, from outside its streaming thread: its
+/// branch has been refused for a reason the guard cannot see in a flow return
+/// (a caps change the branch cannot carry). From now on the guard drops its
+/// input and the source keeps running. Returns whether this call latched it, so
+/// the caller reports once. An element that is not a guard is reported as
+/// latched by this call, because nothing else will drop its input.
+pub(crate) fn latch_input(element: &gst::Element) -> bool {
+    match element.downcast_ref::<BranchGuard>() {
+        Some(guard) => !guard.imp().latch(),
+        None => true,
+    }
+}
+
 /// Whether `element`, a guard, has latched. For tests only.
 #[cfg(test)]
 pub(crate) fn is_latched(element: &gst::Element) -> bool {
@@ -193,6 +226,19 @@ pub(crate) fn contain_branch_of(element: &gst::Element) -> Option<ContainedFailu
         guard.imp().latch();
     }
     guards.first().map(|guard| guard.imp().contained_failure())
+}
+
+/// Whether `element` sits in a branch [`contain_branch_of`] has already
+/// reported: the same walk, with every guard on the way latched. It latches
+/// nothing.
+pub(crate) fn is_in_latched_branch(element: &gst::Element) -> bool {
+    if element.is::<BranchGuard>() || element.is::<gst::Bin>() {
+        return false;
+    }
+    let mut guards: Vec<BranchGuard> = Vec::new();
+    upstream_is_contained(element, &mut guards, &mut HashSet::new(), 0)
+        && !guards.is_empty()
+        && guards.iter().all(|guard| guard.imp().is_latched())
 }
 
 /// See [`contain_branch_of`]. Guards met on the way go into `guards`.
@@ -276,8 +322,7 @@ mod imp {
             self.failed.swap(true, Ordering::SeqCst)
         }
 
-        /// Whether the guard has latched, from the test.
-        #[cfg(test)]
+        /// Whether the guard has latched.
         pub(super) fn is_latched(&self) -> bool {
             self.failed.load(Ordering::SeqCst)
         }
@@ -791,6 +836,43 @@ mod tests {
         link(&src, &guard);
         link(&guard, &queue);
         assert_eq!(contain_branch_of(&queue), None);
+        assert!(!latched(&guard));
+    }
+
+    /// A multiview guard marks the branch behind it as contained, as part
+    /// `multiviewer` of the mixer (#1431). An element fed by one guard and by
+    /// a source with no guard (an overlay or underlay left unguarded) is not.
+    #[test]
+    fn an_element_behind_multiview_guards_is_contained_as_the_multiviewer() {
+        let tee_src = make("fakesrc", "m_src");
+        let overlay_src = make("fakesrc", "m_overlay");
+        let guard = branch_guard_multiviewer("mix:mv_guard_pgm").unwrap();
+        let overlay_guard = branch_guard_multiviewer("mix:mv_guard_overlay").unwrap();
+        let comp = make("funnel", "m_comp");
+        let sink = make("fakesink", "m_sink");
+        link(&tee_src, &guard);
+        link(&guard, &comp);
+        link(&overlay_src, &overlay_guard);
+        link(&overlay_guard, &comp);
+        link(&comp, &sink);
+
+        assert_eq!(
+            contain_branch_of(&sink),
+            Some(ContainedFailure {
+                block_id: "mix".to_string(),
+                part: Some("multiviewer".to_string()),
+            })
+        );
+        assert!(latched(&guard) && latched(&overlay_guard));
+
+        // The same compositor with one feed that has no guard is not contained.
+        let comp = make("funnel", "u_comp");
+        let guard = branch_guard_multiviewer("mix:mv_guard_u").unwrap();
+        let (u_src, u_bare) = (make("fakesrc", "u_src"), make("fakesrc", "u_bare"));
+        link(&u_src, &guard);
+        link(&guard, &comp);
+        link(&u_bare, &comp);
+        assert_eq!(contain_branch_of(&comp), None);
         assert!(!latched(&guard));
     }
 
