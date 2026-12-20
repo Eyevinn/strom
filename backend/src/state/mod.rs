@@ -145,6 +145,8 @@ struct AppStateInner {
     relays: parking_lot::RwLock<crate::relay::Relays>,
     /// Whether locally bound ports are reachable from outside.
     reachability: parking_lot::Mutex<crate::capabilities::ReachabilitySettings>,
+    /// Whether the fault injection route is on. Off until main switches it on.
+    fault_injection: std::sync::atomic::AtomicBool,
 }
 
 /// Pick the ramp_ms that should apply to a single property in a batched
@@ -215,6 +217,7 @@ impl AppState {
                 port_probe: parking_lot::Mutex::new(true),
                 relays: parking_lot::RwLock::new(Default::default()),
                 reachability: parking_lot::Mutex::new(Default::default()),
+                fault_injection: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -377,6 +380,22 @@ impl AppState {
     /// once from main after the configuration is loaded.
     pub fn set_reachability(&self, settings: crate::capabilities::ReachabilitySettings) {
         *self.inner.reachability.lock() = settings;
+    }
+
+    /// Switch the fault injection route (`POST /api/flows/{id}/debug/fault`)
+    /// on or off. Called once from main after the configuration is loaded.
+    /// Testing only.
+    pub fn set_fault_injection(&self, enabled: bool) {
+        self.inner
+            .fault_injection
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the fault injection route is on.
+    pub fn fault_injection_enabled(&self) -> bool {
+        self.inner
+            .fault_injection
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// What this Strom can do on the network it runs on.
