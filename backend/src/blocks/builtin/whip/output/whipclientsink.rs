@@ -254,6 +254,11 @@ pub(super) fn build_whipclientsink(
         let watch_for_thread = Arc::clone(&watch);
         let label = format!("WHIP Output '{}'", instance_id);
         ctx.register_element_setup(Box::new(move |_flow_id, _events| {
+            // SCRATCH (#1569 revert check): the new reconnect is disabled.
+            const RECONNECT_DISABLED: bool = true;
+            if RECONNECT_DISABLED {
+                return;
+            }
             let spawned = std::thread::Builder::new()
                 .name("whip-reconnect".to_string())
                 .spawn(move || supervise(watch_for_thread, label, session));
