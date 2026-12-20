@@ -85,8 +85,16 @@ fn build_linked_block() -> (gst::Pipeline, HashMap<String, gst::Element>, gst::E
 fn every_whipclientsink_input_appsink_has_no_processing_deadline() {
     let (pipeline, elements, _src) = build_linked_block();
 
+    // The block exposes a stable bin under that id (#1358); the session
+    // whipclientsink, which holds the input appsinks, is inside it.
     let bin = elements["whip:whipclientsink"]
         .clone()
+        .downcast::<gst::Bin>()
+        .expect("the block's whipclientsink is a bin")
+        .children()
+        .into_iter()
+        .find(|c| c.factory().is_some_and(|f| f.name() == "whipclientsink"))
+        .expect("the bin holds a whipclientsink")
         .downcast::<gst::Bin>()
         .expect("whipclientsink is a bin");
     let appsinks: Vec<(String, u64)> = bin
