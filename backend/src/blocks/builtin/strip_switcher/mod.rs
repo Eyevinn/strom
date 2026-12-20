@@ -75,8 +75,25 @@
 //! strip compositor -> strip_caps                                 => strip_out
 //! ```
 //!
-//! Backend: the CPU `compositor` and `input-selector`. A GL backend is future work.
+//! # Backend
+//!
+//! The property `backend` is `cpu` (the default) or `gpu`; any other value is
+//! refused.
+//!
+//! - `cpu`: the strip is composed by the CPU `compositor`. GPU frames are
+//!   downloaded in front of each input's `videoconvert`.
+//! - `gpu`: the strip is composed by `glvideomixerelement`: each tile has a
+//!   `glupload` and a `glcolorconvert` in front of its mixer pad, and the strip
+//!   is downloaded with `gldownload` behind the mixer. The inputs, the bus
+//!   selectors and the cut stay in system memory, exactly as with `cpu`, so the
+//!   outputs (`pgm_out`, `prv_out`, `strip_out`) are in system memory on both
+//!   backends, as with the `compositor` block's GPU backend. `gpu` on a host
+//!   without the GL elements fails the build; it does not fall back to `cpu`.
+//!
+//! The gate in front of each input is the same on both: a hidden input is
+//! dropped before any upload, download or conversion. See `backend`.
 
+mod backend;
 mod builder;
 mod definition;
 mod input_gate;

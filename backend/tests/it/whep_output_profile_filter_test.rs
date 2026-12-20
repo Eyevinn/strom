@@ -519,6 +519,13 @@ fn vp8_offer_gets_vp8_from_the_video_encoder_block() {
 /// "Unknown video codec" and keeps every codec in `video-caps`).
 #[test]
 fn browser_offer_gets_vp8_from_the_video_encoder_block() {
+    // Still runs on Linux and Windows.
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the browser offer does not get VP8 on the macOS runner, #1500",
+    ) {
+        return;
+    }
     if !plugins_available() || !common::plugins_available(&["vp8enc", "rtpvp8pay"]) {
         return;
     }

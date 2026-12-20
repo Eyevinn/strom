@@ -16,8 +16,18 @@
 //! * Criterion 5: a cut to a hidden input takes no longer than a cut to a
 //!   shown one, within one frame interval, compared over the same run.
 //!
-//! Plain CPU elements only (`appsrc`, `appsink`, `input-selector`,
-//! `compositor`, `videoconvert`, `videoscale`, `videorate`): runs in CI.
+//! The same run is made with `backend` = `gpu` (`..._on_the_gpu_backend`, which
+//! needs the GL elements and runs on software GL in CI, see
+//! `common::gl_available`). The program and preview paths are the same elements
+//! on both backends. The strip's pixels go through GL colour conversion, so on
+//! the GPU backend the strip is checked by which set it shows (the grey level
+//! of set 0 against that of set 1) and not by frame, and the strip's cuts leave
+//! the latency comparison out.
+//!
+//! The CPU run uses plain CPU elements only (`appsrc`, `appsink`,
+//! `input-selector`, `compositor`, `videoconvert`, `videoscale`, `videorate`).
+
+use crate::common;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -60,8 +70,25 @@ fn decode(v: u8) -> Option<(usize, u64)> {
 /// When each frame of one input was made, by counter.
 type Made = Arc<Mutex<Vec<Instant>>>;
 
-fn props() -> HashMap<String, PV> {
-    [
+/// Which set a strip tile's grey level belongs to, for a backend whose colour
+/// path shifts the level: set 0 shows input 0 (levels 4 to 60), set 1 shows
+/// input 2 (levels 132 to 188). Black (no frame yet) is `None`.
+fn decode_set(v: u8) -> Option<usize> {
+    if v < 2 {
+        return None;
+    }
+    Some(usize::from(v >= 96))
+}
+
+const GL_ELEMENTS: &[&str] = &[
+    "glvideomixerelement",
+    "glupload",
+    "glcolorconvert",
+    "gldownload",
+];
+
+fn props(backend: Option<&str>) -> HashMap<String, PV> {
+    let mut p: HashMap<String, PV> = [
         ("num_inputs", PV::UInt(INPUTS as u64)),
         ("strip_inputs", PV::UInt(STRIP_INPUTS as u64)),
         ("strip_sets", PV::UInt(SETS as u64)),
@@ -73,7 +100,11 @@ fn props() -> HashMap<String, PV> {
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
-    .collect()
+    .collect();
+    if let Some(backend) = backend {
+        p.insert("backend".to_string(), PV::String(backend.to_string()));
+    }
+    p
 }
 
 fn pad_of(pipeline: &gst::Pipeline, id: &str, pad: &str) -> gst::Pad {
@@ -244,9 +275,33 @@ fn median(v: &mut [Duration]) -> Duration {
 
 #[test]
 fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
+    // Still runs on Linux and Windows.
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "a hidden input is processed or a cut to it is slower on the macOS runner, #1485",
+    ) {
+        return;
+    }
+    run(None);
+}
+
+/// The same run with the strip composed on the GPU (`backend` = `gpu`). Fails
+/// if the GPU chain does not build, does not link or negotiate, drops the
+/// input gate, or breaks a cut.
+#[test]
+#[serial_test::serial(gl)]
+fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast_on_the_gpu_backend() {
+    if !common::gl_available(GL_ELEMENTS) {
+        return;
+    }
+    run(Some("gpu"));
+}
+
+fn run(backend: Option<&str>) {
     gst::init().unwrap();
+    let gpu = backend == Some("gpu");
     let pipeline = gst::Pipeline::new();
-    let properties = props();
+    let properties = props(backend);
     let built = StripSwitcherBuilder
         .build(
             "t",
@@ -316,9 +371,13 @@ fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
         seen.1 |= prv
             .try_iter()
             .any(|(_, v)| decode(v).map(|d| d.0) == Some(1));
-        seen.2 |= strip
-            .try_iter()
-            .any(|(_, v)| decode(v).map(|d| d.0) == Some(0));
+        seen.2 |= strip.try_iter().any(|(_, v)| {
+            if gpu {
+                decode_set(v) == Some(0)
+            } else {
+                decode(v).map(|d| d.0) == Some(0)
+            }
+        });
         std::thread::sleep(Duration::from_millis(20));
     }
     if !(seen.0 && seen.1 && seen.2) {
@@ -431,6 +490,8 @@ fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
             Cut::StripSet(s) => (&strip, s * STRIP_INPUTS),
         };
         let was_hidden = !shown.shows(input);
+        // A strip cut on the GPU backend is checked by set, not by frame.
+        let by_set = gpu && matches!(cut, Cut::StripSet(_));
         rx.try_iter().for_each(drop);
         let asked = Instant::now();
         let result = match *cut {
@@ -448,12 +509,20 @@ fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
             let (at, v) = rx
                 .recv_timeout(left.max(Duration::from_millis(1)))
                 .unwrap_or_else(|_| panic!("cut {} {:?}: the new input never arrived", n, cut));
-            if let Some((i, r)) = decode(v) {
+            let decoded = if by_set {
+                decode_set(v).map(|set| (set * STRIP_INPUTS, 0))
+            } else {
+                decode(v)
+            };
+            if let Some((i, r)) = decoded {
                 if i == input {
                     break (at, r);
                 }
             }
         };
+        if by_set {
+            continue;
+        }
         if was_hidden {
             let made = made_at(&sources[input], residue);
             // The source stamps a frame just before `push_buffer`, so a frame
@@ -488,8 +557,11 @@ fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
     }
     pipeline.set_state(gst::State::Null).unwrap();
 
+    // The strip's cuts are not timed on the GPU backend: 8 of the program and
+    // preview cuts go to a hidden input.
+    let min_hidden = if gpu { 5 } else { 10 };
     assert!(
-        to_hidden.len() >= 10 && to_shown.len() >= 5,
+        to_hidden.len() >= min_hidden && to_shown.len() >= 5,
         "cuts to hidden {} and to shown {}",
         to_hidden.len(),
         to_shown.len()

@@ -338,9 +338,10 @@ fn desaturate() -> VideoEffect {
 #[test]
 #[serial_test::serial(gl)]
 fn idle_fx_slots_pass_buffers_through_and_effects_still_apply() {
+    // Still runs on Linux (GL required), and on Windows only if the runner makes a GL context.
     if common::skip_known_ci_failure(
         &["macos"],
-        "an idle FX slot renders frames on the macOS runner, #1486",
+        "idle effect slots do not pass buffers through on the macOS runner, #1486",
     ) {
         return;
     }
@@ -468,18 +469,23 @@ fn idle_fx_slots_pass_buffers_through_and_effects_still_apply() {
     // itself, without waiting for the next take. It switches when buffer PTS
     // passes the take's end, and on a loaded runner the pipeline's running
     // time trails the wall clock, so wait for the slot to stop rendering
-    // instead of sleeping a fixed time. Without the end-of-take switch it
-    // never stops, and this times out.
+    // instead of sleeping a fixed time. An interval only counts as "stopped"
+    // when frames reached the slot and all of them were passed through: an
+    // interval with no frames at all (a slow GL runner) says nothing about
+    // the take, and ending the wait there left the take still running
+    // (#1486). Without the end-of-take switch the slot never passes a frame
+    // through, so this times out.
     let stop_deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let before = h.slot("fx_pgm_take").get().1;
+        let (passed_before, rendered_before) = h.slot("fx_pgm_take").get();
         std::thread::sleep(Duration::from_millis(300));
-        if h.slot("fx_pgm_take").get().1 == before {
+        let (passed, rendered) = h.slot("fx_pgm_take").get();
+        if rendered == rendered_before && passed > passed_before {
             break;
         }
         assert!(
             Instant::now() < stop_deadline,
-            "fx_pgm_take kept rendering 10 s after the master-FX take ran out"
+            "fx_pgm_take did not return to passthrough 10 s after the master-FX take ran out"
         );
     }
     h.assert_all_idle("after the master-FX take ran out", window);

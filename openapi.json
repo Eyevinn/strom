@@ -7566,6 +7566,26 @@
           }
         }
       },
+      "ContainedFailure": {
+        "type": "object",
+        "description": "A part of a flow that failed and was contained: it is cut off so the rest of\nthe flow keeps running, and it stays off until the flow restarts. Sent in\n[`StromEvent::PipelineWarning`]; a warning without it is an ordinary one.",
+        "required": [
+          "block_id"
+        ],
+        "properties": {
+          "block_id": {
+            "type": "string",
+            "description": "The block that failed: the block instance id, as in `source` up to its first colon."
+          },
+          "part": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The part of the block that failed, for example `multiviewer` inside a vision mixer.\nAbsent when the whole block (or its input) is the part."
+          }
+        }
+      },
       "CpuAffinity": {
         "type": "string",
         "description": "CPU affinity strategy for GStreamer streaming threads.\n\nControls whether pipeline threads are pinned to a single CPU core\nfor better cache locality and reduced context switches.",
@@ -14859,6 +14879,17 @@
                   "warning"
                 ],
                 "properties": {
+                  "contained": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/ContainedFailure",
+                        "description": "Present when the warning reports a contained failure: a part of the flow failed, was cut off so the rest keeps running, and stays off until the flow restarts. Absent for an ordinary warning."
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "flow_id": {
                     "type": "string",
                     "format": "uuid"

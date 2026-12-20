@@ -32,6 +32,15 @@ struct ProcessedLinks {
     tees: HashMap<String, String>,
 }
 
+/// Links after the consumers of a vision mixer's outputs got a guard each.
+struct GuardedLinks {
+    /// The links, with `mixer_out -> guard` and `guard -> consumer` in place of
+    /// `mixer_out -> consumer`
+    links: Vec<Link>,
+    /// Element ids of the guards to create
+    guards: Vec<String>,
+}
+
 /// Aggregated QoS statistics for a single element.
 #[derive(Debug, Clone)]
 struct ElementQoSStats {
@@ -345,6 +354,9 @@ pub(crate) mod test_utils {
         panic!("timed out after {:?}: {}", timeout, msg);
     }
 }
+
+#[cfg(test)]
+mod contained_bus_tests;
 
 #[cfg(test)]
 mod tests {
