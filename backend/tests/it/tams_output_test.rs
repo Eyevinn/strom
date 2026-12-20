@@ -1619,7 +1619,11 @@ mod close_at_boundary {
         let audio_pts = Arc::new(std::sync::atomic::AtomicU64::new(NONE));
         probe_first_buffer(&out.input("video_input_0"), &video_arrival, None);
         if audio {
-            probe_first_buffer(&out.input("audio_input_0"), &audio_arrival, Some(&audio_pts));
+            probe_first_buffer(
+                &out.input("audio_input_0"),
+                &audio_arrival,
+                Some(&audio_pts),
+            );
         }
 
         out.run_setups_in_flow(&runtime, uuid::Uuid::new_v4());
