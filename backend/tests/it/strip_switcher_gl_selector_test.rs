@@ -434,13 +434,19 @@ fn start_qos(
     accepted: Arc<AtomicUsize>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let start = Instant::now();
         while !stop.load(Ordering::SeqCst) {
             for weak in &pads {
                 let Some(pad) = weak.upgrade() else { return };
-                let nanos = start.elapsed().as_nanos() as u64;
-                let at = gst::ClockTime::from_nseconds(nanos);
-                let event = gst::event::Qos::new(gst::QOSType::Underflow, 1.5, 5_000_000, at);
+                // The timestamp is a running time long past, as the event of a sink
+                // that found an old buffer late. A timestamp of "now" would make
+                // every element with QoS on (videoconvert) drop each live frame as
+                // late: its earliest time would lie ahead of the frame.
+                let event = gst::event::Qos::new(
+                    gst::QOSType::Underflow,
+                    1.5,
+                    1_000_000,
+                    gst::ClockTime::ZERO,
+                );
                 sent.fetch_add(1, Ordering::SeqCst);
                 if pad.push_event(event) {
                     accepted.fetch_add(1, Ordering::SeqCst);
