@@ -140,8 +140,10 @@ fn encoded_video(pipeline: &gst::Pipeline, encoder: &str, width: i32, height: i3
         )
         .build()
         .expect("capsfilter");
+    // `key-int-max` is a guint on x264enc and a gint on x265enc, so it is set
+    // from a string, which either type parses.
     let enc = gst::ElementFactory::make(encoder)
-        .property("key-int-max", 10u32)
+        .property_from_str("key-int-max", "10")
         .property_from_str("tune", "zerolatency")
         .build()
         .unwrap_or_else(|_| panic!("{encoder}"));
