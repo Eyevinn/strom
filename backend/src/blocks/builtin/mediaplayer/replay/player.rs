@@ -159,6 +159,35 @@ impl FrameStore {
             .and_then(|(k, _)| self.layouts.get(k).cloned())
     }
 
+    /// What the store holds, for the message of an export that waits for a
+    /// frame that never comes: the frames' span and each segment's first and
+    /// last frame, so a missing picture can be told from a missing segment.
+    fn describe(&self) -> String {
+        let span = match (self.frames.keys().next(), self.frames.keys().next_back()) {
+            (Some(a), Some(b)) => format!(
+                "{} frames from {} to {}",
+                self.frames.len(),
+                super::timeline::tai_string(*a),
+                super::timeline::tai_string(*b)
+            ),
+            _ => "no frames".to_string(),
+        };
+        let mut segs: Vec<(&i64, &DecodedSegment)> = self.segments.iter().collect();
+        segs.sort_by_key(|(k, _)| **k);
+        let segs: Vec<String> = segs
+            .iter()
+            .map(|(k, d)| {
+                format!(
+                    "{} holds {} to {}",
+                    super::timeline::tai_string(**k),
+                    super::timeline::tai_string(d.first),
+                    super::timeline::tai_string(d.last)
+                )
+            })
+            .collect();
+        format!("{}; segments: [{}]", span, segs.join(", "))
+    }
+
     /// Decoded size of a segment, or an estimate.
     fn size_of(&self, seg: &Segment) -> u64 {
         match self.segments.get(&seg.start_ns) {
@@ -1641,10 +1670,15 @@ impl ReplayPlayer {
             }
             let now = Instant::now();
             if now >= deadline {
+                let mut inflight: Vec<i64> = lock(&lane.inflight).iter().copied().collect();
+                inflight.sort_unstable();
                 return Err(Some(format!(
-                    "the frame at TAI {} was not decoded within {:?}",
+                    "the frame at TAI {} was not decoded within {:?} (the lane holds {}; \
+                     decoding: {} segment(s))",
                     super::timeline::tai_string(t),
-                    OFFLINE_FRAME_TIMEOUT
+                    OFFLINE_FRAME_TIMEOUT,
+                    store.describe(),
+                    inflight.len()
                 )));
             }
             store = lane
