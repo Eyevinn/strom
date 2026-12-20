@@ -182,7 +182,10 @@ fn every_srt_test_is_serialised() {
             continue;
         }
         let text = std::fs::read_to_string(&path).expect("read test file");
-        if !["srt://", "srtsrc", "srtsink"].iter().any(|n| text.contains(n)) {
+        if !["srt://", "srtsrc", "srtsink"]
+            .iter()
+            .any(|n| text.contains(n))
+        {
             continue;
         }
         for (name, serialised) in test_functions(&text) {
