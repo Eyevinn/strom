@@ -326,6 +326,13 @@ path = "tests/vision_mixer_input_format_cuda_test.rs"
 name = "vision_mixer_input_format_test"
 path = "tests/vision_mixer_input_format_test.rs"
 
+# Aborts the process when the containment it guards fails: a buffer that reaches the
+# multiview compositor without a segment trips an assertion in GstVideoAggregator
+# (g_assert, SIGABRT), which ended the shared `it` binary on unrelated PRs (#1568).
+[[test]]
+name = "vision_mixer_multiview_containment_test"
+path = "tests/vision_mixer_multiview_containment_test.rs"
+
 # Measures its own process's CPU use.
 [[test]]
 name = "whep_fanout_bench"
