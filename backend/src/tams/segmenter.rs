@@ -880,6 +880,10 @@ fn conclude(
     ready: Option<FragmentReady>,
     deliver: &DeliverFn,
 ) {
+    // Scratch revert check for #1580 (do not merge): the #1538 rebase is
+    // switched off, so segment timestamps stay on the muxer's own time.
+    const SKIP_REBASE: bool = true;
+    let rebase = if SKIP_REBASE { None } else { rebase };
     if let (true, Some(r)) = (ok, rebase) {
         // The file's timestamps become the flow time, which is what its
         // `ts_offset` (registered with it) is relative to. A file that could
