@@ -501,6 +501,7 @@ impl ReplayPlayer {
                         start_ns: seg.start_ns,
                         end_ns: seg.end_ns,
                         ms: started.elapsed().as_millis() as u64,
+                        decoded: 0,
                         frames: 0,
                         error: Some(e.clone()),
                     });
@@ -743,6 +744,7 @@ impl ReplayPlayer {
             start_ns: seg.start_ns,
             end_ns: seg.end_ns,
             ms,
+            decoded: n_decoded,
             frames: n_frames,
             error: None,
         });
@@ -1674,11 +1676,12 @@ impl ReplayPlayer {
                 inflight.sort_unstable();
                 return Err(Some(format!(
                     "the frame at TAI {} was not decoded within {:?} (the lane holds {}; \
-                     decoding: {} segment(s))",
+                     decoding: {} segment(s); decodes: [{}])",
                     super::timeline::tai_string(t),
                     OFFLINE_FRAME_TIMEOUT,
                     store.describe(),
-                    inflight.len()
+                    inflight.len(),
+                    lane.stats().describe_decodes()
                 )));
             }
             store = lane

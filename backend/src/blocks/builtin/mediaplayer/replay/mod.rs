@@ -2724,6 +2724,13 @@ mod tests {
             gops.last_mut().unwrap().push(b);
         }
         assert!(gops.len() >= 4, "{} GOPs", gops.len());
+        assert!(
+            gops.iter().take(4).all(|g| g.len() == 25),
+            "frames per GOP at {}x{}: {:?}",
+            width,
+            height,
+            gops.iter().map(|g| g.len()).collect::<Vec<_>>()
+        );
         let start_of = |g: &Vec<gst::Buffer>| g.iter().filter_map(|b| b.pts()).min().unwrap();
         // x264enc stamps video 1000 hours ahead (room for B-frames); the
         // audio starts at 0: put it on the video's time.

@@ -101,6 +101,8 @@ pub struct DecodeRecord {
     pub end_ns: i64,
     /// Wall time of the decode, ms.
     pub ms: u64,
+    /// Frames the decoder gave, before they were placed.
+    pub decoded: usize,
     /// Frames placed on the player's grid.
     pub frames: usize,
     /// Why the segment gave no usable frames.
@@ -395,6 +397,25 @@ impl PlayerStats {
     /// The decoder element and how many workers decode for the player.
     pub fn set_decoder(&self, name: &str, workers: usize) {
         *lock(&self.decoder) = Some((name.to_string(), workers));
+    }
+
+    /// The recent decodes in a line: per segment, the frames decoded and
+    /// those placed (for an error that names what a lane lacks).
+    pub fn describe_decodes(&self) -> String {
+        let log = lock(&self.decode_log);
+        let items: Vec<String> = log
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} decoded {} placed {}{}",
+                    super::tai_string(r.start_ns),
+                    r.decoded,
+                    r.frames,
+                    r.error.as_ref().map_or(String::new(), |e| format!(" ({})", e))
+                )
+            })
+            .collect();
+        items.join(", ")
     }
 
     /// One segment decoded (or failed to), for the counters and the log.
