@@ -269,6 +269,7 @@ fn configure(state: &strom::state::AppState, relays: Vec<RelayTarget>) {
 
 /// The relay configured on the server reaches the blocks of a flow it starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn a_started_flow_dials_the_configured_relay() {
     common::init_static_plugins();
     let relay = silent_udp_address();
@@ -287,6 +288,7 @@ async fn a_started_flow_dials_the_configured_relay() {
 /// With an internal address set, Strom dials it and the public one is only
 /// shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn a_started_flow_dials_the_internal_relay_address() {
     common::init_static_plugins();
     let internal = silent_udp_address();
@@ -303,6 +305,7 @@ async fn a_started_flow_dials_the_internal_relay_address() {
 /// A flow picks the relay its URI names, and dials that relay's internal
 /// address when it has one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn a_started_flow_dials_the_named_relay() {
     common::init_static_plugins();
     let default = silent_udp_address();
