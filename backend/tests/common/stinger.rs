@@ -546,6 +546,15 @@ impl Running {
             .expect("pgm appsink")
     }
 
+    /// Where the mixer's output has got to, in the stream time the PGM
+    /// frames' timestamps use.
+    pub async fn mixer_position_ns(&self) -> Option<u64> {
+        let pipelines = bounded("pipelines_read", self.state.pipelines_read()).await;
+        pipelines
+            .get(&self.flow_id)
+            .and_then(|m| m.mixer_position_ns(&self.mixer()))
+    }
+
     pub async fn drain(&self) {
         let sink = self.sink().await;
         while sink

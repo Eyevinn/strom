@@ -306,10 +306,15 @@ pub(super) fn build_gpu_pipeline(
     elems.push((q_overlay_id.clone(), queue_overlay));
     elems.push((up_overlay_id.clone(), glupload_overlay));
 
-    links.push((
+    // The overlay is a source inside the multiview: guarded like the tees'
+    // pads, so the walk from a multiview element ends at a guard here too.
+    p.link_to_multiview(
+        "mv_guard_overlay",
         ElementPadRef::pad(&appsrc_overlay_id, "src"),
         ElementPadRef::pad(&q_overlay_id, "sink"),
-    ));
+        &mut elems,
+        &mut links,
+    )?;
     links.push((
         ElementPadRef::pad(&q_overlay_id, "src"),
         ElementPadRef::pad(&up_overlay_id, "sink"),
@@ -354,10 +359,22 @@ pub(super) fn build_gpu_pipeline(
             elems.push((src_id.clone(), src));
             elems.push((cf_id.clone(), cf));
             elems.push((up_id.clone(), elements::make_element("glupload", &up_id)?));
-            links.push((
-                ElementPadRef::pad(&src_id, "src"),
-                ElementPadRef::pad(&cf_id, "sink"),
-            ));
+            if name.starts_with("underlay_dist_") {
+                // Feeds the program compositor, not the multiview.
+                links.push((
+                    ElementPadRef::pad(&src_id, "src"),
+                    ElementPadRef::pad(&cf_id, "sink"),
+                ));
+            } else {
+                // A source inside the multiview, guarded like the tees' pads.
+                p.link_to_multiview(
+                    &format!("mv_guard_{}", name),
+                    ElementPadRef::pad(&src_id, "src"),
+                    ElementPadRef::pad(&cf_id, "sink"),
+                    &mut elems,
+                    &mut links,
+                )?;
+            }
             links.push((
                 ElementPadRef::pad(&cf_id, "src"),
                 ElementPadRef::pad(&up_id, "sink"),
@@ -509,10 +526,13 @@ pub(super) fn build_gpu_pipeline(
     for i in 0..p.num_inputs {
         let tee_id = p.id(&format!("tee_{}", i));
         let q_thumb_id = p.id(&format!("queue_to_mv_thumb_{}", i));
-        links.push((
+        p.link_to_multiview(
+            &format!("mv_guard_thumb_{}", i),
             ElementPadRef::pad(&tee_id, "src_1"),
             ElementPadRef::pad(&q_thumb_id, "sink"),
-        ));
+            &mut elems,
+            &mut links,
+        )?;
         links.push((
             ElementPadRef::pad(&q_thumb_id, "src"),
             ElementPadRef::pad(&mv_comp_id, format!("sink_{}", i)),
@@ -520,10 +540,13 @@ pub(super) fn build_gpu_pipeline(
     }
 
     // Multiview PGM big display: tee_pgm.src_1 → queue_pgm_mv → mv_comp.sink_N
-    links.push((
+    p.link_to_multiview(
+        "mv_guard_pgm",
         ElementPadRef::pad(&tee_pgm_id, "src_1"),
         ElementPadRef::pad(&q_pgm_mv_id, "sink"),
-    ));
+        &mut elems,
+        &mut links,
+    )?;
     links.push((
         ElementPadRef::pad(&q_pgm_mv_id, "src"),
         ElementPadRef::pad(&mv_comp_id, format!("sink_{}", p.num_inputs)),
@@ -533,10 +556,13 @@ pub(super) fn build_gpu_pipeline(
     for i in 0..p.num_inputs {
         let tee_id = p.id(&format!("tee_{}", i));
         let q_pvw_id = p.id(&format!("queue_to_mv_pvw_{}", i));
-        links.push((
+        p.link_to_multiview(
+            &format!("mv_guard_pvw_{}", i),
             ElementPadRef::pad(&tee_id, "src_2"),
             ElementPadRef::pad(&q_pvw_id, "sink"),
-        ));
+            &mut elems,
+            &mut links,
+        )?;
         links.push((
             ElementPadRef::pad(&q_pvw_id, "src"),
             ElementPadRef::pad(&mv_comp_id, format!("sink_{}", p.num_inputs + 1 + i)),
@@ -552,10 +578,13 @@ pub(super) fn build_gpu_pipeline(
             let q_pip_id = p.id(&format!("queue_to_mv_pip_{}_{}", pip_idx, i));
             let tee_src = format!("src_{}", 3 + pip_idx);
             let sink_idx = 2 * p.num_inputs + 1 + pip_idx * p.num_inputs + i;
-            links.push((
+            p.link_to_multiview(
+                &format!("mv_guard_pip_{}_{}", pip_idx, i),
                 ElementPadRef::pad(&tee_id, &tee_src),
                 ElementPadRef::pad(&q_pip_id, "sink"),
-            ));
+                &mut elems,
+                &mut links,
+            )?;
             links.push((
                 ElementPadRef::pad(&q_pip_id, "src"),
                 ElementPadRef::pad(&mv_comp_id, format!("sink_{}", sink_idx)),
