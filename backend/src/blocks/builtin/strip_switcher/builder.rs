@@ -1,6 +1,6 @@
 //! Pipeline construction for the Strip Switcher block. The strip is composed by
-//! the CPU `compositor` or, with `backend` = `gpu` (or `auto` on a host with hardware GL), by the GL mixer (see
-//! `backend`).
+//! the CPU `compositor` or, with `backend` = `gpu` (or `auto` on a host with
+//! hardware GL), by the GL mixer (see `backend`).
 
 use super::backend::{self, Backend};
 use super::definition::{
