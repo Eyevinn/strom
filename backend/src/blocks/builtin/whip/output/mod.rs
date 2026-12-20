@@ -24,7 +24,7 @@
 pub(crate) mod definition;
 mod video;
 mod whipclientsink;
-mod whipsink;
+pub(crate) mod whipsink;
 
 use crate::blocks::builtin::inputs::{explicit_track_count, input_is_connected};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
