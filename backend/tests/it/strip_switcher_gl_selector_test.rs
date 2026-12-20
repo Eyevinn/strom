@@ -838,7 +838,11 @@ fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
     }
 
     let pgm_sel = rig.pipeline().by_name("t:selector").unwrap().downgrade();
-    let prv_sel = rig.pipeline().by_name("t:selector_prv").unwrap().downgrade();
+    let prv_sel = rig
+        .pipeline()
+        .by_name("t:selector_prv")
+        .unwrap()
+        .downgrade();
     let (mut program, mut preview) = (0usize, 1usize);
     let mut cuts = 0usize;
     for n in 0..ROUNDS {
@@ -936,7 +940,12 @@ fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
     assert_eq!(cuts, 2 * ROUNDS);
     assert!(sent >= 200, "only {} QoS events were sent", sent);
     for c in &checks {
-        assert!(c.frames >= ROUNDS as u64 * 3, "{}: {} frames", c.name, c.frames);
+        assert!(
+            c.frames >= ROUNDS as u64 * 3,
+            "{}: {} frames",
+            c.name,
+            c.frames
+        );
         assert!(c.max_gap < MAX_GAP, "{} paused for {:?}", c.name, c.max_gap);
     }
 }

@@ -95,7 +95,10 @@ mod tests {
     fn selectors_on_gl_are_refused_on_the_cpu_backend() {
         gst::init().unwrap();
         let mut properties = HashMap::new();
-        properties.insert("backend".to_string(), PropertyValue::String("cpu".to_string()));
+        properties.insert(
+            "backend".to_string(),
+            PropertyValue::String("cpu".to_string()),
+        );
         let ctx = BlockBuildContext::new(vec![], "all".into());
         let built = StripSwitcherBuilder.build_with("t", &properties, &ctx, BuildVariant::on_gl());
         let e = built.err().expect("refused").to_string();
