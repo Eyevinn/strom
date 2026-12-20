@@ -106,7 +106,10 @@ pub(super) fn build_whepclientsrc(
         None => whepclientsrc.set_property("stun-server", None::<&str>),
     }
     if let Some(ref turn) = turn_server {
-        whepclientsrc.set_property("turn-server", turn);
+        // webrtcsrc has no singular `turn-server` property (that is webrtcbin's
+        // and whepsrc's); setting it panics at build. It takes a list.
+        let turn_servers = gst::Array::new([turn]);
+        whepclientsrc.set_property("turn-servers", turn_servers);
     }
 
     // Access the signaller child and set its properties
