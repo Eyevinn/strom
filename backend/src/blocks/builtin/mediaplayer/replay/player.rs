@@ -69,7 +69,7 @@ use tracing::{debug, info, warn};
 mod lane;
 
 pub use lane::SWITCH_TIMEOUT;
-use lane::{Lane, Lanes, Settle};
+use lane::{Lane, Lanes, Settle, SourceFacts};
 
 const S: i64 = 1_000_000_000;
 
@@ -157,6 +157,35 @@ impl FrameStore {
             .iter()
             .find(|(_, d)| d.first <= ts && ts <= d.last)
             .and_then(|(k, _)| self.layouts.get(k).cloned())
+    }
+
+    /// What the store holds, for the message of an export that waits for a
+    /// frame that never comes: the frames' span and each segment's first and
+    /// last frame, so a missing picture can be told from a missing segment.
+    fn describe(&self) -> String {
+        let span = match (self.frames.keys().next(), self.frames.keys().next_back()) {
+            (Some(a), Some(b)) => format!(
+                "{} frames from {} to {}",
+                self.frames.len(),
+                super::timeline::tai_string(*a),
+                super::timeline::tai_string(*b)
+            ),
+            _ => "no frames".to_string(),
+        };
+        let mut segs: Vec<(&i64, &DecodedSegment)> = self.segments.iter().collect();
+        segs.sort_by_key(|(k, _)| **k);
+        let segs: Vec<String> = segs
+            .iter()
+            .map(|(k, d)| {
+                format!(
+                    "{} holds {} to {}",
+                    super::timeline::tai_string(**k),
+                    super::timeline::tai_string(d.first),
+                    super::timeline::tai_string(d.last)
+                )
+            })
+            .collect();
+        format!("{}; segments: [{}]", span, segs.join(", "))
     }
 
     /// Decoded size of a segment, or an estimate.
@@ -472,6 +501,7 @@ impl ReplayPlayer {
                         start_ns: seg.start_ns,
                         end_ns: seg.end_ns,
                         ms: started.elapsed().as_millis() as u64,
+                        decoded: 0,
                         frames: 0,
                         error: Some(e.clone()),
                     });
@@ -714,6 +744,7 @@ impl ReplayPlayer {
             start_ns: seg.start_ns,
             end_ns: seg.end_ns,
             ms,
+            decoded: n_decoded,
             frames: n_frames,
             error: None,
         });
@@ -1320,13 +1351,17 @@ impl ReplayPlayer {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
+        // Before the first buffer: each source of the clips is looked at, so
+        // an export that cannot be finished is refused with nothing written.
+        self.preflight_clips()?;
         let (on, od) = self.output_rate.unwrap_or((grid.fps_n, grid.fps_d));
         self.stats.set_output_rate(on, od);
         let mut caps = lock(&self.caps).clone().ok_or(None)?;
         caps.make_mut()
             .set("framerate", gst::Fraction::new(on as i32, od as i32));
-        let video_info = gst_video::VideoInfo::from_caps(&caps).ok();
+        let mut video_info = gst_video::VideoInfo::from_caps(&caps).ok();
         appsrc()?.set_caps(Some(&caps));
+        let mut out_caps = caps.clone();
         // The audio output, if the block has one: one buffer per tick, the
         // sample clock running on across the clips.
         let mut audio_out = self.audio_appsrc.get().and_then(|w| w.upgrade()).map(|a| {
@@ -1436,20 +1471,142 @@ impl ReplayPlayer {
                         })?;
                     }
                 }
+                // A clip from a source of another size (`layout_changes`
+                // on; off, the preflight refused it): the output goes on in
+                // the new layout from this picture, as in playback.
+                let shown_caps = {
+                    let cur = self.current();
+                    let d = lock(&cur.decoded);
+                    d.caps_at(ft).or_else(|| lock(&cur.caps).clone())
+                };
+                let mut changed: Option<gst::Caps> = None;
+                if let Some(lc) = shown_caps.filter(|lc| !same_layout(&out_caps, lc)) {
+                    let mut next = lc;
+                    next.make_mut()
+                        .set("framerate", gst::Fraction::new(on as i32, od as i32));
+                    info!(
+                        "Replay {}: output changes layout, {} -> {}",
+                        self.block_id, out_caps, next
+                    );
+                    video_info = gst_video::VideoInfo::from_caps(&next).ok();
+                    out_caps = next.clone();
+                    changed = Some(next);
+                }
+                let out = out_buffer(&b, rt, duration, ft, &grid, &tai_caps);
                 // Blocks while downstream is full: the backpressure that
-                // paces the export.
-                appsrc()?
-                    .push_buffer(out_buffer(&b, rt, duration, ft, &grid, &tai_caps))
-                    .map_err(|e| {
-                        debug!("Replay {}: push stopped: {:?}", self.block_id, e);
-                        None
-                    })?;
+                // paces the export. The new caps travel with the first
+                // picture in them as a sample: `set_caps` would apply to the
+                // pictures of the clip before that are still queued.
+                let pushed = match changed {
+                    Some(c) => {
+                        appsrc()?.push_sample(&gst::Sample::builder().buffer(&out).caps(&c).build())
+                    }
+                    None => appsrc()?.push_buffer(out),
+                };
+                pushed.map_err(|e| {
+                    debug!("Replay {}: push stopped: {:?}", self.block_id, e);
+                    None
+                })?;
                 self.stats.note_tick(true, Some(t));
                 self.timeline.note_pushed(rt, t_group);
                 k += 1;
             }
         }
         Ok(k as u64)
+    }
+
+    /// Offline, before the first buffer: decode each distinct source of the
+    /// clips (the player's included) once at the in point of the first clip
+    /// that plays from it, and refuse the whole export when a clip cannot be
+    /// finished: its source is of another picture size than the output
+    /// (`layout_changes` off), or its `audio_tracks` names a track its source
+    /// does not have (only when the block has an audio output, the only case
+    /// in which audio is decoded). Nothing is written when it fails.
+    fn preflight_clips(&self) -> Result<(), Option<String>> {
+        let Some((base, open)) = &self.clip_open else {
+            return Ok(());
+        };
+        let out = lock(&self.caps).clone().ok_or(None)?;
+        let want_audio = self.audio_appsrc.get().is_some();
+        // The player's own source is already decoded by its lane: its caps
+        // are the output's and its tracks are on the player's stats. No
+        // second lane for it: one opened for a switch would also refuse a
+        // source that is not on real TAI, which an export from it alone
+        // accepts.
+        let own_needs_tracks = self.clips.iter().any(|c| {
+            c.source.as_deref().is_none_or(|s| s == base.as_str())
+                && c.audio_tracks.as_ref().is_some_and(|t| !t.is_empty())
+        });
+        let mut seen: HashMap<String, SourceFacts> = HashMap::new();
+        seen.insert(
+            base.clone(),
+            SourceFacts {
+                caps: out.clone(),
+                audio_tracks: if want_audio && own_needs_tracks {
+                    self.own_audio_tracks()?
+                } else {
+                    usize::MAX
+                },
+            },
+        );
+        for (n, item) in self.clips.iter().enumerate() {
+            let uri = item.source.as_deref().unwrap_or(base);
+            if !seen.contains_key(uri) {
+                let aim = in_point_tai(&item.clip).ok_or_else(|| {
+                    Some(format!("clip {}: no in point to open its source at", n))
+                })?;
+                let facts = self
+                    .preflight_source(open.as_ref(), uri, aim, want_audio)
+                    .map_err(|e| e.map(|e| format!("clip {}: source: {}", n, e)))?;
+                seen.insert(uri.to_string(), facts);
+            }
+            let facts = &seen[uri];
+            if refuses_layout(self.layout_changes, &out, &facts.caps) {
+                return Err(Some(format!(
+                    "clip {}: its source is {}, the output is {} (the player's source) and \
+                     layout_changes is off; turn layout_changes on to let the output change \
+                     size at the cut, or use sources of one size",
+                    n,
+                    layout_name(&facts.caps),
+                    layout_name(&out)
+                )));
+            }
+            if want_audio {
+                if let Some(k) = item
+                    .audio_tracks
+                    .iter()
+                    .flatten()
+                    .find(|k| **k as usize >= facts.audio_tracks)
+                {
+                    return Err(Some(format!(
+                        "clip {}: audio_tracks names track {}, its source has {} audio track(s)",
+                        n, k, facts.audio_tracks
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Offline: the audio tracks of the player's own source, once its lane
+    /// has decoded the audio of a segment.
+    fn own_audio_tracks(&self) -> Result<usize, Option<String>> {
+        let deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
+        loop {
+            if !self.alive() {
+                return Err(None);
+            }
+            if !lock(&self.current().decoded).audio_done.is_empty() {
+                return Ok(lock(&self.stats.audio_track_labels).len());
+            }
+            if Instant::now() > deadline {
+                return Err(Some(format!(
+                    "no audio from the source after {:?}",
+                    OFFLINE_FRAME_TIMEOUT
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Offline: wait until the audio of the segment that holds the picture
@@ -1515,10 +1672,16 @@ impl ReplayPlayer {
             }
             let now = Instant::now();
             if now >= deadline {
+                let mut inflight: Vec<i64> = lock(&lane.inflight).iter().copied().collect();
+                inflight.sort_unstable();
                 return Err(Some(format!(
-                    "the frame at TAI {} was not decoded within {:?}",
+                    "the frame at TAI {} was not decoded within {:?} (the lane holds {}; \
+                     decoding: {} segment(s); decodes: [{}])",
                     super::timeline::tai_string(t),
-                    OFFLINE_FRAME_TIMEOUT
+                    OFFLINE_FRAME_TIMEOUT,
+                    store.describe(),
+                    inflight.len(),
+                    lane.stats().describe_decodes()
                 )));
             }
             store = lane
@@ -1659,6 +1822,14 @@ type DecodeJob = (Arc<Lane>, Arc<Segment>);
 /// is `out`: only without `layout_changes`, and only for another layout.
 fn refuses_layout(layout_changes: bool, out: &gst::Caps, decoded: &gst::Caps) -> bool {
     !layout_changes && !same_layout(out, decoded)
+}
+
+/// A layout for a message: size and format, else the caps as they are.
+fn layout_name(caps: &gst::Caps) -> String {
+    match gst_video::VideoInfo::from_caps(caps) {
+        Ok(i) => format!("{}x{} {}", i.width(), i.height(), i.format()),
+        Err(_) => caps.to_string(),
+    }
 }
 
 /// Whether frames in caps `b` can go out under caps `a`: same memory,
@@ -2215,6 +2386,114 @@ mod tests {
         pipeline.set_state(gst::State::Playing).unwrap();
         player.start();
         (player, timeline, pipeline, sink)
+    }
+
+    /// Offline, each distinct clip source is looked at once, before the
+    /// first buffer: the player's own is not opened again, and a source that
+    /// two clips share is opened once by the preflight (the second open of
+    /// `B` is the switch at the cut, when the clips play). The sources are
+    /// opened through the player's opener, so its calls are the preflight's
+    /// and the playback's, in order. A preflight per clip would open `B`
+    /// twice before the first buffer, and three times in all.
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1499")]
+    fn each_clip_source_is_preflighted_once_before_the_first_buffer() {
+        use std::sync::atomic::AtomicUsize;
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let appsrc =
+            crate::blocks::live_bridge_appsrc(crate::blocks::APPSRC_MAX_BYTES_VIDEO).build();
+        // Counts the buffers that reached the output; nothing is held back.
+        let pushed = Arc::new(AtomicUsize::new(0));
+        let sink = gst_app::AppSink::builder()
+            .sync(false)
+            .callbacks({
+                let pushed = Arc::clone(&pushed);
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |s| {
+                        let _ = s.pull_sample();
+                        pushed.fetch_add(1, Ordering::SeqCst);
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build()
+            })
+            .build();
+        pipeline
+            .add_many([appsrc.upcast_ref::<gst::Element>(), sink.upcast_ref()])
+            .unwrap();
+        appsrc.link(&sink).unwrap();
+        // Each open of a source: its uri and the buffers pushed so far.
+        let opens: Arc<Mutex<Vec<(String, usize)>>> = Arc::default();
+        let b = TsSource::new(4, "x264enc", None);
+        let open: Arc<OpenSource> = {
+            let opens = Arc::clone(&opens);
+            let pushed = Arc::clone(&pushed);
+            Arc::new(move |uri: &str| {
+                lock(&opens).push((uri.to_string(), pushed.load(Ordering::SeqCst)));
+                Ok(OpenedSource {
+                    index: b.clone(),
+                    uri: uri.to_string(),
+                    ident: SourceIdent {
+                        source: Some(uri.to_string()),
+                        ..Default::default()
+                    },
+                })
+            })
+        };
+        let clip = |from_s: i64, source: Option<&str>| ExportClip {
+            clip: Clip {
+                in_point: strom_types::replay::ReplayTarget {
+                    t: Some((START + from_s * S).to_string()),
+                    ..Default::default()
+                },
+                out: strom_types::replay::ReplayTarget {
+                    t: Some((START + (from_s + 1) * S).to_string()),
+                    ..Default::default()
+                },
+                speed: 1.0,
+            },
+            audio_tracks: None,
+            source: source.map(str::to_string),
+        };
+        // A is the player's, B is named by two clips.
+        let timeline = super::super::timeline::get_or_create(uuid::Uuid::new_v4(), "g");
+        let player = ReplayPlayer::new(
+            "p",
+            TsSource::new(4, "x264enc", None),
+            Arc::clone(&timeline),
+            &appsrc,
+            2,
+            4,
+            Output {
+                clips: vec![clip(0, None), clip(1, Some("B")), clip(2, Some("B"))],
+                switching: Some(("A".into(), open)),
+                ..Default::default()
+            },
+            PipelineThreads::Outside,
+        );
+        pipeline.set_state(gst::State::Playing).unwrap();
+        player.start();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while pushed.load(Ordering::SeqCst) < 75 {
+            assert!(
+                Instant::now() < deadline,
+                "the export stopped at {} of 75 buffers",
+                pushed.load(Ordering::SeqCst)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        player.shutdown();
+        pipeline.set_state(gst::State::Null).unwrap();
+        let opens = lock(&opens).clone();
+        // The preflight opens B once, with nothing pushed yet; playback opens
+        // it once more at the cut to the first clip on it, and stays on it
+        // for the next. A is never opened: the player has it.
+        assert_eq!(
+            opens.iter().map(|(u, _)| u.as_str()).collect::<Vec<_>>(),
+            ["B", "B"],
+            "opens of the sources, in order"
+        );
+        assert_eq!(opens[0].1, 0, "the preflight opened B after a buffer");
     }
 
     /// PTS and the TAI reference timestamp of the next output buffer.
