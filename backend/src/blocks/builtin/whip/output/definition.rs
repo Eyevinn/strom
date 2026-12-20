@@ -132,7 +132,7 @@ pub(crate) fn whip_output_definition() -> BlockDefinition {
             ExposedProperty {
                 name: "receiver_report_timeout".to_string(),
                 label: "Receiver Report Timeout (s)".to_string(),
-                description: "WHIP Output with whipsink only. Seconds without an RTCP receiver report from the WHIP server before the session counts as lost and is rebuilt with backoff, for as long as the flow runs. Catches a server that restarts and keeps ICE up while dropping every packet. Keep it above a few RTCP intervals (receivers report every 2.5 to 7.5 s). 0 turns the check off; a session that fails or never connects is still rebuilt.".to_string(),
+                description: "Seconds without an RTCP receiver report from the WHIP server before the session is rebuilt. Keep it above a few RTCP intervals (2.5 to 7.5 s). 0 = off".to_string(),
                 property_type: PropertyType::Int,
                 default_value: Some(PropertyValue::Int(10)),
                 mapping: PropertyMapping {

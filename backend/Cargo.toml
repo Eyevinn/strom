@@ -276,6 +276,11 @@ path = "tests/qos_probe_criticals_test.rs"
 name = "stinger_software_decode_test"
 path = "tests/stinger_software_decode_test.rs"
 
+# Registers a failing-start stand-in under the real nvh264enc name.
+[[test]]
+name = "start_error_gpu_cause_test"
+path = "tests/start_error_gpu_cause_test.rs"
+
 # Registers a cudadownload stand-in under the real name.
 [[test]]
 name = "thumbnail_tap_cuda_test"
@@ -347,9 +352,10 @@ path = "tests/whep_input_failed_attempts_test.rs"
 name = "whep_input_reconnect_test"
 path = "tests/whep_input_reconnect_test.rs"
 
-# The acceptance guard of #1357 (a WHIP Output's session is rebuilt after the server
-# restarts). It shortens the reconnect schedule of every WebRTC block in its process, so it
-# gets its own target, as the WHEP Input guard does (#1356).
+# The acceptance guard of #1357 and #1358 (a WHIP Output's session is rebuilt after the
+# server restarts, for whipsink and for whipclientsink). It shortens the reconnect schedule
+# of every WebRTC block in its process, so it gets its own target, as the WHEP Input guard
+# does (#1356).
 [[test]]
 name = "whip_output_reconnect_test"
 path = "tests/whip_output_reconnect_test.rs"

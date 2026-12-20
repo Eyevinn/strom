@@ -122,7 +122,9 @@ pub(super) enum OnAccept {
     LinkTo(CodecChains),
     /// `whipclientsink`: tell the sink which codec it carries (`video-caps`),
     /// and drop the caps fields webrtcsink would treat as a change it cannot
-    /// make without renegotiating.
+    /// make without renegotiating. Holds the block's stable bin, whose
+    /// `whipclientsink` is replaced when a lost session is rebuilt, so the
+    /// sink is looked up when the caps arrive (see [`webrtcsink_in`]).
     TellWebrtcSink(gst::glib::WeakRef<gst::Element>),
 }
 
@@ -141,6 +143,17 @@ const H264_FIELDS_WEBRTCSINK_DROPS: &[&str] = &[
     "bit-depth-chroma",
     "level",
 ];
+
+/// The `whipclientsink` of the session now running: `element` itself, or the
+/// child of the bin that holds it.
+fn webrtcsink_in(element: &gst::Element) -> Option<gst::Element> {
+    let is_sink = |e: &gst::Element| e.factory().is_some_and(|f| f.name() == "whipclientsink");
+    if is_sink(element) {
+        return Some(element.clone());
+    }
+    let bin = element.downcast_ref::<gst::Bin>()?;
+    bin.children().into_iter().find(is_sink)
+}
 
 /// Build the `identity` that starts video track `slot`, with the probe that
 /// accepts or refuses what arrives.
@@ -222,7 +235,7 @@ pub(super) fn build_video_input(
                 }
             }
             OnAccept::TellWebrtcSink(sink) => {
-                if let Some(sink) = sink.upgrade() {
+                if let Some(sink) = sink.upgrade().and_then(|s| webrtcsink_in(&s)) {
                     sink.set_property("video-caps", gst::Caps::builder(&caps_name).build());
                 }
                 if codec == VideoCodec::H264 {

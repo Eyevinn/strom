@@ -367,6 +367,12 @@ impl PipelineManager {
             }
         });
         self.block_message_handlers.push(gpu_handler_id);
+
+        // Keeps the ERRORs of a start that fails, for the error `start()`
+        // returns (#1362). Its own handler, like the one above; it captures
+        // only the shared list.
+        let start_errors_handler_id = self.start_errors.connect(&bus);
+        self.block_message_handlers.push(start_errors_handler_id);
         debug!("Bus message handlers set up for flow: {}", self.flow_name);
     }
 

@@ -98,6 +98,7 @@ pub mod srt_output_peerless_caller_test;
 pub mod srt_relay_test;
 pub mod srt_uri_key_without_value_test;
 pub mod srt_uri_validation_test;
+pub mod start_error_names_block_test;
 pub mod stinger_api_test;
 pub mod stinger_bench;
 pub mod stinger_clip_test;
