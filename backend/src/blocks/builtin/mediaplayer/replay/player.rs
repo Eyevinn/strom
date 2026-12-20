@@ -1448,6 +1448,7 @@ impl ReplayPlayer {
                     let d = lock(&cur.decoded);
                     d.caps_at(ft).or_else(|| lock(&cur.caps).clone())
                 };
+                let mut changed: Option<gst::Caps> = None;
                 if let Some(lc) = shown_caps.filter(|lc| !same_layout(&out_caps, lc)) {
                     let mut next = lc;
                     next.make_mut()
@@ -1456,18 +1457,25 @@ impl ReplayPlayer {
                         "Replay {}: output changes layout, {} -> {}",
                         self.block_id, out_caps, next
                     );
-                    appsrc()?.set_caps(Some(&next));
                     video_info = gst_video::VideoInfo::from_caps(&next).ok();
-                    out_caps = next;
+                    out_caps = next.clone();
+                    changed = Some(next);
                 }
+                let out = out_buffer(&b, rt, duration, ft, &grid, &tai_caps);
                 // Blocks while downstream is full: the backpressure that
-                // paces the export.
-                appsrc()?
-                    .push_buffer(out_buffer(&b, rt, duration, ft, &grid, &tai_caps))
-                    .map_err(|e| {
-                        debug!("Replay {}: push stopped: {:?}", self.block_id, e);
-                        None
-                    })?;
+                // paces the export. The new caps travel with the first
+                // picture in them as a sample: `set_caps` would apply to the
+                // pictures of the clip before that are still queued.
+                let pushed = match changed {
+                    Some(c) => appsrc()?.push_sample(
+                        &gst::Sample::builder().buffer(&out).caps(&c).build(),
+                    ),
+                    None => appsrc()?.push_buffer(out),
+                };
+                pushed.map_err(|e| {
+                    debug!("Replay {}: push stopped: {:?}", self.block_id, e);
+                    None
+                })?;
                 self.stats.note_tick(true, Some(t));
                 self.timeline.note_pushed(rt, t_group);
                 k += 1;
@@ -1489,7 +1497,27 @@ impl ReplayPlayer {
         };
         let out = lock(&self.caps).clone().ok_or(None)?;
         let want_audio = self.audio_appsrc.get().is_some();
+        // The player's own source is already decoded by its lane: its caps
+        // are the output's and its tracks are on the player's stats. No
+        // second lane for it: one opened for a switch would also refuse a
+        // source that is not on real TAI, which an export from it alone
+        // accepts.
+        let own_needs_tracks = self.clips.iter().any(|c| {
+            c.source.as_deref().is_none_or(|s| s == base.as_str())
+                && c.audio_tracks.as_ref().is_some_and(|t| !t.is_empty())
+        });
         let mut seen: HashMap<String, SourceFacts> = HashMap::new();
+        seen.insert(
+            base.clone(),
+            SourceFacts {
+                caps: out.clone(),
+                audio_tracks: if want_audio && own_needs_tracks {
+                    self.own_audio_tracks()?
+                } else {
+                    usize::MAX
+                },
+            },
+        );
         for (n, item) in self.clips.iter().enumerate() {
             let uri = item.source.as_deref().unwrap_or(base);
             if !seen.contains_key(uri) {
@@ -1527,6 +1555,27 @@ impl ReplayPlayer {
             }
         }
         Ok(())
+    }
+
+    /// Offline: the audio tracks of the player's own source, once its lane
+    /// has decoded the audio of a segment.
+    fn own_audio_tracks(&self) -> Result<usize, Option<String>> {
+        let deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
+        loop {
+            if !self.alive() {
+                return Err(None);
+            }
+            if !lock(&self.current().decoded).audio_done.is_empty() {
+                return Ok(lock(&self.stats.audio_track_labels).len());
+            }
+            if Instant::now() > deadline {
+                return Err(Some(format!(
+                    "no audio from the source after {:?}",
+                    OFFLINE_FRAME_TIMEOUT
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Offline: wait until the audio of the segment that holds the picture

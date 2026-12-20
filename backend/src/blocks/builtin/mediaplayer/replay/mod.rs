@@ -1777,7 +1777,14 @@ mod tests {
                 None => {
                     if let Some(m) = bus.pop_filtered(&[gst::MessageType::Error]) {
                         if let gst::MessageView::Error(e) = m.view() {
-                            error = Some(e.error().to_string());
+                            // The player's text is the debug field of the
+                            // error message (`error_msg!`'s bracket), the
+                            // error itself is the generic stream error.
+                            error = Some(format!(
+                                "{}: {}",
+                                e.error(),
+                                e.debug().map(|d| d.to_string()).unwrap_or_default()
+                            ));
                         }
                         break;
                     }
