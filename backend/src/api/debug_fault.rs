@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use gstreamer as gst;
+use gstreamer::prelude::*;
 use strom_types::api::{ErrorResponse, FaultMode, InjectFaultRequest, InjectFaultResponse};
 use strom_types::FlowId;
 use tracing::warn;

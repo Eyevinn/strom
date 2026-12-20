@@ -464,6 +464,7 @@ impl Config {
             media: MediaConfig::default(),
             relays: Default::default(),
             network: NetworkConfig::default(),
+            debug: DebugConfig::default(),
         }));
 
         // 2. Merge user config file if it exists
