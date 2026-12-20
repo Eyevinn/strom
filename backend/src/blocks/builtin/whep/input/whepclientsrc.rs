@@ -1,19 +1,50 @@
 //! WHEP Input using `whepclientsrc` (signaller-based).
+//!
+//! A lost session is rebuilt in place while the flow runs (#1358), the way
+//! `whepsrc` does (see [`super::whepsrc`]): the block exposes a stable bin
+//! under the whepclientsrc id with the session `whepclientsrc` inside it, and
+//! a lost session is replaced within the bin by a new element. The session
+//! bins webrtcsrc builds inside each `whepclientsrc` are driven to NULL by the
+//! orphan guard installed on every one (`crate::gst::orphan_guard`, #953).
 
+use crate::blocks::builtin::webrtc_reconnect::{
+    endpoint_answers, supervise, watch_tree, FlowState, FlowTracker, Session, SessionWatch,
+};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult};
 use crate::gst::orphan_guard;
 use crate::gst::whep_probe;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use strom_types::{block::*, element::ElementPadRef, PropertyValue};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
-use super::stream::{get_pipeline_from_element, setup_stream_with_caps_detection};
-use super::video::build_video_slots;
+use super::stream::{
+    get_pipeline_from_element, remove_audio_chains, setup_stream_with_caps_detection,
+};
+use super::video::{build_video_slots, VideoSlots};
 use crate::blocks::builtin::webrtc_props::parse_drop_on_latency;
+
+/// What a whepclientsrc session is built from; kept so a lost session can be
+/// built again. Holds no strong reference to a GStreamer element.
+struct SessionConfig {
+    instance_id: String,
+    whepclientsrc_id: String,
+    /// May carry a token: never log it as it is.
+    whep_endpoint: String,
+    auth_token: Option<String>,
+    stun_server: Option<String>,
+    turn_server: Option<String>,
+    ice_transport_policy: String,
+    jitterbuffer_latency_ms: u32,
+    drop_on_latency: bool,
+    liveadder: gst::glib::WeakRef<gst::Element>,
+    video_slots: Arc<VideoSlots>,
+    stream_counter: Arc<AtomicUsize>,
+    watch: Arc<SessionWatch>,
+}
 
 /// Build using the new whepclientsrc (signaller-based) implementation
 pub(super) fn build_whepclientsrc(
@@ -93,33 +124,6 @@ pub(super) fn build_whepclientsrc(
     let output_audioconvert_id = format!("{}:output_audioconvert", instance_id);
     let output_audioresample_id = format!("{}:output_audioresample", instance_id);
 
-    // Create whepclientsrc element
-    let whepclientsrc = gst::ElementFactory::make("whepclientsrc")
-        .name(&whepclientsrc_id)
-        .build()
-        .map_err(|e| BlockBuildError::ElementCreation(format!("whepclientsrc: {}", e)))?;
-
-    // Set ICE server properties on the source (explicitly clear defaults when
-    // not configured, since webrtcsrc defaults to stun://stun.l.google.com:19302)
-    match stun_server {
-        Some(ref stun) => whepclientsrc.set_property("stun-server", stun),
-        None => whepclientsrc.set_property("stun-server", None::<&str>),
-    }
-    if let Some(ref turn) = turn_server {
-        // webrtcsrc has no singular `turn-server` property (that is webrtcbin's
-        // and whepsrc's); setting it panics at build. It takes a list.
-        let turn_servers = gst::Array::new([turn]);
-        whepclientsrc.set_property("turn-servers", turn_servers);
-    }
-
-    // Access the signaller child and set its properties
-    let signaller = whepclientsrc.property::<gst::glib::Object>("signaller");
-    signaller.set_property("whep-endpoint", &whep_endpoint);
-
-    if let Some(token) = &auth_token {
-        signaller.set_property("auth-token", token);
-    }
-
     // Create liveadder - this is our always-present mixer for dynamic audio streams
     // force-live=true: operate in live mode and aggregate on timeout even without upstream live sources
     // start-time-selection=first: use the first buffer's timestamp as start time (essential for PTP clocks)
@@ -167,31 +171,191 @@ pub(super) fn build_whepclientsrc(
         .build()
         .map_err(|e| BlockBuildError::ElementCreation(format!("output_audioresample: {}", e)))?;
 
-    // Set up WHEP diagnostic probes if enabled
-    let probe_registry = whep_probe::setup_whep_probes(&whepclientsrc, &instance_id_owned);
-
     // Video output slots (none unless num_video_tracks is set)
     let (video_elements, video_links, video_slots) =
         build_video_slots(instance_id, properties, ctx)?;
 
-    // Counter for unique element naming
+    // Counter for unique element naming. It keeps counting across sessions, so
+    // a rebuilt session never reuses the name of a stream of the old one.
     let stream_counter = Arc::new(AtomicUsize::new(0));
 
-    // Clone references for the pad-added callback
-    let liveadder_weak = liveadder.downgrade();
-    let stream_counter_clone = Arc::clone(&stream_counter);
-    let probe_registry_clone = probe_registry.clone();
+    let watch = SessionWatch::new();
+    let config = Arc::new(SessionConfig {
+        instance_id: instance_id_owned,
+        whepclientsrc_id: whepclientsrc_id.clone(),
+        whep_endpoint,
+        auth_token,
+        stun_server,
+        turn_server,
+        ice_transport_policy,
+        jitterbuffer_latency_ms,
+        drop_on_latency,
+        liveadder: liveadder.downgrade(),
+        video_slots,
+        stream_counter,
+        watch: Arc::clone(&watch),
+    });
+
+    // The flow's pipeline manager keeps a strong reference to every element a
+    // block returns for as long as the flow lives. The block therefore returns
+    // a stable bin under the whepclientsrc id and the session whepclientsrc
+    // lives inside it: a lost session is replaced within the bin.
+    let wrapper = gst::Bin::builder().name(&whepclientsrc_id).build();
+    let whepclientsrc = make_session(&config, 0, &wrapper)?;
+    wrapper
+        .add(&whepclientsrc)
+        .map_err(|e| BlockBuildError::ElementCreation(format!("whepclientsrc: {}", e)))?;
+
+    // A lost session is rebuilt in place while the flow runs (#1358). The
+    // supervisor starts with the flow, after the block is linked and before
+    // the pipeline leaves NULL, and ends when the flow stops.
+    let session = WhepClientSession {
+        config: Arc::clone(&config),
+        wrapper: wrapper.downgrade(),
+        current: whepclientsrc.downgrade(),
+        flow: FlowTracker::new(wrapper.upcast_ref::<gst::Element>()),
+    };
+    let watch_for_thread = Arc::clone(&watch);
+    let label = format!("WHEP Input '{}'", config.instance_id);
+    ctx.register_element_setup(Box::new(move |_flow_id, _events| {
+        let spawned = std::thread::Builder::new()
+            .name("whep-reconnect".to_string())
+            .spawn(move || supervise(watch_for_thread, label, session));
+        if let Err(e) = spawned {
+            error!(
+                "WHEP Input: could not start the reconnect supervisor: {}",
+                e
+            );
+        }
+    }));
+    ctx.register_stop_drain(Box::new(move || watch.stop()));
+
+    debug!(
+        "WHEP Input (whepclientsrc) configured: endpoint={}, stun={:?}, has_turn={}, ice_transport_policy={}",
+        crate::client_auth::redact_url(&config.whep_endpoint),
+        config.stun_server,
+        config.turn_server.is_some(),
+        config.ice_transport_policy
+    );
+
+    // Internal links: liveadder -> capsfilter -> audioconvert -> audioresample
+    // Note: No silence generator - using force-live=true on liveadder instead
+    // WHEP audio streams are linked dynamically via pad-added callback
+    let mut internal_links = vec![
+        (
+            ElementPadRef::pad(&liveadder_id, "src"),
+            ElementPadRef::pad(&capsfilter_id, "sink"),
+        ),
+        (
+            ElementPadRef::pad(&capsfilter_id, "src"),
+            ElementPadRef::pad(&output_audioconvert_id, "sink"),
+        ),
+        (
+            ElementPadRef::pad(&output_audioconvert_id, "src"),
+            ElementPadRef::pad(&output_audioresample_id, "sink"),
+        ),
+    ];
+
+    let mut elements = vec![
+        (whepclientsrc_id, wrapper.upcast::<gst::Element>()),
+        (liveadder_id, liveadder),
+        (capsfilter_id, capsfilter),
+        (output_audioconvert_id, output_audioconvert),
+        (output_audioresample_id, output_audioresample),
+    ];
+    elements.extend(video_elements);
+    internal_links.extend(video_links);
+
+    Ok(BlockBuildResult {
+        elements,
+        internal_links,
+        bus_message_handler: None,
+        pad_properties: HashMap::new(),
+    })
+}
+
+/// Build one whepclientsrc, configured and wired to the block's output chain
+/// through its `pad-added` handler. `generation` is the session number the
+/// state watchers report as. Each pad the whepclientsrc adds is ghosted on
+/// `wrapper`, the stable bin the block exposes, and the stream is set up on the
+/// ghost pad. The caller adds the returned element to `wrapper`.
+fn make_session(
+    cfg: &SessionConfig,
+    generation: u64,
+    wrapper: &gst::Bin,
+) -> Result<gst::Element, BlockBuildError> {
+    let jitterbuffer_latency_ms = cfg.jitterbuffer_latency_ms;
+    let drop_on_latency = cfg.drop_on_latency;
+
+    let whepclientsrc = gst::ElementFactory::make("whepclientsrc")
+        .name(format!("{}_session_{}", cfg.whepclientsrc_id, generation))
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("whepclientsrc: {}", e)))?;
+
+    // Set ICE server properties on the source (explicitly clear defaults when
+    // not configured, since webrtcsrc defaults to stun://stun.l.google.com:19302)
+    match cfg.stun_server {
+        Some(ref stun) => whepclientsrc.set_property("stun-server", stun),
+        None => whepclientsrc.set_property("stun-server", None::<&str>),
+    }
+    if let Some(ref turn) = cfg.turn_server {
+        // webrtcsrc has no singular `turn-server` property (that is webrtcbin's
+        // and whepsrc's); setting it panics at build. It takes a list.
+        let turn_servers = gst::Array::new([turn]);
+        whepclientsrc.set_property("turn-servers", turn_servers);
+    }
+
+    // Access the signaller child and set its properties
+    let signaller = whepclientsrc.property::<gst::glib::Object>("signaller");
+    signaller.set_property("whep-endpoint", &cfg.whep_endpoint);
+
+    if let Some(token) = &cfg.auth_token {
+        signaller.set_property("auth-token", token);
+    }
+
+    // Set up WHEP diagnostic probes if enabled
+    let probe_registry = whep_probe::setup_whep_probes(&whepclientsrc, &cfg.instance_id);
+
+    let liveadder_weak = cfg.liveadder.clone();
+    let video_slots = Arc::clone(&cfg.video_slots);
+    let stream_counter = Arc::clone(&cfg.stream_counter);
+    let instance_id = cfg.instance_id.clone();
 
     // Set up pad-added callback on whepclientsrc
     // This handles dynamic pads created when WebRTC streams are negotiated
     // NOTE: We can't trust pad names OR query_caps at pad-added time.
     // The actual caps are only set after negotiation completes.
-    // Strategy: Install a pad probe to detect actual caps, then:
+    // Strategy: Ghost the pad on the block's bin, install a pad probe to detect
+    // actual caps, then:
     // - Audio: decode and route to liveadder
     // - Video: decode into its slot's tee if that output is linked, otherwise
     //   discard via fakesink (no decode - that would be expensive)
-    whepclientsrc.connect_pad_added(move |src, pad| {
+    let wrapper_weak = wrapper.downgrade();
+    whepclientsrc.connect_pad_added(move |_src, pad| {
         let pad_name = pad.name();
+        let Some(wrapper) = wrapper_weak.upgrade() else {
+            return;
+        };
+        let ghost = match gst::GhostPad::builder_with_target(pad) {
+            Ok(builder) => builder.name(pad_name.as_str()).build(),
+            Err(e) => {
+                error!("WHEP Input: could not ghost pad {}: {}", pad_name, e);
+                return;
+            }
+        };
+        if let Err(e) = ghost.set_active(true) {
+            error!(
+                "WHEP Input: could not activate ghost pad {}: {}",
+                pad_name, e
+            );
+            return;
+        }
+        if let Err(e) = wrapper.add_pad(&ghost) {
+            error!("WHEP Input: could not add ghost pad {}: {}", pad_name, e);
+            return;
+        }
+        let src: &gst::Element = wrapper.upcast_ref();
+        let pad: &gst::Pad = ghost.upcast_ref();
 
         info!(
             "WHEP: New pad added on whepclientsrc: {} - waiting for caps to determine media type",
@@ -199,15 +363,15 @@ pub(super) fn build_whepclientsrc(
         );
 
         if let Some(liveadder) = liveadder_weak.upgrade() {
-            let stream_num = stream_counter_clone.fetch_add(1, Ordering::SeqCst);
+            let stream_num = stream_counter.fetch_add(1, Ordering::SeqCst);
             if let Err(e) = setup_stream_with_caps_detection(
                 src,
                 pad,
                 &liveadder,
                 &video_slots,
-                &instance_id_owned,
+                &instance_id,
                 stream_num,
-                &probe_registry_clone,
+                &probe_registry,
             ) {
                 error!("Failed to setup stream with caps detection: {}", e);
             }
@@ -216,12 +380,23 @@ pub(super) fn build_whepclientsrc(
         }
     });
 
+    // The ghost pad goes with the pad it exposes.
+    let wrapper_weak = wrapper.downgrade();
+    whepclientsrc.connect_pad_removed(move |_src, pad| {
+        if let Some(wrapper) = wrapper_weak.upgrade() {
+            if let Some(ghost) = wrapper.static_pad(pad.name().as_str()) {
+                let _ = ghost.set_active(false);
+                let _ = wrapper.remove_pad(&ghost);
+            }
+        }
+    });
+
     // ALSO hook into the internal webrtcbin to catch pads that don't get ghostpadded
     // whepclientsrc is a GstBin - we need to find the webrtcbin inside and listen to its pad-added
     if let Ok(bin) = whepclientsrc.clone().downcast::<gst::Bin>() {
-        let liveadder_weak2 = liveadder.downgrade();
+        let liveadder_weak2 = cfg.liveadder.clone();
         let whepclientsrc_weak = whepclientsrc.downgrade();
-        let ice_transport_policy = ice_transport_policy.clone();
+        let ice_transport_policy = cfg.ice_transport_policy.clone();
 
         // whepclientsrc shares webrtcbasesrc's session teardown with whipserversrc:
         // a task on its own thread takes each session's bin to NULL and removes it,
@@ -232,8 +407,8 @@ pub(super) fn build_whepclientsrc(
 
         // Use deep-element-added to catch webrtcbin when it's created
         bin.connect("deep-element-added", false, move |values| {
-                let _bin = values[0].get::<gst::Bin>().unwrap();
-                let element = values[2].get::<gst::Element>().unwrap();
+                // A malformed emission must not panic inside a GObject callback.
+                let element = values.get(2).and_then(|v| v.get::<gst::Element>().ok())?;
                 let element_name = element.name();
 
                 // Workaround for GStreamer rtpjitterbuffer packet_spacing bug:
@@ -413,45 +588,95 @@ pub(super) fn build_whepclientsrc(
 
                 None
             });
+
+        // The session's state, for the reconnect supervisor. The handlers
+        // keep no element.
+        let reports_counted = Arc::new(AtomicBool::new(false));
+        watch_tree(&bin, &cfg.watch, &reports_counted, generation);
     }
 
-    debug!(
-        "WHEP Input configured: endpoint={}, stun={:?}, turn={:?}, ice_transport_policy={}",
-        whep_endpoint, stun_server, turn_server, ice_transport_policy
-    );
+    Ok(whepclientsrc)
+}
 
-    // Internal links: liveadder -> capsfilter -> audioconvert -> audioresample
-    // Note: No silence generator - using force-live=true on liveadder instead
-    // WHEP audio streams are linked dynamically via pad-added callback
-    let mut internal_links = vec![
-        (
-            ElementPadRef::pad(&liveadder_id, "src"),
-            ElementPadRef::pad(&capsfilter_id, "sink"),
-        ),
-        (
-            ElementPadRef::pad(&capsfilter_id, "src"),
-            ElementPadRef::pad(&output_audioconvert_id, "sink"),
-        ),
-        (
-            ElementPadRef::pad(&output_audioconvert_id, "src"),
-            ElementPadRef::pad(&output_audioresample_id, "sink"),
-        ),
-    ];
+/// The block's whepclientsrc session, rebuilt by the reconnect supervisor.
+struct WhepClientSession {
+    config: Arc<SessionConfig>,
+    /// The stable bin the block exposes; the session whepclientsrc lives inside
+    /// it.
+    wrapper: gst::glib::WeakRef<gst::Bin>,
+    current: gst::glib::WeakRef<gst::Element>,
+    flow: FlowTracker,
+}
 
-    let mut elements = vec![
-        (whepclientsrc_id, whepclientsrc),
-        (liveadder_id, liveadder),
-        (capsfilter_id, capsfilter),
-        (output_audioconvert_id, output_audioconvert),
-        (output_audioresample_id, output_audioresample),
-    ];
-    elements.extend(video_elements);
-    internal_links.extend(video_links);
+impl WhepClientSession {
+    /// Drive the old session to NULL and remove it, and the audio decode chains
+    /// it left. Runs on the supervisor thread, never a streaming one.
+    fn remove_old(&self, pipeline: &gst::Pipeline, cut: usize) {
+        if let Some(old) = self.current.upgrade() {
+            // Leaving PLAYING for NULL ends the session; the signaller deletes
+            // the WHEP resource then, best effort.
+            if let Err(e) = old.set_state(gst::State::Null) {
+                warn!("WHEP Input: old whepclientsrc did not reach NULL: {}", e);
+            }
+            if let Some(wrapper) = self.wrapper.upgrade() {
+                if let Err(e) = wrapper.remove(&old) {
+                    warn!("WHEP Input: could not remove the old whepclientsrc: {}", e);
+                }
+                // The old session's ghost pads go; a new session adds its own.
+                for ghost in wrapper.src_pads() {
+                    if let Err(e) = ghost.set_active(false) {
+                        debug!("WHEP Input: could not deactivate an old ghost pad: {}", e);
+                    }
+                    if let Err(e) = wrapper.remove_pad(&ghost) {
+                        debug!("WHEP Input: could not remove an old ghost pad: {}", e);
+                    }
+                }
+            }
+        }
+        remove_audio_chains(
+            pipeline,
+            &self.config.instance_id,
+            self.config.liveadder.upgrade().as_ref(),
+            cut,
+        );
+    }
+}
 
-    Ok(BlockBuildResult {
-        elements,
-        internal_links,
-        bus_message_handler: None,
-        pad_properties: HashMap::new(),
-    })
+impl Session for WhepClientSession {
+    fn flow_state(&mut self) -> FlowState {
+        self.flow.state()
+    }
+
+    fn endpoint_answers(&mut self) -> bool {
+        endpoint_answers(&self.config.whep_endpoint)
+    }
+
+    fn rebuild(&mut self, generation: u64) -> Result<(), String> {
+        let pipeline = self.flow.pipeline().ok_or("the flow's pipeline is gone")?;
+        let cut = self.config.stream_counter.load(Ordering::SeqCst);
+        self.remove_old(&pipeline, cut);
+        if self.current.upgrade().is_some() {
+            warn!(
+                "WHEP Input: the old whepclientsrc is still referenced after removal ({})",
+                self.config.instance_id
+            );
+        }
+
+        let wrapper = self
+            .wrapper
+            .upgrade()
+            .ok_or("the block's whepclientsrc bin is gone")?;
+        let whepclientsrc =
+            make_session(&self.config, generation, &wrapper).map_err(|e| e.to_string())?;
+        wrapper
+            .add(&whepclientsrc)
+            .map_err(|e| format!("could not add the new whepclientsrc: {}", e))?;
+        self.current = whepclientsrc.downgrade();
+        if let Err(e) = whepclientsrc.sync_state_with_parent() {
+            let _ = whepclientsrc.set_state(gst::State::Null);
+            let _ = wrapper.remove(&whepclientsrc);
+            return Err(format!("the new whepclientsrc did not start: {}", e));
+        }
+        Ok(())
+    }
 }

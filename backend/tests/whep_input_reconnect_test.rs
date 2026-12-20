@@ -1,4 +1,5 @@
-//! `builtin.whep_input` (`whepsrc`) rebuilds a lost session in place (#1356).
+//! `builtin.whep_input` rebuilds a lost session in place: `whepsrc` (#1356) and
+//! `whepclientsrc` (#1358), each in its own test, through the same rig.
 //!
 //! Strom's own `builtin.whep_output` hosts the WHEP endpoint on localhost, fed
 //! by live test sources. A WHEP Input built through its real builder pulls
@@ -8,8 +9,8 @@
 //!   output sees EOS;
 //! - audio and video arrive at the block's outputs again, within
 //!   [`RECOVERY_BOUND`], without the client pipeline being restarted;
-//! - the whepsrc of the lost session is NULL and out of the pipeline once it is
-//!   replaced (not finalized: upstream keeps the element alive, see
+//! - the session element of the lost session is NULL and out of the pipeline
+//!   once it is replaced (not finalized: upstream keeps the element alive, see
 //!   `docs/UPSTREAM_NOTES.md` and the last test here).
 //!
 //! The leak of failed attempts against a server that is down is measured in
@@ -209,6 +210,8 @@ fn counting_sink(counter: &Arc<Counter>) -> gst_app::AppSink {
 /// The WHEP Input pipeline under test.
 struct Client {
     pipeline: gst::Pipeline,
+    /// The element id of the block's bin, which holds the session element.
+    session_bin: String,
     audio: Arc<Counter>,
     video: Arc<Counter>,
 }
@@ -222,7 +225,7 @@ impl Drop for Client {
 /// Build the client through the real builder, with both outputs linked. The
 /// setup hooks run after linking, as the pipeline manager runs them; they
 /// start the reconnect supervisor.
-fn build_client(url: &str) -> Client {
+fn build_client(url: &str, implementation: &str) -> Client {
     let props: HashMap<String, PropertyValue> = [
         (
             "whep_endpoint".to_string(),
@@ -230,7 +233,7 @@ fn build_client(url: &str) -> Client {
         ),
         (
             "implementation".to_string(),
-            PropertyValue::String("whepsrc".to_string()),
+            PropertyValue::String(implementation.to_string()),
         ),
         ("num_video_tracks".to_string(), PropertyValue::UInt(1)),
     ]
@@ -281,6 +284,7 @@ fn build_client(url: &str) -> Client {
     drop(built);
     Client {
         pipeline,
+        session_bin: format!("cli:{}", implementation),
         audio,
         video,
     }
@@ -307,17 +311,17 @@ impl Client {
         );
     }
 
-    fn whepsrc(&self) -> gst::glib::WeakRef<gst::Element> {
-        // The block exposes a stable bin as `cli:whepsrc`; the whepsrc of the
-        // current session is its only child.
+    fn session_element(&self) -> gst::glib::WeakRef<gst::Element> {
+        // The block exposes a stable bin under the implementation's id; the
+        // element of the current session is its only child.
         let wrapper = self
             .pipeline
-            .by_name("cli:whepsrc")
-            .expect("the block has a whepsrc bin")
+            .by_name(&self.session_bin)
+            .expect("the block has a session bin")
             .downcast::<gst::Bin>()
-            .expect("the block's whepsrc is a bin");
+            .expect("the block's session element is a bin");
         let children = wrapper.children();
-        assert_eq!(children.len(), 1, "the bin holds one whepsrc");
+        assert_eq!(children.len(), 1, "the bin holds one session element");
         children[0].downgrade()
     }
 
@@ -370,12 +374,25 @@ impl Client {
 
 #[test]
 fn whep_input_reconnects_after_the_server_restarts_twice() {
-    if !available() {
+    reconnects_after_the_server_restarts_twice("whepsrc");
+}
+
+/// #1358: the same, for the signaller-based `whepclientsrc`. With the
+/// reconnect removed the block keeps the session webrtcsrc ended and no media
+/// returns, so this fails at "no media after".
+#[test]
+fn whep_input_whepclientsrc_reconnects_after_the_server_restarts_twice() {
+    reconnects_after_the_server_restarts_twice("whepclientsrc");
+}
+
+fn reconnects_after_the_server_restarts_twice(implementation: &str) {
+    if !available() || !common::plugins_available(&[implementation]) {
         return;
     }
-    let mut server = start_server("whep-in-reconnect", None);
+    let endpoint = format!("whep-in-reconnect-{}", implementation);
+    let mut server = start_server(&endpoint, None);
     let port = server.port;
-    let client = build_client(&server.url());
+    let client = build_client(&server.url(), implementation);
 
     // Until the first session connects, the live appsinks keep the pipeline
     // in PAUSED (async state change), so PLAYING is asserted only once media
@@ -384,7 +401,7 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
     client.assert_alive("after the first media");
 
     for restart in 1..=2 {
-        let old_whepsrc = client.whepsrc();
+        let old_session = client.session_element();
 
         // The server goes away: the client has no session until it notices.
         let lost_at = Instant::now();
@@ -394,7 +411,7 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
             client.assert_alive("while the server is down");
             std::thread::sleep(Duration::from_millis(100));
         }
-        server = start_server("whep-in-reconnect", Some(port));
+        server = start_server(&endpoint, Some(port));
 
         let from = (
             client.audio.buffers.load(Ordering::SeqCst),
@@ -410,12 +427,12 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
             waited
         );
 
-        // The lost session's whepsrc is NULL and out of the pipeline once
+        // The lost session's element is NULL and out of the pipeline once
         // replaced. Whether it is also finalized is up to upstream (see the
         // last test here), so a live element is fine if nothing uses it.
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match old_whepsrc.upgrade() {
+            match old_session.upgrade() {
                 None => break,
                 Some(old) => {
                     let state = old.current_state();
@@ -429,9 +446,9 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
                     }
                     if Instant::now() >= deadline {
                         panic!(
-                            "the old whepsrc of restart {} is still in use 10 s after the \
+                            "the old {} of restart {} is still in use 10 s after the \
                              rebuild (state {:?}/{:?}, parent {:?})",
-                            restart, state, pending, parent
+                            implementation, restart, state, pending, parent
                         );
                     }
                 }

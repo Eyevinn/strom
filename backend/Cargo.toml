@@ -347,9 +347,10 @@ path = "tests/whep_input_failed_attempts_test.rs"
 name = "whep_input_reconnect_test"
 path = "tests/whep_input_reconnect_test.rs"
 
-# The acceptance guard of #1357 (a WHIP Output's session is rebuilt after the server
-# restarts). It shortens the reconnect schedule of every WebRTC block in its process, so it
-# gets its own target, as the WHEP Input guard does (#1356).
+# The acceptance guard of #1357 and #1358 (a WHIP Output's session is rebuilt after the
+# server restarts, for whipsink and for whipclientsink). It shortens the reconnect schedule
+# of every WebRTC block in its process, so it gets its own target, as the WHEP Input guard
+# does (#1356).
 [[test]]
 name = "whip_output_reconnect_test"
 path = "tests/whip_output_reconnect_test.rs"

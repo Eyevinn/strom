@@ -7,7 +7,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Setup a stream from whepclientsrc/whepsrc with caps detection.
 /// Uses an identity element to immediately claim the pad (preventing auto-tee),
@@ -185,6 +185,60 @@ pub(super) fn setup_stream_with_caps_detection(
         stream_num
     );
     Ok(())
+}
+
+/// Take the audio chains of the first `cut` streams out of `pipeline`: a lost
+/// session leaves them behind, and its replacement counts its streams on.
+///
+/// A stream's audio chain is decodebin_N -> stream_audioconvert_N ->
+/// stream_audioresample_N -> a liveadder request pad, behind stream_identity_N.
+/// Video streams free their own elements when their pad goes away. Runs on the
+/// supervisor thread, never a streaming one.
+pub(super) fn remove_audio_chains(
+    pipeline: &gst::Pipeline,
+    instance_id: &str,
+    liveadder: Option<&gst::Element>,
+    cut: usize,
+) {
+    for n in 0..cut {
+        let probe = format!("{}:decodebin_{}", instance_id, n);
+        if pipeline.by_name(&probe).is_none() {
+            continue;
+        }
+        let names = [
+            format!("{}:stream_identity_{}", instance_id, n),
+            format!("{}:decodebin_{}", instance_id, n),
+            format!("{}:stream_audioconvert_{}", instance_id, n),
+            format!("{}:stream_audioresample_{}", instance_id, n),
+        ];
+        let mut elements = Vec::new();
+        for name in &names {
+            if let Some(element) = pipeline.by_name(name) {
+                elements.push(element);
+            }
+        }
+        let resample_src = pipeline
+            .by_name(&names[3])
+            .and_then(|e| e.static_pad("src"));
+        let mixer_pad = resample_src.and_then(|pad| pad.peer());
+        for element in &elements {
+            if let Err(e) = element.set_state(gst::State::Null) {
+                debug!(
+                    "WHEP Input: old audio chain element did not reach NULL: {}",
+                    e
+                );
+            }
+            if let Err(e) = pipeline.remove(element) {
+                debug!(
+                    "WHEP Input: could not remove an old audio chain element: {}",
+                    e
+                );
+            }
+        }
+        if let (Some(liveadder), Some(pad)) = (liveadder, mixer_pad) {
+            liveadder.release_request_pad(&pad);
+        }
+    }
 }
 
 /// Get the pipeline from an element, handling nested bins
