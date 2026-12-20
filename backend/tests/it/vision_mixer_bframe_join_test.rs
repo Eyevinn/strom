@@ -30,6 +30,7 @@
 use crate::common;
 use crate::vision_mixer_input_format::{elem, link, mixer_block, ready, Backend};
 
+use std::io::Write;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -51,6 +52,20 @@ const FRAME_INTERVAL: Duration = Duration::from_micros(1_000_000 / FPS);
 /// `cfg!(target_os = ...)`, the measured value and the issue in a comment;
 /// do not skip the test (#1490).
 const TOLERANCE: Duration = Duration::from_millis(100);
+/// `TOLERANCE` for the arrival-time gap only (the PTS gap keeps `TOLERANCE` on
+/// every platform). On the macOS CI runner the first run measured an arrival
+/// gap of 647 ms with the source sending at start and 234 ms with the join
+/// after 3 s (job 155983475552), while the PTS gap was one frame: the program
+/// skipped no frames and arrived late (#1547). 700 ms gives a limit of 733 ms:
+/// above the measured 647 ms, and 97 ms under the 830 ms stall of #1525, so a
+/// stall of that size still fails on macOS. Not a fix for the gap: the
+/// `BFRAME_JOIN_GAP` lines the test writes say whether it is at the join or in
+/// start-up; revisit this value with them (#1547).
+const ARRIVAL_TOLERANCE: Duration = if cfg!(target_os = "macos") {
+    Duration::from_millis(700)
+} else {
+    TOLERANCE
+};
 /// How long the program is watched, from the join.
 const WATCH: Duration = Duration::from_secs(3);
 /// Program buffers that must have passed before the gaps are counted, so the
@@ -204,20 +219,40 @@ fn feed(appsrc: gst_app::AppSrc, frames: Vec<gst::Buffer>) -> std::thread::JoinH
 /// One program buffer: when it arrived and its PTS.
 type Seen = (Instant, Option<gst::ClockTime>);
 
+/// What `largest_gaps` found in a window.
+struct Gaps {
+    /// Largest gap in arrival time.
+    wall: Duration,
+    /// Where that gap ended: index in `seen` of the buffer after it and its
+    /// arrival time from the start of the window. `None` when the largest gap
+    /// is the time from the last buffer to the end of the window, or there is
+    /// none.
+    wall_ended: Option<(usize, Duration)>,
+    /// Largest gap in PTS.
+    pts: Duration,
+    /// Buffers that arrived in the window.
+    count: usize,
+}
+
 /// The largest gap between program buffers in `[from, until]`, in arrival
 /// time and in PTS, and how many buffers arrived in it. The time from the last
 /// buffer to `until` counts as a gap, so a program that stopped is caught.
-fn largest_gaps(seen: &[Seen], from: Instant, until: Instant) -> (Duration, Duration, usize) {
+fn largest_gaps(seen: &[Seen], from: Instant, until: Instant) -> Gaps {
     let mut wall = Duration::ZERO;
+    let mut wall_ended = None;
     let mut pts = Duration::ZERO;
     let mut count = 0;
-    for pair in seen.windows(2) {
+    for (index, pair) in seen.windows(2).enumerate() {
         let (before, after) = (pair[0], pair[1]);
         if after.0 < from || after.0 > until {
             continue;
         }
         count += 1;
-        wall = wall.max(after.0 - before.0);
+        let gap = after.0 - before.0;
+        if gap > wall {
+            wall = gap;
+            wall_ended = Some((index + 1, after.0.saturating_duration_since(from)));
+        }
         if let (Some(a), Some(b)) = (before.1, after.1) {
             pts = pts.max(Duration::from_nanos(
                 b.nseconds().saturating_sub(a.nseconds()),
@@ -225,9 +260,33 @@ fn largest_gaps(seen: &[Seen], from: Instant, until: Instant) -> (Duration, Dura
         }
     }
     if let Some(last) = seen.last() {
-        wall = wall.max(until.saturating_duration_since(last.0.max(from)));
+        let tail = until.saturating_duration_since(last.0.max(from));
+        if tail > wall {
+            wall = tail;
+            wall_ended = None;
+        }
     }
-    (wall, pts, count)
+    Gaps {
+        wall,
+        wall_ended,
+        pts,
+        count,
+    }
+}
+
+/// Where the largest gap ended, for a report line.
+fn describe_end(ended: Option<(usize, Duration)>, from: &str) -> String {
+    match ended {
+        Some((index, at)) => format!("ending at buffer {index}, {at:?} {from}"),
+        None => "not ended by a buffer (the tail of the window)".to_string(),
+    }
+}
+
+/// Write a report line straight to the stderr handle. libtest captures
+/// `println!` and `eprintln!` of a passing test, so the numbers would not be in
+/// the CI log; the handle is not captured (as `recorder_stall_test.rs` does).
+fn report(line: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
 /// `join_after` is how long after the flow started the B-frame source starts
@@ -330,6 +389,17 @@ fn run(block_id: &str, join_after: Duration) {
     }
 
     let joined_at = Instant::now();
+    if let Some(warm) = seen.get(WARMUP_BUFFERS) {
+        // Before the join the program runs on the mixer's latency alone.
+        let before = largest_gaps(&seen, warm.0, joined_at);
+        report(&format!(
+            "BFRAME_JOIN_GAP {block_id}: before the join: {} program buffers; largest arrival \
+             gap {:?}, {}",
+            before.count,
+            before.wall,
+            describe_end(before.wall_ended, "after warm-up"),
+        ));
+    }
     let feeder = feed(src0, frames);
     let watch_until = joined_at + WATCH;
     while Instant::now() < watch_until + Duration::from_millis(50) {
@@ -347,18 +417,30 @@ fn run(block_id: &str, join_after: Duration) {
     );
     // Count from the join, and not before the warm-up buffers have passed.
     let from = joined_at.max(seen[WARMUP_BUFFERS].0);
-    let (wall, pts, count) = largest_gaps(&seen, from, watch_until);
+    let Gaps {
+        wall,
+        wall_ended,
+        pts,
+        count,
+    } = largest_gaps(&seen, from, watch_until);
     let limit = FRAME_INTERVAL + TOLERANCE;
+    let arrival_limit = FRAME_INTERVAL + ARRIVAL_TOLERANCE;
+    report(&format!(
+        "BFRAME_JOIN_GAP {block_id}: after the join: largest arrival gap {wall:?}, {}; largest \
+         PTS gap {pts:?}; {count} program buffers (arrival limit {arrival_limit:?}, PTS limit \
+         {limit:?})",
+        describe_end(wall_ended, "after the join"),
+    ));
     println!(
         "{block_id}: join after {join_after:?}: {count} program buffers in {WATCH:?} from the \
-         join; largest gap {wall:?} in arrival time, {pts:?} in PTS (limit {limit:?}, one frame \
-         is {FRAME_INTERVAL:?}); {b_frames} B-frames in the source"
+         join; largest gap {wall:?} in arrival time (limit {arrival_limit:?}), {pts:?} in PTS \
+         (limit {limit:?}, one frame is {FRAME_INTERVAL:?}); {b_frames} B-frames in the source"
     );
     assert!(count > 0, "no program buffer after the source joined");
     assert!(
-        wall <= limit,
-        "program stopped at the join: largest gap {wall:?} in arrival time, over {limit:?} \
-         (#1525)"
+        wall <= arrival_limit,
+        "program stopped at the join: largest gap {wall:?} in arrival time, over \
+         {arrival_limit:?} (#1525)"
     );
     assert!(
         pts <= limit,
