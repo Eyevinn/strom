@@ -563,10 +563,14 @@ impl Flow {
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum BlockHealthStatus {
-    /// No stopped pad task was found in this block's element chain.
+    /// No stopped pad task was found in this block's element chain, and no
+    /// WHIP slot of the block is stalled.
     Ok,
-    /// A pad task in this block's element chain has stopped. The block is not
-    /// passing data, regardless of what the pipeline state says.
+    /// A pad task in this block's element chain has stopped, or a WHIP Input
+    /// slot has stopped producing usable media (see
+    /// [`BlockHealthCause::WhipMedium`]). The block is not passing data, at
+    /// least not on all its branches, regardless of what the pipeline state
+    /// says.
     Failed,
 }
 
@@ -585,8 +589,8 @@ pub struct BlockHealth {
     pub block_id: String,
     /// Whether the block's element chain is running or has stopped.
     pub status: BlockHealthStatus,
-    /// Human-readable detail naming the element and pad whose task stopped.
-    /// `None` when the block is healthy.
+    /// Human-readable detail naming the element and pad whose task stopped,
+    /// or the WHIP slot that stalled. `None` when the block is healthy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// What failed, for a client that acts on the failure instead of showing
@@ -598,11 +602,12 @@ pub struct BlockHealth {
 
 /// One structured reason a block reported failed.
 ///
-/// A block can carry several at once. No kind is defined yet: the first one
-/// arrives with the producer that reports it. Clients should ignore a `kind`
-/// they do not know; this type reads one as [`BlockHealthCause::Unknown`].
-/// An older client cannot read a known `kind` that lacks a field or carries a
-/// value it does not know, so those changes ship as a new `kind` instead.
+/// A block can carry several at once. Clients should ignore a `kind` they do
+/// not know; this type reads one as [`BlockHealthCause::Unknown`]. An older
+/// client cannot read a known `kind` that lacks a field or carries a value it
+/// does not know, so those changes ship as a new `kind` instead.
+///
+/// Kinds: `whip_medium`, from a WHIP Input block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -612,6 +617,44 @@ pub enum BlockHealthCause {
     // event that carries a newer cause.
     #[serde(other)]
     Unknown,
+    /// One medium of a WHIP Input slot has stopped producing usable media.
+    ///
+    /// Sent only for a session that has carried audio, and never for a
+    /// medium the publisher stopped sending on purpose. It goes away when the
+    /// medium produces again or the session ends.
+    WhipMedium {
+        /// Slot index within the WHIP Input block, counted from 0.
+        slot: u32,
+        /// The medium that stalled.
+        medium: WhipStallMedium,
+        /// Whether the publisher or the flow is the suspect.
+        fault: WhipStallFault,
+    },
+}
+
+/// A medium of a WHIP Input slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum WhipStallMedium {
+    /// The audio of the slot.
+    Audio,
+    /// The video of the slot.
+    Video,
+}
+
+/// Which side of a WHIP Input slot a stall points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum WhipStallFault {
+    /// Nothing is arriving from the publisher any more. The suspect is the
+    /// client or its transport.
+    PublisherStopped,
+    /// The medium is still arriving, but nothing usable leaves the slot's
+    /// chain. The suspect is inside the flow: a decoder that never got its
+    /// keyframe, or a consumer downstream of the slot that blocks.
+    FlowStalled,
 }
 
 #[cfg(test)]
@@ -619,6 +662,33 @@ mod tests {
     use super::*;
     use crate::block::{ExternalPad, ExternalPads, Position};
     use crate::MediaType;
+
+    #[test]
+    fn a_whip_medium_cause_has_the_shape_open_live_expects() {
+        let cause = BlockHealthCause::WhipMedium {
+            slot: 1,
+            medium: WhipStallMedium::Video,
+            fault: WhipStallFault::FlowStalled,
+        };
+        let json = serde_json::to_value(&cause).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "kind": "whip_medium",
+                "slot": 1,
+                "medium": "video",
+                "fault": "flow_stalled"
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(WhipStallFault::PublisherStopped).unwrap(),
+            "publisher_stopped"
+        );
+        assert_eq!(
+            serde_json::from_value::<BlockHealthCause>(json).unwrap(),
+            cause
+        );
+    }
 
     #[test]
     fn a_flow_with_a_cause_kind_this_build_does_not_know_still_reads() {

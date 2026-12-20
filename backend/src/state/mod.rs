@@ -1173,6 +1173,7 @@ impl AppState {
 
         // Set thread registry for CPU monitoring
         manager.set_thread_registry(self.inner.thread_registry.clone());
+        manager.set_whip_session_manager(self.inner.whip_session_manager.clone());
 
         // Allocate CPU core for SingleCore affinity
         if matches!(

@@ -16,7 +16,9 @@
 //! own - WHIP ingest sessions, a Media Player's decode chain - are siblings of
 //! that pipeline rather than children of it, so `iterate_recurse` never enters
 //! them. An `Ok` here therefore means "no stalled pad task among this flow
-//! pipeline's elements", not "this flow is passing data". Sinks that live in the
+//! pipeline's elements", not "this flow is passing data". A WHIP Input block's
+//! sessions are the exception, read from the session manager's liveness stamps
+//! instead of the elements: see `merge_whip_stalls`. Sinks that live in the
 //! flow pipeline, `whepserversink` included, are covered.
 //!
 //! A paused task on an element that is itself `PLAYING` is always wrong, so
@@ -27,10 +29,13 @@
 //! `Stopped` cannot be told apart from the common case and is not reported.
 
 use crate::blocks::builtin::branch_guard::is_in_latched_branch;
+use crate::whip_session_manager::StallSide;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::{BTreeMap, HashMap};
-use strom_types::flow::{BlockHealth, BlockHealthCause, BlockHealthStatus};
+use strom_types::flow::{
+    BlockHealth, BlockHealthCause, BlockHealthStatus, WhipStallFault, WhipStallMedium,
+};
 
 /// A pad whose task has been paused while the pipeline is playing.
 struct StalledPad {
@@ -154,6 +159,65 @@ pub(crate) fn scan_block_health(elements: &HashMap<String, gst::Element>) -> Vec
     by_block.into_values().collect()
 }
 
+/// The cause to report for the session in `slot` whose chain stopped on `side`.
+///
+/// A session is reported only if it has carried audio, so the sides that name
+/// the slot as a whole (`Ingress`, `Output`) are the audio that gates it.
+fn whip_cause(slot: usize, side: StallSide) -> BlockHealthCause {
+    let (medium, fault) = match side {
+        StallSide::Ingress => (WhipStallMedium::Audio, WhipStallFault::PublisherStopped),
+        StallSide::Output => (WhipStallMedium::Audio, WhipStallFault::FlowStalled),
+        StallSide::MediumOutput("video") => (WhipStallMedium::Video, WhipStallFault::FlowStalled),
+        StallSide::MediumOutput(_) => (WhipStallMedium::Audio, WhipStallFault::FlowStalled),
+    };
+    BlockHealthCause::WhipMedium {
+        slot: u32::try_from(slot).unwrap_or(u32::MAX),
+        medium,
+        fault,
+    }
+}
+
+/// Fold the stalled slots of WHIP Input block `block_id` into its health entry,
+/// so the block has one entry whichever scan found the failure.
+///
+/// `stalls` is sorted by slot, which keeps the causes in a stable order: the
+/// edge logic announces a change when they differ.
+fn merge_whip_stalls(
+    snapshot: &mut Vec<BlockHealth>,
+    block_id: &str,
+    stalls: &[(usize, StallSide)],
+) {
+    if stalls.is_empty() {
+        return;
+    }
+    let position = snapshot.iter().position(|h| h.block_id == block_id);
+    let entry = match position {
+        Some(index) => &mut snapshot[index],
+        None => {
+            snapshot.push(BlockHealth {
+                block_id: block_id.to_string(),
+                status: BlockHealthStatus::Ok,
+                detail: None,
+                causes: Vec::new(),
+            });
+            snapshot.last_mut().expect("just pushed")
+        }
+    };
+    let text = stalls
+        .iter()
+        .map(|(slot, side)| format!("WHIP slot {slot}: {side}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    entry.detail = Some(match entry.detail.take() {
+        Some(existing) => format!("{existing}; {text}"),
+        None => text,
+    });
+    entry.status = BlockHealthStatus::Failed;
+    entry
+        .causes
+        .extend(stalls.iter().map(|(slot, side)| whip_cause(*slot, *side)));
+}
+
 /// A change in one block's health worth announcing.
 #[derive(Debug, PartialEq, Eq)]
 enum Transition {
@@ -178,6 +242,25 @@ fn transition(
         (false, Some(_)) => Some(Transition::Recovered),
         _ => None,
     }
+}
+
+/// What to announce for `health`, recording the causes it is now announced
+/// with in `failed`, keyed by block id.
+fn next_transition(
+    health: &BlockHealth,
+    failed: &mut HashMap<String, Vec<BlockHealthCause>>,
+) -> Option<Transition> {
+    let next = transition(health, failed.get(&health.block_id));
+    match next {
+        Some(Transition::Failed | Transition::CausesChanged) => {
+            failed.insert(health.block_id.clone(), health.causes.clone());
+        }
+        Some(Transition::Recovered) => {
+            failed.remove(&health.block_id);
+        }
+        None => {}
+    }
+    next
 }
 
 /// How often the running pipeline is scanned for stalled pad tasks.
@@ -235,6 +318,15 @@ impl super::PipelineManager {
             .map(|(id, element)| (id.clone(), element.downgrade()))
             .collect();
 
+        // The flow's own (block, endpoint) pairs: from a block to its endpoint,
+        // never the reverse, because block ids repeat across flows.
+        let whip_blocks: Vec<(String, String)> = self
+            .whip_endpoints
+            .iter()
+            .map(|info| (info.block_id.clone(), info.endpoint_id.clone()))
+            .collect();
+        let whip_sessions = self.whip_session_manager.clone();
+
         let cached_state = self.cached_state.clone();
         let block_health = self.block_health.clone();
         let events = self.events.clone();
@@ -274,6 +366,18 @@ impl super::PipelineManager {
                 // snapshot.
                 confirm_failures(&mut snapshot, &mut strikes);
 
+                // A stalled WHIP slot is already judged over time by
+                // `SessionActivity::idle`, so it skips the strike count.
+                if let Some(sessions) = &whip_sessions {
+                    for (block_id, endpoint_id) in &whip_blocks {
+                        merge_whip_stalls(
+                            &mut snapshot,
+                            block_id,
+                            &sessions.slot_stalls(endpoint_id),
+                        );
+                    }
+                }
+
                 // Blocks whose elements have gone away drop out of the scan
                 // entirely; forget them rather than leaving a stale entry that
                 // no later iteration can clear.
@@ -281,9 +385,8 @@ impl super::PipelineManager {
                 strikes.retain(|block_id, _| snapshot.iter().any(|h| &h.block_id == block_id));
 
                 for health in &snapshot {
-                    match transition(health, failed.get(&health.block_id)) {
+                    match next_transition(health, &mut failed) {
                         Some(Transition::Failed) => {
-                            failed.insert(health.block_id.clone(), health.causes.clone());
                             tracing::error!(
                                 "Block '{}' in flow '{}' has stopped: {}. The pipeline still reports Playing",
                                 health.block_id,
@@ -299,7 +402,6 @@ impl super::PipelineManager {
                             });
                         }
                         Some(Transition::CausesChanged) => {
-                            failed.insert(health.block_id.clone(), health.causes.clone());
                             tracing::error!(
                                 "Block '{}' in flow '{}' is still stopped: {}",
                                 health.block_id,
@@ -315,7 +417,6 @@ impl super::PipelineManager {
                             });
                         }
                         Some(Transition::Recovered) => {
-                            failed.remove(&health.block_id);
                             tracing::info!(
                                 "Block '{}' in flow '{}' resumed passing data",
                                 health.block_id,
@@ -355,13 +456,13 @@ mod tests {
     use crate::blocks::BlockRegistry;
     use crate::events::EventBroadcaster;
     use crate::gst::pipeline::PipelineManager;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
     use strom_types::{Element, Flow, Link, PropertyValue};
 
     #[test]
     fn a_failed_block_is_announced_again_when_its_causes_change() {
-        // Only `Unknown` exists until a producer defines a kind; the scan
-        // compares causes, not what they say.
+        // The scan compares causes, not what they say, so a placeholder will do.
         let cause = || BlockHealthCause::Unknown;
         let health = |status, detail: &str, causes| BlockHealth {
             block_id: "whip".to_string(),
@@ -413,6 +514,226 @@ mod tests {
             ),
             Some(Transition::Recovered)
         );
+    }
+
+    // ----- WHIP slot stalls -----
+
+    use crate::whip_session_manager::{
+        ActivityStamp, SessionActivity, SlotOutput, VIDEO_REPAIR_WINDOW,
+    };
+
+    /// How long a fixture session has been running: well past the decode grace.
+    const RUNNING_FOR: Duration = Duration::from_secs(60);
+    /// Longer than the stall threshold, shorter than the run.
+    const QUIET: Duration = Duration::from_secs(10);
+
+    fn stamp(last: Duration) -> ActivityStamp {
+        ActivityStamp::backdated(RUNNING_FOR, last)
+    }
+
+    /// A session that carries audio, and video when `video_in` is given:
+    /// `audio_in`, `audio_out`, `video_in` and `video_out` are how long ago each
+    /// last stamped.
+    fn session(
+        audio_in: Duration,
+        audio_out: Duration,
+        video: Option<(Duration, Duration)>,
+    ) -> SessionActivity {
+        let (video_in, video_out) = match video {
+            Some((video_in, video_out)) => (stamp(video_in), stamp(video_out)),
+            None => (
+                ActivityStamp::new(Instant::now()),
+                ActivityStamp::new(Instant::now()),
+            ),
+        };
+        let any_in = video.map_or(audio_in, |(video_in, _)| video_in.min(audio_in));
+        SessionActivity::from_media_stamps(
+            stamp(any_in),
+            stamp(audio_in),
+            video_in,
+            Arc::new(SlotOutput {
+                audio: Arc::new(stamp(audio_out)),
+                video: Arc::new(video_out),
+            }),
+        )
+    }
+
+    fn stalls(sessions: &[(usize, &SessionActivity)]) -> Vec<(usize, StallSide)> {
+        sessions
+            .iter()
+            .filter_map(|(slot, activity)| Some((*slot, activity.reported_stall()?)))
+            .collect()
+    }
+
+    fn whip(slot: u32, medium: WhipStallMedium, fault: WhipStallFault) -> BlockHealthCause {
+        BlockHealthCause::WhipMedium {
+            slot,
+            medium,
+            fault,
+        }
+    }
+
+    /// One poll of a WHIP Input block that the pad scan found healthy: the
+    /// slots' stalls merged in, then the edge logic the health task runs.
+    fn poll(
+        announced: &mut HashMap<String, Vec<BlockHealthCause>>,
+        sessions: &[(usize, &SessionActivity)],
+    ) -> (BlockHealth, Option<Transition>) {
+        let mut snapshot = vec![BlockHealth {
+            block_id: "whip".to_string(),
+            status: BlockHealthStatus::Ok,
+            detail: None,
+            causes: Vec::new(),
+        }];
+        merge_whip_stalls(&mut snapshot, "whip", &stalls(sessions));
+        assert_eq!(snapshot.len(), 1, "one block gives one entry");
+        let health = snapshot.remove(0);
+        let next = next_transition(&health, announced);
+        (health, next)
+    }
+
+    #[test]
+    fn a_stalled_medium_is_reported_once_and_reported_recovered_once() {
+        let mut announced = HashMap::new();
+        let healthy = session(Duration::ZERO, Duration::ZERO, None);
+
+        let (health, next) = poll(&mut announced, &[(0, &healthy)]);
+        assert_eq!((health.status, next), (BlockHealthStatus::Ok, None));
+
+        // The publisher's audio stops arriving.
+        let gone = session(QUIET, QUIET, None);
+        let (health, next) = poll(&mut announced, &[(0, &gone)]);
+        assert_eq!(next, Some(Transition::Failed));
+        assert_eq!(health.status, BlockHealthStatus::Failed);
+        assert_eq!(
+            health.causes,
+            vec![whip(
+                0,
+                WhipStallMedium::Audio,
+                WhipStallFault::PublisherStopped
+            )]
+        );
+        assert!(health.detail.unwrap().contains("WHIP slot 0"));
+
+        // Polling again changes nothing, whatever the stall's age.
+        for _ in 0..3 {
+            let (_, next) = poll(&mut announced, &[(0, &gone)]);
+            assert_eq!(next, None, "a steady stall is not announced again");
+        }
+
+        // The medium produces again.
+        let (health, next) = poll(&mut announced, &[(0, &healthy)]);
+        assert_eq!(next, Some(Transition::Recovered));
+        assert_eq!(health.status, BlockHealthStatus::Ok);
+        assert!(health.causes.is_empty());
+        let (_, next) = poll(&mut announced, &[(0, &healthy)]);
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn a_second_stalled_slot_changes_the_causes_and_one_recovering_does_too() {
+        let mut announced = HashMap::new();
+        let healthy = session(Duration::ZERO, Duration::ZERO, None);
+        // Audio arrives, nothing leaves the slot's chain.
+        let blocked = session(Duration::ZERO, QUIET, None);
+        let gone = session(QUIET, QUIET, None);
+
+        let (_, next) = poll(&mut announced, &[(0, &blocked), (1, &healthy)]);
+        assert_eq!(next, Some(Transition::Failed));
+
+        let (health, next) = poll(&mut announced, &[(0, &blocked), (1, &gone)]);
+        assert_eq!(next, Some(Transition::CausesChanged));
+        assert_eq!(
+            health.causes,
+            vec![
+                whip(0, WhipStallMedium::Audio, WhipStallFault::FlowStalled),
+                whip(1, WhipStallMedium::Audio, WhipStallFault::PublisherStopped),
+            ]
+        );
+        let (_, next) = poll(&mut announced, &[(0, &blocked), (1, &gone)]);
+        assert_eq!(next, None);
+
+        let (health, next) = poll(&mut announced, &[(0, &healthy), (1, &gone)]);
+        assert_eq!(next, Some(Transition::CausesChanged));
+        assert_eq!(health.status, BlockHealthStatus::Failed);
+        assert_eq!(health.causes.len(), 1);
+
+        let (_, next) = poll(&mut announced, &[(0, &healthy), (1, &healthy)]);
+        assert_eq!(next, Some(Transition::Recovered));
+    }
+
+    #[test]
+    fn frozen_video_is_reported_as_the_video_after_the_repair_window() {
+        let mut announced = HashMap::new();
+        let repairing = session(
+            Duration::ZERO,
+            Duration::ZERO,
+            Some((Duration::ZERO, VIDEO_REPAIR_WINDOW / 2)),
+        );
+        let (_, next) = poll(&mut announced, &[(0, &repairing)]);
+        assert_eq!(next, None, "keyframe repair still has its chance");
+
+        let frozen = session(
+            Duration::ZERO,
+            Duration::ZERO,
+            Some((Duration::ZERO, VIDEO_REPAIR_WINDOW + QUIET)),
+        );
+        let (health, next) = poll(&mut announced, &[(0, &frozen)]);
+        assert_eq!(next, Some(Transition::Failed));
+        assert_eq!(
+            health.causes,
+            vec![whip(0, WhipStallMedium::Video, WhipStallFault::FlowStalled)]
+        );
+    }
+
+    #[test]
+    fn nothing_is_reported_for_an_empty_slot_a_video_only_publisher_or_a_stopped_camera() {
+        let mut announced = HashMap::new();
+
+        // No session in the slot.
+        let manager = crate::whip_session_manager::WhipSessionManager::new();
+        assert!(manager.slot_stalls("no-such-endpoint").is_empty());
+        let (health, next) = poll(&mut announced, &[]);
+        assert_eq!((health.status, next), (BlockHealthStatus::Ok, None));
+
+        // Video only: silence between frames means nothing without audio.
+        let video_only = SessionActivity::video_only_from_stamps(
+            stamp(QUIET),
+            Arc::new(SlotOutput::with_audio(stamp(QUIET))),
+        );
+        let (_, next) = poll(&mut announced, &[(0, &video_only)]);
+        assert_eq!(next, None);
+
+        // The publisher turned its camera off while its audio plays on.
+        let camera_off = session(
+            Duration::ZERO,
+            Duration::ZERO,
+            Some((VIDEO_REPAIR_WINDOW + QUIET, VIDEO_REPAIR_WINDOW + QUIET)),
+        );
+        let (_, next) = poll(&mut announced, &[(0, &camera_off)]);
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn a_stalled_slot_joins_a_pad_task_failure_in_the_same_entry() {
+        let gone = session(QUIET, QUIET, None);
+        let mut snapshot = vec![BlockHealth {
+            block_id: "whip".to_string(),
+            status: BlockHealthStatus::Failed,
+            detail: Some("pad task paused on whip:x:src".to_string()),
+            causes: Vec::new(),
+        }];
+        merge_whip_stalls(&mut snapshot, "whip", &stalls(&[(2, &gone)]));
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].status, BlockHealthStatus::Failed);
+        let detail = snapshot[0].detail.as_deref().unwrap();
+        assert!(detail.contains("pad task paused") && detail.contains("WHIP slot 2"));
+        assert_eq!(snapshot[0].causes.len(), 1);
+
+        // A block the pad scan never saw still gets its entry.
+        let mut empty = Vec::new();
+        merge_whip_stalls(&mut empty, "other", &stalls(&[(0, &gone)]));
+        assert_eq!(empty[0].block_id, "other");
     }
 
     #[test]

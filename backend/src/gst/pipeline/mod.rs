@@ -257,6 +257,9 @@ pub struct PipelineManager {
     whep_endpoints: Vec<crate::blocks::WhepEndpointInfo>,
     /// WHIP endpoints registered by blocks
     whip_endpoints: Vec<crate::blocks::WhipEndpointInfo>,
+    /// The instance's WHIP sessions, for the health task's slot stall check.
+    /// Set before `start()`; `None` in a pipeline built outside the app state.
+    whip_session_manager: Option<std::sync::Arc<crate::whip_session_manager::WhipSessionManager>>,
     /// WHIP endpoint configs for session manager (collected from block expansion)
     whip_endpoint_configs: Vec<(String, crate::whip_session_manager::WhipEndpointConfig)>,
     /// Dynamically created webrtcbins (from webrtcsink/whepserversink consumer-added callbacks).
