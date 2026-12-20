@@ -2806,6 +2806,38 @@ mod ts_timeline {
         (ns as u128 * 90_000 / 1_000_000_000) as u64
     }
 
+    /// Live AAC at 48 kHz from `audiotestsrc` into `target`, until the pipeline
+    /// stops. The rate is pinned because `AUDIO_FRAME` is one AAC frame at
+    /// 48 kHz. With no caps, `audiotestsrc` fixates to GStreamer's default rate
+    /// of 44.1 kHz, which `avenc_aac` accepts; a frame is then 1024 / 44100 s,
+    /// about 2090 ticks, and the first audio PTS after a segment boundary can
+    /// be up to that far from it, over the bound (#1579). `feed_audio` is left
+    /// as it is for the tests that do not bound frame timing.
+    fn feed_audio_48k(pipeline: &gst::Pipeline, target: &gst::Element) {
+        let src = gst::ElementFactory::make("audiotestsrc")
+            .property("is-live", true)
+            .build()
+            .expect("audiotestsrc");
+        let rate = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("audio/x-raw")
+                    .field("rate", 48_000i32)
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let conv = gst::ElementFactory::make("audioconvert").build().unwrap();
+        let resample = gst::ElementFactory::make("audioresample").build().unwrap();
+        let enc = gst::ElementFactory::make("avenc_aac")
+            .build()
+            .expect("avenc_aac");
+        pipeline
+            .add_many([&src, &rate, &conv, &resample, &enc])
+            .unwrap();
+        gst::Element::link_many([&src, &rate, &conv, &resample, &enc, target]).unwrap();
+    }
+
     /// Live H.264 with B-frames and AAC for about 4 s in 500 ms segments:
     /// every registered segment as `(timerange, ts_offset, bytes)`.
     fn record() -> Vec<(String, Option<String>, axum::body::Bytes)> {
@@ -2842,7 +2874,7 @@ mod ts_timeline {
         pipeline.add_many([&src, &caps, &enc]).unwrap();
         gst::Element::link_many([&src, &caps, &enc]).unwrap();
         enc.link(&out.input("video_input_0")).unwrap();
-        feed_audio(&pipeline, &out.input("audio_input_0"), -1);
+        feed_audio_48k(&pipeline, &out.input("audio_input_0"));
 
         out.run_setups(&runtime);
         pipeline.set_state(gst::State::Playing).unwrap();
