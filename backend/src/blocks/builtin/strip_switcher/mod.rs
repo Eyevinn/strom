@@ -103,6 +103,8 @@ mod builder;
 mod definition;
 mod input_gate;
 pub mod layout;
+#[doc(hidden)]
+pub mod spike;
 
 pub use builder::{
     apply_rank, order_patch, program_of, set_program, Settings, StripSwitcherBuilder,

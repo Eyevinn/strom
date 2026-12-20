@@ -103,6 +103,7 @@ pub mod stinger_bench;
 pub mod stinger_clip_test;
 pub mod stinger_prores_test;
 pub mod stinger_test;
+pub mod strip_switcher_gl_selector_test;
 pub mod strip_switcher_gpu_test;
 pub mod strip_switcher_hidden_inputs_test;
 pub mod tams_output_test;
