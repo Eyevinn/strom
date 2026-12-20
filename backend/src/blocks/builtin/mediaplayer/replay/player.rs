@@ -69,7 +69,7 @@ use tracing::{debug, info, warn};
 mod lane;
 
 pub use lane::SWITCH_TIMEOUT;
-use lane::{Lane, Lanes, Settle};
+use lane::{Lane, Lanes, Settle, SourceFacts};
 
 const S: i64 = 1_000_000_000;
 
@@ -1320,13 +1320,17 @@ impl ReplayPlayer {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
+        // Before the first buffer: each source of the clips is looked at, so
+        // an export that cannot be finished is refused with nothing written.
+        self.preflight_clips()?;
         let (on, od) = self.output_rate.unwrap_or((grid.fps_n, grid.fps_d));
         self.stats.set_output_rate(on, od);
         let mut caps = lock(&self.caps).clone().ok_or(None)?;
         caps.make_mut()
             .set("framerate", gst::Fraction::new(on as i32, od as i32));
-        let video_info = gst_video::VideoInfo::from_caps(&caps).ok();
+        let mut video_info = gst_video::VideoInfo::from_caps(&caps).ok();
         appsrc()?.set_caps(Some(&caps));
+        let mut out_caps = caps.clone();
         // The audio output, if the block has one: one buffer per tick, the
         // sample clock running on across the clips.
         let mut audio_out = self.audio_appsrc.get().and_then(|w| w.upgrade()).map(|a| {
@@ -1436,6 +1440,26 @@ impl ReplayPlayer {
                         })?;
                     }
                 }
+                // A clip from a source of another size (`layout_changes`
+                // on; off, the preflight refused it): the output goes on in
+                // the new layout from this picture, as in playback.
+                let shown_caps = {
+                    let cur = self.current();
+                    let d = lock(&cur.decoded);
+                    d.caps_at(ft).or_else(|| lock(&cur.caps).clone())
+                };
+                if let Some(lc) = shown_caps.filter(|lc| !same_layout(&out_caps, lc)) {
+                    let mut next = lc;
+                    next.make_mut()
+                        .set("framerate", gst::Fraction::new(on as i32, od as i32));
+                    info!(
+                        "Replay {}: output changes layout, {} -> {}",
+                        self.block_id, out_caps, next
+                    );
+                    appsrc()?.set_caps(Some(&next));
+                    video_info = gst_video::VideoInfo::from_caps(&next).ok();
+                    out_caps = next;
+                }
                 // Blocks while downstream is full: the backpressure that
                 // paces the export.
                 appsrc()?
@@ -1450,6 +1474,59 @@ impl ReplayPlayer {
             }
         }
         Ok(k as u64)
+    }
+
+    /// Offline, before the first buffer: decode each distinct source of the
+    /// clips (the player's included) once at the in point of the first clip
+    /// that plays from it, and refuse the whole export when a clip cannot be
+    /// finished: its source is of another picture size than the output
+    /// (`layout_changes` off), or its `audio_tracks` names a track its source
+    /// does not have (only when the block has an audio output, the only case
+    /// in which audio is decoded). Nothing is written when it fails.
+    fn preflight_clips(&self) -> Result<(), Option<String>> {
+        let Some((base, open)) = &self.clip_open else {
+            return Ok(());
+        };
+        let out = lock(&self.caps).clone().ok_or(None)?;
+        let want_audio = self.audio_appsrc.get().is_some();
+        let mut seen: HashMap<String, SourceFacts> = HashMap::new();
+        for (n, item) in self.clips.iter().enumerate() {
+            let uri = item.source.as_deref().unwrap_or(base);
+            if !seen.contains_key(uri) {
+                let aim = in_point_tai(&item.clip).ok_or_else(|| {
+                    Some(format!("clip {}: no in point to open its source at", n))
+                })?;
+                let facts = self
+                    .preflight_source(open.as_ref(), uri, aim, want_audio)
+                    .map_err(|e| e.map(|e| format!("clip {}: source: {}", n, e)))?;
+                seen.insert(uri.to_string(), facts);
+            }
+            let facts = &seen[uri];
+            if refuses_layout(self.layout_changes, &out, &facts.caps) {
+                return Err(Some(format!(
+                    "clip {}: its source is {}, the output is {} (the player's source) and \
+                     layout_changes is off; turn layout_changes on to let the output change \
+                     size at the cut, or use sources of one size",
+                    n,
+                    layout_name(&facts.caps),
+                    layout_name(&out)
+                )));
+            }
+            if want_audio {
+                if let Some(k) = item
+                    .audio_tracks
+                    .iter()
+                    .flatten()
+                    .find(|k| **k as usize >= facts.audio_tracks)
+                {
+                    return Err(Some(format!(
+                        "clip {}: audio_tracks names track {}, its source has {} audio track(s)",
+                        n, k, facts.audio_tracks
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Offline: wait until the audio of the segment that holds the picture
@@ -1659,6 +1736,14 @@ type DecodeJob = (Arc<Lane>, Arc<Segment>);
 /// is `out`: only without `layout_changes`, and only for another layout.
 fn refuses_layout(layout_changes: bool, out: &gst::Caps, decoded: &gst::Caps) -> bool {
     !layout_changes && !same_layout(out, decoded)
+}
+
+/// A layout for a message: size and format, else the caps as they are.
+fn layout_name(caps: &gst::Caps) -> String {
+    match gst_video::VideoInfo::from_caps(caps) {
+        Ok(i) => format!("{}x{} {}", i.width(), i.height(), i.format()),
+        Err(_) => caps.to_string(),
+    }
 }
 
 /// Whether frames in caps `b` can go out under caps `a`: same memory,
