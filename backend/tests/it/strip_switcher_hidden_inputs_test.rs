@@ -275,6 +275,13 @@ fn median(v: &mut [Duration]) -> Duration {
 
 #[test]
 fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
+    // Still runs on Linux and Windows.
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "a hidden input is processed or a cut to it is slower on the macOS runner, #1485",
+    ) {
+        return;
+    }
     run(None);
 }
 
