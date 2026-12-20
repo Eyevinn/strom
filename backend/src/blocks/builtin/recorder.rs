@@ -34,7 +34,9 @@
 
 use super::branch_guard::branch_guard_input;
 use super::inputs::input_is_connected;
-use super::refusal::{audio_refusal, refuse_input, video_refusal};
+use super::refusal::{
+    accept_any_caps, audio_refusal, refuse_input, refuse_video_codec_change, video_refusal,
+};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use chrono;
 use gst::glib::prelude::ToValue;
@@ -841,6 +843,18 @@ impl BlockBuilder for RecorderBuilder {
                 retired: AtomicBool::new(false),
             });
             add_retired_input_probe(&sink_pad_for_drops, &activity);
+            // The parser linked behind the input refuses a codec it was not built
+            // for, in the ACCEPT_CAPS query, before any caps event arrives: upstream
+            // would fail with not-negotiated. Answer the queries here, and refuse a
+            // codec change with a message when its caps arrive (#931).
+            accept_any_caps(&sink_pad_for_drops);
+            let refused_activity = Arc::clone(&activity);
+            refuse_video_codec_change(
+                &video_input,
+                BLOCK_NAME,
+                &format!("video track {}", vi),
+                move |input| end_stalled_track(input, &refused_activity),
+            );
             let probe_activity = Arc::clone(&activity);
             video_activities.push(activity);
 

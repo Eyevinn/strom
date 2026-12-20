@@ -85,6 +85,7 @@ pub mod process_threads_test;
 pub mod property_not_found_status_test;
 pub mod property_type_panic_test;
 pub mod recorder_branch_failure_test;
+pub mod recorder_codec_change_test;
 pub mod recorder_stall_test;
 pub mod recorder_test;
 pub mod replay_source_offsets_test;
