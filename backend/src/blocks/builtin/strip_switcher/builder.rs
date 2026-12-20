@@ -1,6 +1,6 @@
 //! Pipeline construction for the Strip Switcher block. The strip is composed by
-//! the CPU `compositor` or, with `backend` = `gpu`, by the GL mixer (see
-//! `backend`).
+//! the CPU `compositor` or, with `backend` = `gpu` (or `auto` on a host with
+//! hardware GL), by the GL mixer (see `backend`).
 
 use super::backend::{self, Backend};
 use super::definition::{
@@ -175,8 +175,8 @@ impl Settings {
         }
     }
 
-    /// Refuse settings that cannot be built: a backend that is not `cpu` or
-    /// `gpu`, a bus count outside
+    /// Refuse settings that cannot be built: a backend that is not `auto`,
+    /// `cpu` or `gpu`, a bus count outside
     /// 1 ..= [`MAX_BUSES`], no strip sets, or strip sets that need more inputs
     /// than the block has.
     pub fn validate(&self, raw_num_inputs: u64) -> Result<(), String> {
@@ -396,10 +396,7 @@ impl BlockBuilder for StripSwitcherBuilder {
         let layout = settings
             .layout()
             .map_err(BlockBuildError::InvalidConfiguration)?;
-        let gpu = settings.backend == Backend::Gpu;
-        if gpu {
-            backend::ensure_gl_elements()?;
-        }
+        let gpu = backend::choose(settings.backend, instance_id)?;
         let (pgm_w, pgm_h) = parse_resolution(properties, "pgm_resolution", DEFAULT_PGM_RESOLUTION);
         let (pgm_n, pgm_d) = parse_framerate(properties, "pgm_framerate", DEFAULT_FRAMERATE);
         let (strip_n, strip_d) = parse_framerate(properties, "strip_framerate", DEFAULT_FRAMERATE);
