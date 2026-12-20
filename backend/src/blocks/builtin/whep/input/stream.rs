@@ -391,6 +391,23 @@ fn setup_audio_decode_chain(
                         );
                         // Enable QoS messages on this pad so we can see if buffers are being dropped
                         liveadder_sink.set_property("qos-messages", true);
+                        // Probe reason: this is an event probe on the liveadder
+                        // sink pad, not a buffer probe; it fires once per flush
+                        // event, which only a session teardown sends. When a
+                        // WHEP session is lost, webrtcsrc takes the session's bin
+                        // down on its own thread and the audio chain pushes
+                        // FLUSH_START/FLUSH_STOP into the block's shared
+                        // liveadder. liveadder forwards a flush from any one sink
+                        // pad to its src pad, so the block's output sink loses
+                        // its preroll and the whole flow pipeline drops to PAUSED
+                        // (#1358). This stream is dead after such a flush and the
+                        // supervisor removes its chain and pad, so the flush is
+                        // dropped here. The block never seeks, and a flush on
+                        // another sink pad or on liveadder's src pad is not
+                        // touched. The closure holds no element.
+                        liveadder_sink.add_probe(gst::PadProbeType::EVENT_FLUSH, |_pad, _info| {
+                            gst::PadProbeReturn::Drop
+                        });
                         let audioresample_src = audioresample.static_pad("src").unwrap();
                         if let Err(e) = audioresample_src.link(&liveadder_sink) {
                             error!("Failed to link audioresample to liveadder: {:?}", e);
