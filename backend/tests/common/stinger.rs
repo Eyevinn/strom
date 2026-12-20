@@ -414,6 +414,74 @@ pub fn stinger_also_on_an_input(flow: &mut Flow) {
     });
 }
 
+/// The longest one awaited call in a stinger test may take. A stinger test
+/// that stalled on a Linux runner never reported and held the shared
+/// `stinger` lock until the whole binary was killed, with no sign of which
+/// call it was in (#1339). Every wait the tests make polls with a deadline
+/// of 30 s at most, and a take, a start or a stop on a loaded debug-build
+/// runner finishes in a few seconds, so a call still pending after a minute
+/// has stalled: the limit is well past the slowest pass and short of the
+/// runner's own watchdog.
+pub const CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// An awaited call that did not finish in time.
+#[derive(Debug)]
+pub struct Stalled {
+    /// The test's thread name, as the test harness names it.
+    pub test: String,
+    pub what: String,
+    pub limit: std::time::Duration,
+}
+
+impl std::fmt::Display for Stalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "test {}: `{}` did not finish within {:?}",
+            self.test, self.what, self.limit
+        )
+    }
+}
+
+/// Await `fut` for at most `limit`; a stall is an error naming the test and
+/// `what`.
+pub async fn within<T>(
+    what: &str,
+    limit: std::time::Duration,
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, Stalled> {
+    tokio::time::timeout(limit, fut).await.map_err(|_| Stalled {
+        test: std::thread::current()
+            .name()
+            .unwrap_or("<unnamed thread>")
+            .to_string(),
+        what: what.to_string(),
+        limit,
+    })
+}
+
+/// The longest [`start`] may take: it writes three clips, starts the flow
+/// and waits for the stinger to park and be analysed (20 s and 30 s polling
+/// deadlines of their own), so it gets more than one call.
+pub const START_LIMIT: std::time::Duration = std::time::Duration::from_secs(150);
+
+/// [`within`], and a stall fails the test with the call's name in the panic
+/// message.
+pub async fn bounded_for<T>(
+    what: &str,
+    limit: std::time::Duration,
+    fut: impl std::future::Future<Output = T>,
+) -> T {
+    within(what, limit, fut)
+        .await
+        .unwrap_or_else(|stalled| panic!("{stalled}"))
+}
+
+/// [`bounded_for`] with [`CALL_LIMIT`].
+pub async fn bounded<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
+    bounded_for(what, CALL_LIMIT, fut).await
+}
+
 pub struct Running {
     pub tag: String,
     pub state: crate::common::state::TestState,
@@ -426,8 +494,51 @@ impl Running {
         mixer_id(&self.tag)
     }
 
+    /// [`AppState::stinger_take`] on this flow's mixer, with a deadline.
+    pub async fn take(
+        &self,
+        index: usize,
+    ) -> Result<strom_types::stinger::StingerTakeResponse, strom::gst::PipelineError> {
+        let mixer = self.mixer();
+        let call = self
+            .state
+            .stinger_take(&self.flow_id, &mixer, Some(index), None);
+        bounded("stinger_take", call).await
+    }
+
+    /// [`AppState::fade_to_black`] on this flow's mixer, with a deadline.
+    pub async fn fade_to_black(&self) -> Result<bool, strom::gst::PipelineError> {
+        let mixer = self.mixer();
+        let call = self.state.fade_to_black(&self.flow_id, &mixer, 0);
+        bounded("fade_to_black", call).await
+    }
+
+    /// Stop the flow, with a deadline.
+    pub async fn stop(&self) {
+        let call = self.state.stop_flow(&self.flow_id);
+        bounded("stop_flow", call).await.unwrap();
+    }
+
+    /// Start the flow again after a [`Running::stop`], with a deadline.
+    pub async fn restart(&self) {
+        let call = self.state.start_flow(&self.flow_id);
+        bounded("start_flow", call).await.unwrap();
+    }
+
+    /// The stinger's state now, with a deadline on the read itself. The
+    /// polling waits below check their own deadline only between reads, so
+    /// a read that never returned would hold them past it (#1339).
+    pub async fn stinger_state_now(&self) -> strom_types::stinger::StingerState {
+        bounded(
+            "stinger_state",
+            self.state.stinger_state(&self.flow_id, &self.mixer()),
+        )
+        .await
+        .unwrap()
+    }
+
     pub async fn sink(&self) -> gst_app::AppSink {
-        let pipelines = self.state.pipelines_read().await;
+        let pipelines = bounded("pipelines_read", self.state.pipelines_read()).await;
         pipelines
             .get(&self.flow_id)
             .and_then(|m| m.pipeline().by_name("pgmsink"))
@@ -493,11 +604,7 @@ impl Running {
     pub async fn wait_until_parked(&self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            let s = self
-                .state
-                .stinger_state(&self.flow_id, &self.mixer())
-                .await
-                .unwrap();
+            let s = self.stinger_state_now().await;
             if s.ready && !s.running {
                 return;
             }
@@ -564,11 +671,7 @@ impl Running {
     /// Frames clip `index` decodes to, read from the analysis. Every clip
     /// has `N` frames, and a decoder that drops one fails here.
     pub async fn clip_frames(&self, index: usize) -> u32 {
-        let s = self
-            .state
-            .stinger_state(&self.flow_id, &self.mixer())
-            .await
-            .unwrap();
+        let s = self.stinger_state_now().await;
         let frames = s.clips[index].info.as_ref().expect("analysed").frames;
         assert_eq!(frames, N as u32, "clip {index} decodes to {frames} frames");
         frames
@@ -577,11 +680,7 @@ impl Running {
     pub async fn wait_for_report(&self, take: usize) -> strom_types::stinger::StingerTakeReport {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            let s = self
-                .state
-                .stinger_state(&self.flow_id, &self.mixer())
-                .await
-                .unwrap();
+            let s = self.stinger_state_now().await;
             if let (false, Some(r)) = (s.running, s.last_take.clone()) {
                 if r.index == take {
                     return r;
@@ -596,11 +695,7 @@ impl Running {
     pub async fn wait_for_analysis(&self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            let s = self
-                .state
-                .stinger_state(&self.flow_id, &self.mixer())
-                .await
-                .unwrap();
+            let s = self.stinger_state_now().await;
             if !s.clips.is_empty() && s.clips.iter().all(|c| c.info.is_some()) {
                 return;
             }
@@ -652,8 +747,12 @@ pub async fn start_edited(
     let mut flow = build_flow(tag, backend, &clips);
     edit(&mut flow);
     let flow_id = flow.id;
-    state.upsert_flow(flow).await.expect("upsert");
-    state.start_flow(&flow_id).await.expect("start");
+    bounded("upsert_flow", state.upsert_flow(flow))
+        .await
+        .expect("upsert");
+    bounded("start_flow", state.start_flow(&flow_id))
+        .await
+        .expect("start");
     let running = Running {
         tag: tag.to_string(),
         state,
@@ -802,7 +901,7 @@ pub async fn mixer_pads_of(
     flow_id: strom_types::FlowId,
     mixer_block: &str,
 ) -> String {
-    let pipelines = state.pipelines_read().await;
+    let pipelines = bounded("pipelines_read", state.pipelines_read()).await;
     let Some(mixer) = pipelines
         .get(&flow_id)
         .and_then(|m| m.pipeline().by_name(&format!("{}:mixer", mixer_block)))
