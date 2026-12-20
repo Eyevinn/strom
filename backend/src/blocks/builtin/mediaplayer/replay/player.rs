@@ -1353,7 +1353,7 @@ impl ReplayPlayer {
         };
         // Before the first buffer: each source of the clips is looked at, so
         // an export that cannot be finished is refused with nothing written.
-        if false { self.preflight_clips()?; } // TEMPORARY AC6 revert check, never merged
+        self.preflight_clips()?;
         let (on, od) = self.output_rate.unwrap_or((grid.fps_n, grid.fps_d));
         self.stats.set_output_rate(on, od);
         let mut caps = lock(&self.caps).clone().ok_or(None)?;
