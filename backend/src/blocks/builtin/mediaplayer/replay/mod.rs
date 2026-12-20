@@ -2363,7 +2363,9 @@ mod tests {
         // chose the list (#1443). Ticks before `play_rt` show the cue held.
         let play_rt = timeline::tick_rt(tl.now_rt() / FRAME as i64 + 10, 25, 1);
         tl.apply_at(
-            timeline::parse_command(serde_json::json!({"cmd": "play"})).unwrap(),
+            timeline::parse_command(serde_json::json!({"cmd": "play"}))
+                .unwrap()
+                .command,
             play_rt,
         )
         .unwrap();
