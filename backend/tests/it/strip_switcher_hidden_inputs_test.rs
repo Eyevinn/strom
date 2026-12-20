@@ -294,6 +294,13 @@ fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast_on_the_gpu_backend
     if !common::gl_available(GL_ELEMENTS) {
         return;
     }
+    // Still runs on Linux and Windows, where GL is available.
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "a cut to a hidden input is slower on the macOS runner with the GPU backend, #1485",
+    ) {
+        return;
+    }
     run(Some("gpu"));
 }
 
