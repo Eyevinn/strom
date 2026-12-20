@@ -103,6 +103,19 @@ impl Built {
             .unwrap_or_else(|| panic!("block builds {}", id))
     }
 
+    /// The `whipclientsink` of the current session. The block exposes a stable
+    /// bin under that id, so a lost session can be replaced (#1358), and the
+    /// session sits inside it.
+    fn webrtcsink(&self) -> gst::Element {
+        self.element("whipclientsink")
+            .downcast_ref::<gst::Bin>()
+            .expect("the block's whipclientsink is a bin")
+            .children()
+            .into_iter()
+            .find(|c| c.factory().is_some_and(|f| f.name() == "whipclientsink"))
+            .expect("the bin holds a whipclientsink")
+    }
+
     /// Link `chain` (sources first) into the block's element `input`.
     fn feed(&self, chain: &[gst::Element], input: &str) {
         self.pipeline.add_many(chain).expect("add source");
@@ -329,7 +342,7 @@ fn whipclientsink_requests_no_pad_for_an_unlinked_video_track() {
     );
     assert!(
         built
-            .element("whipclientsink")
+            .webrtcsink()
             .property::<gst::Caps>("video-caps")
             .is_empty(),
         "with no video linked, whipclientsink must offer no video codecs"
@@ -352,7 +365,7 @@ fn whipclientsink_links_a_connected_video_track() {
     );
     assert!(
         !built
-            .element("whipclientsink")
+            .webrtcsink()
             .property::<gst::Caps>("video-caps")
             .is_empty(),
         "with video linked, whipclientsink must offer a video codec"

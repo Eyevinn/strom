@@ -7,7 +7,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Setup a stream from whepclientsrc/whepsrc with caps detection.
 /// Uses an identity element to immediately claim the pad (preventing auto-tee),
@@ -187,6 +187,60 @@ pub(super) fn setup_stream_with_caps_detection(
     Ok(())
 }
 
+/// Take the audio chains of the first `cut` streams out of `pipeline`: a lost
+/// session leaves them behind, and its replacement counts its streams on.
+///
+/// A stream's audio chain is decodebin_N -> stream_audioconvert_N ->
+/// stream_audioresample_N -> a liveadder request pad, behind stream_identity_N.
+/// Video streams free their own elements when their pad goes away. Runs on the
+/// supervisor thread, never a streaming one.
+pub(super) fn remove_audio_chains(
+    pipeline: &gst::Pipeline,
+    instance_id: &str,
+    liveadder: Option<&gst::Element>,
+    cut: usize,
+) {
+    for n in 0..cut {
+        let probe = format!("{}:decodebin_{}", instance_id, n);
+        if pipeline.by_name(&probe).is_none() {
+            continue;
+        }
+        let names = [
+            format!("{}:stream_identity_{}", instance_id, n),
+            format!("{}:decodebin_{}", instance_id, n),
+            format!("{}:stream_audioconvert_{}", instance_id, n),
+            format!("{}:stream_audioresample_{}", instance_id, n),
+        ];
+        let mut elements = Vec::new();
+        for name in &names {
+            if let Some(element) = pipeline.by_name(name) {
+                elements.push(element);
+            }
+        }
+        let resample_src = pipeline
+            .by_name(&names[3])
+            .and_then(|e| e.static_pad("src"));
+        let mixer_pad = resample_src.and_then(|pad| pad.peer());
+        for element in &elements {
+            if let Err(e) = element.set_state(gst::State::Null) {
+                debug!(
+                    "WHEP Input: old audio chain element did not reach NULL: {}",
+                    e
+                );
+            }
+            if let Err(e) = pipeline.remove(element) {
+                debug!(
+                    "WHEP Input: could not remove an old audio chain element: {}",
+                    e
+                );
+            }
+        }
+        if let (Some(liveadder), Some(pad)) = (liveadder, mixer_pad) {
+            liveadder.release_request_pad(&pad);
+        }
+    }
+}
+
 /// Get the pipeline from an element, handling nested bins
 pub(super) fn get_pipeline_from_element(element: &gst::Element) -> Result<gst::Pipeline, String> {
     let parent = element
@@ -337,6 +391,23 @@ fn setup_audio_decode_chain(
                         );
                         // Enable QoS messages on this pad so we can see if buffers are being dropped
                         liveadder_sink.set_property("qos-messages", true);
+                        // Probe reason: this is an event probe on the liveadder
+                        // sink pad, not a buffer probe; it fires once per flush
+                        // event, which only a session teardown sends. When a
+                        // WHEP session is lost, webrtcsrc takes the session's bin
+                        // down on its own thread and the audio chain pushes
+                        // FLUSH_START/FLUSH_STOP into the block's shared
+                        // liveadder. liveadder forwards a flush from any one sink
+                        // pad to its src pad, so the block's output sink loses
+                        // its preroll and the whole flow pipeline drops to PAUSED
+                        // (#1358). This stream is dead after such a flush and the
+                        // supervisor removes its chain and pad, so the flush is
+                        // dropped here. The block never seeks, and a flush on
+                        // another sink pad or on liveadder's src pad is not
+                        // touched. The closure holds no element.
+                        liveadder_sink.add_probe(gst::PadProbeType::EVENT_FLUSH, |_pad, _info| {
+                            gst::PadProbeReturn::Drop
+                        });
                         let audioresample_src = audioresample.static_pad("src").unwrap();
                         if let Err(e) = audioresample_src.link(&liveadder_sink) {
                             error!("Failed to link audioresample to liveadder: {:?}", e);
