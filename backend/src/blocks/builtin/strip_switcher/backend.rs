@@ -97,11 +97,7 @@ pub enum Resolved {
 /// kept as asked (an explicit `gpu` with a missing element is refused by
 /// [`ensure_gl_elements`], not here). `Unknown` is refused before the build and
 /// maps to `Cpu`.
-pub fn resolve(
-    backend: Backend,
-    missing_gl_element: Option<&str>,
-    hardware_gl: bool,
-) -> Resolved {
+pub fn resolve(backend: Backend, missing_gl_element: Option<&str>, hardware_gl: bool) -> Resolved {
     match backend {
         Backend::Gpu => Resolved::Gpu,
         Backend::Cpu | Backend::Unknown => Resolved::Cpu,
@@ -358,7 +354,10 @@ mod tests {
         assert_eq!(Settings::parse(&a).backend, Backend::Auto);
         gst::init().unwrap();
         // Builds on any host: with GL it is the GPU chain, without it the CPU one.
-        assert!(description(&p).0.iter().any(|e| e.starts_with("t:strip_mixer ")));
+        assert!(description(&p)
+            .0
+            .iter()
+            .any(|e| e.starts_with("t:strip_mixer ")));
         assert_eq!(description(&p), description(&a));
     }
 
