@@ -37,6 +37,8 @@
 - **NEVER capture a strong reference (`clone()`) to a `gst::Pipeline`, `gst::Element`, or `gst::Bin` inside a signal handler closure** (e.g. `connect_pad_added`, `connect_element_added`, `connect("deep-element-added", ...)`). Elements own their signal handlers — capturing the pipeline or sibling elements creates a circular reference that prevents GStreamer from ever finalizing the pipeline. All OS resources (UDP sockets, threads, file descriptors) will leak on every pipeline restart.
 - Use `WeakRef` (`ObjectExt::downgrade()`) instead, and `upgrade()` inside the closure. If upgrade returns `None`, the pipeline is already torn down — just return early.
 - This also applies to `HashMap<String, gst::Element>` maps — never clone and capture the map; build a `HashMap<String, WeakRef<gst::Element>>` instead.
+- A signal handler must not panic: a panic in a GObject callback unwinds across C and aborts the process, and every flow with it. Read signal arguments with `values.get(i).and_then(|v| v.get::<T>().ok())` and `emit_by_name`/`property` results with a checked `try_`/`get` form, never `unwrap()` or a typed `emit_by_name::<T>`/`property::<T>` whose type you have not checked: a wrong `T` panics (#1540, #1283).
+- Find an element a deep-element-added handler sees by its factory (`element.factory().map(|f| f.name())`), not by an instance-name prefix. A bin may name its element anything (whipsink's webrtcbin is `whip-webrtcbin`), and a prefix test that matches nothing fails silently (#1357).
 - The regression test `pipeline_lifecycle_test.rs` catches these leaks — it must always pass.
 - `stop_flow()` in `state.rs` logs `ERROR` at runtime if a pipeline survives after drop — treat these as P0 bugs.
 

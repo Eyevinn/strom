@@ -12,10 +12,12 @@ use std::sync::Arc;
 use strom_types::{block::*, element::ElementPadRef, PropertyValue};
 use tracing::{debug, error, info, warn};
 
-use super::reconnect::{supervise, watch_webrtcbin, FlowState, Session, SessionWatch};
 use super::stream::{get_pipeline_from_element, setup_stream_with_caps_detection};
 use super::video::{build_video_slots, VideoSlots};
 use crate::blocks::builtin::webrtc_props::parse_drop_on_latency;
+use crate::blocks::builtin::webrtc_reconnect::{
+    supervise, watch_webrtcbin, FlowState, Session, SessionWatch,
+};
 
 /// Build using the stable whepsrc implementation
 pub(super) fn build_whepsrc(
@@ -565,7 +567,7 @@ impl Session for WhepSession {
     }
 
     fn endpoint_answers(&mut self) -> bool {
-        super::reconnect::endpoint_answers(&self.config.whep_endpoint)
+        crate::blocks::builtin::webrtc_reconnect::endpoint_answers(&self.config.whep_endpoint)
     }
 
     fn rebuild(&mut self, generation: u64) -> Result<(), String> {

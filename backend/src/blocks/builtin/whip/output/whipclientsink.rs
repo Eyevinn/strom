@@ -250,6 +250,7 @@ pub(super) fn build_whipclientsink(
         &whipclientsink,
         Sink::WhipClientSink,
         tracks,
+        None,
     );
     elements.push((whipclientsink_id, whipclientsink));
 
