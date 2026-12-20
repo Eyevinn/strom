@@ -514,7 +514,17 @@ fn run(tag: &'static str, preset: &'static str, expect_b_frames: bool) {
     }
     let phase = Arc::new(Mutex::new("start".to_string()));
     let phase_for_run = Arc::clone(&phase);
+    // `PipelineManager::new` calls `block_in_place` and `Handle::current().block_on`, so
+    // the run thread needs a multi-thread Tokio runtime in context. The runtime is
+    // kept here; the run thread enters its handle.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let handle = runtime.handle().clone();
     let failures = with_deadline(RUN_DEADLINE, &phase, move || {
+        let _runtime_context = handle.enter();
         run_flow(tag, preset, expect_b_frames, &phase_for_run)
     });
     assert!(
