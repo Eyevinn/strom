@@ -1467,9 +1467,9 @@ impl ReplayPlayer {
                 // picture in them as a sample: `set_caps` would apply to the
                 // pictures of the clip before that are still queued.
                 let pushed = match changed {
-                    Some(c) => appsrc()?.push_sample(
-                        &gst::Sample::builder().buffer(&out).caps(&c).build(),
-                    ),
+                    Some(c) => {
+                        appsrc()?.push_sample(&gst::Sample::builder().buffer(&out).caps(&c).build())
+                    }
                     None => appsrc()?.push_buffer(out),
                 };
                 pushed.map_err(|e| {
