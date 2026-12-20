@@ -401,6 +401,16 @@ fn a_recorder_video_track_that_changes_codec_is_refused_and_the_source_runs() {
 
 #[test]
 fn a_live_recorder_video_track_that_changes_codec_is_refused_and_the_source_runs() {
+    // isofmp4mux panics in add_elst_info on the macOS runner (docs/UPSTREAM_NOTES.md,
+    // Muxing; #1571, same family as #1334), so the Live Recorder cases are skipped
+    // there. They still run on Linux; the Recorder cases (splitmuxsink) run on every
+    // platform.
+    if crate::common::skip_known_ci_failure(
+        &["macos"],
+        "isofmp4mux panics in add_elst_info with avenc_aac audio on the macOS runner, #1571",
+    ) {
+        return;
+    }
     run(
         Block::LiveRecorder,
         "lrec_codec",
@@ -416,6 +426,16 @@ fn a_recorder_video_track_that_keeps_its_codec_is_not_refused() {
 
 #[test]
 fn a_live_recorder_video_track_that_keeps_its_codec_is_not_refused() {
+    // isofmp4mux panics in add_elst_info on the macOS runner (docs/UPSTREAM_NOTES.md,
+    // Muxing; #1571, same family as #1334), so the Live Recorder cases are skipped
+    // there. They still run on Linux; the Recorder cases (splitmuxsink) run on every
+    // platform.
+    if crate::common::skip_known_ci_failure(
+        &["macos"],
+        "isofmp4mux panics in add_elst_info with avenc_aac audio on the macOS runner, #1571",
+    ) {
+        return;
+    }
     run(
         Block::LiveRecorder,
         "lrec_same",

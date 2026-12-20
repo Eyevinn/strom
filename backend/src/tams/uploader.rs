@@ -94,6 +94,12 @@ pub struct FragmentReady {
     pub start_ns: u64,
     /// Segment end (exclusive) on the flow timeline, in nanoseconds (TAI).
     pub end_ns: u64,
+    /// TAMS `ts_offset` to register with (flow time minus object time, in
+    /// nanoseconds): set when the file's timestamps are the flow time modulo
+    /// 2^33 at 90 kHz (MPEG-TS, see `crate::tams::ts_rebase`). `None`: the file
+    /// keeps its own timestamps (MP4, and segments parked before this was
+    /// written), and no `ts_offset` is sent.
+    pub ts_offset_ns: Option<i64>,
 }
 
 /// The currently-open (not-yet-rotated) fragment. The segmenter has opened this
@@ -105,6 +111,8 @@ pub struct TailFragment {
     pub start_ns: u64,
     /// Running time of the fragment's first buffer (`start_ns` on the timeline).
     pub start_running_time_ns: u64,
+    /// See [`FragmentReady::ts_offset_ns`].
+    pub ts_offset_ns: Option<i64>,
 }
 
 /// Buffers a [`PadMediaEnd`] remembers. Buffers with B-frames arrive out of
@@ -613,6 +621,7 @@ pub fn spawn_uploader(
                     path: tf.path,
                     start_ns: tf.start_ns,
                     end_ns,
+                    ts_offset_ns: tf.ts_offset_ns,
                 };
                 process_fragment(&mut ctx, frag).await;
             }
@@ -1338,11 +1347,14 @@ async fn batch_requests(
         // Each segment's idempotency round goes into the batch key: a segment
         // the store answered as failed moves to its next round, so a batch
         // that is tried again is not answered from the store's cache.
-        let pairs: Vec<(String, String, u32)> = segments
+        let pairs: Vec<(String, String, u32, Option<String>)> = segments
             .iter()
             .map(|(k, o, t)| {
                 let round = allocs[*k].as_ref().map_or(0, |a| a.key_round);
-                (o.clone(), t.clone(), round)
+                let ts_offset = frags[todo[*k]]
+                    .ts_offset_ns
+                    .map(strom_types::tams::format_timestamp_signed);
+                (o.clone(), t.clone(), round, ts_offset)
             })
             .collect();
         let next_round = |allocs: &mut Vec<Option<Allocation>>, k: usize| {
@@ -1436,6 +1448,9 @@ pub(crate) struct Parked {
     /// Where it is meant to go; `None` for a sidecar written before sidecars
     /// carried it.
     pub(crate) target: Option<ParkTarget>,
+    /// `None` for a sidecar written before the segment's timestamps followed
+    /// the flow time: such a segment is registered without `ts_offset`.
+    pub(crate) ts_offset_ns: Option<i64>,
 }
 
 /// Record a successful registration: emit the event, bump the counter, delete the
@@ -1476,6 +1491,7 @@ async fn park_segment(ctx: &mut UploadCtx<'_>, frag: &FragmentReady, reason: &st
         path: frag.path.clone(),
         start_ns: frag.start_ns,
         end_ns: frag.end_ns,
+        ts_offset_ns: frag.ts_offset_ns,
     };
     // The live uploader's own segment; the drainer's was parked before.
     let own = ctx.manifest.is_some();
@@ -1589,7 +1605,7 @@ fn park_on_disk_as(
     crate::tams::park::parking().park(
         &frag.path,
         frag.start_ns,
-        &sidecar_contents(frag.start_ns, frag.end_ns, target),
+        &sidecar_contents(frag.start_ns, frag.end_ns, target, frag.ts_offset_ns),
     )?;
     if own {
         mark_history_known(&frag.path);
@@ -1706,6 +1722,9 @@ async fn upload_one(
 ) -> anyhow::Result<(String, String)> {
     let lock = || slot.lock().unwrap_or_else(|e| e.into_inner());
     let timerange = crate::tams::client::format_timerange(frag.start_ns, frag.end_ns);
+    let ts_offset = frag
+        .ts_offset_ns
+        .map(strom_types::tams::format_timestamp_signed);
     let mut timing = Timing::default();
     if check_existing {
         let t = Instant::now();
@@ -1757,7 +1776,13 @@ async fn upload_one(
     }
     let t = Instant::now();
     if let Err(e) = client
-        .register_segment(tams_flow_id, &obj.object_id, &timerange, alloc.key_round)
+        .register_segment(
+            tams_flow_id,
+            &obj.object_id,
+            &timerange,
+            ts_offset.as_deref(),
+            alloc.key_round,
+        )
         .await
     {
         if crate::tams::client::needs_new_idempotency_key(&e) {
@@ -1829,20 +1854,42 @@ pub(crate) fn sidecar_tmp_path(segment: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Sidecar contents: the timerange and the target, as JSON.
-pub(crate) fn sidecar_contents(start_ns: u64, end_ns: u64, target: &ParkTarget) -> String {
-    serde_json::json!({
+/// Sidecar contents: the timerange, the target and the `ts_offset` (when the
+/// segment has one), as JSON. A sidecar without `ts_offset_ns` means the
+/// segment has none: it was parked before the file's timestamps followed the
+/// flow time, so none is derived for it later.
+pub(crate) fn sidecar_contents(
+    start_ns: u64,
+    end_ns: u64,
+    target: &ParkTarget,
+    ts_offset_ns: Option<i64>,
+) -> String {
+    let mut v = serde_json::json!({
         "start_ns": start_ns,
         "end_ns": end_ns,
         "gateway": target.gateway,
         "flow_id": target.flow_id,
-    })
-    .to_string()
+    });
+    if let Some(o) = ts_offset_ns {
+        v["ts_offset_ns"] = o.into();
+    }
+    v.to_string()
+}
+
+/// What a sidecar holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SidecarMeta {
+    pub(crate) start_ns: u64,
+    pub(crate) end_ns: u64,
+    /// `None` for a sidecar written before sidecars carried it.
+    pub(crate) target: Option<ParkTarget>,
+    /// `None`: no `ts_offset` is registered.
+    pub(crate) ts_offset_ns: Option<i64>,
 }
 
 /// Parse a sidecar: the JSON of [`sidecar_contents`], or `"<start_ns> <end_ns>"`
 /// as written before sidecars carried their target.
-pub(crate) fn parse_sidecar(s: &str) -> Option<(u64, u64, Option<ParkTarget>)> {
+pub(crate) fn parse_sidecar(s: &str) -> Option<SidecarMeta> {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
         let start = v.get("start_ns")?.as_u64()?;
         let end = v.get("end_ns")?.as_u64()?;
@@ -1850,12 +1897,22 @@ pub(crate) fn parse_sidecar(s: &str) -> Option<(u64, u64, Option<ParkTarget>)> {
             gateway: v.get("gateway")?.as_str()?.to_string(),
             flow_id: v.get("flow_id")?.as_str()?.to_string(),
         };
-        return Some((start, end, Some(target)));
+        return Some(SidecarMeta {
+            start_ns: start,
+            end_ns: end,
+            target: Some(target),
+            ts_offset_ns: v.get("ts_offset_ns").and_then(|o| o.as_i64()),
+        });
     }
     let mut it = s.split_whitespace();
     let start = it.next()?.parse().ok()?;
     let end = it.next()?.parse().ok()?;
-    it.next().is_none().then_some((start, end, None))
+    it.next().is_none().then_some(SidecarMeta {
+        start_ns: start,
+        end_ns: end,
+        target: None,
+        ts_offset_ns: None,
+    })
 }
 
 /// Scan `temp_dir` for parked segments (a `.meta` sidecar plus its segment file),
@@ -1891,13 +1948,14 @@ pub(crate) fn collect_parked_blocking(temp_dir: &Path) -> VecDeque<Parked> {
             .and_then(|s| parse_sidecar(&s));
         let size = std::fs::metadata(&segment).ok().map(|m| m.len());
         match (range, size) {
-            (Some((start_ns, end_ns, target)), Some(bytes)) => {
+            (Some(meta), Some(bytes)) => {
                 parked.push(Parked {
                     path: segment,
-                    start_ns,
-                    end_ns,
+                    start_ns: meta.start_ns,
+                    end_ns: meta.end_ns,
                     bytes,
-                    target,
+                    target: meta.target,
+                    ts_offset_ns: meta.ts_offset_ns,
                 });
             }
             _ => {
@@ -1959,6 +2017,7 @@ mod tests {
             path: PathBuf::new(),
             start_ns: 1_800_000_000_000_000_000,
             start_running_time_ns: first_rt,
+            ts_offset_ns: None,
         };
         let rt = media_end_running_time_ns(&end);
         assert_eq!(rt, Some(first_rt + 7 * FRAME));
@@ -1976,6 +2035,7 @@ mod tests {
             path: PathBuf::new(),
             start_ns: 10_000_000_000,
             start_running_time_ns: 1_000_000_000,
+            ts_offset_ns: None,
         };
         let frame = 21_000_000;
         // 0.9 s of media, then 5.3 s without input: ends at its media.
@@ -2038,6 +2098,7 @@ mod tests {
             path: PathBuf::new(),
             start_ns: 5_000,
             start_running_time_ns: 100,
+            ts_offset_ns: None,
         };
         assert_eq!(tail_end_ns(&tail, None, 1_000), 6_000);
         // Media that ends at or before the start (stale) is not trusted.
@@ -2081,6 +2142,7 @@ mod tests {
             path: seg.clone(),
             start_ns: 12_000_000_000,
             end_ns: 14_000_000_000,
+            ts_offset_ns: None,
         };
         let target = ParkTarget::new("http://gw", "flow-1");
         park_on_disk(&frag, &target).unwrap();
@@ -2094,6 +2156,7 @@ mod tests {
                 end_ns: 14_000_000_000,
                 bytes: 13,
                 target: Some(target),
+                ts_offset_ns: None,
             }])
         );
 
@@ -2146,6 +2209,7 @@ mod tests {
                 path: old_parked.clone(),
                 start_ns: 1,
                 end_ns: 2,
+                ts_offset_ns: None,
             },
             &ParkTarget::new("http://gw", "flow-1"),
         )
@@ -2576,6 +2640,7 @@ mod tests {
             path: path.clone(),
             start_ns: 10_000_000_000,
             end_ns: 12_000_000_000,
+            ts_offset_ns: None,
         };
         let outcome = match fresh {
             Some(_) => process_fragment(&mut ctx, frag).await,
@@ -2620,6 +2685,7 @@ mod tests {
             path: path.clone(),
             start_ns: 10_000_000_000,
             end_ns: 12_000_000_000,
+            ts_offset_ns: None,
         };
         assert_eq!(process_fragment(&mut ctx, frag).await, Outcome::Registered);
         assert!(!ctx.failing && ctx.next_probe.is_none());
@@ -2833,6 +2899,7 @@ mod tests {
             path: path.clone(),
             start_ns: start_s * 1_000_000_000,
             end_ns: (start_s + 1) * 1_000_000_000,
+            ts_offset_ns: None,
         };
         park_on_disk(&frag, target).unwrap();
         path
@@ -2924,6 +2991,7 @@ mod tests {
                 path: path.clone(),
                 start_ns: 1,
                 end_ns: 2,
+                ts_offset_ns: None,
             },
             &target,
         )
@@ -2931,8 +2999,30 @@ mod tests {
         assert!(!sidecar_tmp_path(&path).exists());
         let contents = std::fs::read_to_string(sidecar_path(&path)).unwrap();
         assert!(!contents.contains("pw") && !contents.contains("token"));
-        assert_eq!(parse_sidecar(&contents), Some((1, 2, Some(target))));
-        assert_eq!(parse_sidecar("3 4"), Some((3, 4, None)));
+        assert_eq!(
+            parse_sidecar(&contents),
+            Some(SidecarMeta {
+                start_ns: 1,
+                end_ns: 2,
+                target: Some(target.clone()),
+                ts_offset_ns: None,
+            })
+        );
+        // A sidecar carries `ts_offset_ns` when the segment has one.
+        let with = sidecar_contents(1, 2, &target, Some(-5));
+        assert_eq!(parse_sidecar(&with).and_then(|m| m.ts_offset_ns), Some(-5));
+        // One written before it did not: the segment has none.
+        let old = r#"{"start_ns":1,"end_ns":2,"gateway":"http://gw","flow_id":"flow-1"}"#;
+        assert_eq!(parse_sidecar(old).map(|m| m.ts_offset_ns), Some(None));
+        assert_eq!(
+            parse_sidecar("3 4"),
+            Some(SidecarMeta {
+                start_ns: 3,
+                end_ns: 4,
+                target: None,
+                ts_offset_ns: None,
+            })
+        );
         assert_eq!(parse_sidecar("3"), None);
         assert_eq!(parse_sidecar("{\"start_ns\":3}"), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2952,6 +3042,7 @@ mod tests {
             path: path.clone(),
             start_ns: 10_000_000_000,
             end_ns: 12_000_000_000,
+            ts_offset_ns: None,
         };
         let mut ctx = f.ctx();
         assert_eq!(
@@ -2995,6 +3086,7 @@ mod tests {
             path: path.clone(),
             start_ns: 10_000_000_000,
             end_ns: 12_000_000_000,
+            ts_offset_ns: None,
         };
         let mut ctx = f.ctx();
         assert_eq!(
