@@ -39,6 +39,14 @@
 //! * The selectors really carry GL memory: the caps on their source pads have
 //!   the `memory:GLMemory` feature.
 //!
+//! A control test runs the same rig around the block as it is (selectors in
+//! system memory): if that shows no frames the rig is at fault, not GL. When a
+//! run shows no frame, the failure names the stage where the frames stop: a
+//! counting probe (a diagnostic only, it never changes a buffer) sits on the
+//! source pad of each element on the program's and preview's path, and the
+//! message lists the buffers, caps and peer of each, and the elements that are
+//! not in Playing.
+//!
 //! The Linux CI job runs this on Mesa software GL (`STROM_REQUIRE_GL`), the macOS
 //! job on native GL, where the cycle was seen. "No hang" is evidence for the cuts
 //! (200), timing and platforms it ran on, not proof: the cycle depends on timing.
@@ -760,14 +768,156 @@ fn bus_errors(pipeline: &gst::Pipeline) -> Vec<String> {
     messages
 }
 
-/// Program and preview, 100 cuts each, with the selectors on GL memory.
-#[test]
-#[serial_test::serial(gl)]
-fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
-    if !common::gl_available(GL_ELEMENTS) || !common::plugins_available(REQUIRED) {
-        return;
+/// A pad on the path of one frame through the block, with a count of the
+/// buffers that crossed it.
+///
+/// The probe is a diagnostic of this test and nothing else: it counts, never
+/// changes or drops a buffer, and exists so that a run that shows no frame can
+/// say at which element they stop (the CI log of the first run only said "no
+/// frames").
+struct Stage {
+    name: String,
+    pad: gst::glib::WeakRef<gst::Pad>,
+    count: Arc<AtomicUsize>,
+}
+
+/// Counting probes along the program's and the preview's path from the input
+/// that is on air at the start (input 0 for program, input 1 for preview) to the
+/// output. An element the variant does not have is left out. In order, so that
+/// the first stage with no buffers is where the frames stop.
+fn count_stages(pipeline: &gst::Pipeline) -> Vec<Stage> {
+    let mut stages = Vec::new();
+    let paths: [(&str, usize, &str, &str); 2] = [
+        ("pgm", 0, "selector", "pgm"),
+        ("prv", 1, "selector_prv", "prv"),
+    ];
+    for (bus, input, selector, prefix) in paths {
+        let path = [
+            format!("t:queue_{}", input),
+            format!("t:input_{}", input),
+            format!("t:videoconvert_{}", input),
+            format!("t:{}_queue_{}", bus, input),
+            format!("t:{}_up_{}", bus, input),
+            format!("t:{}_cc_{}", bus, input),
+            format!("t:{}", selector),
+            format!("t:{}_q", selector),
+            format!("t:{}_gldownload", prefix),
+            format!("t:{}_convert", prefix),
+            format!("t:{}_scale", prefix),
+            format!("t:{}_rate", prefix),
+            format!("t:{}_caps", prefix),
+        ];
+        for id in path {
+            let Some(pad) = pipeline.by_name(&id).and_then(|e| e.static_pad("src")) else {
+                continue;
+            };
+            let count = Arc::new(AtomicUsize::new(0));
+            let c = count.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                c.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+            stages.push(Stage {
+                name: id,
+                pad: pad.downgrade(),
+                count,
+            });
+        }
     }
-    let built = build(BuildVariant::on_gl()).expect("the variant builds");
+    stages
+}
+
+fn state_name(s: gst::State) -> String {
+    format!("{:?}", s)
+}
+
+/// Why no frame arrived, as far as the pipeline shows: its state, the elements
+/// that are not in Playing, and for each stage the buffers that crossed it, its
+/// caps and its peer. The first stage of a path with no buffers, behind one that
+/// had some, is named.
+fn diagnose(pipeline: &gst::Pipeline, stages: &[Stage]) -> String {
+    let mut out = String::new();
+    let (result, current, pending) = pipeline.state(gst::ClockTime::ZERO);
+    out.push_str(&format!(
+        "pipeline: {:?}, {} (pending {})\n",
+        result,
+        state_name(current),
+        state_name(pending)
+    ));
+    for e in pipeline.iterate_elements().into_iter().flatten() {
+        let (r, cur, pend) = e.state(gst::ClockTime::ZERO);
+        if cur != gst::State::Playing {
+            out.push_str(&format!(
+                "  not Playing: {}: {:?}, {} (pending {})\n",
+                e.name(),
+                r,
+                state_name(cur),
+                state_name(pend)
+            ));
+        }
+    }
+    let mut previous: Option<(&str, usize)> = None;
+    let mut first_dry = Vec::new();
+    for s in stages {
+        if s.name.starts_with("t:queue_") {
+            previous = None;
+        }
+        let n = s.count.load(Ordering::Relaxed);
+        let (caps, peer) = match s.pad.upgrade() {
+            Some(p) => (
+                p.current_caps()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "no caps".to_string()),
+                p.peer()
+                    .and_then(|q| q.parent_element())
+                    .map(|e| e.name().to_string())
+                    .unwrap_or_else(|| "not linked".to_string()),
+            ),
+            None => ("pad gone".to_string(), String::new()),
+        };
+        out.push_str(&format!(
+            "  {}.src: {} buffers, caps: {}, linked to: {}\n",
+            s.name, n, caps, peer
+        ));
+        match previous {
+            Some((before, m)) if m > 0 && n == 0 => first_dry.push(format!(
+                "{} passed {} buffers, {} passed none",
+                before, m, s.name
+            )),
+            None if n == 0 => first_dry.push(format!(
+                "{} passed none, the first stage of its path",
+                s.name
+            )),
+            _ => {}
+        }
+        previous = Some((s.name.as_str(), n));
+    }
+    if first_dry.is_empty() {
+        out.push_str("  no stage stops the flow: every stage passed buffers\n");
+    } else {
+        for line in first_dry {
+            out.push_str(&format!("  frames stop where: {}\n", line));
+        }
+    }
+    out
+}
+
+/// Everything a run needs, after the pipeline is Playing.
+struct Started {
+    rig: Rig,
+    stop: Arc<AtomicBool>,
+    sources: Vec<Source>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    sent: Arc<AtomicUsize>,
+    accepted: Arc<AtomicUsize>,
+    checks: [Check; 2],
+    stages: Vec<Stage>,
+}
+
+/// Builds the block as `variant` says, puts the rig around it (sources, program
+/// downstream, preview tap, QoS) and sets the pipeline to Playing.
+fn start(variant: BuildVariant) -> Started {
+    let built = build(variant).expect("the variant builds");
     let pipeline = gst::Pipeline::new();
     for (_, e) in &built.elements {
         pipeline.add(e).unwrap();
@@ -790,10 +940,11 @@ fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
     let (prv_rx, prv_tap_pad) = tap_from(&pipeline, &pad_of(&pipeline, "t:prv_caps", "src"));
     terminate(&pipeline, "t:strip_caps");
     terminate(&pipeline, "t:audio_prv_out");
+    let stages = count_stages(&pipeline);
 
     let stop = Arc::new(AtomicBool::new(false));
     let go = Arc::new(AtomicBool::new(false));
-    let mut rig = Rig {
+    let rig = Rig {
         pipeline: Some(pipeline),
         stop: stop.clone(),
     };
@@ -814,23 +965,89 @@ fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
     rig.pipeline().set_state(gst::State::Playing).unwrap();
     go.store(true, Ordering::SeqCst);
 
-    let mut checks = [
+    let checks = [
         Check::new("program", pgm_rx, 0),
         Check::new("preview", prv_rx, 1),
     ];
+    Started {
+        rig,
+        stop,
+        sources,
+        threads,
+        sent,
+        accepted,
+        checks,
+        stages,
+    }
+}
 
-    // Frames on both outputs, and proof that the selectors carry GL memory.
+/// Waits for frames on both outputs. Without them the test fails naming where
+/// the frames stop (see [`diagnose`]), and the bus errors.
+fn await_frames(s: &mut Started, what: &str) {
     let deadline = Instant::now() + STARTUP;
-    let up = pump(&mut checks, &sources, deadline, started).unwrap_or_else(|e| panic!("{}", e));
+    let up = pump(&mut s.checks, &s.sources, deadline, started).unwrap_or_else(|e| panic!("{}", e));
     if !up {
         panic!(
-            "no frames on the outputs within {:?} (program {}, preview {}); bus errors: {:#?}",
+            "{}: no frames on the outputs within {:?} (program {}, preview {}); bus errors: \
+             {:#?}\n{}",
+            what,
             STARTUP,
-            checks[0].frames,
-            checks[1].frames,
-            bus_errors(rig.pipeline())
+            s.checks[0].frames,
+            s.checks[1].frames,
+            bus_errors(s.rig.pipeline()),
+            diagnose(s.rig.pipeline(), &s.stages)
         );
     }
+}
+
+/// The control: the same rig around the block as it is (selectors in system
+/// memory, the same `gpu` backend). It must show frames on both outputs. If it
+/// does not, the rig is at fault and the GL variant's failure says nothing about
+/// GL; if it does, a failure of the GL variant is the GL selectors'.
+#[test]
+#[serial_test::serial(gl)]
+fn the_rig_shows_frames_around_the_block_as_it_is() {
+    if !common::gl_available(GL_ELEMENTS) || !common::plugins_available(REQUIRED) {
+        return;
+    }
+    let mut s = start(BuildVariant::default());
+    await_frames(&mut s, "control (selectors in system memory)");
+    s.stop.store(true, Ordering::SeqCst);
+    for h in s.threads.drain(..) {
+        h.join().unwrap();
+    }
+    let weak = s.rig.pipeline().downgrade();
+    let to_null = spawn_bounded("set_state(Null)".to_string(), move || {
+        weak.upgrade().map(|p| p.set_state(gst::State::Null))
+    });
+    to_null.wait(NULL_STATE);
+    s.rig.pipeline = None;
+    say(&format!(
+        "strip switcher GL selectors, control: {} program and {} preview frames",
+        s.checks[0].frames, s.checks[1].frames
+    ));
+}
+
+/// Program and preview, 100 cuts each, with the selectors on GL memory.
+#[test]
+#[serial_test::serial(gl)]
+fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
+    if !common::gl_available(GL_ELEMENTS) || !common::plugins_available(REQUIRED) {
+        return;
+    }
+    let mut s = start(BuildVariant::on_gl());
+    // Frames on both outputs, and proof that the selectors carry GL memory.
+    await_frames(&mut s, "GL selectors");
+    let Started {
+        mut rig,
+        stop,
+        sources,
+        threads,
+        sent,
+        accepted,
+        mut checks,
+        stages: _,
+    } = s;
     for id in ["t:selector", "t:selector_prv"] {
         let pad = pad_of(rig.pipeline(), id, "src");
         let caps = pad.current_caps();
