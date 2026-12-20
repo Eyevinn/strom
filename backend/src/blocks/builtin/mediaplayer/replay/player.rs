@@ -2388,6 +2388,114 @@ mod tests {
         (player, timeline, pipeline, sink)
     }
 
+    /// Offline, each distinct clip source is looked at once, before the
+    /// first buffer: the player's own is not opened again, and a source that
+    /// two clips share is opened once by the preflight (the second open of
+    /// `B` is the switch at the cut, when the clips play). The sources are
+    /// opened through the player's opener, so its calls are the preflight's
+    /// and the playback's, in order. A preflight per clip would open `B`
+    /// twice before the first buffer, and three times in all.
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1499")]
+    fn each_clip_source_is_preflighted_once_before_the_first_buffer() {
+        use std::sync::atomic::AtomicUsize;
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let appsrc =
+            crate::blocks::live_bridge_appsrc(crate::blocks::APPSRC_MAX_BYTES_VIDEO).build();
+        // Counts the buffers that reached the output; nothing is held back.
+        let pushed = Arc::new(AtomicUsize::new(0));
+        let sink = gst_app::AppSink::builder()
+            .sync(false)
+            .callbacks({
+                let pushed = Arc::clone(&pushed);
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |s| {
+                        let _ = s.pull_sample();
+                        pushed.fetch_add(1, Ordering::SeqCst);
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build()
+            })
+            .build();
+        pipeline
+            .add_many([appsrc.upcast_ref::<gst::Element>(), sink.upcast_ref()])
+            .unwrap();
+        appsrc.link(&sink).unwrap();
+        // Each open of a source: its uri and the buffers pushed so far.
+        let opens: Arc<Mutex<Vec<(String, usize)>>> = Arc::default();
+        let b = TsSource::new(4, "x264enc", None);
+        let open: Arc<OpenSource> = {
+            let opens = Arc::clone(&opens);
+            let pushed = Arc::clone(&pushed);
+            Arc::new(move |uri: &str| {
+                lock(&opens).push((uri.to_string(), pushed.load(Ordering::SeqCst)));
+                Ok(OpenedSource {
+                    index: b.clone(),
+                    uri: uri.to_string(),
+                    ident: SourceIdent {
+                        source: Some(uri.to_string()),
+                        ..Default::default()
+                    },
+                })
+            })
+        };
+        let clip = |from_s: i64, source: Option<&str>| ExportClip {
+            clip: Clip {
+                in_point: strom_types::replay::ReplayTarget {
+                    t: Some((START + from_s * S).to_string()),
+                    ..Default::default()
+                },
+                out: strom_types::replay::ReplayTarget {
+                    t: Some((START + (from_s + 1) * S).to_string()),
+                    ..Default::default()
+                },
+                speed: 1.0,
+            },
+            audio_tracks: None,
+            source: source.map(str::to_string),
+        };
+        // A is the player's, B is named by two clips.
+        let timeline = super::super::timeline::get_or_create(uuid::Uuid::new_v4(), "g");
+        let player = ReplayPlayer::new(
+            "p",
+            TsSource::new(4, "x264enc", None),
+            Arc::clone(&timeline),
+            &appsrc,
+            2,
+            4,
+            Output {
+                clips: vec![clip(0, None), clip(1, Some("B")), clip(2, Some("B"))],
+                switching: Some(("A".into(), open)),
+                ..Default::default()
+            },
+            PipelineThreads::Outside,
+        );
+        pipeline.set_state(gst::State::Playing).unwrap();
+        player.start();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while pushed.load(Ordering::SeqCst) < 75 {
+            assert!(
+                Instant::now() < deadline,
+                "the export stopped at {} of 75 buffers",
+                pushed.load(Ordering::SeqCst)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        player.shutdown();
+        pipeline.set_state(gst::State::Null).unwrap();
+        let opens = lock(&opens).clone();
+        // The preflight opens B once, with nothing pushed yet; playback opens
+        // it once more at the cut to the first clip on it, and stays on it
+        // for the next. A is never opened: the player has it.
+        assert_eq!(
+            opens.iter().map(|(u, _)| u.as_str()).collect::<Vec<_>>(),
+            ["B", "B"],
+            "opens of the sources, in order"
+        );
+        assert_eq!(opens[0].1, 0, "the preflight opened B after a buffer");
+    }
+
     /// PTS and the TAI reference timestamp of the next output buffer.
     fn next_out(sink: &gst_app::AppSink) -> (i64, Option<i64>, i64) {
         let sample = sink
