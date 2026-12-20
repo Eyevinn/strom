@@ -94,10 +94,10 @@ impl StartErrorLog {
                     nvcodec,
                 });
             }
-            gst::MessageView::Application(app) => {
-                if app.structure().is_some_and(|s| s.name().as_str() == MARKER) {
-                    log.note_marker();
-                }
+            gst::MessageView::Application(app)
+                if app.structure().is_some_and(|s| s.name().as_str() == MARKER) =>
+            {
+                log.note_marker();
             }
             _ => {}
         })
