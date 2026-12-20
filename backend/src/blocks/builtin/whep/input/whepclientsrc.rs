@@ -200,7 +200,16 @@ pub(super) fn build_whepclientsrc(
     // block returns for as long as the flow lives. The block therefore returns
     // a stable bin under the whepclientsrc id and the session whepclientsrc
     // lives inside it: a lost session is replaced within the bin.
-    let wrapper = gst::Bin::builder().name(&whepclientsrc_id).build();
+    //
+    // `async-handling` keeps a session's own asynchronous state change (a
+    // webrtcsrc builds session bins and elements while it connects) inside the
+    // wrapper. Without it the wrapper posts ASYNC_START to the flow pipeline
+    // when a replacement session is added while PLAYING, and the pipeline
+    // drops to PAUSED, which stalls every other block in the flow.
+    let wrapper = gst::Bin::builder()
+        .name(&whepclientsrc_id)
+        .property("async-handling", true)
+        .build();
     let whepclientsrc = make_session(&config, 0, &wrapper)?;
     wrapper
         .add(&whepclientsrc)

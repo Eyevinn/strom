@@ -20,7 +20,7 @@ pub mod common;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -214,6 +214,9 @@ struct Client {
     session_bin: String,
     audio: Arc<Counter>,
     video: Arc<Counter>,
+    /// State-change messages the pipeline's bus saw, newest last, kept so a
+    /// failed PLAYING check can name the element that posted the change.
+    bus_log: Arc<Mutex<Vec<String>>>,
 }
 
 impl Drop for Client {
@@ -274,6 +277,38 @@ fn build_client(url: &str, implementation: &str) -> Client {
             .expect("link block output");
     }
 
+    let bus_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    if let Some(bus) = pipeline.bus() {
+        let log = Arc::clone(&bus_log);
+        let started = Instant::now();
+        bus.set_sync_handler(move |_, msg| {
+            use gst::MessageView;
+            let what = match msg.view() {
+                MessageView::AsyncStart(_) => "async-start".to_string(),
+                MessageView::AsyncDone(_) => "async-done".to_string(),
+                MessageView::StateChanged(s) => {
+                    format!("{:?}->{:?}", s.old(), s.current())
+                }
+                _ => return gst::BusSyncReply::Pass,
+            };
+            let src = msg
+                .src()
+                .map(|s| s.path_string().to_string())
+                .unwrap_or_default();
+            // Only the pipeline's and a block bin's own changes, to keep it short.
+            let depth = src.matches('/').count();
+            if matches!(msg.view(), MessageView::StateChanged(_)) && depth > 2 {
+                return gst::BusSyncReply::Pass;
+            }
+            if let Ok(mut log) = log.lock() {
+                if log.len() < 200 {
+                    log.push(format!("{:?} {} {}", started.elapsed(), src, what));
+                }
+            }
+            gst::BusSyncReply::Pass
+        });
+    }
+
     common::block::run_setups(&ctx);
     pipeline
         .set_state(gst::State::Playing)
@@ -287,17 +322,23 @@ fn build_client(url: &str, implementation: &str) -> Client {
         session_bin: format!("cli:{}", implementation),
         audio,
         video,
+        bus_log,
     }
 }
 
 impl Client {
     /// Panic if the pipeline left PLAYING or an output saw EOS.
     fn assert_alive(&self, when: &str) {
-        assert_eq!(
-            self.pipeline.current_state(),
-            gst::State::Playing,
-            "client pipeline left PLAYING {}",
-            when
+        let state = self.pipeline.current_state();
+        assert!(
+            state == gst::State::Playing,
+            "client pipeline left PLAYING {}: now {:?}; bus state messages:\n{}",
+            when,
+            state,
+            self.bus_log
+                .lock()
+                .map(|l| l.join("\n"))
+                .unwrap_or_default()
         );
         assert!(
             !self.audio.eos.load(Ordering::SeqCst),
