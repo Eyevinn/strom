@@ -411,7 +411,9 @@ impl PlayerStats {
                     super::tai_string(r.start_ns),
                     r.decoded,
                     r.frames,
-                    r.error.as_ref().map_or(String::new(), |e| format!(" ({})", e))
+                    r.error
+                        .as_ref()
+                        .map_or(String::new(), |e| format!(" ({})", e))
                 )
             })
             .collect();

@@ -2707,7 +2707,8 @@ mod tests {
         };
         let video = collect(&format!(
             "videotestsrc num-buffers=100 ! video/x-raw,width={width},height={height},\
-             framerate=25/1 ! x264enc bframes=2 key-int-max=25 ! h264parse ! \
+             framerate=25/1 ! x264enc bframes=2 key-int-max=25 \
+             option-string=\"keyint=25:min-keyint=25:scenecut=0\" ! h264parse ! \
              video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false"
         ));
         let audio = collect(&format!(
