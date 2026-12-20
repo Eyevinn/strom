@@ -278,16 +278,26 @@ fn build_client(url: &str, implementation: &str) -> Client {
     }
 
     let bus_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let started = Instant::now();
     if let Some(bus) = pipeline.bus() {
         let log = Arc::clone(&bus_log);
-        let started = Instant::now();
         bus.set_sync_handler(move |_, msg| {
             use gst::MessageView;
             let what = match msg.view() {
                 MessageView::AsyncStart(_) => "async-start".to_string(),
                 MessageView::AsyncDone(_) => "async-done".to_string(),
+                MessageView::Latency(_) => "latency".to_string(),
+                MessageView::Eos(_) => "eos".to_string(),
+                MessageView::RequestState(r) => {
+                    format!("request-state {:?}", r.requested_state())
+                }
                 MessageView::StateChanged(s) => {
-                    format!("{:?}->{:?}", s.old(), s.current())
+                    format!(
+                        "{:?}->{:?} (pending {:?})",
+                        s.old(),
+                        s.current(),
+                        s.pending()
+                    )
                 }
                 _ => return gst::BusSyncReply::Pass,
             };
@@ -300,13 +310,30 @@ fn build_client(url: &str, implementation: &str) -> Client {
             if matches!(msg.view(), MessageView::StateChanged(_)) && depth > 2 {
                 return gst::BusSyncReply::Pass;
             }
-            if let Ok(mut log) = log.lock() {
-                if log.len() < 200 {
-                    log.push(format!("{:?} {} {}", started.elapsed(), src, what));
-                }
-            }
+            note(&log, started, format!("{} {}", src, what));
             gst::BusSyncReply::Pass
         });
+    }
+
+    // Name the pad a flush or EOS comes through: an appsink that sees a
+    // flush-stop in PLAYING loses its state (PAUSED, pending PLAYING) until
+    // the next buffer prerolls it, and with no media coming that is for good.
+    // The probes sit on the outputs, on the liveadder's output and on each
+    // liveadder input, so the first hop that carries the event shows where it
+    // starts.
+    for sink in pipeline.children() {
+        if sink.is::<gst_app::AppSink>() {
+            if let Some(pad) = sink.static_pad("sink") {
+                trace_events(&pad, &bus_log, started);
+            }
+        }
+    }
+    if let Some(liveadder) = by_id.get("cli:liveadder") {
+        if let Some(pad) = liveadder.static_pad("src") {
+            trace_events(&pad, &bus_log, started);
+        }
+        let log = Arc::clone(&bus_log);
+        liveadder.connect_pad_added(move |_, pad| trace_events(pad, &log, started));
     }
 
     common::block::run_setups(&ctx);
@@ -326,15 +353,71 @@ fn build_client(url: &str, implementation: &str) -> Client {
     }
 }
 
+fn note(log: &Arc<Mutex<Vec<String>>>, started: Instant, text: String) {
+    if let Ok(mut log) = log.lock() {
+        if log.len() < 400 {
+            log.push(format!("{:?} {}", started.elapsed(), text));
+        }
+    }
+}
+
+/// Log flush and EOS events that pass `pad`, downstream. The probe does not
+/// hold a GStreamer object.
+fn trace_events(pad: &gst::Pad, log: &Arc<Mutex<Vec<String>>>, started: Instant) {
+    let log = Arc::clone(log);
+    pad.add_probe(
+        gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::EVENT_FLUSH,
+        move |pad, info| {
+            if let Some(gst::PadProbeData::Event(ref event)) = info.data {
+                if matches!(
+                    event.type_(),
+                    gst::EventType::FlushStart | gst::EventType::FlushStop | gst::EventType::Eos
+                ) {
+                    let path = pad
+                        .parent()
+                        .map(|p| p.path_string().to_string())
+                        .unwrap_or_default();
+                    note(
+                        &log,
+                        started,
+                        format!("{}:{} event {:?}", path, pad.name(), event.type_()),
+                    );
+                }
+            }
+            gst::PadProbeReturn::Pass
+        },
+    );
+}
+
+/// The state and pending state of every element, to name the one still
+/// changing state.
+fn element_states(pipeline: &gst::Pipeline) -> String {
+    let mut lines = Vec::new();
+    for element in pipeline.iterate_recurse().into_iter().flatten() {
+        let (result, current, pending) = element.state(gst::ClockTime::ZERO);
+        if current != gst::State::Playing || pending != gst::State::VoidPending {
+            lines.push(format!(
+                "{}: {:?}, pending {:?}, {:?}",
+                element.path_string(),
+                current,
+                pending,
+                result
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
 impl Client {
     /// Panic if the pipeline left PLAYING or an output saw EOS.
     fn assert_alive(&self, when: &str) {
         let state = self.pipeline.current_state();
         assert!(
             state == gst::State::Playing,
-            "client pipeline left PLAYING {}: now {:?}; bus state messages:\n{}",
+            "client pipeline left PLAYING {}: now {:?}; elements not PLAYING or still changing:\n{}\nbus messages:\n{}",
             when,
             state,
+            element_states(&self.pipeline),
             self.bus_log
                 .lock()
                 .map(|l| l.join("\n"))
