@@ -1,6 +1,13 @@
 //! The `backend` property of the Strip Switcher and the GPU strip chain.
 //!
-//! `cpu` (the default) builds what the block always built: a `compositor` for
+//! `auto` (the default) builds `gpu` where the host can run it and `cpu`
+//! elsewhere: `gpu` only when all of [`GL_ELEMENTS`] are in the registry and
+//! `gpu::has_hardware_gl()` is true (a Mesa software renderer is not hardware),
+//! otherwise `cpu`. `auto` never fails the build for missing GL. The choice is
+//! made by the pure [`resolve`] and logged at info. A block with no `backend`
+//! value is `auto`.
+//!
+//! `cpu` builds what the block always built: a `compositor` for
 //! the strip. `gpu` composes the strip with `glvideomixerelement` and keeps
 //! everything else as it is: the inputs are downloaded and converted in system
 //! memory, the selectors and the cut stay in system memory, and the strip's
@@ -20,7 +27,7 @@
 //!
 //! An explicit `gpu` on a host without the GL elements fails the build with a
 //! message that names them. It does not fall back to `cpu` silently, as the
-//! `compositor` block does not.
+//! `compositor` block does not. An explicit `cpu` is always `cpu`.
 
 use super::builder::make;
 use crate::blocks::BlockBuildError;
@@ -28,12 +35,13 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
 use strom_types::{element::ElementPadRef, PropertyValue};
+use tracing::info;
 
 /// Name of the block property that picks the backend.
 pub const BACKEND_PROPERTY: &str = "backend";
 
 /// The values of the `backend` property, in the order the block lists them.
-pub const BACKENDS: [&str; 2] = ["cpu", "gpu"];
+pub const BACKENDS: [&str; 3] = ["auto", "cpu", "gpu"];
 
 /// The GStreamer elements the GPU strip chain is made of.
 pub const GL_ELEMENTS: [&str; 4] = [
@@ -46,6 +54,8 @@ pub const GL_ELEMENTS: [&str; 4] = [
 /// Which backend composes the strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
+    /// `gpu` on a host with the GL elements and hardware GL, otherwise `cpu`.
+    Auto,
     Cpu,
     Gpu,
     /// A value that is not in [`BACKENDS`]; refused by `Settings::validate`.
@@ -53,12 +63,13 @@ pub enum Backend {
 }
 
 impl Backend {
-    /// The backend a block's properties ask for: `cpu` when the property is
+    /// The backend a block's properties ask for: `auto` when the property is
     /// absent (flows stored before it existed).
     pub fn parse(properties: &HashMap<String, PropertyValue>) -> Self {
         match properties.get(BACKEND_PROPERTY) {
-            None => Backend::Cpu,
+            None => Backend::Auto,
             Some(PropertyValue::String(s)) => match s.trim() {
+                "auto" => Backend::Auto,
                 "cpu" => Backend::Cpu,
                 "gpu" => Backend::Gpu,
                 _ => Backend::Unknown,
@@ -71,6 +82,63 @@ impl Backend {
 /// The name of the first of [`GL_ELEMENTS`] that `has` does not know, if any.
 pub fn missing_gl_element(has: impl Fn(&str) -> bool) -> Option<&'static str> {
     GL_ELEMENTS.iter().copied().find(|name| !has(name))
+}
+
+/// What the block builds: the GPU chain or the CPU one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolved {
+    Cpu,
+    Gpu,
+}
+
+/// Choose what to build. `missing_gl_element` is [`missing_gl_element`]'s answer
+/// on this host and `hardware_gl` is `gpu::has_hardware_gl()`. `auto` is `Gpu`
+/// only with no missing element and hardware GL. An explicit `cpu` or `gpu` is
+/// kept as asked (an explicit `gpu` with a missing element is refused by
+/// [`ensure_gl_elements`], not here). `Unknown` is refused before the build and
+/// maps to `Cpu`.
+pub fn resolve(
+    backend: Backend,
+    missing_gl_element: Option<&str>,
+    hardware_gl: bool,
+) -> Resolved {
+    match backend {
+        Backend::Gpu => Resolved::Gpu,
+        Backend::Cpu | Backend::Unknown => Resolved::Cpu,
+        Backend::Auto => {
+            if missing_gl_element.is_none() && hardware_gl {
+                Resolved::Gpu
+            } else {
+                Resolved::Cpu
+            }
+        }
+    }
+}
+
+/// The registry's answer for [`missing_gl_element`] on this host.
+fn missing_on_this_host() -> Option<&'static str> {
+    let registry = gst::Registry::get();
+    missing_gl_element(|name| {
+        registry
+            .find_feature(name, gst::ElementFactory::static_type())
+            .is_some()
+    })
+}
+
+/// Choose the backend for a block's build on this host and log the choice. An
+/// explicit `gpu` without the GL elements is an error; `auto` never is.
+pub fn choose(backend: Backend, instance_id: &str) -> Result<bool, BlockBuildError> {
+    if backend == Backend::Gpu {
+        ensure_gl_elements()?;
+    }
+    let missing = missing_on_this_host();
+    let hardware_gl = crate::gpu::has_hardware_gl();
+    let resolved = resolve(backend, missing, hardware_gl);
+    info!(
+        "Strip Switcher {}: backend {:?} -> {:?} (missing GL element: {:?}, hardware GL: {})",
+        instance_id, backend, resolved, missing, hardware_gl
+    );
+    Ok(resolved == Resolved::Gpu)
 }
 
 /// Refuse the GPU backend on a host that lacks one of the GL elements.
@@ -170,9 +238,11 @@ mod tests {
     }
 
     #[test]
-    fn the_backend_is_cpu_unless_gpu_is_asked_for() {
-        assert_eq!(Backend::parse(&props(None)), Backend::Cpu);
+    fn the_backend_is_auto_unless_cpu_or_gpu_is_asked_for() {
+        assert_eq!(Backend::parse(&props(None)), Backend::Auto);
         let s = |v: &str| props(Some(PropertyValue::String(v.to_string())));
+        assert_eq!(Backend::parse(&s("auto")), Backend::Auto);
+        assert_eq!(Backend::parse(&s(" auto ")), Backend::Auto);
         assert_eq!(Backend::parse(&s("cpu")), Backend::Cpu);
         assert_eq!(Backend::parse(&s("gpu")), Backend::Gpu);
         assert_eq!(Backend::parse(&s(" gpu ")), Backend::Gpu);
@@ -181,7 +251,7 @@ mod tests {
     #[test]
     fn any_other_value_is_unknown() {
         let s = |v: &str| props(Some(PropertyValue::String(v.to_string())));
-        for v in ["", "auto", "GPU", "opengl"] {
+        for v in ["", "GPU", "Auto", "opengl"] {
             assert_eq!(Backend::parse(&s(v)), Backend::Unknown, "{:?}", v);
         }
         assert_eq!(
@@ -208,6 +278,26 @@ mod tests {
         );
     }
 
+    /// The resolver on every combination. `auto` is the only value that reads
+    /// the host, and it reaches `Gpu` only with every GL element and hardware GL.
+    #[test]
+    fn the_resolver_covers_every_combination() {
+        use Resolved::{Cpu, Gpu};
+        let missing = [None, Some("glupload")];
+        for m in missing {
+            for hw in [false, true] {
+                assert_eq!(resolve(Backend::Cpu, m, hw), Cpu, "cpu {:?} {}", m, hw);
+                // An explicit gpu is kept; `ensure_gl_elements` refuses it.
+                assert_eq!(resolve(Backend::Gpu, m, hw), Gpu, "gpu {:?} {}", m, hw);
+                assert_eq!(resolve(Backend::Unknown, m, hw), Cpu);
+            }
+        }
+        assert_eq!(resolve(Backend::Auto, None, true), Gpu);
+        assert_eq!(resolve(Backend::Auto, None, false), Cpu);
+        assert_eq!(resolve(Backend::Auto, Some("gldownload"), true), Cpu);
+        assert_eq!(resolve(Backend::Auto, Some("gldownload"), false), Cpu);
+    }
+
     fn text(pairs: &[(&str, PropertyValue)]) -> HashMap<String, PropertyValue> {
         pairs
             .iter()
@@ -221,7 +311,7 @@ mod tests {
 
     #[test]
     fn an_unknown_backend_is_refused_with_a_reason() {
-        for v in ["auto", "opengl", ""] {
+        for v in ["opengl", "", "GPU"] {
             let p = text(&[(BACKEND_PROPERTY, word(v))]);
             let e = Settings::parse(&p).validate(4).unwrap_err();
             assert!(e.starts_with("backend:"), "{}", e);
@@ -231,7 +321,7 @@ mod tests {
                 StripSwitcherBuilder.build("t", &p, &BlockBuildContext::new(vec![], "all".into()));
             assert!(built.is_err(), "{:?} built", v);
         }
-        for v in ["cpu", "gpu"] {
+        for v in ["auto", "cpu", "gpu"] {
             let p = text(&[(BACKEND_PROPERTY, word(v))]);
             assert!(Settings::parse(&p).validate(4).is_ok(), "{}", v);
             assert!(Settings::layout_of(&p).is_ok(), "{}", v);
@@ -258,11 +348,26 @@ mod tests {
         (elements, links)
     }
 
-    /// `backend` unset and `backend` = `cpu` build the same block, and it is the
-    /// CPU block: a `compositor` for the strip, no GL element, the strip's mixer
-    /// linked straight to `strip_caps`.
+    /// `backend` unset parses as `auto`, and `auto` is not an error on a host
+    /// without hardware GL (CI), where it builds the CPU block.
     #[test]
-    fn unset_and_cpu_build_the_same_cpu_block() {
+    fn unset_is_auto_and_auto_never_fails_the_build() {
+        let p = text(&[]);
+        assert_eq!(Settings::parse(&p).backend, Backend::Auto);
+        let a = text(&[(BACKEND_PROPERTY, word("auto"))]);
+        assert_eq!(Settings::parse(&a).backend, Backend::Auto);
+        gst::init().unwrap();
+        // Builds on any host: with GL it is the GPU chain, without it the CPU one.
+        assert!(description(&p).0.iter().any(|e| e.starts_with("t:strip_mixer ")));
+        assert_eq!(description(&p), description(&a));
+    }
+
+    /// `backend` = `cpu` builds the CPU block on any host: a `compositor` for the
+    /// strip, no GL element, the strip's mixer linked straight to `strip_caps`.
+    /// With `backend` unset the block is `auto`, which is this block where there
+    /// is no hardware GL.
+    #[test]
+    fn cpu_builds_the_cpu_block() {
         let u = PropertyValue::UInt;
         let layouts = [
             text(&[]),
@@ -277,9 +382,7 @@ mod tests {
         for base in layouts {
             let mut cpu = base.clone();
             cpu.insert(BACKEND_PROPERTY.to_string(), word("cpu"));
-            let unset = description(&base);
-            assert_eq!(unset, description(&cpu));
-            let (elements, links) = unset;
+            let (elements, links) = description(&cpu);
             assert!(elements.contains(&"t:strip_mixer compositor".to_string()));
             for e in &elements {
                 assert!(

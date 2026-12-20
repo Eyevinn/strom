@@ -66,7 +66,7 @@ fn definition() -> BlockDefinition {
         block_property(
             BACKEND_PROPERTY,
             "Backend",
-            "cpu composes the strip on the CPU (default). gpu composes it with OpenGL; the cut and the outputs stay in system memory.",
+            "auto (default) uses the GPU where the host has the GL elements and hardware OpenGL, otherwise the CPU. cpu composes the strip on the CPU. gpu composes it with OpenGL and fails the build if the host lacks the GL elements. The cut and the outputs stay in system memory.",
             PropertyType::Enum {
                 values: BACKENDS
                     .iter()
@@ -77,7 +77,7 @@ fn definition() -> BlockDefinition {
                     })
                     .collect(),
             },
-            PropertyValue::String("cpu".to_string()),
+            PropertyValue::String("auto".to_string()),
         ),
         block_property(
             "num_inputs",
