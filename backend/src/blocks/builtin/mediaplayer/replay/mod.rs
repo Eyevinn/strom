@@ -35,13 +35,20 @@
 //! speed, always as buffers in step with the frames. Reverse is not
 //! supported offline.
 //! An offline player always has a group of its own (`group` must be empty):
-//! export each angle with its own player over the same clip in and out.
+//! one player makes one output, which may mix angles through the per-clip
+//! `source` below; to get every angle as its own file, export each with its
+//! own player over the same clip in and out.
 //! A `clips` item may name its own `source` (as the player's `source`, in the
 //! same store: the same TAMS gateway and the block's auth, or a local
 //! directory), so one export can mix cameras. The output rate and grid stay
 //! the player's. A source that is in another store or does not open refuses
-//! the flow at build; a picture size the output refuses (`layout_changes` off)
-//! fails the export when its clip starts, with the decode path's error.
+//! the flow at build. Before the first buffer the export decodes each distinct
+//! source (the player's included) once, at the in point of the first clip that
+//! plays from it, and refuses the whole export, with nothing written, when a
+//! clip's source is of another picture size than the player's (`layout_changes`
+//! off; on, the output sends new caps at the cut) or its `audio_tracks` names a
+//! track its own source lacks (checked with `audio=true`). The error names the
+//! clip's index in the list.
 
 pub mod audio;
 pub mod backoff;
@@ -1680,6 +1687,212 @@ mod tests {
         }
     }
 
+    /// What an export over several sources with audio put out, or why it
+    /// failed: the picture size of each video buffer (from the caps of its
+    /// sample), the number of audio buffers, and the flow error.
+    struct Outcome {
+        video: Vec<(i32, i32)>,
+        audio_buffers: usize,
+        error: Option<String>,
+    }
+
+    /// Run an offline player with audio over the source directories `dirs`
+    /// (name, Hz, width, height; the first is the player's `source`) with the
+    /// `clips` list, until its end of stream or its first error.
+    fn export_outcome(
+        id: &str,
+        dirs: &[(&str, u32, u32, u32)],
+        clips: &str,
+        layout_changes: bool,
+    ) -> Option<Outcome> {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        for (dir, hz, w, h) in dirs {
+            if write_av_segments_sized(root.path(), dir, *hz, *w, *h).is_none() {
+                skip_for_missing_elements("the AAC elements");
+                return None;
+            }
+        }
+        let flow_id = Uuid::new_v4().to_string();
+        let list = vec![
+            ("_flow_id", st(&flow_id)),
+            ("_media_path", st(root.path().to_str().unwrap())),
+            (SOURCE_PROPERTY, st(dirs[0].0)),
+            (PACING_PROPERTY, st("offline")),
+            (AUDIO_PROPERTY, PropertyValue::Bool(true)),
+            (CLIPS_PROPERTY, st(clips)),
+            (LAYOUT_CHANGES_PROPERTY, PropertyValue::Bool(layout_changes)),
+        ];
+        let built = build(id, &props(&list), SessionThreadConfig::new()).unwrap();
+        let pipeline = gst::Pipeline::new();
+        let elements = install_block(&pipeline, &built);
+        let video_sink = gst_app::AppSink::builder().sync(false).build();
+        let audio_sink = gst_app::AppSink::builder().sync(false).build();
+        pipeline.add(&video_sink).unwrap();
+        pipeline.add(&audio_sink).unwrap();
+        elements[&format!("{}:video_out", id)]
+            .link(&video_sink)
+            .unwrap();
+        elements[&format!("{}:audio_out", id)]
+            .link(&audio_sink)
+            .unwrap();
+        let bus = pipeline.bus().unwrap();
+        let handler = (built.bus_message_handler.unwrap())(
+            &bus,
+            Uuid::nil(),
+            crate::events::EventBroadcaster::default(),
+        );
+        pipeline.set_state(gst::State::Playing).unwrap();
+        // Both outputs are drained at once: each blocks when its queue is
+        // full. The audio is counted until the end or until told to stop.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let audio_reader = {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut n = 0usize;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match audio_sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
+                        Some(_) => n += 1,
+                        None if audio_sink.is_eos() => break,
+                        None => {}
+                    }
+                }
+                n
+            })
+        };
+        let started = std::time::Instant::now();
+        let mut video = Vec::new();
+        let mut error = None;
+        loop {
+            match video_sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
+                Some(s) => {
+                    let caps = s.caps().unwrap();
+                    let size = caps.structure(0).unwrap();
+                    video.push((
+                        size.get::<i32>("width").unwrap(),
+                        size.get::<i32>("height").unwrap(),
+                    ));
+                }
+                None if video_sink.is_eos() => break,
+                None => {
+                    if let Some(m) = bus.pop_filtered(&[gst::MessageType::Error]) {
+                        if let gst::MessageView::Error(e) = m.view() {
+                            // The player's text is the debug field of the
+                            // error message (`error_msg!`'s bracket), the
+                            // error itself is the generic stream error.
+                            error = Some(format!(
+                                "{}: {}",
+                                e.error(),
+                                e.debug().map(|d| d.to_string()).unwrap_or_default()
+                            ));
+                        }
+                        break;
+                    }
+                    assert!(
+                        started.elapsed().as_secs() < 60,
+                        "the export neither ended nor failed within 60 s"
+                    );
+                }
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let audio_buffers = audio_reader.join().unwrap();
+        pipeline.set_state(gst::State::Null).unwrap();
+        bus.disconnect(handler);
+        Some(Outcome {
+            video,
+            audio_buffers,
+            error,
+        })
+    }
+
+    const CLIP_ON_A: &str = r#"{"in": "1800000001:0", "out": "1800000002:0"}"#;
+
+    /// A clip whose source has another picture size than the player's
+    /// refuses the whole export while `layout_changes` is off: the error
+    /// names the clip, both sizes and the property, and no buffer reached
+    /// the video or audio output. Without the preflight the first clip would
+    /// have been pushed before the second failed.
+    #[test]
+    fn a_clip_source_of_another_size_refuses_the_export_before_any_buffer() {
+        let clips = format!(
+            r#"[{}, {{"in": "1800000002:0", "out": "1800000003:0", "source": "big"}}]"#,
+            CLIP_ON_A
+        );
+        let Some(out) = export_outcome(
+            "size_off",
+            &[("small", 440, 320, 240), ("big", 880, 640, 480)],
+            &clips,
+            false,
+        ) else {
+            return;
+        };
+        let e = out.error.expect("the export is refused");
+        assert!(e.contains("clip 1"), "names the clip: {}", e);
+        assert!(e.contains("640x480"), "names its size: {}", e);
+        assert!(e.contains("320x240"), "names the output size: {}", e);
+        assert!(e.contains("layout_changes"), "names the property: {}", e);
+        assert!(out.video.is_empty(), "{} video buffers", out.video.len());
+        assert_eq!(out.audio_buffers, 0, "audio buffers were pushed");
+    }
+
+    /// The same export with `layout_changes` on runs to its end, and the
+    /// output carries the second source's caps from the cut.
+    #[test]
+    fn a_clip_source_of_another_size_runs_with_layout_changes_and_sends_new_caps() {
+        let clips = format!(
+            r#"[{}, {{"in": "1800000002:0", "out": "1800000003:0", "source": "big"}}]"#,
+            CLIP_ON_A
+        );
+        let Some(out) = export_outcome(
+            "size_on",
+            &[("small", 440, 320, 240), ("big", 880, 640, 480)],
+            &clips,
+            true,
+        ) else {
+            return;
+        };
+        assert_eq!(out.error, None);
+        assert_eq!(out.video.len(), 50);
+        assert!(
+            out.video[..25].iter().all(|s| *s == (320, 240)),
+            "first clip"
+        );
+        assert!(
+            out.video[25..].iter().all(|s| *s == (640, 480)),
+            "after the cut"
+        );
+        assert!(out.audio_buffers > 0);
+    }
+
+    /// A clip that names an audio track its own source lacks refuses the
+    /// whole export, naming the clip, the track and the source's track
+    /// count; nothing was pushed. The player's source has the track the
+    /// first clip names, so only the second clip's own source is the
+    /// problem.
+    #[test]
+    fn a_clip_naming_a_missing_audio_track_refuses_the_export_before_any_buffer() {
+        let clips = format!(
+            r#"[{}, {{"in": "1800000002:0", "out": "1800000003:0", "source": "other",
+                      "audio_tracks": [0, 1]}}]"#,
+            CLIP_ON_A.replace('}', r#", "audio_tracks": [0]}"#)
+        );
+        let Some(out) = export_outcome(
+            "audio_index",
+            &[("av", 440, 320, 240), ("other", 880, 320, 240)],
+            &clips,
+            false,
+        ) else {
+            return;
+        };
+        let e = out.error.expect("the export is refused");
+        assert!(e.contains("clip 1"), "names the clip: {}", e);
+        assert!(e.contains("track 1"), "names the index: {}", e);
+        assert!(e.contains("1 audio track"), "names the track count: {}", e);
+        assert!(out.video.is_empty(), "{} video buffers", out.video.len());
+        assert_eq!(out.audio_buffers, 0, "audio buffers were pushed");
+    }
+
     /// With audio, an export that goes from one source to another is one
     /// stream: the pictures' PTS count on, the audio is as long as the
     /// pictures with no gap and has sound on both sides of the cut, and both
@@ -2473,6 +2686,17 @@ mod tests {
 
     /// The same with a sine of `hz`.
     fn write_av_segments_at(root: &std::path::Path, dir: &str, hz: u32) -> Option<()> {
+        write_av_segments_sized(root, dir, hz, 320, 240)
+    }
+
+    /// The same with pictures of `width` x `height`.
+    fn write_av_segments_sized(
+        root: &std::path::Path,
+        dir: &str,
+        hz: u32,
+        width: u32,
+        height: u32,
+    ) -> Option<()> {
         const BASE: i64 = 1_800_000_000_000_000_000;
         for e in ["avenc_aac", "avdec_aac", "aacparse", "mpegtsmux", "x264enc"] {
             gst::ElementFactory::find(e)?;
@@ -2498,11 +2722,12 @@ mod tests {
             p.set_state(gst::State::Null).unwrap();
             out
         };
-        let video = collect(
-            "videotestsrc num-buffers=100 ! video/x-raw,width=320,height=240,framerate=25/1 ! \
-             x264enc bframes=2 key-int-max=25 ! h264parse ! \
-             video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false",
-        );
+        let video = collect(&format!(
+            "videotestsrc num-buffers=100 ! video/x-raw,width={width},height={height},\
+             framerate=25/1 ! x264enc bframes=2 key-int-max=25 \
+             option-string=\"keyint=25:min-keyint=25:scenecut=0\" ! h264parse ! \
+             video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false"
+        ));
         let audio = collect(&format!(
             "audiotestsrc num-buffers=190 samplesperbuffer=1024 wave=sine freq={hz} \
                  volume=0.5 ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! \
@@ -2517,6 +2742,13 @@ mod tests {
             gops.last_mut().unwrap().push(b);
         }
         assert!(gops.len() >= 4, "{} GOPs", gops.len());
+        assert!(
+            gops.iter().take(4).all(|g| g.len() == 25),
+            "frames per GOP at {}x{}: {:?}",
+            width,
+            height,
+            gops.iter().map(|g| g.len()).collect::<Vec<_>>()
+        );
         let start_of = |g: &Vec<gst::Buffer>| g.iter().filter_map(|b| b.pts()).min().unwrap();
         // x264enc stamps video 1000 hours ahead (room for B-frames); the
         // audio starts at 0: put it on the video's time.
