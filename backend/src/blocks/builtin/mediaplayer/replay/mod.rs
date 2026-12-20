@@ -2355,7 +2355,24 @@ mod tests {
         );
         // Give the first clip time to decode at its in point.
         std::thread::sleep(std::time::Duration::from_millis(500));
-        cmd(serde_json::json!({"cmd": "play"}));
+        // Start play exactly on an output tick, a few ticks ahead. A play
+        // that lands at a random phase of the 40 ms tick grid starts a with
+        // d0 in [0, 40) ms of the tick behind it, and a then has 25 or 26
+        // ticks before its out (an extra frame of the last 40 ms of a when
+        // d0 is 20 ms or more): the runner's speed, not the boundary rule,
+        // chose the list (#1443). Ticks before `play_rt` show the cue held.
+        let play_rt = timeline::tick_rt(tl.now_rt() / FRAME as i64 + 10, 25, 1);
+        tl.apply_at(
+            timeline::parse_command(serde_json::json!({"cmd": "play"}))
+                .unwrap()
+                .command,
+            play_rt,
+        )
+        .unwrap();
+        assert!(
+            tl.now_rt() < play_rt,
+            "the runner took over 0.4 s to apply play: the phase is not fixed"
+        );
         let mut frames = Vec::new();
         let t0 = std::time::Instant::now();
         // Until c has frozen at its last frame for a while.
