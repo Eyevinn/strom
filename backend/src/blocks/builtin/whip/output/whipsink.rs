@@ -380,8 +380,13 @@ fn setup_incoming_rtp_handler(whip_element: &gst::Element, cfg: &SessionConfig, 
     }
 
     bin.connect("deep-element-added", false, move |values| {
-        let parent_bin = values[0].get::<gst::Bin>().unwrap();
-        let element = values[2].get::<gst::Element>().unwrap();
+        // A malformed emission must not panic inside a GObject callback.
+        let (Some(parent_bin), Some(element)) = (
+            values.first().and_then(|v| v.get::<gst::Bin>().ok()),
+            values.get(2).and_then(|v| v.get::<gst::Element>().ok()),
+        ) else {
+            return None;
+        };
         let element_name = element.name();
         let element_type = element.type_().name();
 

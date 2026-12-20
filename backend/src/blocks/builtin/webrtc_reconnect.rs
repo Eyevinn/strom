@@ -56,6 +56,38 @@ pub fn attempts_for_test() -> u64 {
     ATTEMPTS.load(Ordering::SeqCst)
 }
 
+/// Sessions judged lost in this process, by the rule that decided it. Which rule
+/// started a rebuild is what a test of one rule must see; a rebuild count alone
+/// cannot tell the rules apart.
+static LOST_BY_RTCP_SILENCE: AtomicU64 = AtomicU64::new(0);
+static LOST_BY_FAILURE: AtomicU64 = AtomicU64::new(0);
+static LOST_BY_NEVER_CONNECTED: AtomicU64 = AtomicU64::new(0);
+
+/// How many sessions each detection rule has judged lost in this process.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LossCounts {
+    /// No RTCP report from the far end for the block's report timeout, while
+    /// the connection stayed up.
+    pub rtcp_silence: u64,
+    /// `connection-state` or `ice-connection-state` failed, or the connection
+    /// closed.
+    pub failed: u64,
+    /// The session did not connect within the attempt timeout.
+    pub never_connected: u64,
+}
+
+/// The losses judged so far, by rule. For tests that must show which rule
+/// started a rebuild.
+#[doc(hidden)]
+pub fn losses_for_test() -> LossCounts {
+    LossCounts {
+        rtcp_silence: LOST_BY_RTCP_SILENCE.load(Ordering::SeqCst),
+        failed: LOST_BY_FAILURE.load(Ordering::SeqCst),
+        never_connected: LOST_BY_NEVER_CONNECTED.load(Ordering::SeqCst),
+    }
+}
+
 /// How long the probe waits for a connection to the endpoint.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -384,14 +416,24 @@ pub(crate) fn supervise(watch: Arc<SessionWatch>, label: String, mut session: im
             continue;
         }
 
-        match (connected_at.take(), silent_for) {
-            (Some(_), Some(silent)) => warn!(
+        // One rule gets the credit, in this order: a state the webrtcbin
+        // reported, the attempt timeout, and last the report silence.
+        let connected = connected_at.take();
+        if watch.lost.load(Ordering::SeqCst) {
+            LOST_BY_FAILURE.fetch_add(1, Ordering::SeqCst);
+        } else if timed_out {
+            LOST_BY_NEVER_CONNECTED.fetch_add(1, Ordering::SeqCst);
+        } else {
+            LOST_BY_RTCP_SILENCE.fetch_add(1, Ordering::SeqCst);
+        }
+        match (connected, silent_for) {
+            (Some(_), Some(silent)) if !watch.lost.load(Ordering::SeqCst) => warn!(
                 "{}: no RTCP report from the far end for {:.1}s while the connection stayed up, \
                  reconnecting with backoff",
                 label,
                 silent.as_secs_f32()
             ),
-            (Some(at), None) => warn!(
+            (Some(at), _) => warn!(
                 "{}: session lost {:.1}s after it connected, reconnecting with backoff",
                 label,
                 at.elapsed().as_secs_f32()

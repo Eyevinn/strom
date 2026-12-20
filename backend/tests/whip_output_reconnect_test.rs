@@ -34,7 +34,9 @@ use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use strom::blocks::builtin::webrtc_reconnect::{attempts_for_test, set_timing_for_test};
+use strom::blocks::builtin::webrtc_reconnect::{
+    attempts_for_test, losses_for_test, set_timing_for_test,
+};
 use strom::blocks::builtin::whip::WHIPOutputBuilder;
 use strom::blocks::BlockBuilder;
 use strom_types::PropertyValue;
@@ -368,6 +370,7 @@ fn whip_output_rebuilds_a_session_the_server_lost() {
 
     // A healthy server keeps its session, well past the timeout.
     let base = attempts_for_test();
+    let losses_base = losses_for_test();
     let until = Instant::now() + HEALTHY_FOR;
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(250));
@@ -376,6 +379,11 @@ fn whip_output_rebuilds_a_session_the_server_lost() {
         attempts_for_test(),
         base,
         "the block rebuilt a session while the server was healthy"
+    );
+    assert_eq!(
+        losses_for_test(),
+        losses_base,
+        "the block judged a session lost while the server was healthy"
     );
     server.wait_for_more(25, 10, Duration::from_secs(10), "healthy media");
     assert_eq!(client.session_name(), first_session);
@@ -398,6 +406,24 @@ fn whip_output_rebuilds_a_session_the_server_lost() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+    // Which rule started it. The new server shares the old one's port, so an
+    // ICE failure or the attempt timeout could also have ended the session; only
+    // the receiver-report check may have. The supervisor counts the rule before
+    // it rebuilds, so the counts are final once an attempt has started. With
+    // the report check removed, `rtcp_silence` never rises and this fails.
+    let losses = losses_for_test();
+    assert_eq!(
+        (losses.rtcp_silence, losses.failed, losses.never_connected),
+        (
+            losses_base.rtcp_silence + 1,
+            losses_base.failed,
+            losses_base.never_connected
+        ),
+        "the first rebuild was not started by the missing RTCP receiver reports \
+         (before {:?}, after {:?})",
+        losses_base,
+        losses
+    );
     let (audio_before, video_before) = client.sent_upstream();
     std::thread::sleep(Duration::from_secs(1));
     let (audio_after, video_after) = client.sent_upstream();
