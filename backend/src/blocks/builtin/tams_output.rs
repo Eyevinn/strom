@@ -31,6 +31,7 @@ use crate::tams::tai_mapping::{
     first_on_grid_fragment, grid_miss_ns, reference_tai_ns, shared_pipeline_mapping, AnchorKind,
     FragmentTimeline, HostTai,
 };
+use crate::tams::ts_rebase;
 use crate::tams::uploader::{
     channel, clear_orphans, closed_end_ns, media_end_running_time_ns, new_run, new_tail_slot,
     park_on_disk, segment_file_name, spawn_uploader, FragmentReady, MediaEnd, PadMediaEnd,
@@ -1249,6 +1250,9 @@ fn build_flow_chain(
         // requested in time (see `warn_off_grid`).
         let off_grid = AtomicU64::new(0);
 
+        // An MPEG-TS segment's timestamps are the flow time at 90 kHz modulo
+        // 2^33, and it is registered with the `ts_offset` for them.
+        let mpegts = container == Container::MpegTs;
         let on_open = move |req: OpenRequest<'_>| -> OpenDecision {
             let element = Some(req.element.clone());
             let fragment_id = req.fragment_id;
@@ -1380,6 +1384,7 @@ fn build_flow_chain(
             // uploaded once the segmenter has finished its file.
             // The just-opened one becomes the new tail (flushed on shutdown).
             let mut prev_ready = None;
+            let ts_offset = mpegts.then(|| ts_rebase::ts_offset_ns(abs_start));
             if let Ok(mut tail) = tail.lock() {
                 if let Some(prev) = tail.take() {
                     let end_ns = closed_end_ns(
@@ -1412,12 +1417,14 @@ fn build_flow_chain(
                         path: prev.path,
                         start_ns: prev.start_ns,
                         end_ns: end_ns.max(prev.start_ns + 1),
+                        ts_offset_ns: prev.ts_offset_ns,
                     });
                 }
                 *tail = Some(TailFragment {
                     path: location.clone(),
                     start_ns: abs_start,
                     start_running_time_ns: running_time_ns,
+                    ts_offset_ns: ts_offset,
                 });
             }
 
@@ -1429,6 +1436,8 @@ fn build_flow_chain(
                 location,
                 prev_ready,
                 next_split_ns: next_split,
+                // MPEG-TS only (TAMS app note 0002); MP4 keeps its timestamps.
+                rebase_to_ns: mpegts.then_some(abs_start),
             }
         };
 
@@ -1482,7 +1491,7 @@ fn build_flow_chain(
         let segmenter = Segmenter::new(
             format!("{} ({})", block_id, suffix_owned),
             mux_factory,
-            container == Container::MpegTs,
+            mpegts,
             mux_streams,
             0, // video comes first when there is one
             pad_ends,
