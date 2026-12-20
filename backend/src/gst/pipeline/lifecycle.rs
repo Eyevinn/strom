@@ -171,9 +171,17 @@ impl PipelineManager {
     /// bus errors the pipeline posted meanwhile, which name the block and the
     /// cause (#1362). With no bus error it is `summary` alone.
     fn start_failure(&self, summary: String) -> PipelineError {
+        // Scratch revert check for #1578 (do not merge): the bus errors are
+        // dropped, so the start error is the summary alone, as before #1362.
+        const SKIP_START_ERRORS: bool = true;
         let errors = match self.pipeline.bus() {
             Some(bus) => self.start_errors.settle(&bus),
             None => Vec::new(),
+        };
+        let errors = if SKIP_START_ERRORS {
+            Vec::new()
+        } else {
+            errors
         };
         match start_errors::describe(&errors) {
             Some(text) => PipelineError::StateChange(format!("{}. {}", summary, text)),
