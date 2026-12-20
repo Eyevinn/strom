@@ -192,13 +192,13 @@ fn count_at_queue(pipeline: &gst::Pipeline, queue_name: &str) -> Arc<AtomicU64> 
         .unwrap_or_else(|| panic!("no element {queue_name}"));
     let counter = Arc::new(AtomicU64::new(0));
     let seen = Arc::clone(&counter);
-    queue
-        .static_pad("sink")
-        .expect("queue sink pad")
-        .add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
+    queue.static_pad("sink").expect("queue sink pad").add_probe(
+        gst::PadProbeType::BUFFER,
+        move |_pad, _info| {
             seen.fetch_add(1, Ordering::Relaxed);
             gst::PadProbeReturn::Ok
-        });
+        },
+    );
     counter
 }
 
@@ -399,7 +399,12 @@ fn a_recorder_video_track_that_changes_codec_is_refused_and_the_source_runs() {
 
 #[test]
 fn a_live_recorder_video_track_that_changes_codec_is_refused_and_the_source_runs() {
-    run(Block::LiveRecorder, "lrec_codec", ("x265enc", 320, 240), true);
+    run(
+        Block::LiveRecorder,
+        "lrec_codec",
+        ("x265enc", 320, 240),
+        true,
+    );
 }
 
 #[test]
@@ -409,5 +414,10 @@ fn a_recorder_video_track_that_keeps_its_codec_is_not_refused() {
 
 #[test]
 fn a_live_recorder_video_track_that_keeps_its_codec_is_not_refused() {
-    run(Block::LiveRecorder, "lrec_same", ("x264enc", 640, 480), false);
+    run(
+        Block::LiveRecorder,
+        "lrec_same",
+        ("x264enc", 640, 480),
+        false,
+    );
 }
