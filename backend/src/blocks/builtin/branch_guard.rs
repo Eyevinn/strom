@@ -195,6 +195,19 @@ pub(crate) fn contain_branch_of(element: &gst::Element) -> Option<ContainedFailu
     guards.first().map(|guard| guard.imp().contained_failure())
 }
 
+/// Whether `element` sits in a branch [`contain_branch_of`] has already
+/// reported: the same walk, with every guard on the way latched. It latches
+/// nothing.
+pub(crate) fn is_in_latched_branch(element: &gst::Element) -> bool {
+    if element.is::<BranchGuard>() || element.is::<gst::Bin>() {
+        return false;
+    }
+    let mut guards: Vec<BranchGuard> = Vec::new();
+    upstream_is_contained(element, &mut guards, &mut HashSet::new(), 0)
+        && !guards.is_empty()
+        && guards.iter().all(|guard| guard.imp().is_latched())
+}
+
 /// See [`contain_branch_of`]. Guards met on the way go into `guards`.
 fn upstream_is_contained(
     element: &gst::Element,
@@ -276,8 +289,7 @@ mod imp {
             self.failed.swap(true, Ordering::SeqCst)
         }
 
-        /// Whether the guard has latched, from the test.
-        #[cfg(test)]
+        /// Whether the guard has latched.
         pub(super) fn is_latched(&self) -> bool {
             self.failed.load(Ordering::SeqCst)
         }
