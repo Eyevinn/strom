@@ -1,0 +1,413 @@
+//! A recorded video track that changes codec is refused with a message, and
+//! the source that feeds it keeps running (#931).
+//!
+//! The recorder links the parser for the codec the track was opened with, so a
+//! track that comes back as another codec (H.264 to H.265, a passthrough WHIP
+//! seat that rejoins) cannot go on into the same file. Before the fix the old
+//! parser refused the new codec in the ACCEPT_CAPS query, before any caps event
+//! reached the recorder, and the source behind a `tee` stopped with
+//! `not-negotiated`. A refusal that follows `docs/BLOCK_GUIDELINES.md` is an
+//! element error from the track's input that names the track, what arrived and
+//! what the track was opened with, while the source and the other tracks go on.
+//!
+//! Each test builds the real block (Recorder or Live Recorder, mp4, one video
+//! and one audio track) and feeds its video input from an `input-selector` that
+//! switches from `x264enc` to another encoder while recording, through a `tee`
+//! with a counting `appsink` on the other leg, as a source with several
+//! consumers is wired. Audio goes through its own `tee` the same way.
+//!
+//! The tests need `x264enc` (gst-plugins-ugly) and `x265enc` (gst-plugins-bad).
+//! They fail when an element is missing instead of skipping, so a CI image that
+//! lacks one cannot let them go quiet.
+
+use crate::recorder::{self, add_mp4_recorder, audio_source};
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use strom::blocks::builtin::live_recorder::LiveRecorderBuilder;
+use strom::blocks::BlockBuilder;
+use strom_types::PropertyValue;
+
+/// Fewest buffers a leg must receive in `WINDOW`: a third of what a 30 fps
+/// source delivers, so only a stopped leg falls short.
+const MIN_IN_WINDOW: u64 = 20;
+
+/// How long the legs are watched after the switch.
+const WINDOW: Duration = Duration::from_secs(2);
+
+/// How long a test waits for something that must happen.
+const DEADLINE: Duration = Duration::from_secs(30);
+
+/// What these tests need beyond `recorder::REQUIRED`.
+const EXTRA_REQUIRED: &[&str] = &[
+    "x265enc",
+    "h265parse",
+    "input-selector",
+    "tee",
+    "appsink",
+    "capsfilter",
+    "isofmp4mux",
+];
+
+#[derive(Clone, Copy)]
+enum Block {
+    Recorder,
+    LiveRecorder,
+}
+
+/// Sets the pipeline to NULL when the test ends, also when an assertion fails.
+struct Running(gst::Pipeline);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.set_state(gst::State::Null);
+    }
+}
+
+/// The block under test: its two inputs, and what to run before PLAYING.
+struct Under {
+    video_input: gst::Element,
+    audio_input: gst::Element,
+    setups: Box<dyn Fn()>,
+}
+
+fn build_block(block: Block, pipeline: &gst::Pipeline, id: &str, media_root: &Path) -> Under {
+    match block {
+        Block::Recorder => {
+            let rec = add_mp4_recorder(pipeline, id, media_root, 1, 1);
+            Under {
+                video_input: rec.input("video_input_0"),
+                audio_input: rec.input("audio_input_0"),
+                setups: Box::new(move || rec.run_setups()),
+            }
+        }
+        Block::LiveRecorder => {
+            let ctx = crate::common::block::context();
+            let properties: HashMap<String, PropertyValue> = [
+                ("num_video_tracks", PropertyValue::UInt(1)),
+                ("num_audio_tracks", PropertyValue::UInt(1)),
+                ("output_dir", PropertyValue::String("recordings".into())),
+                ("filename_prefix", PropertyValue::String(id.to_string())),
+                (
+                    "_media_path",
+                    PropertyValue::String(media_root.to_string_lossy().to_string()),
+                ),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+            let built = LiveRecorderBuilder
+                .build(id, &properties, &ctx)
+                .expect("Live Recorder builds");
+            let elements = crate::common::block::install(pipeline, &built);
+            let input = |name: &str| {
+                elements
+                    .get(&format!("{id}:{name}"))
+                    .unwrap_or_else(|| panic!("Live Recorder has no {name}"))
+                    .clone()
+            };
+            Under {
+                video_input: input("video_input_0"),
+                audio_input: input("audio_input_0"),
+                setups: Box::new(move || crate::common::block::run_setups(&ctx)),
+            }
+        }
+    }
+}
+
+/// A live test source at `width` x `height`, 30 fps, into `encoder`. Returns
+/// the encoder.
+fn encoded_video(pipeline: &gst::Pipeline, encoder: &str, width: i32, height: i32) -> gst::Element {
+    let src = gst::ElementFactory::make("videotestsrc")
+        .property("is-live", true)
+        .build()
+        .expect("videotestsrc");
+    let caps = gst::ElementFactory::make("capsfilter")
+        .property(
+            "caps",
+            gst::Caps::builder("video/x-raw")
+                .field("width", width)
+                .field("height", height)
+                .field("framerate", gst::Fraction::new(30, 1))
+                .build(),
+        )
+        .build()
+        .expect("capsfilter");
+    let enc = gst::ElementFactory::make(encoder)
+        .property("key-int-max", 10u32)
+        .property_from_str("tune", "zerolatency")
+        .build()
+        .unwrap_or_else(|_| panic!("{encoder}"));
+    if encoder == "x265enc" {
+        enc.set_property_from_str("speed-preset", "ultrafast");
+    }
+    pipeline.add_many([&src, &caps, &enc]).unwrap();
+    gst::Element::link_many([&src, &caps, &enc]).unwrap();
+    enc
+}
+
+/// `upstream` into a `tee` (`allow-not-linked`, as the flow builds it), with a
+/// counting `appsink` on one leg. Returns the tee and the count.
+fn counting_leg(
+    pipeline: &gst::Pipeline,
+    upstream: &gst::Element,
+) -> (gst::Element, Arc<AtomicU64>) {
+    let tee = gst::ElementFactory::make("tee")
+        .property("allow-not-linked", true)
+        .build()
+        .expect("tee");
+    let counter = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&counter);
+    let appsink = gst_app::AppSink::builder().build();
+    appsink.set_property("sync", false);
+    appsink.set_callbacks(
+        gst_app::AppSinkCallbacks::builder()
+            .new_sample(move |sink| {
+                let _ = sink.pull_sample();
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+    pipeline
+        .add_many([&tee, appsink.upcast_ref::<gst::Element>()])
+        .unwrap();
+    upstream.link(&tee).expect("link upstream to tee");
+    tee.link(&appsink).expect("link tee to counting appsink");
+    (tee, counter)
+}
+
+/// Count the buffers that reach the sink pad of `queue_name`, the track's own
+/// queue behind its parser. A BUFFER probe in a test only: one atomic add.
+fn count_at_queue(pipeline: &gst::Pipeline, queue_name: &str) -> Arc<AtomicU64> {
+    let queue = pipeline
+        .by_name(queue_name)
+        .unwrap_or_else(|| panic!("no element {queue_name}"));
+    let counter = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&counter);
+    queue
+        .static_pad("sink")
+        .expect("queue sink pad")
+        .add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
+    counter
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + DEADLINE;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// An error on the bus: the element that posted it, and its text.
+struct BusError {
+    src: String,
+    text: String,
+}
+
+/// Move what is on the bus now into `errors`, waiting up to `wait` for more.
+fn collect_errors(bus: &gst::Bus, errors: &mut Vec<BusError>, wait: Duration) {
+    while let Some(msg) = bus.timed_pop_filtered(
+        gst::ClockTime::from_mseconds(wait.as_millis() as u64),
+        &[gst::MessageType::Error],
+    ) {
+        if let gst::MessageView::Error(err) = msg.view() {
+            errors.push(BusError {
+                src: msg.src().map(|s| s.name().to_string()).unwrap_or_default(),
+                text: format!("{} ({:?})", err.error(), err.debug()),
+            });
+        }
+    }
+}
+
+fn describe(errors: &[BusError]) -> String {
+    errors
+        .iter()
+        .map(|e| format!("{}: {}", e.src, e.text))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Record H.264 from `x264enc`, switch the video to `second` (an encoder, a
+/// width and a height) and check what the block does about it.
+///
+/// With `refused` the second encoder is `x265enc`: the track must be refused
+/// with one error from its input, and nothing else may stop. Without it the
+/// second encoder is `x264enc` at another resolution: the same parser serves,
+/// so nothing may be refused and the track must keep recording.
+fn run(block: Block, id: &str, second: (&str, i32, i32), refused: bool) {
+    crate::common::require_elements(&[recorder::REQUIRED, EXTRA_REQUIRED].concat());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pipeline = gst::Pipeline::new();
+    let under = build_block(block, &pipeline, id, tmp.path());
+
+    let first_enc = encoded_video(&pipeline, "x264enc", 320, 240);
+    let second_enc = encoded_video(&pipeline, second.0, second.1, second.2);
+    let selector = gst::ElementFactory::make("input-selector")
+        .property("sync-streams", false)
+        .build()
+        .expect("input-selector");
+    pipeline.add(&selector).unwrap();
+    let first_pad = selector.request_pad_simple("sink_%u").expect("sink pad");
+    let second_pad = selector.request_pad_simple("sink_%u").expect("sink pad");
+    first_enc
+        .static_pad("src")
+        .expect("encoder src")
+        .link(&first_pad)
+        .expect("link first encoder");
+    second_enc
+        .static_pad("src")
+        .expect("encoder src")
+        .link(&second_pad)
+        .expect("link second encoder");
+    selector.set_property("active-pad", &first_pad);
+
+    let (video_tee, video_leg) = counting_leg(&pipeline, &selector);
+    video_tee
+        .link(&under.video_input)
+        .expect("link video tee to the block");
+    let audio_enc = audio_source(&pipeline, -1, true);
+    let (audio_tee, _audio_leg) = counting_leg(&pipeline, &audio_enc);
+    audio_tee
+        .link(&under.audio_input)
+        .expect("link audio tee to the block");
+    (under.setups)();
+
+    let running = Running(pipeline.clone());
+    let bus = pipeline.bus().expect("pipeline bus");
+    pipeline
+        .set_state(gst::State::Playing)
+        .expect("pipeline accepts PLAYING");
+
+    // Both tracks' queues exist once their caps have been seen. Wait until
+    // both carry data, so the recording is running when the codec changes.
+    let video_queue = format!("{id}:video_0_queue");
+    let audio_queue = format!("{id}:audio_0_queue");
+    wait_until("the block to build both track queues", || {
+        pipeline.by_name(&video_queue).is_some() && pipeline.by_name(&audio_queue).is_some()
+    });
+    let video_branch = count_at_queue(&pipeline, &video_queue);
+    let audio_branch = count_at_queue(&pipeline, &audio_queue);
+    wait_until("both tracks to be recorded", || {
+        video_branch.load(Ordering::Relaxed) >= 15 && audio_branch.load(Ordering::Relaxed) >= 5
+    });
+
+    let mut errors = Vec::new();
+    collect_errors(&bus, &mut errors, Duration::from_millis(0));
+    assert!(
+        errors.is_empty(),
+        "an error before the switch: {}",
+        describe(&errors)
+    );
+
+    selector.set_property("active-pad", &second_pad);
+
+    let input_name = format!("{id}:video_input_0");
+    if refused {
+        let deadline = Instant::now() + DEADLINE;
+        while !errors.iter().any(|e| e.src == input_name) {
+            assert!(
+                Instant::now() < deadline,
+                "the video input posted no error after the codec change; bus: {}",
+                describe(&errors)
+            );
+            collect_errors(&bus, &mut errors, Duration::from_millis(100));
+        }
+    }
+
+    // Let anything in flight in the video branch settle, then watch.
+    std::thread::sleep(Duration::from_millis(300));
+    let video_branch_settled = video_branch.load(Ordering::Relaxed);
+    let video_leg_before = video_leg.load(Ordering::Relaxed);
+    let audio_branch_before = audio_branch.load(Ordering::Relaxed);
+    std::thread::sleep(WINDOW);
+    collect_errors(&bus, &mut errors, Duration::from_millis(0));
+
+    let video_leg_in = video_leg.load(Ordering::Relaxed) - video_leg_before;
+    let audio_branch_in = audio_branch.load(Ordering::Relaxed) - audio_branch_before;
+    let video_branch_in = video_branch.load(Ordering::Relaxed) - video_branch_settled;
+    let bus_text = describe(&errors);
+
+    assert!(
+        video_leg_in >= MIN_IN_WINDOW,
+        "the source's other leg received {video_leg_in} buffers in {WINDOW:?} after the switch; \
+         the source should have kept running; bus: {bus_text}"
+    );
+    assert!(
+        audio_branch_in >= MIN_IN_WINDOW,
+        "the audio branch received {audio_branch_in} buffers in {WINDOW:?} after the switch; \
+         bus: {bus_text}"
+    );
+
+    if refused {
+        let from_input: Vec<&BusError> = errors.iter().filter(|e| e.src == input_name).collect();
+        assert_eq!(
+            from_input.len(),
+            1,
+            "expected exactly one error from {input_name}; bus: {bus_text}"
+        );
+        let text = &from_input[0].text;
+        let track = match block {
+            Block::Recorder => "video track 0",
+            Block::LiveRecorder => "video 0",
+        };
+        for needle in [track, "video/x-h265", "video/x-h264"] {
+            assert!(
+                text.contains(needle),
+                "the error does not name {needle}: {text}"
+            );
+        }
+        let elsewhere: Vec<&BusError> = errors.iter().filter(|e| e.src != input_name).collect();
+        assert!(
+            elsewhere.is_empty(),
+            "an element other than the video input posted an error (not-negotiated or \
+             Internal data stream error would show here); bus: {bus_text}"
+        );
+        assert_eq!(
+            video_branch_in, 0,
+            "the video branch received {video_branch_in} buffers after the refusal"
+        );
+    } else {
+        assert!(
+            errors.is_empty(),
+            "a second caps event with the same codec posted an error: {bus_text}"
+        );
+        assert!(
+            video_branch_in >= MIN_IN_WINDOW,
+            "the video branch received {video_branch_in} buffers in {WINDOW:?} after the \
+             resolution change; the track should have kept recording"
+        );
+    }
+    drop(running);
+}
+
+#[test]
+fn a_recorder_video_track_that_changes_codec_is_refused_and_the_source_runs() {
+    run(Block::Recorder, "rec_codec", ("x265enc", 320, 240), true);
+}
+
+#[test]
+fn a_live_recorder_video_track_that_changes_codec_is_refused_and_the_source_runs() {
+    run(Block::LiveRecorder, "lrec_codec", ("x265enc", 320, 240), true);
+}
+
+#[test]
+fn a_recorder_video_track_that_keeps_its_codec_is_not_refused() {
+    run(Block::Recorder, "rec_same", ("x264enc", 640, 480), false);
+}
+
+#[test]
+fn a_live_recorder_video_track_that_keeps_its_codec_is_not_refused() {
+    run(Block::LiveRecorder, "lrec_same", ("x264enc", 640, 480), false);
+}
