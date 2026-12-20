@@ -230,6 +230,7 @@ fn caps_reaching_srtsink() -> CapsSeen {
 /// The guard. Reverting the strip puts `streamheader` back in these caps, and
 /// `srtsink` starts replaying a frozen PAT/PMT to every later caller.
 #[test]
+#[serial_test::serial(srt)]
 fn srtsink_receives_no_streamheader() {
     gst::init().unwrap();
     if !common::plugins_available(REQUIRED) {

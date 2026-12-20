@@ -141,6 +141,7 @@ fn issue_flow(port: u16) -> Flow {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn a_live_flow_into_srt_output_drops_no_frames_to_qos() {
     if common::skip_known_ci_failure(
         &["macos"],

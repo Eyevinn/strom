@@ -252,11 +252,13 @@ fn assert_survives_pid_change(decode: bool) {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn passthrough_input_survives_a_caller_with_a_different_audio_pid() {
     assert_survives_pid_change(false);
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn decode_input_survives_a_caller_with_a_different_audio_pid() {
     assert_survives_pid_change(true);
 }
