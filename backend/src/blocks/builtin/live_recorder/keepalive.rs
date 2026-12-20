@@ -243,6 +243,13 @@ impl Track {
                     q.set_result(&caps);
                     gst::PadProbeReturn::Handled
                 }
+                // The same for ACCEPT_CAPS: the parser behind the input refuses a
+                // codec it was not built for before its caps event arrives, which
+                // would stop the source with not-negotiated (#931).
+                Some(gst::QueryViewMut::AcceptCaps(q)) => {
+                    q.set_result(true);
+                    gst::PadProbeReturn::Handled
+                }
                 _ => gst::PadProbeReturn::Ok,
             });
         }

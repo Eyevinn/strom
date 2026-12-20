@@ -154,6 +154,19 @@ pub(crate) fn branch_guard_multiviewer(name: &str) -> Result<gst::Element, Block
     Ok(guard)
 }
 
+/// Latch `element`, a branch guard, from outside its streaming thread: its
+/// branch has been refused for a reason the guard cannot see in a flow return
+/// (a caps change the branch cannot carry). From now on the guard drops its
+/// input and the source keeps running. Returns whether this call latched it, so
+/// the caller reports once. An element that is not a guard is reported as
+/// latched by this call, because nothing else will drop its input.
+pub(crate) fn latch_input(element: &gst::Element) -> bool {
+    match element.downcast_ref::<BranchGuard>() {
+        Some(guard) => !guard.imp().latch(),
+        None => true,
+    }
+}
+
 /// Whether `element`, a guard, has latched. For tests only.
 #[cfg(test)]
 pub(crate) fn is_latched(element: &gst::Element) -> bool {
