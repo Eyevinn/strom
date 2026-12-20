@@ -9382,7 +9382,7 @@
         "properties": {
           "element_id": {
             "type": "string",
-            "description": "Element to fail: a standalone element id, or `block_id:element` for an element inside a block"
+            "description": "Element to fail: a standalone element id, or `block_id:element` for an\nelement inside a block"
           },
           "message": {
             "type": [
