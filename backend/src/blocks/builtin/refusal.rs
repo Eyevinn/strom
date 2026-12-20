@@ -126,11 +126,7 @@ pub(crate) fn refuse_video_codec_change(
         let gst::EventView::Caps(caps_event) = event.view() else {
             return gst::PadProbeReturn::Ok;
         };
-        let Some(arrived) = caps_event
-            .caps()
-            .structure(0)
-            .map(|s| s.name().to_string())
-        else {
+        let Some(arrived) = caps_event.caps().structure(0).map(|s| s.name().to_string()) else {
             return gst::PadProbeReturn::Ok;
         };
         let Some(first) = opened.get() else {
