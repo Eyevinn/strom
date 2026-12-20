@@ -13,6 +13,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 - Strip Switcher: two cuts at nearly the same time could shut the gate of the input the second cut had just opened, so that input showed no frames until the second cut finished. A cut now keeps open what another cut in progress shows (#1333).
 
 ### Changed
+- Flow start: when a flow fails to start because an element cannot reach READY or PLAYING, the error's `details` now also names each block (or element outside a block) that posted a bus error during the start, with the element's error text, and says when an NVIDIA (`nvcodec`) element could not open a GPU session, e.g. `block 'enc_pgm': could not open a GPU session: Could not initialize supporting library`. The response shape, status codes and `openapi.json` are unchanged; a failure without a bus error reads as before (#1362).
 - Audio Mixer: the main limiter now sits after the master fader and mute, not before them, so a master fader above unity (up to +6 dB) can no longer push program audio past the limiter's ceiling. The main meter still reads after the fader and the limiter. The limiter is on by default (`main_limiter_enabled` defaults to `true`, was `false`) and its threshold default is the shared -3 dB. Before, a hot mix with the limiter off, or a raised fader with it on, clipped the main output
 
 ### Upgrade notes

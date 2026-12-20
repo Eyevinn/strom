@@ -1,4 +1,4 @@
-use super::{PipelineError, PipelineManager};
+use super::{start_errors, PipelineError, PipelineManager};
 use crate::blocks::StopDrainFn;
 use crate::gst::{rtp_hdrext, thread_priority};
 use gstreamer as gst;
@@ -167,9 +167,24 @@ fn run_stop_drains(flows: Vec<StopDrains>, deadline: Duration) -> StopDrainOutco
 }
 
 impl PipelineManager {
+    /// The error for a start that failed in a state change: `summary`, then the
+    /// bus errors the pipeline posted meanwhile, which name the block and the
+    /// cause (#1362). With no bus error it is `summary` alone.
+    fn start_failure(&self, summary: String) -> PipelineError {
+        let errors = match self.pipeline.bus() {
+            Some(bus) => self.start_errors.settle(&bus),
+            None => Vec::new(),
+        };
+        match start_errors::describe(&errors) {
+            Some(text) => PipelineError::StateChange(format!("{}. {}", summary, text)),
+            None => PipelineError::StateChange(summary),
+        }
+    }
+
     /// Start the pipeline (set to PLAYING state).
     pub fn start(&mut self) -> Result<PipelineState, PipelineError> {
         info!("Starting pipeline: {}", self.flow_name);
+        self.start_errors.reset();
         info!("Pipeline has {} elements", self.elements.len());
 
         // Disable RTP header extension aggregation before any state changes, so
@@ -226,9 +241,9 @@ impl PipelineManager {
 
         // Set to READY state first to ensure aggregator request pads are fully initialized
         info!("Setting pipeline '{}' to READY state...", self.flow_name);
-        self.pipeline
-            .set_state(gst::State::Ready)
-            .map_err(|e| PipelineError::StateChange(format!("Failed to reach READY: {}", e)))?;
+        if let Err(e) = self.pipeline.set_state(gst::State::Ready) {
+            return Err(self.start_failure(format!("Failed to reach READY: {}", e)));
+        }
         info!("Pipeline in READY state");
 
         // Now apply pad properties (aggregator request pads are now accessible)
@@ -264,8 +279,10 @@ impl PipelineManager {
             }
         }
 
-        let state_change_success = state_change_result
-            .map_err(|e| PipelineError::StateChange(format!("Failed to start: {}", e)))?;
+        let state_change_success = match state_change_result {
+            Ok(success) => success,
+            Err(e) => return Err(self.start_failure(format!("Failed to start: {}", e))),
+        };
 
         if state_change_success == gst::StateChangeSuccess::NoPreroll {
             info!("Pipeline '{}' is live (NoPreroll)", self.flow_name);
@@ -295,7 +312,7 @@ impl PipelineManager {
                 "Pipeline '{}' failed to reach PLAYING state: {:?} (current: {:?}, pending: {:?})",
                 self.flow_name, e, current_state, pending_state
             );
-            return Err(PipelineError::StateChange(format!(
+            return Err(self.start_failure(format!(
                 "State change failed: {:?} - current: {:?}, pending: {:?}",
                 e, current_state, pending_state
             )));
