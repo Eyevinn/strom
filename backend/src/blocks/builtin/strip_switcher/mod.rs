@@ -77,9 +77,13 @@
 //!
 //! # Backend
 //!
-//! The property `backend` is `cpu` (the default) or `gpu`; any other value is
-//! refused.
+//! The property `backend` is `auto` (the default), `cpu` or `gpu`; any other
+//! value is refused.
 //!
+//! - `auto`: `gpu` when the host has all the GL elements and hardware OpenGL
+//!   (not a software renderer such as llvmpipe), otherwise `cpu`. It never fails
+//!   the build for missing GL, and logs its choice at info. A block with no
+//!   `backend` value is `auto`.
 //! - `cpu`: the strip is composed by the CPU `compositor`. GPU frames are
 //!   downloaded in front of each input's `videoconvert`.
 //! - `gpu`: the strip is composed by `glvideomixerelement`: each tile has a
@@ -88,7 +92,8 @@
 //!   selectors and the cut stay in system memory, exactly as with `cpu`, so the
 //!   outputs (`pgm_out`, `prv_out`, `strip_out`) are in system memory on both
 //!   backends, as with the `compositor` block's GPU backend. `gpu` on a host
-//!   without the GL elements fails the build; it does not fall back to `cpu`.
+//!   without the GL elements fails the build; it does not fall back to `cpu`
+//!   (only `auto` does).
 //!
 //! The gate in front of each input is the same on both: a hidden input is
 //! dropped before any upload, download or conversion. See `backend`.

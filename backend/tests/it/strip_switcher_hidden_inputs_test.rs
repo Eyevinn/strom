@@ -282,7 +282,7 @@ fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
     ) {
         return;
     }
-    run(None);
+    run(Some("cpu"));
 }
 
 /// The same run with the strip composed on the GPU (`backend` = `gpu`). Fails
