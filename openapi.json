@@ -7269,6 +7269,7 @@
           },
           {
             "type": "object",
+            "description": "A `kind` this build does not know, from a newer server. Never sent.",
             "required": [
               "kind"
             ],
