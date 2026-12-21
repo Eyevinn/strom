@@ -66,7 +66,7 @@ pub use element::{Element, ElementId, Link, MediaType, PropertyValue};
 pub use events::{AudioOutputMapping, ContainedFailure, StromEvent};
 pub use flow::{
     BlockHealth, BlockHealthCause, BlockHealthStatus, CpuAffinity, Flow, FlowId, ThreadPriority,
-    ThreadPriorityStatus,
+    ThreadPriorityStatus, WhipStallFault, WhipStallMedium,
 };
 pub use network::{
     Ipv4AddressInfo, Ipv6AddressInfo, NetworkInterfaceInfo, NetworkInterfacesResponse,
