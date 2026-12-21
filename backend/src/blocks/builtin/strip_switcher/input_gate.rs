@@ -400,7 +400,10 @@ mod tests {
             let ran_early = b_ran.load(Ordering::SeqCst);
             // Release A whatever the verdict, so the scope can end.
             release_tx.send(()).unwrap();
-            assert!(!ran_early, "cut B ran its apply step while cut A was inside its own");
+            assert!(
+                !ran_early,
+                "cut B ran its apply step while cut A was inside its own"
+            );
         });
         assert!(b_ran.load(Ordering::SeqCst), "cut B never ran");
     }

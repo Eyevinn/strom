@@ -1890,7 +1890,10 @@ mod tests {
             ("num_inputs", PropertyValue::UInt(6)),
             ("strip_inputs", PropertyValue::UInt(2)),
             ("backend", PropertyValue::String(backend.to_string())),
-            ("pgm_resolution", PropertyValue::String("160x90".to_string())),
+            (
+                "pgm_resolution",
+                PropertyValue::String("160x90".to_string()),
+            ),
         ])
         .unwrap();
         let pipeline = gst::Pipeline::new();
