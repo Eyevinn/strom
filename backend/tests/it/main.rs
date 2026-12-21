@@ -137,6 +137,7 @@ pub mod whep_output_latency_test;
 pub mod whep_output_level_change_test;
 pub mod whep_output_profile_filter_test;
 pub mod whep_output_unconnected_viewer_test;
+pub mod whip_health_wiring_test;
 pub mod whip_idle_slot_test;
 pub mod whip_output_latency_test;
 pub mod whip_output_video_test;
