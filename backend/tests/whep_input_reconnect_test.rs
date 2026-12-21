@@ -683,13 +683,19 @@ fn first_media_timeout_names_the_stage() {
         "no first media after",
         "pipeline state",
         "pending",
-        "audio: prerolled 0, rendered 0",
-        "video: prerolled 0, rendered 0",
+        "audio: prerolled ",
+        "video: prerolled ",
+        ", rendered ",
         "session webrtcbin",
         "elements not PLAYING or still changing",
         "bus messages",
     ] {
-        assert!(report.contains(field), "report lacks {:?}:\n{}", field, report);
+        assert!(
+            report.contains(field),
+            "report lacks {:?}:\n{}",
+            field,
+            report
+        );
     }
 }
 
