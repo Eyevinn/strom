@@ -646,6 +646,7 @@ fn run_with_gui(
         state.set_reachability(strom::capabilities::ReachabilitySettings {
             inbound_reachable: config.inbound_reachable,
         });
+        state.set_fault_injection(config.debug_fault_injection);
         state
             .media_downloads()
             .configure(config.media_download_settings());
@@ -928,6 +929,7 @@ async fn run_headless(
     state.set_reachability(strom::capabilities::ReachabilitySettings {
         inbound_reachable: config.inbound_reachable,
     });
+    state.set_fault_injection(config.debug_fault_injection);
     state
         .media_downloads()
         .configure(config.media_download_settings());
