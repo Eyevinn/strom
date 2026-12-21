@@ -85,6 +85,7 @@ const GL_ELEMENTS: &[&str] = &[
     "glupload",
     "glcolorconvert",
     "gldownload",
+    "glcolorscale",
 ];
 
 fn props(backend: Option<&str>) -> HashMap<String, PV> {
