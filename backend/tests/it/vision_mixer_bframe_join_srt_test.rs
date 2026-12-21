@@ -19,7 +19,11 @@
 //! after the flow started, as on the beta. It runs twice: with `superfast`, which makes
 //! B-frames (asserted: PTS step back in decode order, `CLAUDE.md`, #1265), and with
 //! `ultrafast`, the beta's setting, where the test only reports whether B-frames were
-//! present.
+//! present. Two more cases (#1525): `bframes=0` at the defaults, report only, and the
+//! B-frame sender with the mixer block's `min_upstream_latency` at 700 ms, which asserts
+//! the limits below. The cases at the block defaults report the gap and do not assert
+//! it away (maintainers' decision B on #1525: the hole at the defaults is accepted); they
+//! assert that every stage gets a buffer after the join.
 //!
 //! Test-only buffer probes (a measurement: the stage where a gap first shows is what
 //! the issue needs, and no product code reads these) record arrival time and PTS at
@@ -153,7 +157,10 @@ fn srt_input(id: &str, port: u16, audio_tracks: u64) -> strom_types::BlockInstan
 
 /// The flow of the issue: two SRT inputs into the GL mixer, program through the video
 /// encoder into the Live Recorder.
-fn beta_flow(tag: &str, port0: u16, port1: u16) -> Flow {
+///
+/// `min_upstream_latency` is the vision mixer block's property of that name, in ms;
+/// `None` leaves the block default.
+fn beta_flow(tag: &str, port0: u16, port1: u16, min_upstream_latency: Option<u64>) -> Flow {
     let mut flow = Flow::new(format!("vm_beta_{tag}"));
     flow.blocks.push(srt_input("in0", port0, 1));
     flow.blocks.push(srt_input("in1", port1, 0));
@@ -168,6 +175,11 @@ fn beta_flow(tag: &str, port0: u16, port1: u16) -> Flow {
     mixer
         .properties
         .insert("multiview_resolution".into(), PV::String("640x360".into()));
+    if let Some(ms) = min_upstream_latency {
+        mixer
+            .properties
+            .insert("min_upstream_latency".into(), PV::UInt(ms));
+    }
     flow.blocks.push(mixer);
 
     flow.blocks.push(block(
@@ -546,13 +558,13 @@ struct Sender {
     frames: Arc<AtomicUsize>,
 }
 
-fn build_sender(port: u16, preset: &str) -> Sender {
+fn build_sender(port: u16, preset: &str, bframes: u32) -> Sender {
     let pipeline = gst::parse::launch(&format!(
         "mpegtsmux name=mux ! srtsink name=caller uri=srt://127.0.0.1:{port}?mode=caller \
          latency=500 sync=false \
          videotestsrc is-live=true pattern=ball ! \
          video/x-raw,format=I420,width=1280,height=720,framerate={FPS}/1 ! \
-         x264enc name=venc speed-preset={preset} bframes=2 b-adapt=false rc-lookahead=5 \
+         x264enc name=venc speed-preset={preset} bframes={bframes} b-adapt=false rc-lookahead=5 \
          key-int-max=30 ! video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! \
          queue ! mux. \
          audiotestsrc is-live=true ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! \
@@ -645,9 +657,27 @@ struct Stage {
     log: Log,
 }
 
-/// `preset` is the x264 speed preset of the sender. `expect_b_frames` asserts that it
-/// made B-frames; otherwise the line `BFRAME_BETA .. B-frames in the source` says.
-fn run(tag: &'static str, preset: &'static str, expect_b_frames: bool) {
+/// One run of the beta flow.
+#[derive(Clone, Copy)]
+struct Case {
+    tag: &'static str,
+    /// The x264 speed preset of the sender.
+    preset: &'static str,
+    /// The sender's x264 `bframes`.
+    bframes: u32,
+    /// Asserts that the sender made B-frames; otherwise the line
+    /// `BFRAME_BETA .. B-frames in the source` says.
+    expect_b_frames: bool,
+    /// The vision mixer block's `min_upstream_latency` in ms; `None` is the block default.
+    min_upstream_latency: Option<u64>,
+    /// Asserts that the program, the recorder's input and the recording have no gap. A
+    /// case at the block defaults does not: the maintainers accepted the hole at the
+    /// defaults (#1525, decision B), so it reports the gaps and asserts only that every
+    /// stage gets a buffer after the join.
+    assert_no_gap: bool,
+}
+
+fn run(case: Case) {
     gst::init().unwrap();
     common::init_static_plugins();
     common::require_elements(REQUIRED);
@@ -667,22 +697,27 @@ fn run(tag: &'static str, preset: &'static str, expect_b_frames: bool) {
     let handle = runtime.handle().clone();
     let failures = with_deadline(RUN_DEADLINE, &phase, move || {
         let _runtime_context = handle.enter();
-        run_flow(tag, preset, expect_b_frames, &phase_for_run)
+        run_flow(case, &phase_for_run)
     });
     assert!(
         failures.is_empty(),
-        "program stopped at the join in the beta setup of #1525 ({tag}, x264 {preset}):\n{}",
+        "program stopped at the join in the beta setup of #1525 ({}, x264 {}):\n{}",
+        case.tag,
+        case.preset,
         failures.join("\n")
     );
 }
 
 /// The run itself. Returns what failed, after every measurement is reported.
-fn run_flow(
-    tag: &str,
-    preset: &str,
-    expect_b_frames: bool,
-    phase: &Arc<Mutex<String>>,
-) -> Vec<String> {
+fn run_flow(case: Case, phase: &Arc<Mutex<String>>) -> Vec<String> {
+    let Case {
+        tag,
+        preset,
+        bframes,
+        expect_b_frames,
+        min_upstream_latency,
+        assert_no_gap,
+    } = case;
     strom::gpu::detect_gpu_capabilities();
     let port0 = srt_port(None);
     let port1 = srt_port(Some(port0));
@@ -696,7 +731,7 @@ fn run_flow(
         std::thread::spawn(move || ml.run())
     };
     set_phase(phase, "building the flow with the real blocks");
-    let flow = beta_flow(tag, port0, port1);
+    let flow = beta_flow(tag, port0, port1, min_upstream_latency);
     let manager = common::manager::build_with(
         &flow,
         strom::events::EventBroadcaster::with_capacity(4096),
@@ -769,7 +804,7 @@ fn run_flow(
     let latency_before = flow_latency(&pipeline);
 
     set_phase(phase, "starting the SRT caller pipeline");
-    let sender = build_sender(port0, preset);
+    let sender = build_sender(port0, preset, bframes);
     sender
         .pipeline
         .set_state(gst::State::Playing)
@@ -846,9 +881,11 @@ fn run_flow(
 
     // Report.
     report(&format!(
-        "BFRAME_BETA {tag}: x264 speed-preset {preset}, bframes=2: {b_frames} B-frames in \
-         {sent_frames} frames at the sender's encoder (B-frames present: {})",
-        b_frames > 0
+        "BFRAME_BETA {tag}: x264 speed-preset {preset}, bframes={bframes}: {b_frames} B-frames in \
+         {sent_frames} frames at the sender's encoder (B-frames present: {}); vision mixer \
+         min_upstream_latency {}",
+        b_frames > 0,
+        min_upstream_latency.map_or("default".to_string(), |ms| format!("{ms} ms"))
     ));
     report(&format!(
         "BFRAME_BETA {tag}: decoder factories in the flow: {decoders:?}"
@@ -948,9 +985,10 @@ fn run_flow(
         if gaps.count == 0 {
             failures.push(format!("stage {}: no buffer after the join", stage.name));
         }
-        // Criterion: the mixer src has no gap over one frame plus the tolerance. The
-        // other stages are reported, to name where a gap first shows.
-        if stage.name == "mixer_src" {
+        // Criterion, in a case with `assert_no_gap`: the mixer src has no gap over one
+        // frame plus the tolerance. The other stages are reported, to name where a gap
+        // first shows.
+        if assert_no_gap && stage.name == "mixer_src" {
             if gaps.wall > arrival_limit {
                 failures.push(format!(
                     "mixer src: largest arrival gap {:?} over {arrival_limit:?}",
@@ -965,7 +1003,7 @@ fn run_flow(
             }
         }
     }
-    if recorder_arrival_gap >= RECORDER_QUIET {
+    if assert_no_gap && recorder_arrival_gap >= RECORDER_QUIET {
         failures.push(format!(
             "recorder video input: gap of {recorder_arrival_gap:?} reaches the keep-alive's \
              {RECORDER_QUIET:?}, where the Live Recorder logs \"video 0 has been quiet\""
@@ -1010,7 +1048,7 @@ fn run_flow(
             samples.len()
         ));
         let file_limit = FRAME_INTERVAL + TOLERANCE;
-        if Duration::from_nanos(gap.nseconds()) > file_limit {
+        if assert_no_gap && Duration::from_nanos(gap.nseconds()) > file_limit {
             failures.push(format!(
                 "recording: video sample gap {gap:?} ending {gap_at:?} into the file, over \
                  {file_limit:?}"
@@ -1021,16 +1059,67 @@ fn run_flow(
     failures
 }
 
+// The two cases at the block defaults report the hole and do not assert it away: the
+// maintainers accepted it (#1525, decision B). They still assert that every stage gets
+// a buffer after the join.
 #[test]
 #[serial_test::serial(srt)]
 #[serial_test::serial(gl)]
 fn program_keeps_going_when_a_bframe_srt_source_joins_in_the_beta_setup() {
-    run("bframes", "superfast", true);
+    run(Case {
+        tag: "bframes",
+        preset: "superfast",
+        bframes: 2,
+        expect_b_frames: true,
+        min_upstream_latency: None,
+        assert_no_gap: false,
+    });
 }
 
 #[test]
 #[serial_test::serial(srt)]
 #[serial_test::serial(gl)]
 fn program_keeps_going_when_the_betas_ultrafast_srt_source_joins_in_the_beta_setup() {
-    run("ultrafast", "ultrafast", false);
+    run(Case {
+        tag: "ultrafast",
+        preset: "ultrafast",
+        bframes: 2,
+        expect_b_frames: false,
+        min_upstream_latency: None,
+        assert_no_gap: false,
+    });
+}
+
+/// Case 1 of #1525: a sender without B-frames at the mixer defaults. Report only: it
+/// settles whether the hole at the join comes from the SRT latency or from B-frames.
+#[test]
+#[serial_test::serial(srt)]
+#[serial_test::serial(gl)]
+fn program_gap_at_the_join_without_bframes_is_reported() {
+    run(Case {
+        tag: "bframes0",
+        preset: "superfast",
+        bframes: 0,
+        expect_b_frames: false,
+        min_upstream_latency: None,
+        assert_no_gap: false,
+    });
+}
+
+/// Case 2 of #1525: the B-frame sender with the vision mixer's `min_upstream_latency`
+/// at 700 ms, a value to try (the chain latency seen on the join was 533 to 600 ms).
+/// Asserts the no-gap limits at the mixer src and in the recording; the flow latency
+/// before the join is in the report.
+#[test]
+#[serial_test::serial(srt)]
+#[serial_test::serial(gl)]
+fn program_keeps_going_when_a_bframe_srt_source_joins_with_min_upstream_latency_700() {
+    run(Case {
+        tag: "bframes_min_upstream_700",
+        preset: "superfast",
+        bframes: 2,
+        expect_b_frames: true,
+        min_upstream_latency: Some(700),
+        assert_no_gap: true,
+    });
 }
