@@ -336,6 +336,7 @@ fn session_generation(name: &str) -> Option<u64> {
 /// the session the flow started with, is not matched: a flow that starts while
 /// the server is down keeps its error. The element is found by its factory, not
 /// by a name prefix (#1357); the name is read only for the generation.
+#[allow(dead_code)] // DO NOT MERGE: revert check, the bus handler no longer calls this
 pub(crate) fn in_rebuilt_session(object: &gst::Object) -> bool {
     let mut current = Some(object.clone());
     while let Some(o) = current {

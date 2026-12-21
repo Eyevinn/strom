@@ -1,7 +1,6 @@
 use super::warning_gate::{mask_digits, WarningGate, WARNING_REPEAT_INTERVAL};
 use super::PipelineManager;
 use crate::blocks::builtin::branch_guard::{contain_branch_of, contained_failure_from_details};
-use crate::blocks::builtin::whip::output::whipsink::in_rebuilt_session;
 use crate::gst::flow_error::identify_first_flow_error;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -130,28 +129,6 @@ impl PipelineManager {
                     let error_msg = err.error().to_string();
                     let debug_info = err.debug();
                     let source = err.src().map(|s| s.name().to_string());
-
-                    // An error from a WHIP Output session the reconnect supervisor
-                    // rebuilt is part of the recovery the block does by itself, not
-                    // the flow's failure (ADR-020, #1564). A warning, and not a
-                    // contained one: `contained` would mark the output stopped for
-                    // good in a consumer, and the block is still recovering.
-                    if err.src().is_some_and(in_rebuilt_session) {
-                        warn!(
-                            "Error from a rebuilt WHIP Output session in flow '{}', reported as a warning: {} (debug: {:?}, source: {:?})",
-                            flow_name, error_msg, debug_info, source
-                        );
-                        events.broadcast(StromEvent::PipelineWarning {
-                            flow_id,
-                            warning: format!(
-                                "{} (WHIP Output session being reconnected)",
-                                error_msg
-                            ),
-                            source,
-                            contained: None,
-                        });
-                        return;
-                    }
 
                     // An error from an element in a branch a guard contains is
                     // the branch's failure, not the flow's: it is reported as a
