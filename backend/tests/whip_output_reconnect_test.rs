@@ -610,9 +610,8 @@ fn answer_not_found(mut stream: TcpStream) -> bool {
             Ok(n) => received.extend_from_slice(&buf[..n]),
         }
     }
-    let _ = stream.write_all(
-        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-    );
+    let _ = stream
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     head.starts_with("post ")
 }
 
@@ -652,33 +651,40 @@ fn publisher_flow(endpoint: &str) -> Flow {
                 ("bframes", PropertyValue::UInt(0)),
                 ("key-int-max", PropertyValue::UInt(25)),
                 ("tune", PropertyValue::String("zerolatency".to_string())),
-                ("speed-preset", PropertyValue::String("ultrafast".to_string())),
+                (
+                    "speed-preset",
+                    PropertyValue::String("ultrafast".to_string()),
+                ),
             ],
         ),
     ];
+    let properties: HashMap<String, PropertyValue> = [
+        (
+            "implementation".to_string(),
+            PropertyValue::String("whipsink".to_string()),
+        ),
+        (
+            "whip_endpoint".to_string(),
+            PropertyValue::String(endpoint.to_string()),
+        ),
+        ("num_video_tracks".to_string(), PropertyValue::UInt(1)),
+        (
+            "receiver_report_timeout".to_string(),
+            PropertyValue::Int(REPORT_TIMEOUT_SECS),
+        ),
+    ]
+    .into();
+    // The static definition lists only `audio_in`; `video_in` exists because
+    // `num_video_tracks` is 1. The API fills this in when it saves a flow.
+    let computed_external_pads = WHIPOutputBuilder.get_external_pads(&properties);
     flow.blocks.push(BlockInstance {
         id: INSTANCE.to_string(),
         block_definition_id: "builtin.whip_output".to_string(),
         name: None,
-        properties: [
-            (
-                "implementation".to_string(),
-                PropertyValue::String("whipsink".to_string()),
-            ),
-            (
-                "whip_endpoint".to_string(),
-                PropertyValue::String(endpoint.to_string()),
-            ),
-            ("num_video_tracks".to_string(), PropertyValue::UInt(1)),
-            (
-                "receiver_report_timeout".to_string(),
-                PropertyValue::Int(REPORT_TIMEOUT_SECS),
-            ),
-        ]
-        .into(),
+        properties,
         position: strom_types::block::Position { x: 400.0, y: 100.0 },
         runtime_data: None,
-        computed_external_pads: None,
+        computed_external_pads,
     });
     for (from, to) in [
         ("asrc:src", "whip:audio_in"),
@@ -767,8 +773,8 @@ async fn whip_output_flow_reports_no_pipeline_error_while_reconnecting() {
     let flow_id = flow.id;
     let events = EventBroadcaster::with_capacity(256);
     let mut rx = events.subscribe();
-    let mut manager = common::manager::build_with(&flow, events, std::env::temp_dir())
-        .expect("build the flow");
+    let mut manager =
+        common::manager::build_with(&flow, events, std::env::temp_dir()).expect("build the flow");
     manager.start().expect("start the flow");
     let mut reported = Reported::default();
 
