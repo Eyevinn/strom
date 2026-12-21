@@ -9,6 +9,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use strom_types::FlowId;
 
+/// One registration in the test-only record: (element name, block id).
+#[cfg(test)]
+type Registration = (String, Option<String>);
+
 /// Information about a registered GStreamer streaming thread.
 #[derive(Debug, Clone)]
 pub struct ThreadInfo {
@@ -44,7 +48,7 @@ pub struct ThreadRegistry {
     /// tests that cannot catch a short-lived thread while it is registered.
     /// Not shared with production code: the field exists only in test builds.
     #[cfg(test)]
-    filed: Arc<RwLock<Vec<(String, Option<String>)>>>,
+    filed: Arc<RwLock<Vec<Registration>>>,
 }
 
 impl ThreadRegistry {
