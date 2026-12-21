@@ -5,17 +5,21 @@
 //!
 //! Diagnosis only (#1277): no assertion, the RESULT line is the output.
 //!
-//! Exploratory for now: parameters come from the environment.
-//! - `STALL_EARLY_S`: how long the caller runs before the receiver (30).
-//! - `STALL_CALLER`: `leaky` (Strom's SRT output, #1259) or `blocking` (a bare
-//!   `srtsink`, Strom 0.8.1) (`leaky`).
-//! - `STALL_SYNC`: receiver sinks sync (true).
-//! - `STALL_RUN_S`: how long to watch after the receiver starts (60).
-//! - `STALL_DECODE`: the block's `decode` property (true).
-//! - `STALL_RECEIVER_FIRST`: control, start the receiver 3 s before the
-//!   caller instead (false).
+//! The temporary CI form runs a fixed matrix (see `late_caller_with_synced_consumer`):
+//! caller running 10 s before the receiver, watched for 30 s, with a leaky or a
+//! blocking caller, synced or free-running sinks, `decode` on or off, and a
+//! receiver-first control.
 
 use crate::common;
+
+// TEMPORARY (#1277 diagnosis): libtest captures `eprintln!` of a passing test;
+// write to the real stderr so the CI log shows the RESULT lines.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -44,13 +48,6 @@ const REQUIRED: &[&str] = &[
     "queue",
     "fakesink",
 ];
-
-fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
 
 fn srt_port() -> u16 {
     let spread = (std::process::id() % 500) as u16 * 20;
@@ -84,7 +81,7 @@ fn running_time(pad: &gst::Pad, pts: gst::ClockTime) -> Option<i64> {
     })
 }
 
-fn build_receiver(port: u16, sync: bool) -> Receiver {
+fn build_receiver(port: u16, sync: bool, decode: bool) -> Receiver {
     let mut props: HashMap<String, PropertyValue> = HashMap::new();
     props.insert(
         "srt_uri".to_string(),
@@ -93,7 +90,7 @@ fn build_receiver(port: u16, sync: bool) -> Receiver {
     props.insert("latency".to_string(), PropertyValue::Int(125));
     props.insert(
         "decode".to_string(),
-        PropertyValue::Bool(env("STALL_DECODE", true)),
+        PropertyValue::Bool(decode),
     );
 
     let ctx = BlockBuildContext::new(vec![], "all".to_string());
@@ -208,29 +205,49 @@ fn caller_stats(caller: &gst::Pipeline) -> (u64, u64) {
     (get("packets-sent"), get("packets-sent-dropped"))
 }
 
+/// TEMPORARY (#1277 diagnosis): runs the matrix below so PR CI on Linux and
+/// macOS executes the repro several times. Reverted to `#[ignore]` before merge.
 #[test]
 #[serial_test::serial(srt)]
-#[ignore = "diagnosis of #1277 (SRT listener stops acknowledging a reconnecting caller): 90 s, run by hand or by a temporary un-ignore in CI"]
 fn late_caller_with_synced_consumer() {
+    gst::init().unwrap();
+    // Only for this test, no global env change: decodebin, multiqueue and the
+    // sinks at INFO, the rest at WARNING. Restored at the end.
+    let previous = gst::log::get_default_threshold();
+    gst::log::set_threshold_from_string("2,decodebin:4,multiqueue:4,basesink:4,fakesink:4", true);
+    // (early_s, leaky, sync, run_s, receiver_first, decode): the failing case
+    // three times, an un-synced sink, no decoder, and the receiver-first control.
+    let cases = [
+        (10u64, true, true, 30u64, false, true),
+        (10, true, true, 30, false, true),
+        (10, true, true, 30, false, true),
+        (10, true, false, 30, false, true),
+        (10, true, true, 30, false, false),
+        (10, false, true, 30, false, true),
+        (10, true, true, 30, true, true),
+    ];
+    for (early, leaky, sync, run, receiver_first, decode) in cases {
+        run_case(early, leaky, sync, run, receiver_first, decode);
+    }
+    // `reset = true` drops the per-category thresholds set above.
+    gst::log::set_threshold_from_string("", true);
+    gst::log::set_default_threshold(previous);
+}
+
+fn run_case(early: u64, leaky: bool, sync: bool, run: u64, receiver_first: bool, decode: bool) {
     gst::init().unwrap();
     common::init_static_plugins();
     if !common::plugins_available(REQUIRED) {
         panic!("missing elements");
     }
-    let early = env("STALL_EARLY_S", 30u64);
-    let leaky = env("STALL_CALLER", "leaky".to_string()) == "leaky";
-    let sync = env("STALL_SYNC", true);
-    let run = env("STALL_RUN_S", 60u64);
-
-    let receiver_first = env("STALL_RECEIVER_FIRST", false);
     eprintln!(
-        "case: early={early}s caller={} sync={sync} receiver_first={receiver_first} gst={}",
+        "case: early={early}s decode={decode} caller={} sync={sync} receiver_first={receiver_first} gst={}",
         if leaky { "leaky" } else { "blocking" },
         gst::version_string()
     );
 
     let port = srt_port();
-    let r = build_receiver(port, sync);
+    let r = build_receiver(port, sync, decode);
     let caller = if receiver_first {
         r.pipeline
             .set_state(gst::State::Playing)
@@ -298,7 +315,7 @@ fn late_caller_with_synced_consumer() {
         prev = (sent, dropped);
     }
     eprintln!(
-        "RESULT early={early} caller={} sync={sync} receiver_first={receiver_first}: sent {sent_total} dropped {dropped_total} ({:.1} %)",
+        "RESULT early={early} decode={decode} caller={} sync={sync} receiver_first={receiver_first}: sent {sent_total} dropped {dropped_total} ({:.1} %)",
         if leaky { "leaky" } else { "blocking" },
         100.0 * dropped_total as f64 / sent_total.max(1) as f64
     );
