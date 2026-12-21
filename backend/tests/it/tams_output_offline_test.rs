@@ -605,7 +605,11 @@ fn assert_live_layout(puts: &[serde_json::Value], instance_id: &str, segment_flo
             .map(|i| (i, puts[i].clone()))
             .unwrap_or_else(|| panic!("flow {} never registered: {:#?}", flow, puts))
     };
-    assert_eq!(segment_flow, id("mux"), "the segments are on the muxed flow");
+    assert_eq!(
+        segment_flow,
+        id("mux"),
+        "the segments are on the muxed flow"
+    );
     let (mux_at, mux) = last_put(&id("mux"));
     assert_eq!(mux["format"], "urn:x-nmos:format:multi");
 
