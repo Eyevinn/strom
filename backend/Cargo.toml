@@ -276,6 +276,11 @@ path = "tests/qos_probe_criticals_test.rs"
 name = "stinger_software_decode_test"
 path = "tests/stinger_software_decode_test.rs"
 
+# Registers a failing-start stand-in under the real nvh264enc name.
+[[test]]
+name = "start_error_gpu_cause_test"
+path = "tests/start_error_gpu_cause_test.rs"
+
 # Registers a cudadownload stand-in under the real name.
 [[test]]
 name = "thumbnail_tap_cuda_test"
@@ -325,6 +330,13 @@ path = "tests/vision_mixer_input_format_cuda_test.rs"
 [[test]]
 name = "vision_mixer_input_format_test"
 path = "tests/vision_mixer_input_format_test.rs"
+
+# Aborts the process when the containment it guards fails: a buffer that reaches the
+# multiview compositor without a segment trips an assertion in GstVideoAggregator
+# (g_assert, SIGABRT), which ended the shared `it` binary on unrelated PRs (#1568).
+[[test]]
+name = "vision_mixer_multiview_containment_test"
+path = "tests/vision_mixer_multiview_containment_test.rs"
 
 # Measures its own process's CPU use.
 [[test]]
