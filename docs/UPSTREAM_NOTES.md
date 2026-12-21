@@ -727,6 +727,29 @@ workaround can go once we move past that version.
 - **Found in:** #1252, #1514. Strom registers the RTP plugin first
   (`strom::gst::register_static_plugins`).
 
+### `whipserversrc` (webrtcsrc, WHIP server signaller): stopping it from a tokio worker aborts the process
+- **Seen on:** gst-plugin-webrtc 0.15.4, tokio 1.54.1, GStreamer 1.28 (Linux CI image). Other
+  platforms and 1.22 not checked.
+- **Symptom:** `set_state(Null)` on a pipeline holding a `whipserversrc`, called from a thread
+  that drives a tokio runtime (a `#[tokio::test(flavor = "multi_thread")]` body), panics with
+  "Cannot start a runtime from within a runtime". The panic is raised inside GStreamer's
+  `extern "C"` state-change callback, so it cannot unwind: "panic in a function that cannot
+  unwind", SIGABRT, and the whole test binary stops. Seen once, CI job 156744291449, test
+  `whip_output_flow_reports_no_pipeline_error_while_reconnecting`.
+- **Repro:** untested as `gst-launch` (it needs a tokio caller). In Rust: inside a multi-thread
+  tokio test, play a pipeline `whipserversrc ! fakesink`, then set it to NULL on the test's own
+  thread.
+- **Hint (from the backtrace, source not read further):** the state change reaches
+  `webrtcsrc/imp.rs:2267`, `:1704`, `:1967`, then the WHIP signaller's stop, which calls
+  `Runtime::block_on` on the plugin's runtime at `whip_signaller/imp.rs:1162`. tokio refuses
+  `block_on` on a thread that already runs a runtime.
+- **Tests:** `whip_output_reconnect_test` stops its server and client pipelines on a plain
+  `std::thread`, which is the workaround. Not checked: whether any Strom product path stops a
+  `whipserversrc` from a tokio worker (the WHIP Input block's own shutdown path was not read for
+  this entry).
+- **Upstream:** not searched, not reported.
+- **Found in:** #1593, for #1564.
+
 ## Data flow
 
 ### `GstAggregator` stops on `not-negotiated` without posting to the bus
