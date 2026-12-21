@@ -14,6 +14,7 @@ use crate::common;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
 use std::collections::HashMap;
 use strom::blocks::builtin::strip_switcher::{
     missing_on_this_host, resolve, Backend, Resolved, Settings, StripSwitcherBuilder,
@@ -267,6 +268,92 @@ fn a_gl_memory_input_stays_in_gl_memory_up_to_the_selector() {
     for caps in [into_queue, seen] {
         let caps = caps.expect("no caps reached the selector");
         assert!(caps.to_string().contains("memory:GLMemory"), "{}", caps);
+    }
+}
+
+/// Caps with no pixel aspect ratio mean square pixels, and that is what
+/// reaches the selector's queue and the strip mixer; a stated ratio is kept.
+/// Without the block stating it, the GL converter picks the lowest ratio
+/// downstream offers, and the strip and the buses show no picture.
+#[test]
+#[serial_test::serial(gl)]
+fn an_input_without_a_pixel_aspect_ratio_has_square_pixels_on_the_gpu() {
+    if !common::gl_available(GL_ELEMENTS) {
+        return;
+    }
+    let square = gst::Fraction::new(1, 1);
+    let wide = gst::Fraction::new(4, 3);
+    for (stated, expected) in [(None, square), (Some(wide), wide)] {
+        let (r, _) = gpu(&[("num_inputs", PV::UInt(1))]);
+        let pipeline = gst::Pipeline::new();
+        for (_, e) in &r.elements {
+            pipeline.add(e).unwrap();
+        }
+        let pad = |id: &str, name: &str| {
+            let e = pipeline.by_name(id).unwrap();
+            e.static_pad(name)
+                .or_else(|| e.request_pad_simple(name))
+                .unwrap_or_else(|| panic!("no pad {}.{}", id, name))
+        };
+        for (from, to) in &r.internal_links {
+            pad(&from.element_id, from.pad_name.as_deref().unwrap())
+                .link(&pad(&to.element_id, to.pad_name.as_deref().unwrap()))
+                .unwrap_or_else(|e| panic!("{:?} -> {:?}: {:?}", from, to, e));
+        }
+        let mut caps = gst::Caps::builder("video/x-raw")
+            .field("format", "GRAY8")
+            .field("width", 320i32)
+            .field("height", 180i32)
+            .field("framerate", gst::Fraction::new(25, 1));
+        if let Some(par) = stated {
+            caps = caps.field("pixel-aspect-ratio", par);
+        }
+        let src = gst_app::AppSrc::builder()
+            .is_live(true)
+            .format(gst::Format::Time)
+            .do_timestamp(true)
+            .caps(&caps.build())
+            .build();
+        pipeline.add(&src).unwrap();
+        src.static_pad("src")
+            .unwrap()
+            .link(&pad("t:queue_0", "sink"))
+            .unwrap();
+        for id in ["t:pgm_caps", "t:strip_caps"] {
+            let sink = gst::ElementFactory::make("fakesink").build().unwrap();
+            sink.set_property("async", false);
+            pipeline.add(&sink).unwrap();
+            pad(id, "src")
+                .link(&sink.static_pad("sink").unwrap())
+                .unwrap();
+        }
+        pipeline.set_state(gst::State::Playing).unwrap();
+        src.push_buffer(gst::Buffer::from_slice(vec![0u8; 320 * 180]))
+            .unwrap();
+        // The bus queue behind the tee, and the strip mixer's tile pad.
+        let mixer_pad = links(&r)
+            .into_iter()
+            .find(|l| l.2 == "t:strip_mixer")
+            .map(|l| pad(&l.2, &l.3))
+            .expect("a link into the strip mixer");
+        let ends = [pad("t:pgm_queue_0", "sink"), mixer_pad];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while ends.iter().any(|p| p.current_caps().is_none())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let seen: Vec<_> = ends.iter().map(|p| p.current_caps()).collect();
+        let _ = pipeline.set_state(gst::State::Null);
+        for caps in seen {
+            let caps = caps.expect("no caps reached the end of the input's chain");
+            let par = caps
+                .structure(0)
+                .unwrap()
+                .get::<gst::Fraction>("pixel-aspect-ratio")
+                .unwrap_or(square);
+            assert_eq!(par, expected, "{}", caps);
+        }
     }
 }
 
