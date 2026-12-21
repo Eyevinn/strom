@@ -285,6 +285,65 @@ pub(crate) fn watch_rtpbin(
     true
 }
 
+/// Report what `element` can tell about its session to `watch`: the connection
+/// state of a webrtcbin and the RTCP reports on an rtpbin. `reports_counted` is
+/// set once an rtpbin whose reports are counted has been seen.
+///
+/// Matches on the factory, not the instance name: whipsink names its webrtcbin
+/// "whip-webrtcbin", which a name prefix test misses, so the session never
+/// looked connected and was rebuilt after the attempt timeout (#1357).
+pub(crate) fn watch_session_element(
+    element: &gst::Element,
+    watch: &Arc<SessionWatch>,
+    reports_counted: &AtomicBool,
+    generation: u64,
+) {
+    let factory = element.factory().map(|f| f.name().to_string());
+    let factory = factory.as_deref();
+    if factory == Some("webrtcbin") {
+        watch_webrtcbin(element, watch, generation);
+    } else if factory == Some("rtpbin") {
+        if watch_rtpbin(element, watch, generation) {
+            reports_counted.store(true, Ordering::SeqCst);
+        } else {
+            warn!(
+                "this rtpbin has no on-ssrc-active signal (GStreamer {}), so a session that \
+                 loses its receiver is not detected; ICE failure still is",
+                gst::version_string()
+            );
+        }
+    }
+}
+
+/// [`watch_session_element`] for everything in `root`, now and as it grows. An
+/// element added later may be a bin that already holds its children (a
+/// webrtcbin holds its rtpbin), and a deep-element-added signal announces only
+/// the bin, so the children are looked at as well. The handler keeps no
+/// reference to any element.
+pub(crate) fn watch_tree(
+    root: &gst::Bin,
+    watch: &Arc<SessionWatch>,
+    reports_counted: &Arc<AtomicBool>,
+    generation: u64,
+) {
+    for element in root.iterate_recurse().into_iter().flatten() {
+        watch_session_element(&element, watch, reports_counted, generation);
+    }
+    let watch = Arc::clone(watch);
+    let reports_counted = Arc::clone(reports_counted);
+    root.connect("deep-element-added", false, move |values| {
+        // A malformed emission must not panic inside a GObject callback.
+        let element = values.get(2).and_then(|v| v.get::<gst::Element>().ok())?;
+        watch_session_element(&element, &watch, &reports_counted, generation);
+        if let Some(bin) = element.downcast_ref::<gst::Bin>() {
+            for child in bin.iterate_recurse().into_iter().flatten() {
+                watch_session_element(&child, &watch, &reports_counted, generation);
+            }
+        }
+        None
+    });
+}
+
 /// The flow a block's element is in, as the supervisor sees it. Finds the
 /// pipeline once and keeps only a weak reference to it.
 pub(crate) struct FlowTracker {

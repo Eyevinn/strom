@@ -111,8 +111,9 @@ pub fn resolve(backend: Backend, missing_gl_element: Option<&str>, hardware_gl: 
     }
 }
 
-/// The registry's answer for [`missing_gl_element`] on this host.
-fn missing_on_this_host() -> Option<&'static str> {
+/// The registry's answer for [`missing_gl_element`] on this host. Public so a
+/// test can ask what `auto` resolves to here without a second rule.
+pub fn missing_on_this_host() -> Option<&'static str> {
     let registry = gst::Registry::get();
     missing_gl_element(|name| {
         registry
