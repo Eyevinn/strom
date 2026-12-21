@@ -3,7 +3,9 @@
 //!
 //! - the segment times are `start_tai` plus running time, one continuous
 //!   timerange as long as the file, whose segments carry the flow time in
-//!   their MPEG-TS timestamps (#1536);
+//!   their MPEG-TS timestamps and are registered with its `ts_offset`
+//!   (#1536), in the same multi-flow layout as a live write;
+//! - with no start given, the timerange starts at host TAI;
 //! - two flows at once write two sources and do not mix them;
 //! - a gateway that answers slowly makes the producer wait: the pipeline's EOS
 //!   comes late and nothing is parked on disk while the flow runs;
@@ -29,6 +31,7 @@ use std::time::{Duration, Instant};
 use strom::blocks::builtin::tams_output::{segment_dir, TamsOutputBuilder};
 use strom::blocks::{BlockBuildContext, BlockBuilder};
 use strom::events::EventBroadcaster;
+use strom::tams::tai_mapping::HostTai;
 use strom_types::PropertyValue;
 
 use gstreamer as gst;
@@ -54,9 +57,28 @@ const FRAME_NS: u64 = 40_000_000;
 const AUDIO_FRAME_NS: u64 = 22_000_000;
 const VIDEO_PID: u16 = 0x41;
 const AUDIO_PID: u16 = 0x42;
+/// The 33-bit PTS counter.
+const WRAP: u64 = 1 << 33;
+/// One video frame at 25 fps, and one AAC frame at 48 kHz (and 1 ms for
+/// rounding), in 90 kHz ticks.
+const VIDEO_TICKS: u64 = 3_600;
+const AUDIO_TICKS: u64 = 1_920 + 90;
+/// An upload that is not answered within any test's bound. The TAMS client
+/// gives a request up after 30 s, which would make room in the upload channel,
+/// so the tests that use this finish before then.
+const HUNG: Duration = Duration::from_secs(3600);
 
 type Registered = Arc<Mutex<Vec<(String, String)>>>;
 type Segments = Arc<Mutex<Vec<(String, axum::body::Bytes)>>>;
+
+/// What else the stub keeps of what it was sent.
+#[derive(Clone, Default)]
+struct Recorded {
+    /// Each flow registration body (`PUT /flows/{id}`), in order.
+    flows: Arc<Mutex<Vec<serde_json::Value>>>,
+    /// Each segment registration's `(timerange, ts_offset)`.
+    ts_offsets: Arc<Mutex<Vec<(String, Option<String>)>>>,
+}
 
 #[derive(Clone)]
 struct Stub {
@@ -65,28 +87,39 @@ struct Stub {
     registered: Registered,
     uploads: Arc<Mutex<HashMap<String, axum::body::Bytes>>>,
     segments: Segments,
+    recorded: Recorded,
 }
 
 /// A stub gateway whose uploads take `delay` each. Returns its base URL.
 fn start_gateway(
     runtime: &tokio::runtime::Runtime,
     delay: Duration,
-) -> (String, Registered, Segments) {
+) -> (String, Registered, Segments, Recorded) {
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .expect("bind stub gateway");
     let base = format!("http://{}", listener.local_addr().unwrap());
     let registered: Registered = Arc::default();
     let segments: Segments = Arc::default();
+    let recorded = Recorded::default();
     let stub = Stub {
         base: base.clone(),
         delay,
         registered: registered.clone(),
         uploads: Arc::default(),
         segments: segments.clone(),
+        recorded: recorded.clone(),
     };
     let app = Router::new()
-        .route("/flows/{id}", put(|| async { axum::http::StatusCode::CREATED }))
+        .route(
+            "/flows/{id}",
+            put(
+                |State(s): State<Stub>, Json(body): Json<serde_json::Value>| async move {
+                    s.recorded.flows.lock().unwrap().push(body);
+                    axum::http::StatusCode::CREATED
+                },
+            ),
+        )
         .route(
             "/flows/{id}/storage",
             post(|State(s): State<Stub>, Path(id): Path<String>| async move {
@@ -123,6 +156,8 @@ fn start_gateway(
                     if let Some(bytes) = s.uploads.lock().unwrap().remove(obj) {
                         s.segments.lock().unwrap().push((tr.clone(), bytes));
                     }
+                    let off = body["ts_offset"].as_str().map(String::from);
+                    s.recorded.ts_offsets.lock().unwrap().push((tr.clone(), off));
                     s.registered.lock().unwrap().push((id, tr));
                     axum::http::StatusCode::CREATED
                 },
@@ -132,7 +167,7 @@ fn start_gateway(
     runtime.spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    (base, registered, segments)
+    (base, registered, segments, recorded)
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -187,14 +222,8 @@ fn first_pts(ts: &[u8], pid: u16) -> Option<u64> {
     None
 }
 
-/// Whether any PES packet of `pid` is in the segment.
-fn has_pid(ts: &[u8], pid: u16) -> bool {
-    first_pts(ts, pid).is_some()
-}
-
 /// Distance between two 33-bit timestamps, the short way round.
 fn apart(a: u64, b: u64) -> u64 {
-    const WRAP: u64 = 1 << 33;
     let d = a.wrapping_sub(b) % WRAP;
     d.min(WRAP - d)
 }
@@ -441,15 +470,16 @@ fn tams_flows(registered: &Registered) -> Vec<String> {
 /// A 3 s file with audio and video, written offline with a given `start_tai`:
 /// one continuous timerange as long as the file, starting at `start_tai` plus
 /// the first running time (not at host TAI), and each segment's first video PTS
-/// is its start (#1536). The same layout as a live write: one MPEG-TS flow with
-/// video on PID 0x41 and audio on PID 0x42.
+/// and audio PTS are its start, with the `ts_offset` for them (#1536). The same
+/// layout as a live write: one MPEG-TS `multi` flow with video on PID 0x41 and
+/// audio on PID 0x42, collecting one member flow per track (#1361).
 #[test]
 fn offline_file_is_one_continuous_timerange_from_start_tai() {
     if !ready() {
         return;
     }
     let runtime = runtime();
-    let (gateway, registered, segments) = start_gateway(&runtime, Duration::ZERO);
+    let (gateway, registered, segments, recorded) = start_gateway(&runtime, Duration::ZERO);
     let start_tai_ns = 1_700_000_000u64 * 1_000_000_000;
     let write = OfflineWrite::new(&gateway, 500, 75, "1700000000:0");
     let wall = Instant::now();
@@ -494,22 +524,164 @@ fn offline_file_is_one_continuous_timerange_from_start_tai() {
         ranges.len(),
         "a segment's bytes are missing"
     );
+    let ts_offsets = recorded.ts_offsets.lock().unwrap().clone();
     for (tr, bytes) in &segments {
-        let (start, _) = range_ns(tr);
+        let (start_ns, _) = range_ns(tr);
+        let start = ticks(start_ns) % WRAP;
         let video = first_pts(bytes, VIDEO_PID).expect("video in every segment");
-        let ticks = (start as u128 * 90_000 / 1_000_000_000) as u64 % (1 << 33);
         assert!(
-            apart(video, ticks) <= 1_800 * 2,
+            apart(video, start) <= VIDEO_TICKS,
             "{}: first video PTS {} against the start {}",
             tr,
             video,
-            ticks
+            start
+        );
+        let audio = first_pts(bytes, AUDIO_PID)
+            .unwrap_or_else(|| panic!("{}: no audio on PID {:#x}", tr, AUDIO_PID));
+        assert!(
+            apart(audio, start) <= AUDIO_TICKS,
+            "{}: first audio PTS {} against the start {}",
+            tr,
+            audio,
+            start
+        );
+
+        let off = ts_offsets
+            .iter()
+            .find(|(t, _)| t == tr)
+            .and_then(|(_, o)| o.as_deref())
+            .unwrap_or_else(|| panic!("{} was registered without ts_offset", tr));
+        let off_ns = strom_types::tams::parse_timestamp_signed(off).unwrap();
+        // The last rollover at or before the start: a whole number of 2^33
+        // ticks (to the nanosecond rounding), less than one rollover back.
+        let back = start_ns as i64 - off_ns;
+        assert!(
+            (0..(WRAP as i64) * 100_000 / 9).contains(&back),
+            "{}: ts_offset {} is not the last rollover before the start",
+            tr,
+            off
+        );
+        let rollovers = (off_ns as u128 * 90_000 + 500_000_000) / 1_000_000_000;
+        assert_eq!(rollovers % WRAP as u128, 0, "{}: ts_offset {}", tr, off);
+        // Object time plus ts_offset is where the segment starts.
+        let placed = ticks(off_ns as u64) as i128 + video as i128;
+        assert!(
+            (placed - ticks(start_ns) as i128).abs() <= VIDEO_TICKS as i128,
+            "{}: PTS {} plus ts_offset {} is not the start",
+            tr,
+            video,
+            off
         );
     }
+
+    assert_live_layout(
+        &recorded.flows.lock().unwrap(),
+        &write.instance_id,
+        &flows[0],
+    );
+    runtime.shutdown_background();
+}
+
+/// 90 kHz ticks of a time in nanoseconds.
+fn ticks(ns: u64) -> u64 {
+    (ns as u128 * 90_000 / 1_000_000_000) as u64
+}
+
+/// The flows of a live MPEG-TS write of one video and one unlabelled audio
+/// track (see `labelled_pairs_get_pids_languages_and_member_flows`): a `multi`
+/// flow that holds the segments and collects a member flow per track, mapped
+/// to its PID.
+fn assert_live_layout(puts: &[serde_json::Value], instance_id: &str, segment_flow: &str) {
+    let id = |suffix: &str| {
+        uuid::Uuid::new_v5(
+            &uuid::Uuid::from_u128(0x7a3f_2b10_5c84_4e6d_9f12_a8b7_c6d5_e4f3),
+            format!("{}:{}", instance_id, suffix).as_bytes(),
+        )
+        .to_string()
+    };
+    let last_put = |flow: &str| {
+        puts.iter()
+            .rposition(|f| f["id"] == flow)
+            .map(|i| (i, puts[i].clone()))
+            .unwrap_or_else(|| panic!("flow {} never registered: {:#?}", flow, puts))
+    };
+    assert_eq!(segment_flow, id("mux"), "the segments are on the muxed flow");
+    let (mux_at, mux) = last_put(&id("mux"));
+    assert_eq!(mux["format"], "urn:x-nmos:format:multi");
+
+    let (video_at, video) = last_put(&id("mux-video"));
+    assert!(video_at < mux_at, "video registered after the muxed flow");
+    assert_eq!(video["format"], "urn:x-nmos:format:video");
+    let (audio_at, audio) = last_put(&id("mux-audio-0"));
+    assert!(audio_at < mux_at, "audio registered after the muxed flow");
+    assert_eq!(audio["format"], "urn:x-nmos:format:audio");
+    assert_eq!(audio["codec"], "audio/aac");
+    assert!(audio.get("container").is_none(), "{}", audio);
+    assert!(audio.get("container_mapping").is_none(), "{}", audio);
+
+    assert_eq!(
+        mux["flow_collection"],
+        serde_json::json!([
+            {
+                "id": id("mux-video"),
+                "role": "video",
+                "container_mapping": {
+                    "track_index": 0,
+                    "format_track_index": 0,
+                    "mp2ts_container": { "pid": VIDEO_PID }
+                }
+            },
+            {
+                "id": id("mux-audio-0"),
+                "role": "audio-0",
+                "container_mapping": {
+                    "track_index": 1,
+                    "format_track_index": 0,
+                    "mp2ts_container": { "pid": AUDIO_PID },
+                    "audio_track": { "channel_range": "0_1" }
+                }
+            }
+        ])
+    );
+}
+
+/// With no `offline_start_tai` (the default), the write is still one continuous
+/// timerange, and it starts at host TAI as it was when the write began.
+#[test]
+fn offline_write_with_no_start_given_starts_at_host_tai() {
+    if !ready() {
+        return;
+    }
+    let runtime = runtime();
+    let (gateway, registered, _segments, _recorded) = start_gateway(&runtime, Duration::ZERO);
+    let write = OfflineWrite::new(&gateway, 500, 75, "");
+    let tai = HostTai::new();
+    let before = tai.now_ns();
+    write.start(&runtime);
+    assert!(write.wait_for_eos(Duration::from_secs(60)).is_some());
+    let after = tai.now_ns();
+    write.stop();
+    wait_for_registrations(&registered, Duration::from_secs(30));
+
+    let flows = tams_flows(&registered);
+    assert_eq!(flows.len(), 1, "one muxed MPEG-TS flow: {:?}", flows);
+    let ranges = ranges_of(&registered, &flows[0]);
+    assert!(ranges.len() >= 5, "segments: {:?}", ranges);
+    for pair in ranges.windows(2) {
+        assert_eq!(pair[0].1, pair[1].0, "a gap or overlap: {:?}", ranges);
+    }
+    let (first, last) = (ranges[0].0, ranges[ranges.len() - 1].1);
     assert!(
-        segments.iter().any(|(_, b)| has_pid(b, AUDIO_PID)),
-        "no audio on PID {:#x}",
-        AUDIO_PID
+        first + FRAME_NS >= before && first <= after + FRAME_NS,
+        "starts at {} ns, not at host TAI between {} and {}",
+        first,
+        before,
+        after
+    );
+    assert!(
+        (last - first).abs_diff(3_000_000_000) <= FRAME_NS + AUDIO_FRAME_NS,
+        "{} ns long for a 3 s file",
+        last - first
     );
     runtime.shutdown_background();
 }
@@ -522,7 +694,7 @@ fn two_offline_flows_write_two_sources_and_do_not_mix() {
         return;
     }
     let runtime = runtime();
-    let (gateway, registered, _segments) = start_gateway(&runtime, Duration::ZERO);
+    let (gateway, registered, _segments, _recorded) = start_gateway(&runtime, Duration::ZERO);
     let a_start = 1_700_000_000u64 * 1_000_000_000;
     let b_start = 1_800_000_000u64 * 1_000_000_000;
     let a = OfflineWrite::new(&gateway, 500, 50, "1700000000:0");
@@ -568,7 +740,8 @@ fn a_slow_gateway_holds_the_producer_back_and_parks_nothing() {
         return;
     }
     let runtime = runtime();
-    let (gateway, registered, _segments) = start_gateway(&runtime, Duration::from_millis(500));
+    let (gateway, registered, _segments, _recorded) =
+        start_gateway(&runtime, Duration::from_millis(500));
     let write = OfflineWrite::new(&gateway, 200, 100, "1700000000:0");
     write.start(&runtime);
     let eos = write
@@ -603,32 +776,48 @@ fn a_slow_gateway_holds_the_producer_back_and_parks_nothing() {
     runtime.shutdown_background();
 }
 
-/// A stop while the producer waits for room ends within the usual stop time.
+/// A stop while the producer waits for room ends within the usual stop time,
+/// and the stop drain itself releases the producer: with no upload answered,
+/// the pipeline reaches EOS after the drains, before any teardown.
 #[test]
 fn a_stop_while_the_producer_waits_does_not_hang() {
     if !ready() {
         return;
     }
     let runtime = runtime();
-    let (gateway, _registered, _segments) = start_gateway(&runtime, Duration::from_secs(2));
+    let (gateway, _registered, _segments, _recorded) = start_gateway(&runtime, HUNG);
     // A long file, so that the producer is blocked when the stop comes.
     let write = OfflineWrite::new(&gateway, 200, 2_000, "1700000000:0");
     write.start(&runtime);
     std::thread::sleep(Duration::from_secs(5));
+    let bus = write.pipeline.bus().unwrap();
+    assert!(
+        bus.pop_filtered(&[gst::MessageType::Eos]).is_none(),
+        "the 80 s file ended: the producer was not blocked"
+    );
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let started = Instant::now();
     std::thread::spawn(move || {
-        write.stop();
-        let _ = done_tx.send(());
+        for drain in write.ctx.take_stop_drains() {
+            drain();
+        }
+        // The pipeline is still PLAYING, so only the drain's stop of the gate
+        // can end the wait; the rest of the file is then discarded.
+        let released = write.wait_for_eos(Duration::from_secs(15)).is_some();
+        write.teardown();
+        let _ = done_tx.send(released);
     });
-    // Stop drains wait up to 10 s in all, then the pipeline goes to NULL.
-    let finished = done_rx.recv_timeout(Duration::from_secs(30)).is_ok();
+    let released = done_rx.recv_timeout(Duration::from_secs(22));
     let _ = writeln!(
         std::io::stderr(),
         "stop took {} ms",
         started.elapsed().as_millis()
     );
-    assert!(finished, "the stop hung while the producer waited for room");
+    assert_eq!(
+        released,
+        Ok(true),
+        "the stop hung, or left the producer waiting for room"
+    );
     runtime.shutdown_background();
 }
 
@@ -643,7 +832,7 @@ fn a_teardown_with_no_stop_drain_ends_the_wait() {
         return;
     }
     let runtime = runtime();
-    let (gateway, _registered, _segments) = start_gateway(&runtime, Duration::from_secs(2));
+    let (gateway, _registered, _segments, _recorded) = start_gateway(&runtime, HUNG);
     // A long file, so that the producer is blocked when the teardown comes.
     let write = OfflineWrite::new(&gateway, 200, 2_000, "1700000000:0");
     write.start(&runtime);
