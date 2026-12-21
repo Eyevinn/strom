@@ -262,8 +262,7 @@ mod imp {
             self.parent_constructed();
             let obj = self.obj();
             obj.add_pad(&self.sinkpad).unwrap();
-            // A sink to the bin: counted for EOS. It is also asked for latency,
-            // and answers that it is not live (see `query`).
+            // A sink to the bin: counted for EOS and asked for latency.
             obj.set_element_flags(gst::ElementFlags::SINK);
         }
     }
@@ -293,25 +292,6 @@ mod imp {
                 .unwrap()]
             });
             TEMPLATES.as_ref()
-        }
-
-        /// The recorder branch stays out of the flow's pipeline latency
-        /// (ADR-022). The pipeline's latency query asks every sink and takes
-        /// the largest minimum among the live ones. This sink does not play
-        /// out against the clock, so it answers "not live, no minimum": the
-        /// muxer's fragment duration and everything upstream of it then do not
-        /// raise the latency of the flow's other outputs. The recording runs
-        /// behind the flow's running time instead. The muxer still gets its
-        /// own latency from the pipeline's LATENCY event and from the queries
-        /// it sends upstream, which this does not touch.
-        fn query(&self, query: &mut gst::QueryRef) -> bool {
-            match query.view_mut() {
-                gst::QueryViewMut::Latency(latency) => {
-                    latency.set(false, gst::ClockTime::ZERO, gst::ClockTime::NONE);
-                    true
-                }
-                _ => self.parent_query(query),
-            }
         }
 
         fn change_state(
