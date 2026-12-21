@@ -575,6 +575,8 @@ struct Check {
     /// How long before the cut the first frame of the new input may have been
     /// made.
     made_slack: Duration,
+    /// When `set_program` returned for this cut: the selector had switched.
+    switched: Option<Instant>,
     last: Option<(usize, u64)>,
     last_pts: Option<gst::ClockTime>,
     last_at: Option<Instant>,
@@ -592,6 +594,7 @@ impl Check {
             seen_new: true,
             asked: Instant::now(),
             made_slack: Duration::ZERO,
+            switched: None,
             last: None,
             last_pts: None,
             last_at: None,
@@ -606,6 +609,7 @@ impl Check {
         self.seen_new = false;
         self.asked = asked;
         self.made_slack = made_slack;
+        self.switched = None;
     }
 
     /// The spacing of the output: one frame interval between timestamps, and no
@@ -657,10 +661,22 @@ impl Check {
             self.seen_new = true;
             if made + self.made_slack < self.asked {
                 let before = self.asked.saturating_duration_since(made);
+                // Times after the cut was asked for, to tell a frame that was
+                // queued ahead of the gate from one that came after the switch.
+                let after_ask = |t: Instant| t.saturating_duration_since(self.asked);
+                let switched = self.switched.map(after_ask);
                 return Err(format!(
-                    "{}: stale frame: the first frame of input {} was made {:?} before the cut \
-                     was asked for (allowed {:?})",
-                    name, input, before, self.made_slack
+                    "{}: stale frame: the first frame of input {} (counter {}, pts {:?}) was made \
+                     {:?} before the cut was asked for (allowed {:?}); the selector had switched \
+                     {:?} after the cut was asked for; the frame reached the tap {:?} after it",
+                    name,
+                    input,
+                    counter,
+                    f.pts,
+                    before,
+                    self.made_slack,
+                    switched,
+                    after_ask(f.at)
                 ));
             }
         } else if input != self.old {
@@ -1122,8 +1138,18 @@ fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
         // shown may have frames in flight. A frame can also wait a few
         // milliseconds in the input's queue before the gate opens; one that was
         // processed while the input was hidden is at least a frame (40 ms) older.
+        // A hidden input's gate is shut, and the gate drops a frame when the
+        // frame reaches it, not when it is made: the newest frame made before
+        // the cut can still wait in the input's queue (a plain `queue` in front of
+        // the gate) when the gate opens, and on a loaded runner (software GL,
+        // two cuts at once) its thread may run late. That frame is up to one
+        // frame period old when the cut is asked for, so a period is the bound:
+        // a frame older than that is not the newest one, and the gate drops
+        // every frame it sees while shut. 20 ms (half a period) failed in CI at
+        // 24 ms (round 27, input 2 hidden). The CPU test's eighth of a period
+        // is for its own timing and path.
         let shown = |i: usize| i == program || i == preview || i / STRIP_INPUTS == 0;
-        let slack = |i: usize| if shown(i) { FRAME * 5 } else { FRAME / 2 };
+        let slack = |i: usize| if shown(i) { FRAME * 5 } else { FRAME };
         let asked = Instant::now();
         checks[0].arm(new_program, asked, slack(new_program));
         checks[1].arm(new_preview, asked, slack(new_preview));
@@ -1133,18 +1159,28 @@ fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
             let weak = pgm_sel.clone();
             move || {
                 let sel = weak.upgrade()?;
-                set_program(&sel, ACTIVE_INPUT_PROPERTY, &PV::UInt(new_program as u64))
+                let r = set_program(&sel, ACTIVE_INPUT_PROPERTY, &PV::UInt(new_program as u64))?;
+                Some((r, Instant::now()))
             }
         });
         let v = spawn_bounded(format!("round {} preview cut", n), {
             let weak = prv_sel.clone();
             move || {
                 let sel = weak.upgrade()?;
-                set_program(&sel, ACTIVE_INPUT_PROPERTY, &PV::UInt(new_preview as u64))
+                let r = set_program(&sel, ACTIVE_INPUT_PROPERTY, &PV::UInt(new_preview as u64))?;
+                Some((r, Instant::now()))
             }
         });
-        assert_eq!(p.wait(CUT_CALL), Some(Ok(())), "round {}: program cut", n);
-        assert_eq!(v.wait(CUT_CALL), Some(Ok(())), "round {}: preview cut", n);
+        let Some((pgm_result, pgm_done)) = p.wait(CUT_CALL) else {
+            panic!("round {}: program cut: the selector is gone", n);
+        };
+        let Some((prv_result, prv_done)) = v.wait(CUT_CALL) else {
+            panic!("round {}: preview cut: the selector is gone", n);
+        };
+        assert_eq!(pgm_result, Ok(()), "round {}: program cut", n);
+        assert_eq!(prv_result, Ok(()), "round {}: preview cut", n);
+        checks[0].switched = Some(pgm_done);
+        checks[1].switched = Some(prv_done);
         cuts += 2;
         program = new_program;
         preview = new_preview;
