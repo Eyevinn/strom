@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use gstreamer_webrtc::WebRTCPeerConnectionState;
+use gstreamer_webrtc::{WebRTCICEConnectionState, WebRTCPeerConnectionState};
 use strom::blocks::builtin::get_builder;
 use strom_types::PropertyValue;
 
@@ -181,7 +181,10 @@ fn start_server(endpoint: &str, port: Option<u16>) -> Server {
 /// What one block output has delivered.
 #[derive(Default)]
 struct Counter {
+    /// Buffers the appsink rendered (`new_sample`, only in PLAYING).
     buffers: AtomicU64,
+    /// Buffers the appsink prerolled on (`new_preroll`, also in PAUSED).
+    prerolled: AtomicU64,
     eos: AtomicBool,
 }
 
@@ -189,11 +192,17 @@ struct Counter {
 /// callbacks are the appsink's own API.
 fn counting_sink(counter: &Arc<Counter>) -> gst_app::AppSink {
     let on_sample = Arc::clone(counter);
+    let on_preroll = Arc::clone(counter);
     let on_eos = Arc::clone(counter);
     gst_app::AppSink::builder()
         .sync(false)
         .callbacks(
             gst_app::AppSinkCallbacks::builder()
+                .new_preroll(move |sink| {
+                    let _ = sink.pull_preroll();
+                    on_preroll.prerolled.fetch_add(1, Ordering::SeqCst);
+                    Ok(gst::FlowSuccess::Ok)
+                })
                 .new_sample(move |sink| {
                     let _ = sink.pull_sample();
                     on_sample.buffers.fetch_add(1, Ordering::SeqCst);
@@ -452,22 +461,86 @@ impl Client {
     /// Wait for the first session's media, without the PLAYING check (the
     /// pipeline is still completing its state change until media flows).
     fn wait_for_first_media(&self, more: (u64, u64), bound: Duration) {
+        if let Err(report) = self.try_wait_for_first_media(more, bound) {
+            panic!("{}", report);
+        }
+    }
+
+    /// As [`Self::wait_for_first_media`], but returns the report instead of
+    /// panicking, so a test can check what it names.
+    fn try_wait_for_first_media(&self, more: (u64, u64), bound: Duration) -> Result<(), String> {
         let start = Instant::now();
         loop {
             let audio = self.audio.buffers.load(Ordering::SeqCst);
             let video = self.video.buffers.load(Ordering::SeqCst);
             if audio >= more.0 && video >= more.1 {
-                return;
+                return Ok(());
             }
-            assert!(
-                start.elapsed() < bound,
-                "no first media after {:?}: audio {}, video {}",
-                bound,
-                audio,
-                video
-            );
+            if start.elapsed() >= bound {
+                return Err(format!(
+                    "no first media after {:?}: audio {}, video {}\n{}",
+                    bound,
+                    audio,
+                    video,
+                    self.stage_report()
+                ));
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// Where a session that gave no media stands, from the test thread, with
+    /// no closure holding a GStreamer object. "0 rendered" alone cannot tell
+    /// a session that never connected (case a) from one whose media arrived
+    /// but whose pipeline never reached PLAYING (case b): prerolled counts and
+    /// the states tell them apart (#1603).
+    fn stage_report(&self) -> String {
+        let (_, current, pending) = self.pipeline.state(gst::ClockTime::ZERO);
+        let mut out = format!("pipeline state {:?}, pending {:?}\n", current, pending);
+        for (name, counter) in [("audio", &self.audio), ("video", &self.video)] {
+            out.push_str(&format!(
+                "{}: prerolled {}, rendered {}\n",
+                name,
+                counter.prerolled.load(Ordering::SeqCst),
+                counter.buffers.load(Ordering::SeqCst)
+            ));
+        }
+        let mut found = false;
+        for element in self.pipeline.iterate_recurse().into_iter().flatten() {
+            let is_webrtcbin = element
+                .factory()
+                .is_some_and(|f| f.name().as_str() == "webrtcbin");
+            if !is_webrtcbin {
+                continue;
+            }
+            found = true;
+            let connection = element
+                .has_property("connection-state")
+                .then(|| element.property_value("connection-state"))
+                .and_then(|v| v.get::<WebRTCPeerConnectionState>().ok());
+            let ice = element
+                .has_property("ice-connection-state")
+                .then(|| element.property_value("ice-connection-state"))
+                .and_then(|v| v.get::<WebRTCICEConnectionState>().ok());
+            out.push_str(&format!(
+                "session webrtcbin {}: connection-state {:?}, ice-connection-state {:?}\n",
+                element.path_string(),
+                connection,
+                ice
+            ));
+        }
+        if !found {
+            out.push_str("session webrtcbin: none in the pipeline\n");
+        }
+        out.push_str(&format!(
+            "elements not PLAYING or still changing:\n{}\nbus messages:\n{}",
+            element_states(&self.pipeline),
+            self.bus_log
+                .lock()
+                .map(|l| l.join("\n"))
+                .unwrap_or_default()
+        ));
+        out
     }
 
     /// Wait until both outputs have delivered `audio_more` and `video_more`
@@ -584,6 +657,46 @@ fn reconnects_after_the_server_restarts_twice(implementation: &str) {
     client.assert_alive("after two restarts");
     drop(client);
     drop(server);
+}
+
+/// #1603: a first-media timeout names the stage. Nothing listens on the
+/// endpoint, so no media comes; the report must carry the pipeline state, the
+/// prerolled and rendered counts per output and the session's states. Bound of
+/// a few seconds, not the 30 s of the reconnect tests.
+#[test]
+fn first_media_timeout_names_the_stage() {
+    if !available() || !common::plugins_available(&["whepsrc"]) {
+        return;
+    }
+    // A port that was free a moment ago and has no listener now.
+    let port = {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a free port");
+        listener.local_addr().expect("local address").port()
+    };
+    let url = format!("http://127.0.0.1:{}/whep/endpoint", port);
+    let client = build_client(&url, "whepsrc");
+
+    let report = client
+        .try_wait_for_first_media((1, 1), Duration::from_secs(4))
+        .expect_err("nothing listens, so no media can arrive");
+    for field in [
+        "no first media after",
+        "pipeline state",
+        "pending",
+        "audio: prerolled ",
+        "video: prerolled ",
+        ", rendered ",
+        "session webrtcbin",
+        "elements not PLAYING or still changing",
+        "bus messages",
+    ] {
+        assert!(
+            report.contains(field),
+            "report lacks {:?}:\n{}",
+            field,
+            report
+        );
+    }
 }
 
 /// What is left of an element that should have been finalized, to name what

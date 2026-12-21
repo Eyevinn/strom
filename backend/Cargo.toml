@@ -367,6 +367,13 @@ path = "tests/whep_input_reconnect_test.rs"
 name = "whip_output_reconnect_test"
 path = "tests/whip_output_reconnect_test.rs"
 
+# Errors from a rebuilt WHIP Output session are warnings, from the first one errors (#1564).
+# It starts the process-wide GLib main loop and posts on a started manager's bus, so it
+# has its own target.
+[[test]]
+name = "whip_output_session_error_test"
+path = "tests/whip_output_session_error_test.rs"
+
 # Aborts the process if its guard regresses (#1283); an abort would end every
 # test in its binary and not name this one.
 [[test]]

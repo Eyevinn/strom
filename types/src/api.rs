@@ -1196,6 +1196,43 @@ pub struct MediaOperationResponse {
 }
 
 // ============================================================================
+// Fault Injection API Types (testing only)
+// ============================================================================
+
+/// How an injected fault makes an element fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FaultMode {
+    /// Post an ERROR message on the pipeline bus as if from the element.
+    Error,
+}
+
+/// Request to make a named element of a running flow fail. Testing only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct InjectFaultRequest {
+    /// Element to fail: a standalone element id, or `block_id:element` for an
+    /// element inside a block
+    pub element_id: String,
+    /// How to fail it
+    pub mode: FaultMode,
+    /// Text of the error (default "injected fault")
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Response after a fault was injected.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct InjectFaultResponse {
+    /// Element the fault was injected into
+    pub element_id: String,
+    /// How it was failed
+    pub mode: FaultMode,
+}
+
+// ============================================================================
 // Buffer Age Probe API Types
 // ============================================================================
 

@@ -29,6 +29,17 @@ struct ConfigFile {
     relays: crate::relay::RelaysSection,
     #[serde(default)]
     network: NetworkConfig,
+    #[serde(default)]
+    debug: DebugConfig,
+}
+
+/// `[debug]` section: switches for testing aids. Everything here is off by
+/// default and meant for test instances only.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct DebugConfig {
+    /// Let `POST /api/flows/{id}/debug/fault` make a named element fail.
+    /// Default false. Never set it on a production instance.
+    fault_injection: Option<bool>,
 }
 
 /// `[network]` section: the host and network Strom runs on.
@@ -334,6 +345,9 @@ pub struct Config {
     pub relays: crate::relay::Relays,
     /// Whether a port Strom binds locally can be reached from outside.
     pub inbound_reachable: bool,
+    /// Whether the fault injection route is on (`[debug] fault_injection`,
+    /// `STROM_DEBUG_FAULT_INJECTION`). Testing only.
+    pub debug_fault_injection: bool,
 }
 
 /// Expand the `[ports] ports` entries into the pool.
@@ -450,6 +464,7 @@ impl Config {
             media: MediaConfig::default(),
             relays: Default::default(),
             network: NetworkConfig::default(),
+            debug: DebugConfig::default(),
         }));
 
         // 2. Merge user config file if it exists
@@ -592,6 +607,18 @@ impl Config {
             figment = figment.merge(Serialized::default("network.inbound_reachable", reachable));
         }
 
+        // 4h. Testing aids, named explicitly for the same reason.
+        if let Some(value) = strom_types::env::var_opt("STROM_DEBUG_FAULT_INJECTION") {
+            let enabled = match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => {
+                    anyhow::bail!("STROM_DEBUG_FAULT_INJECTION must be true or false, got {value}")
+                }
+            };
+            figment = figment.merge(Serialized::default("debug.fault_injection", enabled));
+        }
+
         // 5. Merge CLI arguments (highest priority)
         if let Some(ref cert) = tls_cert {
             figment = figment.merge(Serialized::default("server.tls_cert", cert));
@@ -679,6 +706,7 @@ impl Config {
                 strom_types::env::var_opt,
             )?,
             inbound_reachable: config_file.network.inbound_reachable.unwrap_or(true),
+            debug_fault_injection: config_file.debug.fault_injection.unwrap_or(false),
         })
     }
 
@@ -1492,6 +1520,19 @@ lease_ttl_seconds = 600
         let config =
             Config::from_figment(None, None, None, None, None, None, None, None, None).unwrap();
         assert!(!config.probe_before_handout);
+    }
+
+    #[test]
+    #[serial]
+    fn debug_fault_injection_is_off_by_default_and_the_env_var_turns_it_on() {
+        let _flag = EnvGuard::remove("STROM_DEBUG_FAULT_INJECTION");
+        assert!(!config_from_env().debug_fault_injection);
+        let _flag = EnvGuard::set("STROM_DEBUG_FAULT_INJECTION", "true");
+        assert!(config_from_env().debug_fault_injection);
+        let _flag = EnvGuard::set("STROM_DEBUG_FAULT_INJECTION", "maybe");
+        let err =
+            Config::from_figment(None, None, None, None, None, None, None, None, None).unwrap_err();
+        assert!(err.to_string().contains("STROM_DEBUG_FAULT_INJECTION"));
     }
 
     #[test]
