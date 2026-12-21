@@ -5131,7 +5131,7 @@
             }
           },
           "422": {
-            "description": "The request failed validation (URL or file name too long)",
+            "description": "The request failed validation (URL or file name too long, or more than 8 headers)",
             "content": {
               "application/json": {
                 "schema": {

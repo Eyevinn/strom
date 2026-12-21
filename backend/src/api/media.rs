@@ -715,7 +715,7 @@ pub async fn delete_directory(
         (status = 404, description = "Target directory not found", body = ErrorResponse),
         (status = 409, description = "The file exists and overwrite is not set, or another download is writing it", body = ErrorResponse),
         (status = 413, description = "The file is larger than the configured limit", body = ErrorResponse),
-        (status = 422, description = "The request failed validation (URL or file name too long)", body = ErrorResponse),
+        (status = 422, description = "The request failed validation (URL or file name too long, or more than 8 headers)", body = ErrorResponse),
         (status = 502, description = "The remote server failed or answered with an error", body = ErrorResponse),
         (status = 504, description = "The remote server did not answer in time", body = ErrorResponse)
     )

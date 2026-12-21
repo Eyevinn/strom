@@ -885,6 +885,14 @@ impl LogCapture {
 /// runtime is built here, after it, and driven by `block_on` on this thread:
 /// every poll of the spawned download job happens on the capturing thread.
 /// Everything is logged at TRACE, unfiltered.
+///
+/// Thread-local capture is not enough on its own: whether a log callsite is
+/// enabled is cached for the whole process. While only one scoped dispatcher
+/// is registered, `tracing-core` asks the default of whichever thread hits a
+/// callsite first. Another test in this binary has no subscriber, so its
+/// thread would cache "never" and the line would be missing here, leaked value
+/// or not. A second live dispatcher makes `tracing-core` ask every registered
+/// one, the capture included.
 #[test]
 fn header_value_never_reaches_the_log() {
     let capture = LogCapture::default();
@@ -894,6 +902,8 @@ fn header_value_never_reaches_the_log() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
+    // Keep alive to the end of the test; see the doc comment.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let runtime = tokio::runtime::Builder::new_current_thread()
