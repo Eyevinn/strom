@@ -40,6 +40,11 @@ impl ThreadInfo {
 #[derive(Debug, Clone)]
 pub struct ThreadRegistry {
     threads: Arc<RwLock<HashMap<u64, ThreadInfo>>>,
+    /// Every registration ever made, as (element name, block id), kept for
+    /// tests that cannot catch a short-lived thread while it is registered.
+    /// Not shared with production code: the field exists only in test builds.
+    #[cfg(test)]
+    filed: Arc<RwLock<Vec<(String, Option<String>)>>>,
 }
 
 impl ThreadRegistry {
@@ -47,6 +52,8 @@ impl ThreadRegistry {
     pub fn new() -> Self {
         Self {
             threads: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(test)]
+            filed: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
@@ -69,6 +76,10 @@ impl ThreadRegistry {
             element_name,
             flow_id
         );
+        #[cfg(test)]
+        self.filed
+            .write()
+            .push((element_name.clone(), block_id.clone()));
         let mut threads = self.threads.write();
         threads.insert(
             thread_id,
@@ -117,6 +128,17 @@ impl ThreadRegistry {
     pub fn get_all(&self) -> Vec<ThreadInfo> {
         let threads = self.threads.read();
         threads.values().cloned().collect()
+    }
+
+    /// How many registrations under `block_id` have been made since the
+    /// registry was created, whether or not the threads are still registered.
+    #[cfg(test)]
+    pub fn filed_under_ever(&self, block_id: &str) -> usize {
+        self.filed
+            .read()
+            .iter()
+            .filter(|(_, b)| b.as_deref() == Some(block_id))
+            .count()
     }
 
     /// Get the number of registered threads.
