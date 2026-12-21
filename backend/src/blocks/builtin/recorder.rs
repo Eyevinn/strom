@@ -1922,6 +1922,9 @@ mod tests {
             .find(|p| p.name == "compact_mp4")
             .expect("the Recorder lists compact_mp4");
         assert!(matches!(property.property_type, PropertyType::Bool));
-        assert!(matches!(property.default_value, Some(PropertyValue::Bool(false))));
+        assert!(matches!(
+            property.default_value,
+            Some(PropertyValue::Bool(false))
+        ));
     }
 }
