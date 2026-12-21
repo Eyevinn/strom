@@ -654,6 +654,19 @@ fn publisher_flow(endpoint: &str) -> Flow {
             "videotestsrc",
             &[("is-live", PropertyValue::Bool(true))],
         ),
+        // Pin I420, as the direct-build tests do: without it `x264enc`
+        // negotiates a 4:4:4 format and encodes high-4:4:4, which the block
+        // refuses with a PipelineError, so no media reaches the server.
+        element(
+            "vcaps",
+            "capsfilter",
+            &[(
+                "caps",
+                PropertyValue::String(
+                    "video/x-raw,format=I420,width=320,height=240,framerate=25/1".to_string(),
+                ),
+            )],
+        ),
         element(
             "venc",
             "x264enc",
@@ -698,7 +711,8 @@ fn publisher_flow(endpoint: &str) -> Flow {
     });
     for (from, to) in [
         ("asrc:src", "whip:audio_in"),
-        ("vsrc:src", "venc:sink"),
+        ("vsrc:src", "vcaps:sink"),
+        ("vcaps:src", "venc:sink"),
         ("venc:src", "whip:video_in"),
     ] {
         flow.links.push(Link {
@@ -746,7 +760,8 @@ impl Reported {
                         );
                         self.session_warnings.push(warning);
                     } else {
-                        self.other_warnings.push(format!("{:?}: {}", source, warning));
+                        self.other_warnings
+                            .push(format!("{:?}: {}", source, warning));
                     }
                 }
                 Ok(_) | Err(TryRecvError::Lagged(_)) => {}
