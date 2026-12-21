@@ -234,6 +234,16 @@ fn merge_whip_slot_stalls(
     }
 }
 
+/// The flow's `(block_id, endpoint_id)` pairs, one per WHIP Input endpoint:
+/// from a block to its endpoint, never the reverse, because block ids repeat
+/// across flows. The health task builds its list with this, once, at spawn.
+fn whip_block_pairs(endpoints: &[crate::blocks::WhipEndpointInfo]) -> Vec<(String, String)> {
+    endpoints
+        .iter()
+        .map(|info| (info.block_id.clone(), info.endpoint_id.clone()))
+        .collect()
+}
+
 /// A change in one block's health worth announcing.
 #[derive(Debug, PartialEq, Eq)]
 enum Transition {
@@ -422,11 +432,7 @@ impl super::PipelineManager {
 
         // The flow's own (block, endpoint) pairs: from a block to its endpoint,
         // never the reverse, because block ids repeat across flows.
-        let whip_blocks: Vec<(String, String)> = self
-            .whip_endpoints
-            .iter()
-            .map(|info| (info.block_id.clone(), info.endpoint_id.clone()))
-            .collect();
+        let whip_blocks = whip_block_pairs(&self.whip_endpoints);
         let whip_sessions = self.whip_session_manager.clone();
 
         let cached_state = self.cached_state.clone();
@@ -797,6 +803,31 @@ mod tests {
         let mut unrelated = vec![entry("whip")];
         merge_whip_slot_stalls(&mut unrelated, &[pair("whip", "quiet")], &manager);
         assert_eq!(unrelated[0].status, BlockHealthStatus::Ok);
+    }
+
+    /// The health task's list comes from `whip_block_pairs`: one pair per
+    /// endpoint, block first and endpoint second. An empty result for a flow
+    /// with endpoints, or swapped fields, fails this.
+    #[test]
+    fn whip_block_pairs_maps_each_endpoint_block_first() {
+        let info = |block: &str, endpoint: &str, port: u16| crate::blocks::WhipEndpointInfo {
+            block_id: block.to_string(),
+            endpoint_id: endpoint.to_string(),
+            internal_port: port,
+            mode: strom_types::block::StreamMode::AudioVideo,
+        };
+        let endpoints = vec![
+            info("block-a", "endpoint-a", 7001),
+            info("block-b", "endpoint-b", 7002),
+        ];
+        assert_eq!(
+            whip_block_pairs(&endpoints),
+            vec![
+                ("block-a".to_string(), "endpoint-a".to_string()),
+                ("block-b".to_string(), "endpoint-b".to_string()),
+            ]
+        );
+        assert!(whip_block_pairs(&[]).is_empty());
     }
 
     /// The whole per-poll path the health task runs, with a real manager
