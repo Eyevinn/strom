@@ -859,6 +859,98 @@ async fn gated_url_needs_the_header_and_the_value_stays_out_of_every_report() {
     assert!(!json.to_string().contains(MARKER), "{json}");
 }
 
+/// A `tracing` writer that appends to a shared buffer.
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LogCapture {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// The header carries a service token, so "never written to the log" is a
+/// security property. The capture is thread-local (`set_default`) and the
+/// test runs on a current-thread runtime, so the spawned download job logs on
+/// the thread the capture sees. Everything is logged at TRACE, unfiltered.
+#[tokio::test]
+async fn header_value_never_reaches_the_log() {
+    let capture = LogCapture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let server = TestServer::start().await;
+    let mut app = TestApp::new(lab_settings()).await;
+    let mut small_app = TestApp::new(MediaDownloadSettings {
+        max_bytes: 2_000,
+        ..lab_settings()
+    })
+    .await;
+
+    // (a) The gated download succeeds. The job logs "started" and "done".
+    let (status, json) = app
+        .download(serde_json::json!({
+            "url": server.url("/gated"),
+            "headers": key_header(),
+        }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+    let done_id = job_id(&json);
+    let events = app.wait_for_end(&done_id).await;
+    assert_eq!(events.last().unwrap().state, MediaDownloadState::Done);
+
+    // (b) A download that starts with the header and then fails (the body
+    // runs over the limit), so the job's `warn!` failure path runs.
+    let (status, json) = small_app
+        .download(serde_json::json!({
+            "url": server.url("/chunked-big.bin"),
+            "headers": key_header(),
+        }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+    let failed_id = job_id(&json);
+    let events = small_app.wait_for_end(&failed_id).await;
+    assert_eq!(events.last().unwrap().state, MediaDownloadState::Failed);
+
+    // (c) A refused header: the 400 text is built from the request.
+    let (status, json) = app
+        .download(serde_json::json!({
+            "url": server.url("/gated"),
+            "headers": [{ "name": "Host", "value": MARKER }],
+        }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+
+    let logged = capture.text();
+    // Positive control: the capture saw the job's own lines, so an empty or
+    // misplaced capture cannot pass this test.
+    assert!(
+        logged.contains(&format!("Media download {done_id} done")),
+        "capture missed the success line: {logged}"
+    );
+    assert!(
+        logged.contains(&format!("Media download {failed_id} failed")),
+        "capture missed the failure line: {logged}"
+    );
+    assert!(!logged.contains(MARKER), "header value reached the log: {logged}");
+}
+
 #[tokio::test]
 async fn header_follows_a_redirect_to_the_same_origin_only() {
     let server = TestServer::start().await;
