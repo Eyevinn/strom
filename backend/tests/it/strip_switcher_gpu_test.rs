@@ -14,7 +14,9 @@ use crate::common;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
-use strom::blocks::builtin::strip_switcher::{Settings, StripSwitcherBuilder};
+use strom::blocks::builtin::strip_switcher::{
+    missing_on_this_host, resolve, Backend, Resolved, Settings, StripSwitcherBuilder,
+};
 use strom::blocks::{BlockBuildContext, BlockBuildResult, BlockBuilder};
 use strom_types::PropertyValue as PV;
 
@@ -215,17 +217,41 @@ fn the_gpu_backend_feeds_a_one_set_strip_from_each_inputs_converter() {
     assert_eq!(factory(&r, "t:strip_mixer"), "glvideomixerelement");
 }
 
-/// `cpu` is the default and is not the GPU block.
+/// An explicit `cpu` is the CPU block on every platform: a `compositor` and no
+/// GL element, whatever the host's GL.
 #[test]
 fn the_cpu_backend_has_no_gl_element() {
     gst::init().unwrap();
-    let (unset, _) = build(&[]);
     let (cpu, _) = build(&[("backend", PV::String("cpu".to_string()))]);
-    for r in [&unset, &cpu] {
-        assert_eq!(factory(r, "t:strip_mixer"), "compositor");
-        for (id, e) in &r.elements {
-            let f = e.factory().unwrap().name().to_string();
-            assert!(!f.starts_with("gl"), "{} is {}", id, f);
+    assert_eq!(factory(&cpu, "t:strip_mixer"), "compositor");
+    for (id, e) in &cpu.elements {
+        let f = e.factory().unwrap().name().to_string();
+        assert!(!f.starts_with("gl"), "{} is {}", id, f);
+    }
+}
+
+/// `auto` is the default (#1567): an unset `backend` builds what the block's own
+/// resolver gives on this host, the GPU chain with the GL elements and hardware
+/// GL (macOS), the CPU one otherwise (software GL in Linux CI). Serial with the
+/// GL tests because the GPU case builds GL elements.
+#[test]
+#[serial_test::serial(gl)]
+fn an_unset_backend_builds_what_auto_resolves_to_on_this_host() {
+    gst::init().unwrap();
+    let expected = resolve(
+        Backend::Auto,
+        missing_on_this_host(),
+        strom::gpu::has_hardware_gl(),
+    );
+    let (unset, _) = build(&[]);
+    match expected {
+        Resolved::Gpu => assert_eq!(factory(&unset, "t:strip_mixer"), "glvideomixerelement"),
+        Resolved::Cpu => {
+            assert_eq!(factory(&unset, "t:strip_mixer"), "compositor");
+            for (id, e) in &unset.elements {
+                let f = e.factory().unwrap().name().to_string();
+                assert!(!f.starts_with("gl"), "{} is {}", id, f);
+            }
         }
     }
 }
