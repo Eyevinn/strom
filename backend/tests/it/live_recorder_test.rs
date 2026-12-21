@@ -1654,3 +1654,169 @@ fn the_input_answers_caps_queries_without_the_muxers_current_caps() {
         answer
     );
 }
+
+/// What the flow's latency query says, as `GET /api/flows/{id}/latency` reads it
+/// (`PipelineManager::query_latency`): `(live, minimum)`.
+fn pipeline_latency(pipeline: &gst::Pipeline) -> (bool, gst::ClockTime) {
+    let mut query = gst::query::Latency::new();
+    assert!(pipeline.query(&mut query), "the latency query failed");
+    let (live, min, _max) = query.result();
+    (live, min)
+}
+
+/// Run a live flow of encoded video (and audio) with a sink that syncs to the
+/// clock, once with a Live Recorder in the `container` on a second branch and
+/// once without. Returns the flow's latency in both cases, and the files the
+/// recorder wrote.
+fn flow_latency(
+    container: &str,
+    with_recorder: bool,
+) -> (gst::ClockTime, tempfile::TempDir, Vec<PathBuf>) {
+    let dir = tempfile::tempdir().unwrap();
+    let pipeline = gst::Pipeline::new();
+    let passthrough = container == "ts_passthrough";
+
+    let venc = recorder::video_source(&pipeline, -1, true);
+    let tee = gst::ElementFactory::make("tee")
+        .property("allow-not-linked", true)
+        .build()
+        .unwrap();
+    let play_queue = gst::ElementFactory::make("queue").build().unwrap();
+    // The flow's other output: a sink that plays out against the clock.
+    let play_sink = gst::ElementFactory::make("fakesink")
+        .property("sync", true)
+        .build()
+        .unwrap();
+    pipeline.add_many([&tee, &play_queue, &play_sink]).unwrap();
+    venc.link(&tee).unwrap();
+    gst::Element::link_many([&tee, &play_queue, &play_sink]).unwrap();
+
+    if with_recorder {
+        let props = [
+            ("container", PropertyValue::String(container.into())),
+            ("num_video_tracks", PropertyValue::UInt(1)),
+            (
+                "num_audio_tracks",
+                PropertyValue::UInt(if passthrough { 0 } else { 1 }),
+            ),
+        ];
+        let r = add_live_recorder(&pipeline, "rec", dir.path(), &props);
+        if passthrough {
+            // One TS in, as the Recorder takes it.
+            let ts = gst::ElementFactory::make("mpegtsmux").build().unwrap();
+            let parse = gst::ElementFactory::make("h264parse").build().unwrap();
+            pipeline.add_many([&parse, &ts]).unwrap();
+            tee.link(&parse).unwrap();
+            gst::Element::link_many([&parse, &ts]).unwrap();
+            ts.link(&r.input("ts_input")).unwrap();
+        } else {
+            tee.link(&r.input("video_input_0")).unwrap();
+            let aenc = recorder::audio_source(&pipeline, -1, true);
+            aenc.link(&r.input("audio_input_0")).unwrap();
+        }
+        r.run_setups();
+    }
+
+    pipeline.set_state(gst::State::Playing).unwrap();
+    // Long enough for the muxer to have negotiated and written its first
+    // fragment: its latency is configured from what it has seen.
+    std::thread::sleep(Duration::from_secs(3));
+    no_errors(&pipeline);
+    let (live, latency) = pipeline_latency(&pipeline);
+    assert!(live, "the flow is live: it has a live source");
+    std::thread::sleep(Duration::from_secs(2));
+    no_errors(&pipeline);
+    finish(&pipeline);
+
+    let files = recorder::recordings(dir.path(), "rec");
+    (latency, dir, files)
+}
+
+/// PTS of the first sample of the stream whose caps name starts with `prefix`.
+fn first_sample(
+    samples: &HashMap<String, Vec<gst::ClockTime>>,
+    prefix: &str,
+) -> Option<gst::ClockTime> {
+    samples
+        .iter()
+        .find(|(kind, _)| kind.starts_with(prefix))
+        .and_then(|(_, pts)| pts.first().copied())
+}
+
+/// A Live Recorder branch stays out of the flow's pipeline latency, for every
+/// container (ADR-022, #1346): the same flow reads within 50 ms of its latency
+/// without the block. The recording is complete and in sync.
+#[test]
+fn a_live_recorder_does_not_raise_the_flows_latency_in_any_container() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the live recorder suite fails on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), #1334",
+    ) {
+        return;
+    }
+    init();
+    let limit = gst::ClockTime::from_mseconds(50);
+    let mut failures = Vec::new();
+
+    for container in ["mp4", "mkv", "mpegts", "ts_passthrough"] {
+        if container == "mkv" && gst::version() < (1, 26, 0, 0) {
+            // Below 1.26 the block refuses mkv; there is no recording to compare.
+            let dir = tempfile::tempdir().unwrap();
+            let mut properties: HashMap<String, PropertyValue> = HashMap::new();
+            properties.insert("container".into(), PropertyValue::String("mkv".into()));
+            properties.insert(
+                "_media_path".into(),
+                PropertyValue::String(dir.path().to_string_lossy().to_string()),
+            );
+            let ctx = BlockBuildContext::new(vec![], "all".to_string());
+            assert!(
+                LiveRecorderBuilder.build("rec", &properties, &ctx).is_err(),
+                "mkv must be refused below GStreamer 1.26"
+            );
+            eprintln!("mkv: GStreamer is older than 1.26, latency not compared");
+            continue;
+        }
+
+        let (without, _dir, _) = flow_latency(container, false);
+        let (with, _dir, files) = flow_latency(container, true);
+        eprintln!("{container}: latency without {without}, with {with}");
+        let diff = if with > without {
+            with - without
+        } else {
+            without - with
+        };
+        if diff > limit {
+            failures.push(format!(
+                "{container}: {without} without the recorder, {with} with it"
+            ));
+        }
+
+        assert!(!files.is_empty(), "{container}: no file was written");
+        if container == "ts_passthrough" {
+            assert!(
+                std::fs::metadata(&files[0]).unwrap().len() > 0,
+                "{container}: the file is empty"
+            );
+            continue;
+        }
+        for file in &files {
+            let samples = demux(file);
+            let video = first_sample(&samples, "video/").expect("a video track");
+            let audio = first_sample(&samples, "audio/").expect("an audio track");
+            let skew = if video > audio {
+                video - audio
+            } else {
+                audio - video
+            };
+            assert!(
+                skew <= gst::ClockTime::from_mseconds(34),
+                "{container}: audio and video start {skew} apart, more than a frame"
+            );
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "a Live Recorder raised the flow's latency by more than {limit}: {failures:?}"
+    );
+}
