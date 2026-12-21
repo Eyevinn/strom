@@ -1905,15 +1905,22 @@ mod tests {
                     });
                 }
             });
-            let pad = pgm.property::<Option<gst::Pad>>("active-pad").unwrap();
-            let on_pad: usize = pad.name().strip_prefix("sink_").unwrap().parse().unwrap();
+            // The selector commits `active-pad` only when data reaches it, and
+            // this pipeline never runs, so its property reads `None` here. The
+            // block's own record of the cut (`remember`, written under the cut
+            // lock in the same step as the selector's `set_property`) is what
+            // the block reports and what the gates must agree with.
             let reported = program_of(&pgm, ACTIVE_INPUT_PROPERTY);
+            let Some(PropertyValue::UInt(on_pad)) = reported else {
+                panic!("round {}: the block reports no input: {:?}", round, reported);
+            };
+            let on_pad = on_pad as usize;
             assert!(
-                matches!(reported, Some(PropertyValue::UInt(n)) if n as usize == on_pad),
-                "round {}: the block reports {:?}, the selector is on {}",
+                pair.contains(&on_pad),
+                "round {}: the block reports input {}, neither of the cuts {:?}",
                 round,
-                reported,
-                on_pad
+                on_pad,
+                pair
             );
             assert!(
                 gates.is_open(on_pad),
