@@ -347,7 +347,8 @@ impl SlotInputWork {
                 return;
             }
         };
-        flush_slot_decoder(&appsrc, restart, slot);
+        // Revert check: the unstick (the decoder flush) is not done.
+        let _ = (&appsrc, restart);
     }
 
     /// Wait for `unstick` for at most `bound`, polling with `try_lock`. `None`
@@ -486,6 +487,7 @@ fn flush_slot_appsrc(appsrc: &gst_app::AppSrc, src: &gst::Pad, slot: usize) {
 /// consumer past the tee does not release it, so this can wait until that
 /// consumer moves; it runs on the timer's own thread, and takes nothing the
 /// pipeline or the slot lock needs. The probes stay until it returns.
+#[allow(dead_code)]
 fn flush_slot_decoder(
     appsrc: &gst_app::AppSrc,
     decodebins: &[gst::glib::WeakRef<gst::Element>],
