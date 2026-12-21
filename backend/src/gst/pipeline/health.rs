@@ -467,7 +467,7 @@ impl super::PipelineManager {
                     &mut strikes,
                     &mut failed,
                     &whip_blocks,
-                    whip_sessions.as_ref(),
+                    whip_sessions.as_deref(),
                     flow_id,
                     &flow_name,
                 );
