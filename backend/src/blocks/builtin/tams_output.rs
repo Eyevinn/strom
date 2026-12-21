@@ -666,7 +666,6 @@ impl BlockBuilder for TamsOutputBuilder {
                         vec![MuxStream {
                             pad_name: None,
                             language: meta.language.clone(),
-                            input: Some(format!("audio_in_{}", i)),
                         }],
                         retention,
                         &mut elements,
@@ -729,7 +728,6 @@ impl BlockBuilder for TamsOutputBuilder {
                     streams.push(MuxStream {
                         pad_name: Some(format!("sink_{}", PID_VIDEO)),
                         language: None,
-                        input: Some("video_in_0".to_string()),
                     });
                     collected.push(CollectedFlow {
                         track: Essence::Video.tag(),
@@ -750,7 +748,6 @@ impl BlockBuilder for TamsOutputBuilder {
                     streams.push(MuxStream {
                         pad_name: Some(format!("sink_{}", pid)),
                         language: meta.language.clone(),
-                        input: Some(format!("audio_in_{}", i)),
                     });
                     collected.push(CollectedFlow {
                         track: essence.tag(),
