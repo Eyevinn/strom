@@ -150,7 +150,9 @@ fn ts_ns(ts: &str) -> u64 {
 
 /// `(start, end)` of a timerange `[s:ns_s:ns)` in nanoseconds.
 fn range_ns(tr: &str) -> (u64, u64) {
-    let inner = tr.trim_start_matches(['[', '(']).trim_end_matches([']', ')']);
+    let inner = tr
+        .trim_start_matches(['[', '('])
+        .trim_end_matches([']', ')']);
     let (start, end) = inner.split_once('_').expect("a bounded timerange");
     (ts_ns(start), ts_ns(end))
 }
@@ -352,6 +354,15 @@ impl OfflineWrite {
             drain();
         }
         self.pipeline.set_state(gst::State::Null).unwrap();
+        // Finalize as removing the flow's pipeline does: the appsink callbacks
+        // hold the segmenter, whose sender keeps the uploader's channel open.
+        // Without this the uploader never sees the channel close and never
+        // flushes the last segment, which no next fragment closes.
+        for element in self.pipeline.iterate_recurse().into_iter().flatten() {
+            if let Ok(sink) = element.downcast::<gstreamer_app::AppSink>() {
+                sink.set_callbacks(gstreamer_app::AppSinkCallbacks::builder().build());
+            }
+        }
     }
 
     /// The segment files still on disk (parked, or not uploaded yet).
@@ -471,7 +482,11 @@ fn offline_file_is_one_continuous_timerange_from_start_tai() {
     );
 
     let segments = segments.lock().unwrap().clone();
-    assert_eq!(segments.len(), ranges.len(), "a segment's bytes are missing");
+    assert_eq!(
+        segments.len(),
+        ranges.len(),
+        "a segment's bytes are missing"
+    );
     for (tr, bytes) in &segments {
         let (start, _) = range_ns(tr);
         let video = first_pts(bytes, VIDEO_PID).expect("video in every segment");

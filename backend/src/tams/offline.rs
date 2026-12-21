@@ -106,14 +106,22 @@ pub fn offline_tai_ns(start_tai_ns: u64, running_time_ns: u64) -> u64 {
 pub fn parse_start_tai(text: &str) -> Result<u64, String> {
     let text = text.trim();
     let (secs, nanos) = text.split_once(':').unwrap_or((text, "0"));
-    let secs: u64 = secs
-        .parse()
-        .map_err(|_| format!("'{}' is not a TAMS timestamp (<seconds>:<nanoseconds>)", text))?;
+    let secs: u64 = secs.parse().map_err(|_| {
+        format!(
+            "'{}' is not a TAMS timestamp (<seconds>:<nanoseconds>)",
+            text
+        )
+    })?;
     let nanos: u64 = nanos
         .parse()
         .ok()
         .filter(|n| *n < 1_000_000_000)
-        .ok_or_else(|| format!("'{}' is not a TAMS timestamp (<seconds>:<nanoseconds>)", text))?;
+        .ok_or_else(|| {
+            format!(
+                "'{}' is not a TAMS timestamp (<seconds>:<nanoseconds>)",
+                text
+            )
+        })?;
     secs.checked_mul(1_000_000_000)
         .and_then(|s| s.checked_add(nanos))
         .ok_or_else(|| format!("'{}' is out of range", text))
@@ -250,7 +258,10 @@ mod tests {
 
     #[test]
     fn start_tai_is_read_as_a_tams_timestamp() {
-        assert_eq!(parse_start_tai("1700000000:500"), Ok(1_700_000_000_000_000_500));
+        assert_eq!(
+            parse_start_tai("1700000000:500"),
+            Ok(1_700_000_000_000_000_500)
+        );
         assert_eq!(parse_start_tai(" 12 "), Ok(12_000_000_000));
         assert!(parse_start_tai("abc").is_err());
         assert!(parse_start_tai("1:1000000000").is_err());
