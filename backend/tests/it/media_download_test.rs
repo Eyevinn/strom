@@ -948,7 +948,10 @@ async fn header_value_never_reaches_the_log() {
         logged.contains(&format!("Media download {failed_id} failed")),
         "capture missed the failure line: {logged}"
     );
-    assert!(!logged.contains(MARKER), "header value reached the log: {logged}");
+    assert!(
+        !logged.contains(MARKER),
+        "header value reached the log: {logged}"
+    );
 }
 
 #[tokio::test]
