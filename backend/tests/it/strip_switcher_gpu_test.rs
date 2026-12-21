@@ -25,6 +25,7 @@ const GL_ELEMENTS: &[&str] = &[
     "glupload",
     "glcolorconvert",
     "gldownload",
+    "glcolorscale",
 ];
 
 const SELECTORS: [&str; 4] = [
@@ -144,13 +145,14 @@ fn the_gpu_backend_composes_the_strip_on_gl() {
     assert!(!caps.to_string().contains("GLMemory"));
 }
 
-/// The cut stays as it is on the CPU: the selectors are `input-selector`s with
-/// `sync-streams` off and a queue behind them, nothing GL sits between an input
-/// and its selector, and the gate (`input_<i>`) is in front of the converter
+/// The selectors are `input-selector`s with `sync-streams` off and a queue
+/// behind them, the bus selectors are fed from the leaky queue through an
+/// upload and a conversion (GL memory, #1601), nothing GL sits between an input
+/// and its tee, and the gate (`input_<i>`) is in front of the converter
 /// and of every upload, so a hidden input is never uploaded.
 #[test]
 #[serial_test::serial(gl)]
-fn the_gpu_backend_keeps_the_cut_and_the_gate_in_system_memory() {
+fn the_gpu_backend_keeps_the_gate_in_system_memory_and_the_cut_on_gl_memory() {
     if !common::gl_available(GL_ELEMENTS) {
         return;
     }
@@ -186,13 +188,31 @@ fn the_gpu_backend_keeps_the_cut_and_the_gate_in_system_memory() {
             }
         }
     }
-    // The selectors' sink pads are fed in system memory: no GL element is
-    // linked into a selector.
+    // The tile selectors' sink pads are fed in system memory: no GL element is
+    // linked into one. The bus selectors are fed in GL memory since #1601: the
+    // leaky queue, an upload and a conversion, in that order.
     for l in links(&r) {
-        if l.2.contains("selector") || l.2.contains("strip_sel") {
+        if l.2.contains("strip_sel") {
             assert!(!l.0.contains("gl"), "{} -> {}", l.0, l.2);
             assert!(!l.0.contains("strip_up"), "{} -> {}", l.0, l.2);
             assert!(!l.0.contains("strip_cc"), "{} -> {}", l.0, l.2);
+        }
+    }
+    for (bus, sel) in [("pgm", "t:selector"), ("prv", "t:selector_prv")] {
+        for i in 0..4 {
+            let (queue, up, cc) = (
+                format!("t:{}_queue_{}", bus, i),
+                format!("t:{}_up_{}", bus, i),
+                format!("t:{}_cc_{}", bus, i),
+            );
+            assert!(linked(&r, &queue, &up), "{}", queue);
+            assert!(linked(&r, &up, &cc), "{}", up);
+            assert!(linked(&r, &cc, sel), "{}", cc);
+            assert!(
+                !linked(&r, &queue, sel),
+                "{} must not feed the selector",
+                queue
+            );
         }
     }
 }
