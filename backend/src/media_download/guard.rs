@@ -13,7 +13,10 @@ use super::{DownloadError, MediaDownloadSettings};
 use futures::future::BoxFuture;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use strom_types::media_download::MEDIA_DOWNLOAD_MAX_REDIRECTS;
+use strom_types::media_download::{
+    MediaDownloadHeader, MEDIA_DOWNLOAD_FORBIDDEN_HEADERS, MEDIA_DOWNLOAD_MAX_HEADER_NAME_BYTES,
+    MEDIA_DOWNLOAD_MAX_HEADER_VALUE_BYTES, MEDIA_DOWNLOAD_MAX_REDIRECTS,
+};
 use url::{Host, Url};
 
 /// How an address is treated by the download guard.
@@ -245,14 +248,75 @@ async fn vet(
     Ok(addrs)
 }
 
+/// Turn the request's headers into a map the client can send. A name the
+/// client owns, an invalid name or value, or a repeated name is a bad
+/// request. The values are marked sensitive so reqwest's own `Debug` hides them.
+pub(crate) fn build_headers(
+    headers: &[MediaDownloadHeader],
+) -> Result<reqwest::header::HeaderMap, DownloadError> {
+    let mut map = reqwest::header::HeaderMap::new();
+    for header in headers {
+        let name = header.name.trim();
+        if name.is_empty() || name.len() > MEDIA_DOWNLOAD_MAX_HEADER_NAME_BYTES {
+            return Err(DownloadError::BadRequest(format!(
+                "A header name must be 1 to {MEDIA_DOWNLOAD_MAX_HEADER_NAME_BYTES} bytes"
+            )));
+        }
+        if MEDIA_DOWNLOAD_FORBIDDEN_HEADERS
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(name))
+        {
+            return Err(DownloadError::BadRequest(format!(
+                "The header {name} is set by the client and cannot be given"
+            )));
+        }
+        let header_name =
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                DownloadError::BadRequest(format!("{name} is not a valid header name"))
+            })?;
+        let value = header.value.expose();
+        if value.len() > MEDIA_DOWNLOAD_MAX_HEADER_VALUE_BYTES {
+            return Err(DownloadError::BadRequest(format!(
+                "The value of header {name} is longer than {MEDIA_DOWNLOAD_MAX_HEADER_VALUE_BYTES} bytes"
+            )));
+        }
+        // The reqwest error can quote the value, so it is not passed on.
+        let mut header_value = reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+            DownloadError::BadRequest(format!("The value of header {name} is not valid"))
+        })?;
+        header_value.set_sensitive(true);
+        if map.contains_key(&header_name) {
+            return Err(DownloadError::BadRequest(format!(
+                "The header {name} is given twice"
+            )));
+        }
+        map.insert(header_name, header_value);
+    }
+    Ok(map)
+}
+
+/// Whether `a` and `b` have the same scheme, host and port. Request headers
+/// follow a redirect only to the same origin, so a credential does not go to
+/// another host or fall back from https to http.
+pub(crate) fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host() == b.host()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 /// Send a GET for `url`, following redirects, with every hop vetted and the
 /// connection pinned to the vetted addresses. Returns the response to the
 /// last hop (headers only; the body is still to be read) and its URL.
+///
+/// `headers` go on the hop to `url` and on a redirect hop only when it has the
+/// same origin as `url`.
 pub(crate) async fn open(
     url: Url,
+    headers: &reqwest::header::HeaderMap,
     settings: &MediaDownloadSettings,
     resolver: &dyn HostResolver,
 ) -> Result<(reqwest::Response, Url), DownloadError> {
+    let origin = url.clone();
     let mut current = url;
     for _ in 0..=MEDIA_DOWNLOAD_MAX_REDIRECTS {
         let addrs = vet(&current, settings, resolver).await?;
@@ -273,7 +337,11 @@ pub(crate) async fn open(
             .build()
             .map_err(|e| DownloadError::Internal(format!("HTTP client: {e}")))?;
 
-        let send = client.get(current.clone()).send();
+        let mut request = client.get(current.clone());
+        if same_origin(&origin, &current) && !headers.is_empty() {
+            request = request.headers(headers.clone());
+        }
+        let send = request.send();
         let response = match tokio::time::timeout(settings.response_timeout, send).await {
             Ok(Ok(response)) => response,
             Ok(Err(e)) if e.is_timeout() => {
@@ -338,6 +406,57 @@ pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use strom_types::media_download::SecretString;
+
+    fn header(name: &str, value: &str) -> MediaDownloadHeader {
+        MediaDownloadHeader {
+            name: name.to_string(),
+            value: SecretString::new(value),
+        }
+    }
+
+    #[test]
+    fn same_origin_needs_scheme_host_and_port() {
+        let base = Url::parse("https://example.com/a").unwrap();
+        let same = Url::parse("https://example.com:443/b?x=1").unwrap();
+        assert!(same_origin(&base, &same));
+        for other in [
+            "http://example.com/a",
+            "https://example.org/a",
+            "https://cdn.example.com/a",
+            "https://example.com:8443/a",
+            "https://192.0.2.1/a",
+        ] {
+            let other = Url::parse(other).unwrap();
+            assert!(!same_origin(&base, &other), "{other}");
+        }
+    }
+
+    #[test]
+    fn build_headers_refuses_names_the_client_owns() {
+        for name in ["Host", "content-length", "Transfer-Encoding", "CONNECTION"] {
+            let err = build_headers(&[header(name, "x")]).unwrap_err();
+            assert!(matches!(err, DownloadError::BadRequest(_)), "{name}");
+        }
+    }
+
+    #[test]
+    fn build_headers_refuses_bad_and_repeated_headers() {
+        assert!(build_headers(&[header("", "x")]).is_err());
+        assert!(build_headers(&[header("bad name", "x")]).is_err());
+        assert!(build_headers(&[header("X-Key", "line\nbreak")]).is_err());
+        assert!(build_headers(&[header("X-Key", "a"), header("x-key", "b")]).is_err());
+    }
+
+    #[test]
+    fn build_headers_marks_values_sensitive_and_keeps_them_out_of_errors() {
+        let map = build_headers(&[header("Authorization", "Bearer marker-secret")]).unwrap();
+        let value = map.get("authorization").unwrap();
+        assert!(value.is_sensitive());
+        assert!(!format!("{map:?}").contains("marker-secret"));
+        let err = build_headers(&[header("X-Key", "marker-secret\n")]).unwrap_err();
+        assert!(!err.message().contains("marker-secret"));
+    }
 
     fn v4(s: &str) -> AddressClass {
         classify(s.parse().unwrap())

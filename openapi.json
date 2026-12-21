@@ -5081,7 +5081,7 @@
             }
           },
           "400": {
-            "description": "Invalid URL, path or file name",
+            "description": "Invalid URL, path, file name or request header",
             "content": {
               "application/json": {
                 "schema": {
@@ -5172,7 +5172,7 @@
         "operationId": "list_downloads",
         "responses": {
           "200": {
-            "description": "Downloads, oldest first",
+            "description": "Downloads, oldest first, and the largest file a download may write",
             "content": {
               "application/json": {
                 "schema": {
@@ -9670,6 +9670,24 @@
           }
         }
       },
+      "MediaDownloadHeader": {
+        "type": "object",
+        "description": "One HTTP request header to send with a download, for example\n`Authorization`. Lives as long as the request: it is not stored in the job.",
+        "required": [
+          "name",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Header name. `Host`, `Content-Length`, `Transfer-Encoding` and\n`Connection` are refused."
+          },
+          "value": {
+            "type": "string",
+            "description": "Header value. Never logged or returned by the API."
+          }
+        }
+      },
       "MediaDownloadJob": {
         "type": "object",
         "description": "One URL download into the media library.\n\nCarried by `POST /api/media/download`, `GET /api/media/downloads` and the\n`MediaDownloadProgress` WebSocket event.",
@@ -9738,6 +9756,12 @@
           "downloads"
         ],
         "properties": {
+          "download_max_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Largest file a download may write, in bytes: the effective\n`STROM_MEDIA_DOWNLOAD_MAX_BYTES`. A download above it fails with 413.",
+            "minimum": 0
+          },
           "downloads": {
             "type": "array",
             "items": {
@@ -9760,6 +9784,13 @@
               "null"
             ],
             "description": "File name to save as. When absent, the name comes from the response's\n`Content-Disposition` header, then from the URL's last path segment.\nAt most 200 bytes."
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MediaDownloadHeader"
+            },
+            "description": "Headers to send with the request, for a server that gates the file\nbehind a credential. At most 8. They go to the URL and to a redirect\nonly when it has the same scheme, host and port; a redirect elsewhere\nis followed without them."
           },
           "overwrite": {
             "type": "boolean",

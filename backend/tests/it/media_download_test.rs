@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use strom::media_download::guard::HostResolver;
 use strom::media_download::MediaDownloadSettings;
@@ -31,6 +31,13 @@ use tower::ServiceExt;
 
 const BODY_LEN: usize = 4096;
 
+/// Value the gated route wants in `X-Api-Key`. Tests assert it never shows up
+/// in a job, a list or an event.
+const MARKER: &str = "marker-secret-7f3a";
+
+/// Path and whether the key was sent, per request the server saw.
+type RequestLog = Arc<Mutex<Vec<(String, bool)>>>;
+
 fn body_bytes(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8).collect()
 }
@@ -43,6 +50,7 @@ struct TestServer {
     addr: SocketAddr,
     requests: Arc<AtomicUsize>,
     gate: Arc<Notify>,
+    log: RequestLog,
 }
 
 impl TestServer {
@@ -51,21 +59,34 @@ impl TestServer {
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
         let gate = Arc::new(Notify::new());
-        let (count, g) = (requests.clone(), gate.clone());
+        let log: RequestLog = Arc::new(Mutex::new(Vec::new()));
+        let (count, g, l) = (requests.clone(), gate.clone(), log.clone());
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
                 count.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(serve(stream, addr, g.clone()));
+                tokio::spawn(serve(stream, addr, g.clone(), l.clone()));
             }
         });
         Self {
             addr,
             requests,
             gate,
+            log,
         }
+    }
+
+    /// Whether each request to `path` carried the key, in arrival order.
+    fn key_sent(&self, path: &str) -> Vec<bool> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == path)
+            .map(|(_, sent)| *sent)
+            .collect()
     }
 
     fn url(&self, path: &str) -> String {
@@ -77,7 +98,7 @@ impl TestServer {
     }
 }
 
-async fn serve(mut stream: TcpStream, addr: SocketAddr, gate: Arc<Notify>) {
+async fn serve(mut stream: TcpStream, addr: SocketAddr, gate: Arc<Notify>, log: RequestLog) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -93,6 +114,11 @@ async fn serve(mut stream: TcpStream, addr: SocketAddr, gate: Arc<Notify>) {
         .and_then(|l| l.split_whitespace().nth(1))
         .unwrap_or("/")
         .to_string();
+    let key_sent = request.lines().any(|l| {
+        l.split_once(':')
+            .is_some_and(|(n, v)| n.eq_ignore_ascii_case("x-api-key") && v.trim() == MARKER)
+    });
+    log.lock().unwrap().push((path.clone(), key_sent));
 
     let ok = |len: usize, extra: &str| {
         format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n{extra}Connection: close\r\n\r\n")
@@ -143,6 +169,31 @@ async fn serve(mut stream: TcpStream, addr: SocketAddr, gate: Arc<Notify>) {
                 stream.write_all(b"\r\n").await.ok();
             }
             stream.write_all(b"0\r\n\r\n").await
+        }
+        // Needs the key.
+        "/gated" if key_sent => {
+            stream.write_all(ok(BODY_LEN, "").as_bytes()).await.ok();
+            stream.write_all(&body).await
+        }
+        "/gated" => {
+            stream
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+        }
+        "/redirect-gated" => {
+            stream
+                .write_all(redirect("/gated".to_string()).as_bytes())
+                .await
+        }
+        // Same address, another host name: another origin.
+        "/redirect-gated-other-host" => {
+            stream
+                .write_all(
+                    redirect(format!("http://media.example.com:{}/gated", addr.port())).as_bytes(),
+                )
+                .await
         }
         "/redirect-ok" => {
             stream
@@ -756,4 +807,125 @@ fn left_over_temporary_files_are_swept() {
     assert!(!root.join("stingers/.download-b.part").exists());
     assert!(root.join("clip.part").exists());
     assert!(root.join("clip.mp4").exists());
+}
+
+// ---------------------------------------------------------------------------
+// Request header (#1616) and the reported size limit
+// ---------------------------------------------------------------------------
+
+fn key_header() -> serde_json::Value {
+    serde_json::json!([{ "name": "X-Api-Key", "value": MARKER }])
+}
+
+#[tokio::test]
+async fn gated_url_needs_the_header_and_the_value_stays_out_of_every_report() {
+    let server = TestServer::start().await;
+    let mut app = TestApp::new(lab_settings()).await;
+
+    // Without the header the server answers 401; Strom reports it.
+    let (status, json) = app
+        .download(serde_json::json!({ "url": server.url("/gated") }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{json}");
+    assert!(json["error"].as_str().unwrap().contains("401"), "{json}");
+
+    // With it the file arrives.
+    let (status, json) = app
+        .download(serde_json::json!({
+            "url": server.url("/gated"),
+            "headers": key_header(),
+        }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+    let mut everything = json.to_string();
+    let events = app.wait_for_end(&job_id(&json)).await;
+    assert_eq!(events.last().unwrap().state, MediaDownloadState::Done);
+    for event in &events {
+        everything.push_str(&serde_json::to_string(event).unwrap());
+    }
+    let (_, list) = app.request("GET", "/api/media/downloads", None).await;
+    everything.push_str(&list.to_string());
+    assert!(!everything.contains(MARKER), "{everything}");
+    assert_eq!(server.key_sent("/gated"), vec![false, true]);
+
+    // A refused download does not echo the value either.
+    let (status, json) = app
+        .download(serde_json::json!({
+            "url": server.url("/gated"),
+            "headers": [{ "name": "Host", "value": MARKER }],
+        }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert!(!json.to_string().contains(MARKER), "{json}");
+}
+
+#[tokio::test]
+async fn header_follows_a_redirect_to_the_same_origin_only() {
+    let server = TestServer::start().await;
+    let mut app = TestApp::new(lab_settings()).await;
+
+    // Same origin: the key goes along and the gated file arrives.
+    let (status, json) = app
+        .download(serde_json::json!({
+            "url": server.url("/redirect-gated"),
+            "headers": key_header(),
+        }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+    app.wait_for_end(&job_id(&json)).await;
+    assert_eq!(server.key_sent("/redirect-gated"), vec![true]);
+    assert_eq!(server.key_sent("/gated"), vec![true]);
+
+    // Another host name: the redirect is followed, without the key.
+    let (status, json) = app
+        .download(serde_json::json!({
+            "url": server.url("/redirect-gated-other-host"),
+            "headers": key_header(),
+        }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{json}");
+    assert_eq!(server.key_sent("/redirect-gated-other-host"), vec![true]);
+    assert_eq!(server.key_sent("/gated"), vec![true, false]);
+}
+
+#[tokio::test]
+async fn request_without_headers_behaves_as_before() {
+    let server = TestServer::start().await;
+    let mut app = TestApp::new(lab_settings()).await;
+    let (status, json) = app
+        .download(serde_json::json!({ "url": server.url("/clip.bin") }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+    app.wait_for_end(&job_id(&json)).await;
+    assert_eq!(server.key_sent("/clip.bin"), vec![false]);
+}
+
+#[tokio::test]
+async fn too_many_headers_are_refused() {
+    let server = TestServer::start().await;
+    let app = TestApp::new(lab_settings()).await;
+    let many: Vec<_> = (0..9)
+        .map(|i| serde_json::json!({ "name": format!("X-Extra-{i}"), "value": "v" }))
+        .collect();
+    let (status, json) = app
+        .download(serde_json::json!({ "url": server.url("/clip.bin"), "headers": many }))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    assert_eq!(server.requests(), 0);
+}
+
+#[tokio::test]
+async fn list_reports_the_size_limit() {
+    let default = TestApp::new(lab_settings()).await;
+    let (status, json) = default.request("GET", "/api/media/downloads", None).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["download_max_bytes"], 2u64 * 1024 * 1024 * 1024);
+
+    let small = TestApp::new(MediaDownloadSettings {
+        max_bytes: 123_456,
+        ..lab_settings()
+    })
+    .await;
+    let (_, json) = small.request("GET", "/api/media/downloads", None).await;
+    assert_eq!(json["download_max_bytes"], 123_456);
 }
