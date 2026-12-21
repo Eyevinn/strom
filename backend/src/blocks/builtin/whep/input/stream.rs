@@ -551,9 +551,21 @@ mod tests {
     }
 
     fn wait_until(what: &str, done: impl Fn() -> bool) {
+        wait_until_or(what, done, String::new);
+    }
+
+    /// Like `wait_until`, and on timeout the panic also carries what
+    /// `describe` reports, so a failure on CI names the stage reached (#1587).
+    fn wait_until_or(what: &str, done: impl Fn() -> bool, describe: impl Fn() -> String) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            if Instant::now() >= deadline {
+                let detail = describe();
+                if detail.is_empty() {
+                    panic!("timed out waiting for {what}");
+                }
+                panic!("timed out waiting for {what}\n{detail}");
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -636,6 +648,113 @@ mod tests {
                 .and_then(|c| c.structure(0).and_then(|s| s.get::<i32>("width").ok()))
         }
 
+        /// Where a stream that did not decode stopped (diagnostic, #1587): the
+        /// caps and link state of its pad, every video decodebin with its
+        /// state, caps and pads, the selector's active pad, the decoded count
+        /// now against `before`, and the errors and warnings on the bus.
+        /// Drains the bus's errors and warnings, so call it once, on failure.
+        fn describe(&self, pad: &gst::Pad, before: usize) -> String {
+            use std::fmt::Write as _;
+            let mut out = String::new();
+            let caps = |p: &gst::Pad| {
+                p.current_caps()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "none".into())
+            };
+            let _ = writeln!(
+                out,
+                "new pad {}: caps {}, linked {}",
+                pad.name(),
+                caps(pad),
+                pad.is_linked()
+            );
+            let mut found = false;
+            for e in self.pipeline.children() {
+                if !e.name().starts_with("whep:video_decodebin_") {
+                    continue;
+                }
+                found = true;
+                let (_, cur, pending) = e.state(gst::ClockTime::ZERO);
+                let _ = writeln!(
+                    out,
+                    "decodebin {}: state {:?}, pending {:?}",
+                    e.name(),
+                    cur,
+                    pending
+                );
+                for p in e.pads() {
+                    let _ = writeln!(
+                        out,
+                        "  pad {} ({:?}): caps {}, linked {}",
+                        p.name(),
+                        p.direction(),
+                        caps(&p),
+                        p.is_linked()
+                    );
+                }
+            }
+            if !found {
+                out.push_str("no whep:video_decodebin_* child in the pipeline\n");
+            }
+            match self.pipeline.by_name("selector") {
+                Some(sel) => {
+                    let active = sel.property::<Option<gst::Pad>>("active-pad");
+                    let _ = writeln!(
+                        out,
+                        "selector active-pad: {}",
+                        active
+                            .map(|p| p.name().to_string())
+                            .unwrap_or_else(|| "none".into())
+                    );
+                    for p in sel.sink_pads() {
+                        let _ = writeln!(out, "  selector {}: caps {}", p.name(), caps(&p));
+                    }
+                }
+                None => out.push_str("selector not found\n"),
+            }
+            let _ = writeln!(
+                out,
+                "decoded before {before}, now {}; output width {:?}",
+                self.decoded(),
+                self.width()
+            );
+            if let Some(bus) = self.pipeline.bus() {
+                let mut any = false;
+                while let Some(msg) =
+                    bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Warning])
+                {
+                    any = true;
+                    let src = msg
+                        .src()
+                        .map(|s| s.path_string().to_string())
+                        .unwrap_or_default();
+                    match msg.view() {
+                        gst::MessageView::Error(e) => {
+                            let _ = writeln!(
+                                out,
+                                "bus error from {src}: {} ({:?})",
+                                e.error(),
+                                e.debug()
+                            );
+                        }
+                        gst::MessageView::Warning(w) => {
+                            let _ = writeln!(
+                                out,
+                                "bus warning from {src}: {} ({:?})",
+                                w.error(),
+                                w.debug()
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                if !any {
+                    out.push_str("no error or warning on the bus\n");
+                }
+            }
+            out
+        }
+
         /// Wait until frames of `width` keep arriving at the output.
         fn wait_for_width(&self, what: &str, width: i32) {
             wait_until(what, || self.width() == Some(width));
@@ -679,9 +798,11 @@ mod tests {
         let second = expose(&bin, &source_tee);
         out.connect(&bin, &second, 1);
         let before = out.decoded();
-        wait_until("the second stream to decode into the same slot", || {
-            out.decoded() >= before + 5
-        });
+        wait_until_or(
+            "the second stream to decode into the same slot",
+            || out.decoded() >= before + 5,
+            || out.describe(&second, before),
+        );
     }
 
     /// A decoder added to a running flow must not put the flow back to
