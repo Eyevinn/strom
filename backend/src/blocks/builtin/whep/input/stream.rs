@@ -288,6 +288,11 @@ fn setup_audio_decode_chain(
     // Create decodebin for audio decoding
     let decodebin = gst::ElementFactory::make("decodebin")
         .name(&decodebin_name)
+        // Added to a running pipeline: its async preroll must stay inside it.
+        // Posted to the pipeline, it would put the whole flow back to PAUSED
+        // until every sink prerolls, and a decoder added while the pipeline
+        // is changing state then stays in READY (#1594).
+        .property("async-handling", true)
         .build()
         .map_err(|e| format!("Failed to create decodebin: {}", e))?;
 
@@ -710,6 +715,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The audio twin of `adding_a_decoder_keeps_the_flow_playing`: the audio
+    /// decodebin that a stream adds to a running flow must keep its async
+    /// preroll to itself. Without `async-handling` it reaches the pipeline,
+    /// which leaves PLAYING for PAUSED and can stay there (#1594).
+    #[test]
+    fn adding_an_audio_decoder_keeps_the_flow_playing() {
+        const AUDIO: [&str; 4] = ["audiotestsrc", "mulawenc", "rtppcmupay", "mulawdec"];
+        if !plugins_available() {
+            return;
+        }
+        for factory in AUDIO {
+            if gst::ElementFactory::find(factory).is_none() {
+                assert!(
+                    std::env::var("STROM_REQUIRE_GST_PLUGINS").is_err(),
+                    "{factory} is missing"
+                );
+                return;
+            }
+        }
+        let out = Output::new(Assignment::Fill, 1000);
+
+        // A live audio source that exposes RTP PCMU through a ghost pad.
+        let bin = gst::Bin::new();
+        let src = gst::ElementFactory::make("audiotestsrc")
+            .property("is-live", true)
+            .build()
+            .unwrap();
+        let caps = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("audio/x-raw")
+                    .field("format", "S16LE")
+                    .field("rate", 8000i32)
+                    .field("channels", 1i32)
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let enc = gst::ElementFactory::make("mulawenc").build().unwrap();
+        let pay = gst::ElementFactory::make("rtppcmupay").build().unwrap();
+        let tee = gst::ElementFactory::make("tee")
+            .property("allow-not-linked", true)
+            .build()
+            .unwrap();
+        bin.add_many([&src, &caps, &enc, &pay, &tee]).unwrap();
+        gst::Element::link_many([&src, &caps, &enc, &pay, &tee]).unwrap();
+        out.pipeline.add(&bin).unwrap();
+        bin.sync_state_with_parent().unwrap();
+
+        out.pipeline.set_state(gst::State::Playing).unwrap();
+        wait_until("the flow to play", || {
+            out.pipeline.current_state() == gst::State::Playing
+        });
+        let bus = out.pipeline.bus().unwrap();
+        while bus.pop().is_some() {}
+
+        let pad = expose(&bin, &tee);
+        out.connect(&bin, &pad, 0);
+
+        // The decoder is added once the stream's caps arrive. Give it the
+        // time to take its state change, and watch the pipeline meanwhile.
+        let went_paused = std::cell::Cell::new(false);
+        let decoder_playing = || {
+            out.pipeline
+                .by_name("whep:decodebin_0")
+                .is_some_and(|d| d.current_state() == gst::State::Playing)
+        };
+        wait_until("the audio decoder to play or the flow to pause", || {
+            while let Some(msg) = bus.pop() {
+                if let gst::MessageView::StateChanged(sc) = msg.view() {
+                    let from_pipeline = msg.src() == Some(out.pipeline.upcast_ref::<gst::Object>());
+                    if from_pipeline && sc.current() == gst::State::Paused {
+                        went_paused.set(true);
+                    }
+                }
+            }
+            went_paused.get() || decoder_playing()
+        });
+        assert!(
+            !went_paused.get(),
+            "the flow went back to PAUSED when the audio decoder was added"
+        );
     }
 
     /// Fill: a second stream waits while the first holds the only output.
