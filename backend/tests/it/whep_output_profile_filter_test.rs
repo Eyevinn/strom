@@ -247,7 +247,9 @@ fn post_offer(port: u16, offer: &str) -> OfferOutcome {
             }
         }
     };
-    stream.set_read_timeout(Some(REPLY_WAIT)).expect("read timeout");
+    stream
+        .set_read_timeout(Some(REPLY_WAIT))
+        .expect("read timeout");
     let request = format!(
         "POST /whep/endpoint HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/sdp\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{}",
