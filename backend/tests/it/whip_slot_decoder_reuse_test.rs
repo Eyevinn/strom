@@ -674,8 +674,12 @@ fn stalled_decoder_cycle(name: &str, bound: Option<Duration>) -> Result<(), Stri
     assert_eq!(again, index, "the second session did not reuse the slot");
     let publisher = start_publisher(slot.config.slot_video_appsrcs[again].clone(), H264);
 
-    let second_frames =
-        wait_for_frames_within(&slot.frames, stalled_at, 10, bound + Duration::from_secs(10));
+    let second_frames = wait_for_frames_within(
+        &slot.frames,
+        stalled_at,
+        10,
+        bound + Duration::from_secs(10),
+    );
     publisher
         .set_state(gst::State::Null)
         .expect("publisher stops");
@@ -687,12 +691,7 @@ fn stalled_decoder_cycle(name: &str, bound: Option<Duration>) -> Result<(), Stri
     let report = format!(
         "frames before the stall {}, at the stall {}, after the claim {} (wanted 10); \
          overdue restarts {}; flush reached the stalled pad {}; flushes past the tee {}",
-        first_frames,
-        stalled_at,
-        second_frames,
-        expired,
-        flush_reached_stall,
-        leaked
+        first_frames, stalled_at, second_frames, expired, flush_reached_stall, leaked
     );
     if first_frames >= 10 && expired >= 1 && leaked == 0 && second_frames >= 10 {
         Ok(())
