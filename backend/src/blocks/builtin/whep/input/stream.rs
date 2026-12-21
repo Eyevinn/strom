@@ -288,6 +288,11 @@ fn setup_audio_decode_chain(
     // Create decodebin for audio decoding
     let decodebin = gst::ElementFactory::make("decodebin")
         .name(&decodebin_name)
+        // Added to a running pipeline: its async preroll must stay inside it.
+        // Posted to the pipeline, it would put the whole flow back to PAUSED
+        // until every sink prerolls, and a decoder added while the pipeline
+        // is changing state then stays in READY (#1594).
+        .property("async-handling", true)
         .build()
         .map_err(|e| format!("Failed to create decodebin: {}", e))?;
 
@@ -831,6 +836,165 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// What `run_audio_decoder_case` saw.
+    struct AudioCase {
+        /// The pipeline posted a state change to PAUSED, while the decoder was
+        /// added or in the settle window after it.
+        went_paused: bool,
+        /// The pipeline's state at the end.
+        pipeline_state: gst::State,
+        /// The audio decodebin's state at the end, `None` if it was not added.
+        decoder_state: Option<gst::State>,
+    }
+
+    /// Add a stream's audio decoder to a running flow the way the block does
+    /// and report whether the flow left PLAYING. With `async_handling` false
+    /// the decodebin is built as before the fix: a hook on the pipeline turns
+    /// the property off on the element `setup_audio_decode_chain` adds, so the
+    /// control runs the product code and differs from the guard in that one
+    /// property. `None` when a plugin is missing.
+    fn run_audio_decoder_case(async_handling: bool) -> Option<AudioCase> {
+        const AUDIO: [&str; 4] = ["audiotestsrc", "mulawenc", "rtppcmupay", "mulawdec"];
+        if !plugins_available() {
+            return None;
+        }
+        for factory in AUDIO {
+            if gst::ElementFactory::find(factory).is_none() {
+                assert!(
+                    std::env::var("STROM_REQUIRE_GST_PLUGINS").is_err(),
+                    "{factory} is missing"
+                );
+                return None;
+            }
+        }
+        let out = Output::new(Assignment::Fill, 1000);
+        if !async_handling {
+            // Runs inside `gst_bin_add`, before the decodebin changes state.
+            // Holds no element, only the one it is given.
+            out.pipeline.connect_element_added(|_, element| {
+                if element.factory().is_some_and(|f| f.name() == "decodebin") {
+                    element.set_property("async-handling", false);
+                }
+            });
+        }
+
+        // A live audio source that exposes RTP PCMU through a ghost pad.
+        let bin = gst::Bin::new();
+        let src = gst::ElementFactory::make("audiotestsrc")
+            .property("is-live", true)
+            .build()
+            .unwrap();
+        let caps = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("audio/x-raw")
+                    .field("format", "S16LE")
+                    .field("rate", 8000i32)
+                    .field("channels", 1i32)
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let enc = gst::ElementFactory::make("mulawenc").build().unwrap();
+        let pay = gst::ElementFactory::make("rtppcmupay").build().unwrap();
+        let tee = gst::ElementFactory::make("tee")
+            .property("allow-not-linked", true)
+            .build()
+            .unwrap();
+        bin.add_many([&src, &caps, &enc, &pay, &tee]).unwrap();
+        gst::Element::link_many([&src, &caps, &enc, &pay, &tee]).unwrap();
+        out.pipeline.add(&bin).unwrap();
+        bin.sync_state_with_parent().unwrap();
+
+        out.pipeline.set_state(gst::State::Playing).unwrap();
+        wait_until("the flow to play", || {
+            out.pipeline.current_state() == gst::State::Playing
+        });
+        let bus = out.pipeline.bus().unwrap();
+        while bus.pop().is_some() {}
+
+        let pad = expose(&bin, &tee);
+        out.connect(&bin, &pad, 0);
+
+        // The decoder is added once the stream's caps arrive. Find it by its
+        // factory, not by the name the block gives it.
+        let decoder = || {
+            out.pipeline
+                .children()
+                .into_iter()
+                .find(|e| e.factory().is_some_and(|f| f.name() == "decodebin"))
+        };
+        let went_paused = std::cell::Cell::new(false);
+        let drain = || {
+            while let Some(msg) = bus.pop() {
+                if let gst::MessageView::StateChanged(sc) = msg.view() {
+                    let from_pipeline = msg.src() == Some(out.pipeline.upcast_ref::<gst::Object>());
+                    if from_pipeline && sc.current() == gst::State::Paused {
+                        went_paused.set(true);
+                    }
+                }
+            }
+        };
+
+        // Give the decoder the time to take its state change, and watch the
+        // pipeline meanwhile.
+        wait_until("the audio decoder to play or the flow to pause", || {
+            drain();
+            went_paused.get() || decoder().is_some_and(|d| d.current_state() == gst::State::Playing)
+        });
+        // The decoder may get to PLAYING before the pipeline's change is
+        // posted: keep reading after it, as the video twin does.
+        std::thread::sleep(Duration::from_millis(750));
+        drain();
+
+        Some(AudioCase {
+            went_paused: went_paused.get(),
+            pipeline_state: out.pipeline.current_state(),
+            decoder_state: decoder().map(|d| d.current_state()),
+        })
+    }
+
+    /// The audio twin of `adding_a_decoder_keeps_the_flow_playing`: the audio
+    /// decodebin that a stream adds to a running flow must keep its async
+    /// preroll to itself. Without `async-handling` it reaches the pipeline,
+    /// which leaves PLAYING for PAUSED and can stay there (#1594). The control
+    /// below shows this test can see that.
+    #[test]
+    fn adding_an_audio_decoder_keeps_the_flow_playing() {
+        let Some(case) = run_audio_decoder_case(true) else {
+            return;
+        };
+        assert!(
+            !case.went_paused,
+            "the flow went back to PAUSED when the audio decoder was added"
+        );
+        assert_eq!(
+            case.pipeline_state,
+            gst::State::Playing,
+            "the flow is not PLAYING after the audio decoder was added"
+        );
+        assert_eq!(
+            case.decoder_state,
+            Some(gst::State::Playing),
+            "the audio decoder did not reach PLAYING"
+        );
+    }
+
+    /// Negative control for `adding_an_audio_decoder_keeps_the_flow_playing`
+    /// (#1594): the same flow with the decodebin's `async-handling` off, as it
+    /// was before the fix. The pipeline must then post a change to PAUSED. If
+    /// this fails, the guard cannot tell the bug from its absence.
+    #[test]
+    fn an_audio_decoder_without_async_handling_pauses_the_flow() {
+        let Some(case) = run_audio_decoder_case(false) else {
+            return;
+        };
+        assert!(
+            case.went_paused,
+            "the flow stayed PLAYING without async-handling: the guard cannot see the bug"
+        );
     }
 
     /// Fill: a second stream waits while the first holds the only output.
