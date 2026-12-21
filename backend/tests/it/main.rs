@@ -24,6 +24,7 @@ pub mod stinger;
 
 pub mod aes67_buffersplit_queue_test;
 pub mod api_not_found_test;
+pub mod audio_mixer_output_containment_test;
 pub mod audioprocessor_test;
 pub mod bare_link_pads_test;
 pub mod block_health_test;
@@ -137,6 +138,7 @@ pub mod whep_output_latency_test;
 pub mod whep_output_level_change_test;
 pub mod whep_output_profile_filter_test;
 pub mod whep_output_unconnected_viewer_test;
+pub mod whip_health_wiring_test;
 pub mod whip_idle_slot_test;
 pub mod whip_output_latency_test;
 pub mod whip_output_video_test;

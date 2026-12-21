@@ -1631,6 +1631,18 @@ mod close_at_boundary {
             feed_audio(&pipeline, &out.input("audio_input_0"), -1);
         }
 
+        let video_arrival = Arc::new(std::sync::atomic::AtomicU64::new(NONE));
+        let audio_arrival = Arc::new(std::sync::atomic::AtomicU64::new(NONE));
+        let audio_pts = Arc::new(std::sync::atomic::AtomicU64::new(NONE));
+        probe_first_buffer(&out.input("video_input_0"), &video_arrival, None);
+        if audio {
+            probe_first_buffer(
+                &out.input("audio_input_0"),
+                &audio_arrival,
+                Some(&audio_pts),
+            );
+        }
+
         out.run_setups_in_flow(&runtime, uuid::Uuid::new_v4());
         pipeline.set_state(gst::State::Playing).unwrap();
         // Note when each segment shows up at the gateway.
@@ -1653,6 +1665,15 @@ mod close_at_boundary {
         std::thread::sleep(Duration::from_millis(500));
         let bytes = segments.lock().unwrap().clone();
         runtime.shutdown_background();
+        let load =
+            |a: &Arc<std::sync::atomic::AtomicU64>| a.load(std::sync::atomic::Ordering::SeqCst);
+        FIRST_BUFFERS.with(|f| {
+            f.set(FirstBuffers {
+                video_arrival_tai: load(&video_arrival),
+                audio_arrival_tai: load(&audio_arrival),
+                audio_pts: load(&audio_pts),
+            })
+        });
         assert_eq!(error, None, "the pipeline posted an error");
         seen.into_iter()
             .map(|(tr, age)| {
@@ -1670,13 +1691,70 @@ mod close_at_boundary {
     /// video frames a decoder gets out of it. `mpegtsmux` numbers its
     /// elementary streams from PID 0x41 in pad order: video, then audio.
     fn tracks_and_frames(ts: &[u8]) -> (bool, bool, u64) {
+        let (video, audio) = ts_packet_counts(ts);
+        (video > 0, audio > 0, last_segment::decoded_frames(ts))
+    }
+
+    /// The MPEG-TS packets of the video (PID 0x41) and audio (PID 0x42)
+    /// streams in a segment.
+    fn ts_packet_counts(ts: &[u8]) -> (usize, usize) {
         let pid_packets = |pid: u16| {
             ts.chunks(188)
                 .filter(|p| p.len() == 188 && (((p[1] as u16 & 0x1f) << 8) | p[2] as u16) == pid)
                 .count()
         };
-        let (video, audio) = (pid_packets(0x41) > 0, pid_packets(0x42) > 0);
-        (video, audio, last_segment::decoded_frames(ts))
+        (pid_packets(0x41), pid_packets(0x42))
+    }
+
+    /// "No buffer seen" in [`FirstBuffers`].
+    const NONE: u64 = u64::MAX;
+
+    /// When the first video and audio buffers reached TAMS Output in the last
+    /// [`run_in`] on this thread: the host clock as TAI ns at arrival, and the
+    /// audio buffer's PTS. [`NONE`] where no buffer came. Diagnostics for
+    /// #1554, to tell a late audio start from audio that arrived but was not
+    /// written to the segment.
+    #[derive(Clone, Copy)]
+    struct FirstBuffers {
+        video_arrival_tai: u64,
+        audio_arrival_tai: u64,
+        audio_pts: u64,
+    }
+
+    thread_local! {
+        static FIRST_BUFFERS: std::cell::Cell<FirstBuffers> = const {
+            std::cell::Cell::new(FirstBuffers {
+                video_arrival_tai: NONE,
+                audio_arrival_tai: NONE,
+                audio_pts: NONE,
+            })
+        };
+    }
+
+    /// Record the arrival time (and PTS, if `pts` is given) of the first buffer
+    /// on `target`'s sink pad. A buffer probe is used because the block exposes
+    /// no other point to see data arrive; it only stores numbers in atomics, so
+    /// it holds no GStreamer object.
+    fn probe_first_buffer(
+        target: &gst::Element,
+        arrival_tai: &Arc<std::sync::atomic::AtomicU64>,
+        pts: Option<&Arc<std::sync::atomic::AtomicU64>>,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let arrival = arrival_tai.clone();
+        let pts = pts.cloned();
+        let pad = target.static_pad("sink").expect("TAMS Output input sink");
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if arrival
+                .compare_exchange(NONE, now_tai_ns(), SeqCst, SeqCst)
+                .is_ok()
+            {
+                if let (Some(pts), Some(gst::PadProbeData::Buffer(b))) = (&pts, &info.data) {
+                    pts.store(b.pts().map_or(NONE, |t| t.nseconds()), SeqCst);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
     }
 
     fn required() -> bool {
@@ -1732,15 +1810,42 @@ mod close_at_boundary {
                 pair[1].0
             );
         }
+        // Diagnostics for #1554, written on every run (stderr handle, not
+        // `eprintln!`, so a passing test shows them too): when the first audio
+        // buffer reached TAMS Output against where segment 1 starts. The
+        // arrival times are the host clock as TAI; the segment ranges are media
+        // time on the same grid, so the difference includes the pipeline's
+        // latency. A negative lag means audio was there before segment 1 began.
+        let first = FIRST_BUFFERS.with(|f| f.get());
+        let seg1_start = segs.get(1).map(|(tr, _, _)| timerange_start_ns(tr));
+        let lag_ms = match (seg1_start, first.audio_arrival_tai) {
+            (Some(s), a) if a != NONE => Some((a as i128 - s as i128) / 1_000_000),
+            _ => None,
+        };
+        common::skip_notice(&format!(
+            "tams boundary: first buffer at TAMS Output, TAI ns: video {:?}, audio {:?}, \
+             audio pts ns {:?}; segment 1 starts {:?}; audio arrival minus segment 1 start: {:?} ms",
+            Some(first.video_arrival_tai).filter(|v| *v != NONE),
+            Some(first.audio_arrival_tai).filter(|v| *v != NONE),
+            Some(first.audio_pts).filter(|v| *v != NONE),
+            seg1_start,
+            lag_ms
+        ));
         for (i, (tr, _, bytes)) in segs.iter().enumerate() {
             if let Ok(dir) = std::env::var("TAMS_TEST_DUMP") {
                 std::fs::write(format!("{}/seg{}.ts", dir, i), bytes).unwrap();
             }
             let (video, audio, frames) = tracks_and_frames(bytes);
+            let (video_packets, audio_packets) = ts_packet_counts(bytes);
+            common::skip_notice(&format!(
+                "tams boundary: segment {} {}: video packets {}, audio packets {}, decoded frames {}",
+                i, tr, video_packets, audio_packets, frames
+            ));
             // The first segment may open before the audio caps are known.
             assert!(
                 video && (audio || i == 0),
-                "segment {} lacks a track (video {}, audio {})",
+                "segment {} {} lacks a track (video {}, audio {})",
+                i,
                 tr,
                 video,
                 audio

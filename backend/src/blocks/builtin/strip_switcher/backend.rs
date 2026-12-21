@@ -8,17 +8,30 @@
 //! value is `auto`.
 //!
 //! `cpu` builds what the block always built: a `compositor` for
-//! the strip. `gpu` composes the strip with `glvideomixerelement` and keeps
-//! everything else as it is: the inputs are downloaded and converted in system
-//! memory, the selectors and the cut stay in system memory, and the strip's
-//! output is downloaded, so the block's outputs are in system memory on both
-//! backends, as with the `compositor` block (its `gl_output` off).
+//! the strip, and the program and preview selectors in system memory. `gpu`
+//! composes the strip with `glvideomixerelement` and carries the program and
+//! preview in GL memory: the inputs are downloaded and converted in system
+//! memory once, at the block's input, then each bus uploads its own copy after
+//! its leaky queue, the selector and the cut run on GL memory, and the picture
+//! is scaled on the GPU behind the selector's queue (keeping its aspect ratio,
+//! with borders added after the download) and then downloaded (`gl_bus`). The
+//! strip's output is downloaded too, so the block's outputs are in system
+//! memory on both backends, as with the `compositor` block (its `gl_output`
+//! off).
 //!
 //! The GPU chain of one strip tile and of the strip's output:
 //!
 //! ```text
 //! tile feed -> strip_up_<t> (glupload) -> strip_cc_<t> (glcolorconvert) -> strip_mixer (tile t)
 //! strip_mixer -> strip_gldownload -> strip_caps                          => strip_out
+//! ```
+//!
+//! The GPU chain of one bus (program or preview), in `gl_bus`:
+//!
+//! ```text
+//! bus_queue_<i> (leaky) -> <bus>_up_<i> -> <bus>_cc_<i> -> selector
+//! selector -> selector_q (leaky) -> <bus>_glscale -> <bus>_glfit -> <bus>_gldownload
+//!          -> <bus>_convert -> <bus>_scale (add-borders) -> <bus>_rate -> <bus>_caps
 //! ```
 //!
 //! The gate in front of each input (`input_gate`) stays in front of the whole
@@ -43,12 +56,13 @@ pub const BACKEND_PROPERTY: &str = "backend";
 /// The values of the `backend` property, in the order the block lists them.
 pub const BACKENDS: [&str; 3] = ["auto", "cpu", "gpu"];
 
-/// The GStreamer elements the GPU strip chain is made of.
-pub const GL_ELEMENTS: [&str; 4] = [
+/// The GStreamer elements the GPU chain is made of.
+pub const GL_ELEMENTS: [&str; 5] = [
     "glvideomixerelement",
     "glupload",
     "glcolorconvert",
     "gldownload",
+    "glcolorscale",
 ];
 
 /// Which backend composes the strip.
@@ -394,6 +408,64 @@ mod tests {
             assert!(links
                 .iter()
                 .any(|l| l.contains("strip_mixer") && l.contains("strip_caps")));
+        }
+    }
+
+    /// The CPU block's buses are what `main` built before the GPU backend
+    /// carried GL memory on them (#1601): per input a leaky queue linked straight
+    /// to the selector, and per bus `selector -> selector_q -> convert -> scale ->
+    /// rate -> caps`, exactly those links out of the selector's queue and nothing
+    /// GL or GL-sized.
+    #[test]
+    fn cpu_buses_are_unchanged() {
+        let u = PropertyValue::UInt;
+        let mut p = text(&[
+            ("num_inputs", u(4)),
+            ("strip_inputs", u(2)),
+            ("strip_sets", u(2)),
+            ("buses", u(2)),
+        ]);
+        p.insert(BACKEND_PROPERTY.to_string(), word("cpu"));
+        let (elements, links) = description(&p);
+        for (bus, selector) in [("pgm", "selector"), ("prv", "selector_prv")] {
+            let q = format!("t:{}_q", selector);
+            let chain = [
+                format!("t:{}", selector),
+                q.clone(),
+                format!("t:{}_convert", bus),
+                format!("t:{}_scale", bus),
+                format!("t:{}_rate", bus),
+                format!("t:{}_caps", bus),
+            ];
+            for w in chain.windows(2) {
+                let wanted = format!(
+                    "{:?} -> {:?}",
+                    ElementPadRef::pad(&w[0], "src"),
+                    ElementPadRef::pad(&w[1], "sink")
+                );
+                assert!(links.contains(&wanted), "missing {}", wanted);
+            }
+            // Nothing but the converter leaves the selector's queue.
+            let from_q = format!("{:?} -> ", ElementPadRef::pad(&q, "src"));
+            assert_eq!(links.iter().filter(|l| l.starts_with(&from_q)).count(), 1);
+            for i in 0..4 {
+                let into = format!(
+                    "{:?} -> {:?}",
+                    ElementPadRef::pad(format!("t:{}_queue_{}", bus, i), "src"),
+                    ElementPadRef::pad(format!("t:{}", selector), format!("sink_{}", i))
+                );
+                assert!(links.contains(&into), "missing {}", into);
+            }
+            for suffix in ["glscale", "glfit", "gldownload"] {
+                let name = format!("t:{}_{}", bus, suffix);
+                assert!(!elements.iter().any(|e| e.starts_with(&name)), "{}", name);
+            }
+            for i in 0..4 {
+                for kind in ["up", "cc"] {
+                    let name = format!("t:{}_{}_{}", bus, kind, i);
+                    assert!(!elements.iter().any(|e| e.starts_with(&name)), "{}", name);
+                }
+            }
         }
     }
 
