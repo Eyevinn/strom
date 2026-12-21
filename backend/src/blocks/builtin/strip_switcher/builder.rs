@@ -1868,23 +1868,70 @@ mod tests {
         ));
     }
 
+    /// Stops a test pipeline when the test ends, also when it panics.
+    struct StopOnDrop(gst::Pipeline);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.set_state(gst::State::Null);
+        }
+    }
+
     /// Two threads cut the program bus of a built block at once, 200 pairs, to
-    /// two different inputs (#1566). After each pair the selector's active pad,
-    /// the input the block reports and the gates agree, and that input's gate
-    /// is open. Runs on both strip backends: the selectors and gates are the
-    /// same elements on both.
-    fn concurrent_cuts_on(backend: &str) {
+    /// two different inputs (#1566). After each pair the input the block
+    /// reports is one of the two, and its gate is open and no other gate of
+    /// the program bus is. With `play` the pipeline runs on live test sources
+    /// and the real `input-selector`'s `active-pad` must also be the reported
+    /// input's pad (polled for up to 5 s, since the selector commits its pad
+    /// when the next buffer reaches it). Without `play` the elements are not
+    /// linked or run, and `active-pad` is not read.
+    fn concurrent_cuts_on(backend: &str, play: bool) {
         let r = built(&[
             ("num_inputs", PropertyValue::UInt(6)),
             ("strip_inputs", PropertyValue::UInt(2)),
             ("backend", PropertyValue::String(backend.to_string())),
+            ("pgm_resolution", PropertyValue::String("160x90".to_string())),
         ])
         .unwrap();
         let pipeline = gst::Pipeline::new();
-        for (_, e) in &r.elements {
+        let mut elements = HashMap::new();
+        for (id, e) in &r.elements {
             pipeline.add(e).unwrap();
+            elements.insert(id.clone(), e.clone());
         }
-        let pgm = pipeline.by_name("t:selector").unwrap();
+        let _stop = StopOnDrop(pipeline.clone());
+        if play {
+            for (a, b) in &r.internal_links {
+                elements[&a.element_id]
+                    .link_pads(
+                        a.pad_name.as_deref(),
+                        &elements[&b.element_id],
+                        b.pad_name.as_deref(),
+                    )
+                    .unwrap();
+            }
+            // Both outputs are read, so nothing backs up or ends not-linked.
+            for out in ["t:pgm_caps", "t:strip_caps"] {
+                let sink = gst::ElementFactory::make("fakesink")
+                    .property("sync", false)
+                    .build()
+                    .unwrap();
+                pipeline.add(&sink).unwrap();
+                elements[out].link(&sink).unwrap();
+            }
+            for i in 0..6 {
+                let src = gst::parse::bin_from_description(
+                    "videotestsrc is-live=true ! \
+                     video/x-raw,width=160,height=90,framerate=100/1 ! identity",
+                    true,
+                )
+                .unwrap();
+                pipeline.add(&src).unwrap();
+                src.link(&elements[&format!("t:queue_{}", i)]).unwrap();
+            }
+            pipeline.set_state(gst::State::Playing).unwrap();
+        }
+        let pgm = elements["t:selector"].clone();
         let gates = input_gate::of(&pgm).unwrap();
         for round in 0..200usize {
             // Different pairs each round, never the input already on air.
@@ -1905,11 +1952,9 @@ mod tests {
                     });
                 }
             });
-            // The selector commits `active-pad` only when data reaches it, and
-            // this pipeline never runs, so its property reads `None` here. The
-            // block's own record of the cut (`remember`, written under the cut
-            // lock in the same step as the selector's `set_property`) is what
-            // the block reports and what the gates must agree with.
+            // What the block reports is its own record of the cut (`remember`,
+            // written under the cut lock in the same step as the selector's
+            // `set_property`).
             let reported = program_of(&pgm, ACTIVE_INPUT_PROPERTY);
             let Some(PropertyValue::UInt(on_pad)) = reported else {
                 panic!(
@@ -1936,12 +1981,33 @@ mod tests {
             let mut want = vec![0, 1, on_pad];
             want.sort_unstable();
             assert_eq!(open, want, "round {}", round);
+            if play {
+                // The selector itself ends on the reported input's pad.
+                let want_pad = format!("sink_{}", on_pad);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let active = pgm
+                        .property::<Option<gst::Pad>>("active-pad")
+                        .map(|p| p.name().to_string());
+                    if active.as_deref() == Some(want_pad.as_str()) {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "round {}: reported input {}, selector's active pad {:?}",
+                        round,
+                        on_pad,
+                        active
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
         }
     }
 
     #[test]
     fn two_cuts_at_once_on_one_bus_keep_program_open_on_the_cpu_backend() {
-        concurrent_cuts_on("cpu");
+        concurrent_cuts_on("cpu", true);
     }
 
     #[test]
@@ -1958,7 +2024,11 @@ mod tests {
             eprintln!("skipped: the GL elements are not installed");
             return;
         }
-        concurrent_cuts_on("gpu");
+        // Not run: building the GL strip needs a GL context the unit-test
+        // process may not have. The program selector is the same element on
+        // both backends and the CPU test reads its `active-pad`; this one
+        // checks the gates and the reported input of the GL build.
+        concurrent_cuts_on("gpu", false);
     }
 
     #[test]

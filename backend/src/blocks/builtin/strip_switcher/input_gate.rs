@@ -325,19 +325,84 @@ mod tests {
         }
     }
 
-    /// The interleaving that left program shut, played by hand: B's selector
-    /// switch first, A's last, commits B-last. Documents why a cut must hold
-    /// the lock for its whole length: this order is what `cut` rules out.
+    /// Two cuts at once must not run their `apply` steps at the same time. Each
+    /// `apply` waits until both threads have started, then stays inside for
+    /// 50 ms. Without `cut_lock` the second thread is inside `apply` during
+    /// that wait every time, so `overlapped` is set; with it the second waits
+    /// for the lock (#1566).
     #[test]
-    fn the_interleaving_that_needs_the_cut_lock() {
+    fn two_cuts_never_run_their_apply_steps_at_the_same_time() {
+        use std::time::{Duration, Instant};
         let g = InputGates::new(6, 2, 1, 0, Some(1), 0);
-        g.open_for(Change::Program(4)); // A
-        g.open_for(Change::Program(5)); // B
-                                        // B's selector switch runs first, A's last: the selector ends on 4.
-        let selector = 4;
-        g.commit(Change::Program(4));
-        g.commit(Change::Program(5)); // state says 5, selector says 4
-        assert!(!g.is_open(selector), "the hand-made order is the bad one");
+        let started = AtomicUsize::new(0);
+        let inside = AtomicUsize::new(0);
+        let overlapped = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for input in [4usize, 5] {
+                let (g, started, inside, overlapped) = (&g, &started, &inside, &overlapped);
+                s.spawn(move || {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    g.cut(Change::Program(input), || {
+                        if inside.fetch_add(1, Ordering::SeqCst) != 0 {
+                            overlapped.store(true, Ordering::SeqCst);
+                        }
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while started.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                    });
+                });
+            }
+        });
+        assert!(
+            !overlapped.load(Ordering::SeqCst),
+            "a second cut ran its apply step inside the first one's"
+        );
+    }
+
+    /// The bad order driven through `cut` itself: A's `apply` blocks, B calls
+    /// `cut`, and B's `apply` must not have run 50 ms later. Without
+    /// `cut_lock` B's `apply` runs at once and the assert fails (#1566).
+    #[test]
+    fn a_cut_waits_while_another_is_inside_its_apply() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        let g = InputGates::new(6, 2, 1, 0, Some(1), 0);
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let b_started = AtomicBool::new(false);
+        let b_ran = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let g = &g;
+            s.spawn(move || {
+                g.cut(Change::Program(4), || {
+                    entered_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("cut A was never released");
+                });
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("cut A never reached its apply step");
+            let (b_started, b_ran) = (&b_started, &b_ran);
+            s.spawn(move || {
+                b_started.store(true, Ordering::SeqCst);
+                g.cut(Change::Program(5), || b_ran.store(true, Ordering::SeqCst));
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !b_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let ran_early = b_ran.load(Ordering::SeqCst);
+            // Release A whatever the verdict, so the scope can end.
+            release_tx.send(()).unwrap();
+            assert!(!ran_early, "cut B ran its apply step while cut A was inside its own");
+        });
+        assert!(b_ran.load(Ordering::SeqCst), "cut B never ran");
     }
 
     #[test]
