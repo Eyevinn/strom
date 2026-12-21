@@ -730,9 +730,10 @@ mod tests {
     /// endpoint (a block id is only unique within a flow) gets nothing.
     #[test]
     fn the_poll_merge_reads_the_manager_by_block_and_endpoint() {
+        gst::init().unwrap();
         let manager = WhipSessionManager::new();
         let gone = Arc::new(session(QUIET, QUIET, None));
-        manager.register_stalled_session_for_tests("stalled-endpoint", gone);
+        manager.register_stalled_session_for_tests("stalled-endpoint", gone, gst::Pipeline::new());
 
         let entry = |block_id: &str| BlockHealth {
             block_id: block_id.to_string(),

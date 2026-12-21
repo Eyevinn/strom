@@ -1535,13 +1535,15 @@ impl WhipSessionManager {
     }
 
     /// Register a session on `endpoint_id`, slot 0, with the given liveness, on
-    /// a config with no pipeline behind it. For tests of what reads the
-    /// manager.
+    /// a config with no pipeline playing behind it. The caller passes the
+    /// (never started) session pipeline, so this file builds no pipeline
+    /// outside its test module. For tests of what reads the manager.
     #[cfg(test)]
     pub(crate) fn register_stalled_session_for_tests(
         &self,
         endpoint_id: &str,
         activity: Arc<SessionActivity>,
+        session_pipeline: gst::Pipeline,
     ) {
         let _ = gst::init();
         self.register_endpoint(
@@ -1559,7 +1561,7 @@ impl WhipSessionManager {
             element: gst::ElementFactory::make("fakesrc")
                 .build()
                 .expect("fakesrc is part of gstreamer core"),
-            session_pipeline: gst::Pipeline::new(),
+            session_pipeline,
             endpoint_id: endpoint_id.to_string(),
             slot: 0,
             config,
