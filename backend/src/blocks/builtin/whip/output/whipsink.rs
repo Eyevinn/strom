@@ -321,6 +321,37 @@ pub(super) fn build_whipsink(
     })
 }
 
+/// The generation in the name of a session element, `{whipsink_id}_session_{generation}`
+/// (see [`make_session`]). `None` when the name is not one a session carries.
+fn session_generation(name: &str) -> Option<u64> {
+    name.rsplit_once("_session_")?.1.parse().ok()
+}
+
+/// Whether `object` is, or sits inside, a `whipsink` session that the reconnect
+/// supervisor built after a loss: one of generation 1 or later.
+///
+/// Such a session is set up and torn down while the server may still be down, so
+/// its errors are part of the recovery the block does by itself (ADR-020) and the
+/// bus handler does not report them as the flow's `PipelineError`. Generation 0,
+/// the session the flow started with, is not matched: a flow that starts while
+/// the server is down keeps its error. The element is found by its factory, not
+/// by a name prefix (#1357); the name is read only for the generation.
+pub(crate) fn in_rebuilt_session(object: &gst::Object) -> bool {
+    let mut current = Some(object.clone());
+    while let Some(o) = current {
+        if let Some(element) = o.downcast_ref::<gst::Element>() {
+            let is_whipsink = element
+                .factory()
+                .is_some_and(|f| f.name().as_str() == "whipsink");
+            if is_whipsink {
+                return session_generation(element.name().as_str()).is_some_and(|g| g >= 1);
+            }
+        }
+        current = o.parent();
+    }
+    false
+}
+
 /// Build one whipsink session, named for `generation`, configured as the block
 /// is. The caller adds it to the block's bin.
 fn make_session(cfg: &SessionConfig, generation: u64) -> Result<gst::Element, BlockBuildError> {
@@ -611,5 +642,25 @@ impl Session for WhipSession {
         // forever. Upstream flows into the new session as it did into the first.
         self.set_dropping(false);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod session_name_tests {
+    use super::session_generation;
+
+    #[test]
+    fn the_generation_is_read_from_the_session_name() {
+        assert_eq!(session_generation("wo:whipsink_session_0"), Some(0));
+        assert_eq!(session_generation("wo:whipsink_session_3"), Some(3));
+        assert_eq!(session_generation("wo:whipsink_session_12"), Some(12));
+    }
+
+    #[test]
+    fn a_name_without_a_generation_is_not_a_session() {
+        assert_eq!(session_generation("whipsink0"), None);
+        assert_eq!(session_generation("wo:whipsink_session_"), None);
+        assert_eq!(session_generation("wo:whipsink_session_x"), None);
+        assert_eq!(session_generation("wo:whipsink"), None);
     }
 }
