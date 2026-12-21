@@ -270,10 +270,8 @@ pub(crate) fn build_headers(
                 "The header {name} is set by the client and cannot be given"
             )));
         }
-        let header_name =
-            reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-                DownloadError::BadRequest(format!("{name} is not a valid header name"))
-            })?;
+        let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| DownloadError::BadRequest(format!("{name} is not a valid header name")))?;
         let value = header.value.expose();
         if value.len() > MEDIA_DOWNLOAD_MAX_HEADER_VALUE_BYTES {
             return Err(DownloadError::BadRequest(format!(
