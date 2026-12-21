@@ -17,11 +17,11 @@
 
 use super::video::{build_video_input, CodecChains, OnAccept};
 use super::{
-    element_id, make, register_sink_pad_requests, resolve_track_counts, Sink, Track, TrackKind,
-    VALVE_INFIX,
+    element_id, make, register_sink_pad_requests, request_key_frames, resolve_track_counts,
+    set_dropping, unlink_valves, valves, Sink, Track, TrackKind,
 };
 use crate::blocks::builtin::webrtc_reconnect::{
-    endpoint_answers, supervise, watch_rtpbin, watch_webrtcbin, FlowState, FlowTracker, Session,
+    endpoint_answers, supervise, watch_session_element, FlowState, FlowTracker, Session,
     SessionWatch,
 };
 use crate::blocks::{
@@ -29,7 +29,6 @@ use crate::blocks::{
 };
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use gstreamer_video as gst_video;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -376,7 +375,7 @@ fn setup_incoming_rtp_handler(whip_element: &gst::Element, cfg: &SessionConfig, 
 
     // Elements whipsink built before this point, then those it adds later.
     for element in bin.iterate_recurse().into_iter().flatten() {
-        watch_element(&element, &watch, &reports_counted, generation);
+        watch_session_element(&element, &watch, &reports_counted, generation);
     }
 
     bin.connect("deep-element-added", false, move |values| {
@@ -390,7 +389,7 @@ fn setup_incoming_rtp_handler(whip_element: &gst::Element, cfg: &SessionConfig, 
         let element_name = element.name();
         let element_type = element.type_().name();
 
-        watch_element(&element, &watch, &reports_counted, generation);
+        watch_session_element(&element, &watch, &reports_counted, generation);
 
         if element_name.starts_with("webrtcbin") && element.has_property("ice-transport-policy") {
             element.set_property_from_str("ice-transport-policy", &ice_transport_policy);
@@ -486,34 +485,6 @@ fn setup_incoming_rtp_handler(whip_element: &gst::Element, cfg: &SessionConfig, 
     info!("WHIP: Incoming RTP handler installed for {}", instance_id);
 }
 
-/// Report what `element` can tell about its session to `watch`: the connection
-/// state of a webrtcbin and the RTCP reports on an rtpbin.
-fn watch_element(
-    element: &gst::Element,
-    watch: &Arc<SessionWatch>,
-    reports_counted: &AtomicBool,
-    generation: u64,
-) {
-    // Match on the factory, not the instance name: whipsink names its webrtcbin
-    // "whip-webrtcbin", which a name prefix test misses, so the session never
-    // looked connected and was rebuilt after the attempt timeout.
-    let factory = element.factory().map(|f| f.name().to_string());
-    let factory = factory.as_deref();
-    if factory == Some("webrtcbin") {
-        watch_webrtcbin(element, watch, generation);
-    } else if factory == Some("rtpbin") {
-        if watch_rtpbin(element, watch, generation) {
-            reports_counted.store(true, Ordering::SeqCst);
-        } else {
-            warn!(
-                "WHIP Output: this rtpbin has no on-ssrc-active signal (GStreamer {}), so a \
-                 session that loses its receiver is not detected; ICE failure still is",
-                gst::version_string()
-            );
-        }
-    }
-}
-
 /// The block's whipsink session, rebuilt by the reconnect supervisor.
 struct WhipSession {
     config: Arc<SessionConfig>,
@@ -529,35 +500,21 @@ impl WhipSession {
         let Some(wrapper) = self.wrapper.upgrade() else {
             return Vec::new();
         };
-        let prefix = format!("{}{}", wrapper.name(), VALVE_INFIX);
-        wrapper
-            .children()
-            .into_iter()
-            .filter_map(|child| {
-                let pad = child.name().strip_prefix(prefix.as_str())?.to_string();
-                Some((pad, child))
-            })
-            .collect()
+        valves(&wrapper)
     }
 
     /// Drop everything that arrives at the block, or let it through again.
     fn set_dropping(&self, drop: bool) {
-        for (_, valve) in self.valves() {
-            valve.set_property("drop", drop);
+        if let Some(wrapper) = self.wrapper.upgrade() {
+            set_dropping(&wrapper, drop);
         }
     }
 
     /// Drive the old session to NULL, free the valves from it and remove it.
     /// Runs on the supervisor thread, never a streaming one.
     fn remove_current(&self) {
-        for (_, valve) in self.valves() {
-            if let Some(src) = valve.static_pad("src") {
-                if let Some(peer) = src.peer() {
-                    if let Err(e) = src.unlink(&peer) {
-                        debug!("WHIP Output: could not unlink an old session pad: {}", e);
-                    }
-                }
-            }
+        if let Some(wrapper) = self.wrapper.upgrade() {
+            unlink_valves(&wrapper);
         }
         let Some(old) = self.current.upgrade() else {
             return;
@@ -603,16 +560,8 @@ impl Session for WhipSession {
 
     fn on_reconnected(&mut self) {
         self.set_dropping(false);
-        // The new session starts mid-stream: ask upstream for a key frame with
-        // headers so a receiver can decode from the first frame it gets.
-        for (_, valve) in self.valves() {
-            if let Some(pad) = valve.static_pad("sink") {
-                pad.push_event(
-                    gst_video::UpstreamForceKeyUnitEvent::builder()
-                        .all_headers(true)
-                        .build(),
-                );
-            }
+        if let Some(wrapper) = self.wrapper.upgrade() {
+            request_key_frames(&wrapper);
         }
     }
 

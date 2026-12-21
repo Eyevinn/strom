@@ -1,4 +1,5 @@
-//! `builtin.whip_output` (`whipsink`) rebuilds a session the server lost (#1357).
+//! `builtin.whip_output` rebuilds a session the server lost: `whipsink` (#1357)
+//! and `whipclientsink` (#1358), each in its own test, through the same rig.
 //!
 //! A `whipserversrc` on localhost, standing in for a WHIP media server, receives
 //! the block's audio and H.264 video. The test stops that server and starts a
@@ -19,7 +20,14 @@
 //!   is down.
 //!
 //! It shortens the reconnect schedule of every WHIP and WHEP block in its
-//! process, so it has its own test binary.
+//! process, so it has its own test binary. The two tests read process-wide
+//! counters of the reconnect module, so they take turns ([`TURN`]).
+//!
+//! With the reconnect removed (the supervisor not started, or the session never
+//! judged lost) the block never starts a rebuild and a test here fails at "did
+//! not start rebuilding"; with a session that is judged lost but not rebuilt
+//! properly it fails at "media after the restart" or "the session was not
+//! replaced".
 //!
 //! The buffer counts use `identity` handoffs on the publisher side and a pad
 //! probe on the server side: a test counts what crosses a point of the flow,
@@ -35,7 +43,7 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use strom::blocks::builtin::webrtc_reconnect::{
-    attempts_for_test, losses_for_test, set_timing_for_test,
+    attempts_for_test, losses_for_test, set_timing_for_test, LossCounts,
 };
 use strom::blocks::builtin::whip::WHIPOutputBuilder;
 use strom::blocks::BlockBuilder;
@@ -45,7 +53,6 @@ const INSTANCE: &str = "whip";
 
 /// Elements this test needs on top of the statically linked WebRTC plugins.
 const REQUIRED: &[&str] = &[
-    "whipsink",
     "whipserversrc",
     "nicesrc",
     "nicesink",
@@ -86,9 +93,13 @@ const RECOVERY_BOUND: Duration = Duration::from_secs(90);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 const BACKOFF: Duration = Duration::from_millis(500);
 
-fn available() -> bool {
+/// The tests of this file take turns: they count rebuilds and judged losses in
+/// process-wide counters, and set the process-wide schedule.
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn available(implementation: &str) -> bool {
     common::init_static_plugins();
-    common::plugins_available(REQUIRED)
+    common::plugins_available(REQUIRED) && common::plugins_available(&[implementation])
 }
 
 fn make(factory: &str) -> gst::Element {
@@ -222,6 +233,8 @@ fn counting_identity(counter: &Arc<AtomicU64>) -> gst::Element {
 /// The WHIP Output block under test, fed by live sources.
 struct Client {
     pipeline: gst::Pipeline,
+    /// The element id of the block's bin, which holds the session.
+    session_bin: String,
     /// Buffers the sources have produced, counted upstream of the block.
     audio_in: Arc<AtomicU64>,
     video_in: Arc<AtomicU64>,
@@ -237,11 +250,11 @@ impl Client {
     /// Build the block through its real builder, link the sources, run the
     /// setup hooks as the pipeline manager does (they start the supervisor)
     /// and play.
-    fn start(endpoint: &str) -> Self {
+    fn start(endpoint: &str, implementation: &str) -> Self {
         let props: HashMap<String, PropertyValue> = [
             (
                 "implementation".to_string(),
-                PropertyValue::String("whipsink".to_string()),
+                PropertyValue::String(implementation.to_string()),
             ),
             (
                 "whip_endpoint".to_string(),
@@ -312,6 +325,7 @@ impl Client {
         drop(built);
         Client {
             pipeline,
+            session_bin: format!("{}:{}", INSTANCE, implementation),
             audio_in,
             video_in,
         }
@@ -324,15 +338,15 @@ impl Client {
         )
     }
 
-    /// The name of the whipsink of the current session: the only child of the
-    /// block's `whipsink` bin that is not a valve.
+    /// The name of the sink of the current session: the only child of the
+    /// block's bin that is not a valve.
     fn session_name(&self) -> String {
         let wrapper = self
             .pipeline
-            .by_name("whip:whipsink")
-            .expect("the block has a whipsink bin")
+            .by_name(&self.session_bin)
+            .expect("the block has a session bin")
             .downcast::<gst::Bin>()
-            .expect("the block's whipsink is a bin");
+            .expect("the block's session element is a bin");
         let names: Vec<String> = wrapper
             .children()
             .iter()
@@ -355,14 +369,27 @@ impl Client {
 
 #[test]
 fn whip_output_rebuilds_a_session_the_server_lost() {
-    if !available() {
+    rebuilds_a_session_the_server_lost("whipsink");
+}
+
+/// #1358: the same, for the signaller-based sink. Its session runs in a
+/// pipeline of its own, so the block reads the connection state and the RTCP
+/// reports from there.
+#[test]
+fn whip_output_whipclientsink_rebuilds_a_session_the_server_lost() {
+    rebuilds_a_session_the_server_lost("whipclientsink");
+}
+
+fn rebuilds_a_session_the_server_lost(implementation: &str) {
+    if !available(implementation) {
         return;
     }
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     set_timing_for_test(ATTEMPT_TIMEOUT, BACKOFF);
 
     let server = Server::start(None);
     let port = server.port;
-    let client = Client::start(&server.endpoint());
+    let client = Client::start(&server.endpoint(), implementation);
 
     server.wait_for_more(25, 10, Duration::from_secs(40), "first media");
     client.assert_playing("after the first media");
@@ -412,18 +439,30 @@ fn whip_output_rebuilds_a_session_the_server_lost() {
     // it rebuilds, so the counts are final once an attempt has started. With
     // the report check removed, `rtcp_silence` never rises and this fails.
     let losses = losses_for_test();
-    assert_eq!(
-        (losses.rtcp_silence, losses.failed, losses.never_connected),
-        (
-            losses_base.rtcp_silence + 1,
-            losses_base.failed,
-            losses_base.never_connected
-        ),
-        "the first rebuild was not started by the missing RTCP receiver reports \
-         (before {:?}, after {:?})",
-        losses_base,
-        losses
-    );
+    if implementation == "whipsink" {
+        assert_eq!(
+            (losses.rtcp_silence, losses.failed, losses.never_connected),
+            (
+                losses_base.rtcp_silence + 1,
+                losses_base.failed,
+                losses_base.never_connected
+            ),
+            "the first rebuild was not started by the missing RTCP receiver reports \
+             (before {:?}, after {:?})",
+            losses_base,
+            losses
+        );
+    } else {
+        // Which rule sees a lost session first is the sink's own business here;
+        // that one did is the claim.
+        let judged = |l: LossCounts| l.rtcp_silence + l.failed + l.never_connected;
+        assert!(
+            judged(losses) > judged(losses_base),
+            "no session was judged lost (before {:?}, after {:?})",
+            losses_base,
+            losses
+        );
+    }
     let (audio_before, video_before) = client.sent_upstream();
     std::thread::sleep(Duration::from_secs(1));
     let (audio_after, video_after) = client.sent_upstream();

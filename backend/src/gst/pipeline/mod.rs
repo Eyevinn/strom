@@ -10,6 +10,7 @@ pub use lifecycle::{StopDrainOutcome, StopDrains};
 mod linking;
 pub(crate) mod properties;
 mod srt;
+mod start_errors;
 mod state;
 mod warning_gate;
 mod webrtc;
@@ -197,6 +198,9 @@ pub struct PipelineManager {
     pad_properties: HashMap<String, HashMap<String, HashMap<String, PropertyValue>>>,
     /// Block-specific bus message handler IDs (allows blocks to register their own bus message handlers)
     block_message_handlers: Vec<gst::glib::SignalHandlerId>,
+    /// Bus errors posted since `start()` began, put in the error of a failed
+    /// start (#1362). Collected by its own handler, disconnected with the others.
+    start_errors: start_errors::StartErrorLog,
     /// Number of `add_signal_watch()` calls made on the flow bus, counted at
     /// the call site. `remove_signal_watch()` is ref-counted and one call past
     /// the matching add is a GStreamer CRITICAL, so the removes are driven by
