@@ -269,8 +269,7 @@ mod tests {
 
     #[test]
     fn only_caps_without_a_pixel_aspect_ratio_are_given_square_pixels() {
-        let added = with_square_pixels(&caps(320, 180, None))
-            .expect("a ratio is added");
+        let added = with_square_pixels(&caps(320, 180, None)).expect("a ratio is added");
         let par = added
             .structure(0)
             .unwrap()
