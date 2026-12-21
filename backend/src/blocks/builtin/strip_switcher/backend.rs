@@ -451,8 +451,8 @@ mod tests {
             for i in 0..4 {
                 let into = format!(
                     "{:?} -> {:?}",
-                    ElementPadRef::pad(&format!("t:{}_queue_{}", bus, i), "src"),
-                    ElementPadRef::pad(&format!("t:{}", selector), format!("sink_{}", i))
+                    ElementPadRef::pad(format!("t:{}_queue_{}", bus, i), "src"),
+                    ElementPadRef::pad(format!("t:{}", selector), format!("sink_{}", i))
                 );
                 assert!(links.contains(&into), "missing {}", into);
             }
