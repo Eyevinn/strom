@@ -279,6 +279,81 @@ fn mixer_latency(pipeline: &gst::Pipeline) -> String {
     )
 }
 
+/// One line per element of the joining input's chain: every element whose path holds
+/// `in0:` (`decodebin`'s children included) and the elements found by following the
+/// sink pads' peers upstream from the mixer's `sink_0`. Each line is the answer to a
+/// LATENCY query on the element's first src pad, and for `avdec_h264` also its
+/// `max-threads` and `thread-type`. Test only; holds no GStreamer object beyond the call.
+fn chain_latency(pipeline: &gst::Pipeline) -> Vec<String> {
+    let mut chain: Vec<gst::Element> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut add = |element: gst::Element, chain: &mut Vec<gst::Element>| {
+        let path = element.path_string().to_string();
+        if !seen.contains(&path) {
+            seen.push(path);
+            chain.push(element);
+        }
+    };
+    let mut walked = pipeline
+        .by_name("vm:mixer")
+        .and_then(|mixer| mixer.static_pad("sink_0"));
+    for _ in 0..30 {
+        let Some(element) = walked
+            .take()
+            .and_then(|pad| pad.peer())
+            .and_then(|peer| peer.parent_element())
+        else {
+            break;
+        };
+        walked = element.sink_pads().into_iter().next();
+        add(element, &mut chain);
+    }
+    for element in pipeline.iterate_recurse().into_iter().flatten() {
+        if element.path_string().contains("in0:") {
+            add(element, &mut chain);
+        }
+    }
+    chain
+        .iter()
+        .map(|element| {
+            let factory = element
+                .factory()
+                .map(|f| f.name().to_string())
+                .unwrap_or_default();
+            let answer = match element.src_pads().into_iter().next() {
+                Some(pad) => {
+                    let mut query = gst::query::Latency::new();
+                    if pad.query(&mut query) {
+                        let (live, min, max) = query.result();
+                        let max = max.map_or("None".to_string(), |m| m.mseconds().to_string());
+                        format!("live={live} min={} max={max}", min.mseconds())
+                    } else {
+                        "live=n/a min=n/a max=n/a (query not answered)".to_string()
+                    }
+                }
+                None => "live=n/a min=n/a max=n/a (no src pad)".to_string(),
+            };
+            let threads = if factory == "avdec_h264" {
+                let property = |name: &str| {
+                    if element.find_property(name).is_some() {
+                        format!("{:?}", element.property_value(name))
+                    } else {
+                        "n/a".to_string()
+                    }
+                };
+                format!(
+                    " max-threads={} thread-type={}",
+                    property("max-threads"),
+                    property("thread-type")
+                )
+            } else {
+                String::new()
+            };
+            format!("{} {factory} {answer}{threads}", element.name())
+        })
+        .collect()
+}
+
 /// The buffers around the largest arrival gap of a stage, each as its arrival offset
 /// after `from` and its PTS, to show whether the gap is followed by a burst (buffers
 /// held and released late) or by a jump (buffers missing).
@@ -719,6 +794,8 @@ fn run_flow(
         flow_latency(&pipeline),
         mixer_latency(&pipeline),
     )];
+    // The joining input's chain, element by element, printed whenever any line changes.
+    let mut chain_last: Vec<String> = Vec::new();
     let mut next_poll = Instant::now();
     while Instant::now() < watch_until + Duration::from_millis(50) {
         std::thread::sleep(Duration::from_millis(20));
@@ -730,6 +807,16 @@ fn run_flow(
                 .is_none_or(|(_, f, m)| *f != flow_now || *m != mixer_now)
             {
                 latency_changes.push((joined_at.elapsed(), flow_now, mixer_now));
+            }
+            let chain_now = chain_latency(&pipeline);
+            if chain_now != chain_last {
+                for line in &chain_now {
+                    report(&format!(
+                        "BFRAME_BETA latency {line} ({tag}, {:?} after the join)",
+                        joined_at.elapsed()
+                    ));
+                }
+                chain_last = chain_now;
             }
         }
         if !taken_after_1s && joined_at.elapsed() >= Duration::from_secs(1) {
