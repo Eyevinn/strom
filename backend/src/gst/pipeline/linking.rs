@@ -750,8 +750,7 @@ impl PipelineManager {
         links: Vec<Link>,
         blocks: &[BlockInstance],
     ) -> GuardedLinks {
-        let mut outputs: std::collections::HashMap<String, bool> =
-            std::collections::HashMap::new();
+        let mut outputs: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         for block in blocks {
             // The audio mixer's guards also contain FLUSHING (#933).
             let audio = block.block_definition_id == AUDIO_MIXER_BLOCK_ID;

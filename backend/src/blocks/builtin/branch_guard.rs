@@ -721,7 +721,11 @@ mod tests {
         assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
         h.set_branch_answer(ANSWER_OK);
         assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
-        assert_eq!(h.reached_branch(), 1, "the input is dropped after the latch");
+        assert_eq!(
+            h.reached_branch(),
+            1,
+            "the input is dropped after the latch"
+        );
         let warnings = h.warnings();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(is_latched(&h.guard));

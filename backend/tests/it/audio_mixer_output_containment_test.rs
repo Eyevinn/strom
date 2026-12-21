@@ -182,8 +182,11 @@ fn mixer_block() -> BlockInstance {
 fn containment_flow(output: Output) -> Flow {
     let mut flow = Flow::new("audio_mixer_out_containment");
     flow.blocks.push(mixer_block());
-    flow.elements
-        .push(elem("tone", "audiotestsrc", vec![("is-live", PV::Bool(true))]));
+    flow.elements.push(elem(
+        "tone",
+        "audiotestsrc",
+        vec![("is-live", PV::Bool(true))],
+    ));
     link(&mut flow, "tone:src", "mix:input_1");
 
     flow.elements
@@ -292,7 +295,12 @@ fn run(output: Output, failure: Failure) {
         .filter(|(_, (src, _))| src.starts_with("bad:"))
         .map(|(index, _)| index)
         .collect();
-    assert_eq!(own.len(), 1, "expected one warning, got {:?}", seen.warnings);
+    assert_eq!(
+        own.len(),
+        1,
+        "expected one warning, got {:?}",
+        seen.warnings
+    );
     assert_eq!(
         seen.contained[own[0]],
         Some(strom_types::ContainedFailure {
