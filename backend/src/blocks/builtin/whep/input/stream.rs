@@ -942,8 +942,7 @@ mod tests {
         // pipeline meanwhile.
         wait_until("the audio decoder to play or the flow to pause", || {
             drain();
-            went_paused.get()
-                || decoder().is_some_and(|d| d.current_state() == gst::State::Playing)
+            went_paused.get() || decoder().is_some_and(|d| d.current_state() == gst::State::Playing)
         });
         // The decoder may get to PLAYING before the pipeline's change is
         // posted: keep reading after it, as the video twin does.
