@@ -208,7 +208,11 @@ fn the_gpu_backend_keeps_the_gate_in_system_memory_and_the_cut_on_gl_memory() {
             assert!(linked(&r, &queue, &up), "{}", queue);
             assert!(linked(&r, &up, &cc), "{}", up);
             assert!(linked(&r, &cc, sel), "{}", cc);
-            assert!(!linked(&r, &queue, sel), "{} must not feed the selector", queue);
+            assert!(
+                !linked(&r, &queue, sel),
+                "{} must not feed the selector",
+                queue
+            );
         }
     }
 }
