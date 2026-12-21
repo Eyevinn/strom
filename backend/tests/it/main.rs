@@ -33,6 +33,7 @@ pub mod build_version_test;
 pub mod capabilities_api_test;
 pub mod compositor_cpu_input_memory_test;
 pub mod cors_expose_headers_test;
+pub mod debug_fault_injection_test;
 pub mod decklink_output_audio_test;
 pub mod decklink_output_input_test;
 pub mod drop_on_latency_test;

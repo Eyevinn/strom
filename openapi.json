@@ -3684,6 +3684,55 @@
         }
       }
     },
+    "/api/flows/{id}/debug/fault": {
+      "post": {
+        "tags": [
+          "debug"
+        ],
+        "summary": "Make an element of a running flow fail (testing only).",
+        "description": "Refused with 404 unless fault injection is switched on at startup, so a\ndefault instance answers as if the route did not exist.",
+        "operationId": "inject_fault",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Flow ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InjectFaultRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Fault injected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InjectFaultResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid flow ID"
+          },
+          "404": {
+            "description": "Fault injection is not enabled, or the flow is not running, or it has no such element"
+          }
+        }
+      }
+    },
     "/api/flows/{id}/dynamic-pads": {
       "get": {
         "tags": [
@@ -8609,6 +8658,13 @@
           }
         }
       },
+      "FaultMode": {
+        "type": "string",
+        "description": "How an injected fault makes an element fail.",
+        "enum": [
+          "error"
+        ]
+      },
       "Flow": {
         "type": "object",
         "description": "A complete GStreamer pipeline definition.\n\nA flow represents a named, configured GStreamer pipeline that can be\nstarted, stopped, and persisted.",
@@ -9346,6 +9402,49 @@
           "ice_transport_policy": {
             "type": "string",
             "description": "ICE transport policy (\"all\" or \"relay\")"
+          }
+        }
+      },
+      "InjectFaultRequest": {
+        "type": "object",
+        "description": "Request to make a named element of a running flow fail. Testing only.",
+        "required": [
+          "element_id",
+          "mode"
+        ],
+        "properties": {
+          "element_id": {
+            "type": "string",
+            "description": "Element to fail: a standalone element id, or `block_id:element` for an\nelement inside a block"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Text of the error (default \"injected fault\")"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/FaultMode",
+            "description": "How to fail it"
+          }
+        }
+      },
+      "InjectFaultResponse": {
+        "type": "object",
+        "description": "Response after a fault was injected.",
+        "required": [
+          "element_id",
+          "mode"
+        ],
+        "properties": {
+          "element_id": {
+            "type": "string",
+            "description": "Element the fault was injected into"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/FaultMode",
+            "description": "How it was failed"
           }
         }
       },
@@ -18570,6 +18669,10 @@
     {
       "name": "probes",
       "description": "Buffer age probe endpoints"
+    },
+    {
+      "name": "debug",
+      "description": "Testing aids, off unless switched on at startup"
     },
     {
       "name": "websocket",
