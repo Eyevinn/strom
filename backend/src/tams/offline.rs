@@ -435,7 +435,8 @@ mod tests {
         drop(rx);
         let open = OfflineGate::default();
         assert_eq!(
-            open.send_waiting(&tx, fragment(2), || true).map(|r| r.start_ns),
+            open.send_waiting(&tx, fragment(2), || true)
+                .map(|r| r.start_ns),
             Some(2)
         );
     }
