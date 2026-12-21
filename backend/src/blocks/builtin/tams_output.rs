@@ -26,7 +26,8 @@ use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockB
 use crate::tams::auth::TamsAuth;
 use crate::tams::client::{CollectedFlow, CollectionItem, FlowSpec, TamsClient};
 use crate::tams::offline::{
-    offline_tai_ns, parse_start_tai, room_in, Offline, OfflineGate, OFFLINE_CHANNEL_CAPACITY,
+    element_is_up, offline_tai_ns, parse_start_tai, room_in, Offline, OfflineGate,
+    OFFLINE_CHANNEL_CAPACITY,
 };
 use crate::tams::retention::Retention;
 use crate::tams::segmenter::{MuxStream, OpenDecision, OpenRequest, Segmenter};
@@ -1524,13 +1525,22 @@ fn build_flow_chain(
         let deliver_label = Arc::new(format!("{} ({})", block_id, suffix_owned));
         let overflowed = Arc::new(AtomicU64::new(0));
         let deliver_gate = offline_gate.clone();
+        // Weak, for the finisher thread's wait: an appsink of this chain says
+        // whether the pipeline is still up (see `element_is_up`).
+        let deliver_sink = sinks.first().map(|s| s.downgrade());
         let deliver = move |ready: FragmentReady| {
             // Offline mode waits for room instead of parking (this is the
             // finisher thread, not a streaming thread). The fragment comes back
             // only when the channel is closed or the flow is stopping, and then
             // takes the live path below.
+            let pipeline_is_up = || {
+                deliver_sink
+                    .as_ref()
+                    .and_then(|w| w.upgrade())
+                    .is_some_and(|s| element_is_up(s.upcast_ref()))
+            };
             let ready = match &deliver_gate {
-                Some(gate) => match gate.send_waiting(&tx, ready) {
+                Some(gate) => match gate.send_waiting(&tx, ready, pipeline_is_up) {
                     None => return,
                     Some(ready) => ready,
                 },
@@ -1601,7 +1611,7 @@ fn build_flow_chain(
                         if let Some((gate, room_tx)) = &room {
                             gate.wait_for_room(
                                 || room_in(room_tx),
-                                || sink.current_state() == gst::State::Playing,
+                                || element_is_up(sink.upcast_ref()),
                             );
                         }
                         on_sample.push(idx, sample, sink.upcast_ref());
@@ -2264,9 +2274,6 @@ mod tests {
         TamsOutputBuilder.build("gw_test", &properties, &ctx)
     }
 
-    /// A gateway URL the client cannot use fails the build. Before, the
-    /// element setup gave up on it at start, and the appsinks queued the
-    /// whole run in memory.
     #[test]
     fn offline_is_off_unless_asked_for() {
         let mut p: HashMap<String, PropertyValue> = HashMap::new();
@@ -2293,6 +2300,9 @@ mod tests {
         assert!(offline_mode(&p).is_err());
     }
 
+    /// A gateway URL the client cannot use fails the build. Before, the
+    /// element setup gave up on it at start, and the appsinks queued the
+    /// whole run in memory.
     #[test]
     fn gateway_url_without_scheme_fails_the_build() {
         for gateway in ["gw.example.com", "ftp://gw.example.com", "not a url"] {

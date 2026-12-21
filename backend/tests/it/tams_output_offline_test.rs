@@ -6,8 +6,9 @@
 //!   their MPEG-TS timestamps (#1536);
 //! - two flows at once write two sources and do not mix them;
 //! - a gateway that answers slowly makes the producer wait: the pipeline's EOS
-//!   comes late and nothing is parked on disk;
-//! - a stop while the producer waits ends in time.
+//!   comes late and nothing is parked on disk while the flow runs;
+//! - a stop while the producer waits ends in time, with the stop drains and
+//!   without them (a pipeline set to NULL or dropped, which takes no drain).
 //!
 //! The source is a non-live `videotestsrc` and `audiotestsrc` through the
 //! encoders into the block, whose appsinks do not sync, so it runs as fast as
@@ -353,6 +354,13 @@ impl OfflineWrite {
         for drain in self.ctx.take_stop_drains() {
             drain();
         }
+        self.teardown();
+    }
+
+    /// Bring the pipeline down with no stop drain taken, as a stop of a
+    /// pipeline that is not PLAYING, or a drop of the pipeline manager, does
+    /// (`take_stop_drains` returns none then).
+    fn teardown(&self) {
         self.pipeline.set_state(gst::State::Null).unwrap();
         // Finalize as removing the flow's pipeline does: the appsink callbacks
         // hold the segmenter, whose sender keeps the uploader's channel open.
@@ -365,16 +373,15 @@ impl OfflineWrite {
         }
     }
 
-    /// The segment files still on disk (parked, or not uploaded yet).
-    fn files_on_disk(&self) -> Vec<std::path::PathBuf> {
-        std::fs::read_dir(segment_dir(&self.gateway, &self.instance_id, "mux"))
-            .map(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().is_some_and(|e| e == "ts"))
-                    .collect()
-            })
-            .unwrap_or_default()
+    /// The segments parked for the drainer so far, from the server's parking
+    /// index: what the write gave up on, not what waits for its upload.
+    fn parked(&self) -> Vec<std::path::PathBuf> {
+        let dir = segment_dir(&self.gateway, &self.instance_id, "mux");
+        strom::tams::park::parking()
+            .page(&dir, None, 10_000)
+            .into_iter()
+            .map(|p| p.path)
+            .collect()
     }
 }
 
@@ -549,8 +556,12 @@ fn two_offline_flows_write_two_sources_and_do_not_mix() {
 /// A gateway that takes 500 ms per upload, against 200 ms segments: the
 /// uploads cannot keep up. In offline mode the producer waits, so the
 /// pipeline's EOS comes late (production was held back by the uploads) and
-/// nothing is parked on disk. Without the wait the 4 s file would be produced
-/// in about a second.
+/// nothing is parked while the flow runs. Without the wait the 4 s file would
+/// be produced in about a second and, with the 8-fragment offline channel
+/// full, the finished fragments would be parked on disk.
+///
+/// "Parks nothing" is read before the stop: a fragment handed back by the
+/// stop is parked by design, so the files on disk after it say nothing.
 #[test]
 fn a_slow_gateway_holds_the_producer_back_and_parks_nothing() {
     if !ready() {
@@ -563,10 +574,17 @@ fn a_slow_gateway_holds_the_producer_back_and_parks_nothing() {
     let eos = write
         .wait_for_eos(Duration::from_secs(120))
         .expect("the pipeline reached EOS");
+    let parked = write.parked();
     let _ = writeln!(
         std::io::stderr(),
-        "slow gateway: EOS after {} ms",
-        eos.as_millis()
+        "slow gateway: EOS after {} ms, {} parked before the stop",
+        eos.as_millis(),
+        parked.len()
+    );
+    assert!(
+        parked.is_empty(),
+        "segments parked while the flow ran: {:?}",
+        parked
     );
     assert!(
         eos >= Duration::from_secs(3),
@@ -575,8 +593,6 @@ fn a_slow_gateway_holds_the_producer_back_and_parks_nothing() {
     );
     write.stop();
     wait_for_registrations(&registered, Duration::from_secs(60));
-    let on_disk = write.files_on_disk();
-    assert!(on_disk.is_empty(), "segments left on disk: {:?}", on_disk);
     let flows = tams_flows(&registered);
     assert_eq!(flows.len(), 1);
     let ranges = ranges_of(&registered, &flows[0]);
@@ -613,5 +629,45 @@ fn a_stop_while_the_producer_waits_does_not_hang() {
         started.elapsed().as_millis()
     );
     assert!(finished, "the stop hung while the producer waited for room");
+    runtime.shutdown_background();
+}
+
+/// A teardown that takes no stop drain (the pipeline is set to NULL, or its
+/// manager is dropped, while it is not PLAYING or has ended) ends the
+/// producer's wait too. `basesink` holds its preroll lock while it renders,
+/// so the change from PLAYING to PAUSED waits for the callback, which waits
+/// for room: the wait has to see the change coming (ADR-003, ADR-009).
+#[test]
+fn a_teardown_with_no_stop_drain_ends_the_wait() {
+    if !ready() {
+        return;
+    }
+    let runtime = runtime();
+    let (gateway, _registered, _segments) = start_gateway(&runtime, Duration::from_secs(2));
+    // A long file, so that the producer is blocked when the teardown comes.
+    let write = OfflineWrite::new(&gateway, 200, 2_000, "1700000000:0");
+    write.start(&runtime);
+    std::thread::sleep(Duration::from_secs(5));
+    let bus = write.pipeline.bus().unwrap();
+    assert!(
+        bus.pop_filtered(&[gst::MessageType::Eos]).is_none(),
+        "the 80 s file ended: the producer was not blocked"
+    );
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        write.teardown();
+        let _ = done_tx.send(());
+    });
+    let finished = done_rx.recv_timeout(Duration::from_secs(15)).is_ok();
+    let _ = writeln!(
+        std::io::stderr(),
+        "teardown without a drain took {} ms",
+        started.elapsed().as_millis()
+    );
+    assert!(
+        finished,
+        "set_state(NULL) hung: the producer waits for room with no drain to end it"
+    );
     runtime.shutdown_background();
 }

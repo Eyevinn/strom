@@ -20,12 +20,15 @@
 //! The wait on the streaming thread holds no lock and no GStreamer object
 //! beyond the appsink the callback was given. It ends on every one of: room
 //! in the channel, a closed channel, a flush on the appsink, a stop of the
-//! flow (the stop drain sets the gate) and the appsink leaving PLAYING (a
-//! teardown that runs no stop drain). A wait that ends without room lets the
+//! flow (the stop drain sets the gate) and the element or any bin above it
+//! being on its way down ([`element_is_up`]; a teardown that runs no stop
+//! drain, such as a drop of the pipeline manager). A wait that ends without room lets the
 //! sample go on; the fragment then takes the live path (parked on disk when
 //! the channel is full or closed), so nothing is lost on the way out.
 
 use crate::tams::uploader::FragmentReady;
+use gstreamer as gst;
+use gstreamer::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -147,6 +150,31 @@ pub fn room_in(tx: &WeakSender<FragmentReady>) -> Room {
     }
 }
 
+/// Whether `element` and every bin above it may still carry data: none is
+/// below PAUSED, and none has a pending state below PLAYING.
+///
+/// A teardown without a stop drain (the pipeline goes to NULL, or its manager
+/// is dropped) cannot set the gate. The sink's own state is no help either:
+/// `basesink` holds its preroll lock while it renders, so the change from
+/// PLAYING to PAUSED waits for the callback that waits for room, and the
+/// sink's current state stays PLAYING. The pending state is set before the
+/// change starts, on the pipeline and on the sink when the bin reaches it, so
+/// the wait sees the teardown and lets the callback return. Reads each state
+/// without waiting (timeout zero). Holds a reference only for the call.
+pub fn element_is_up(element: &gst::Element) -> bool {
+    let mut next = Some(element.clone());
+    while let Some(e) = next {
+        let (_, current, pending) = e.state(gst::ClockTime::ZERO);
+        if current < gst::State::Paused
+            || (pending != gst::State::VoidPending && pending < gst::State::Playing)
+        {
+            return false;
+        }
+        next = e.parent().and_then(|p| p.downcast::<gst::Element>().ok());
+    }
+    true
+}
+
 /// Why a wait for room ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitEnd {
@@ -177,9 +205,9 @@ impl OfflineGate {
     }
 
     /// Wait on the streaming thread until `room` says the channel has room,
-    /// or one of the other ends (see the module docs). `playing` says whether
-    /// the appsink the thread runs in is still PLAYING.
-    pub fn wait_for_room(&self, room: impl Fn() -> Room, playing: impl Fn() -> bool) -> WaitEnd {
+    /// or one of the other ends (see the module docs). `up` says whether the
+    /// appsink the thread runs in can still carry data ([`element_is_up`]).
+    pub fn wait_for_room(&self, room: impl Fn() -> Room, up: impl Fn() -> bool) -> WaitEnd {
         let mut waited_since: Option<Instant> = None;
         let end = loop {
             if self.stopping.load(Ordering::Acquire) {
@@ -193,7 +221,7 @@ impl OfflineGate {
                 Room::Closed => break WaitEnd::Closed,
                 Room::Full => {}
             }
-            if !playing() {
+            if !up() {
                 break WaitEnd::NotPlaying;
             }
             waited_since.get_or_insert_with(Instant::now);
@@ -212,18 +240,21 @@ impl OfflineGate {
     /// Hand `ready` to the uploader, waiting while the channel is full. Runs on
     /// the segmenter's finisher thread, which holds no pipeline thread. `None`
     /// when it was sent; otherwise the fragment comes back (the channel is
-    /// closed or the flow is stopping) for the caller to park.
+    /// closed, the flow is stopping or `up` says the pipeline is on its way
+    /// down) for the caller to park. Without the `up` end, a teardown that runs
+    /// no stop drain would leave this thread waiting on a hung gateway.
     pub fn send_waiting(
         &self,
         tx: &Sender<FragmentReady>,
         mut ready: FragmentReady,
+        up: impl Fn() -> bool,
     ) -> Option<FragmentReady> {
         loop {
             match tx.try_send(ready) {
                 Ok(()) => return None,
                 Err(TrySendError::Closed(r)) => return Some(r),
                 Err(TrySendError::Full(r)) => {
-                    if self.stopping.load(Ordering::Acquire) {
+                    if self.stopping.load(Ordering::Acquire) || !up() {
                         return Some(r);
                     }
                     ready = r;
@@ -345,6 +376,20 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_sender_gives_the_fragment_back_when_the_pipeline_goes_down() {
+        let gate = OfflineGate::default();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<FragmentReady>(1);
+        tx.try_send(fragment(0)).unwrap();
+        let looks = Cell::new(0u32);
+        let back = gate.send_waiting(&tx, fragment(1), || {
+            looks.set(looks.get() + 1);
+            looks.get() < 3
+        });
+        assert_eq!(back.map(|r| r.start_ns), Some(1));
+        assert_eq!(looks.get(), 3);
+    }
+
+    #[test]
     fn room_follows_the_channel() {
         let (tx, rx) = tokio::sync::mpsc::channel::<FragmentReady>(1);
         let weak = tx.downgrade();
@@ -364,7 +409,7 @@ mod tests {
         tx.try_send(fragment(0)).unwrap();
         let sender = {
             let gate = gate.clone();
-            std::thread::spawn(move || gate.send_waiting(&tx, fragment(1)))
+            std::thread::spawn(move || gate.send_waiting(&tx, fragment(1), || true))
         };
         std::thread::sleep(Duration::from_millis(100));
         assert!(!sender.is_finished(), "it must be waiting for room");
@@ -384,13 +429,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             stopper.stop();
         });
-        let back = gate.send_waiting(&tx, fragment(1));
+        let back = gate.send_waiting(&tx, fragment(1), || true);
         handle.join().unwrap();
         assert_eq!(back.map(|r| r.start_ns), Some(1));
         drop(rx);
         let open = OfflineGate::default();
         assert_eq!(
-            open.send_waiting(&tx, fragment(2)).map(|r| r.start_ns),
+            open.send_waiting(&tx, fragment(2), || true).map(|r| r.start_ns),
             Some(2)
         );
     }
