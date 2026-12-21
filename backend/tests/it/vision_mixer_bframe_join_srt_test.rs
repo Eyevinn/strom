@@ -246,6 +246,73 @@ fn pad_of(pipeline: &gst::Pipeline, element: &str, name: &str) -> gst::Pad {
         .unwrap_or_else(|| panic!("{element} has no {name} pad"))
 }
 
+/// Like `pad_of`, but `None` when the pad is not there (a request pad of the mixer
+/// that this build names differently must not fail a diagnostic).
+fn pad_if_any(pipeline: &gst::Pipeline, element: &str, name: &str) -> Option<gst::Pad> {
+    pipeline.by_name(element)?.static_pad(name)
+}
+
+/// The mixer's own view of its latency: the answer to a latency query on the element
+/// and its `latency` and `min-upstream-latency` properties. Test only.
+fn mixer_latency(pipeline: &gst::Pipeline) -> String {
+    let Some(mixer) = pipeline.by_name("vm:mixer") else {
+        return "no vm:mixer".to_string();
+    };
+    let mut query = gst::query::Latency::new();
+    let answer = if mixer.query(&mut query) {
+        let (live, min, max) = query.result();
+        format!("live {live}, min {min:?}, max {max:?}")
+    } else {
+        "latency query not answered".to_string()
+    };
+    let property = |name: &str| {
+        if mixer.find_property(name).is_some() {
+            format!("{:?}", mixer.property_value(name))
+        } else {
+            "n/a".to_string()
+        }
+    };
+    format!(
+        "{answer}; latency property {}, min-upstream-latency property {}",
+        property("latency"),
+        property("min-upstream-latency")
+    )
+}
+
+/// The buffers around the largest arrival gap of a stage, each as its arrival offset
+/// after `from` and its PTS, to show whether the gap is followed by a burst (buffers
+/// held and released late) or by a jump (buffers missing).
+fn around_largest_gap(seen: &[Seen], from: Instant, until: Instant) -> String {
+    let mut best: Option<(usize, Duration)> = None;
+    for (i, pair) in seen.windows(2).enumerate() {
+        if pair[1].0 < from || pair[1].0 > until {
+            continue;
+        }
+        let gap = pair[1].0 - pair[0].0;
+        if best.is_none_or(|(_, g)| gap > g) {
+            best = Some((i, gap));
+        }
+    }
+    let Some((i, gap)) = best else {
+        return "no gap".to_string();
+    };
+    let at = |s: &Seen| {
+        format!(
+            "{:?}@{:?}",
+            s.1.map(|p| Duration::from_nanos(p.nseconds())),
+            s.0.saturating_duration_since(from)
+        )
+    };
+    let first = i.saturating_sub(3);
+    let last = (i + 12).min(seen.len() - 1);
+    let list: Vec<String> = seen[first..=last].iter().map(at).collect();
+    format!(
+        "gap {gap:?} starts after buffer {} (PTS@arrival after the window start): {}",
+        i - first,
+        list.join(" ")
+    )
+}
+
 /// What `largest_gaps` found in a window.
 struct Gaps {
     /// Largest gap in arrival time.
@@ -569,7 +636,7 @@ fn run_flow(
     let pipeline = started.manager.pipeline().clone();
 
     // Probes: the four points of the program path.
-    let stages: Vec<Stage> = [
+    let mut stages: Vec<Stage> = [
         ("input0_decoded", "in0:video_output", "src"),
         ("mixer_src", "vm:mixer", "src"),
         ("videoenc_src", "enc:capsfilter", "src"),
@@ -582,6 +649,20 @@ fn run_flow(
         Stage { name, log }
     })
     .collect();
+    // Last, so the indices above stay: the joining input's own sink pad on the mixer,
+    // to tell a buffer that arrives late at the mixer from one the mixer holds back.
+    if let Some(pad) = pad_if_any(&pipeline, "vm:mixer", "sink_0") {
+        let log: Log = Arc::default();
+        record(&pad, &log);
+        stages.push(Stage {
+            name: "mixer_sink_0",
+            log,
+        });
+    } else {
+        report(&format!(
+            "BFRAME_BETA {tag}: vm:mixer has no sink_0 pad to probe"
+        ));
+    }
 
     // Every LATENCY message, with the time since the flow started. The flow's own bus
     // handler redistributes it; this only records. The closure holds no GStreamer
@@ -630,8 +711,27 @@ fn run_flow(
     let mut latency_after_1s = String::new();
     let mut taken_after_1s = false;
     let watch_until = joined_at + WATCH;
+    // Every change of the flow's and the mixer's latency answer, polled every 50 ms, with
+    // the time after the join: names the moment latency grows against the moment the
+    // program stalls.
+    let mut latency_changes: Vec<(Duration, String, String)> = vec![(
+        Duration::ZERO,
+        flow_latency(&pipeline),
+        mixer_latency(&pipeline),
+    )];
+    let mut next_poll = Instant::now();
     while Instant::now() < watch_until + Duration::from_millis(50) {
         std::thread::sleep(Duration::from_millis(20));
+        if Instant::now() >= next_poll {
+            next_poll = Instant::now() + Duration::from_millis(50);
+            let (flow_now, mixer_now) = (flow_latency(&pipeline), mixer_latency(&pipeline));
+            if latency_changes
+                .last()
+                .is_none_or(|(_, f, m)| *f != flow_now || *m != mixer_now)
+            {
+                latency_changes.push((joined_at.elapsed(), flow_now, mixer_now));
+            }
+        }
         if !taken_after_1s && joined_at.elapsed() >= Duration::from_secs(1) {
             latency_after_1s = flow_latency(&pipeline);
             taken_after_1s = true;
@@ -687,6 +787,12 @@ fn run_flow(
             ));
         }
     }
+    for (at, flow_answer, mixer_answer) in &latency_changes {
+        report(&format!(
+            "BFRAME_BETA {tag}: latency seen {at:?} after the join: flow [{flow_answer}]; \
+             mixer [{mixer_answer}]"
+        ));
+    }
     report(&format!(
         "BFRAME_BETA {tag}: {before_buffers} program buffers at the mixer src before the join"
     ));
@@ -710,7 +816,7 @@ fn run_flow(
         let seen = stage.log.lock().unwrap().clone();
         // The decoded video of input 0 only starts at the join; the others run before
         // it, so a stall at the join shows as a gap in them.
-        let from = if stage.name == "input0_decoded" {
+        let from = if stage.name == "input0_decoded" || stage.name == "mixer_sink_0" {
             seen.iter()
                 .map(|s| s.0)
                 .find(|t| *t >= joined_at)
@@ -733,6 +839,22 @@ fn run_flow(
             describe(gaps.wall_ended_after),
             gaps.pts
         ));
+        if let Some(ended) = gaps.wall_ended_after {
+            // Windows of the stages that start at the join start at the join; the two that
+            // start at their first buffer are relative to that buffer.
+            report(&format!(
+                "BFRAME_BETA {tag}: stage {}: the largest gap began {:?} after the window start",
+                stage.name,
+                ended.saturating_sub(gaps.wall)
+            ));
+        }
+        if stage.name == "mixer_src" || stage.name == "mixer_sink_0" {
+            report(&format!(
+                "BFRAME_BETA {tag}: stage {}: {}",
+                stage.name,
+                around_largest_gap(&seen, joined_at, watch_until)
+            ));
+        }
         if stage.name == "recorder_video_in" {
             recorder_arrival_gap = gaps.wall;
         }
