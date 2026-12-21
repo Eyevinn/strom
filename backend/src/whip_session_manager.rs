@@ -136,7 +136,8 @@ const INPUT_RESTART: u8 = 2;
 /// of reach of that flush; there the warning is all that happens.
 ///
 /// The flush and the restart never overlap: the flush holds `unstick`, and
-/// `run` takes it before it unlinks and replaces the decodebin. The first
+/// `run` takes it, for at most `UNSTICK_WAIT_BOUND`, before it unlinks and
+/// replaces the decodebin. The first
 /// version of this fix let them overlap, and its test failed 4 of 6 runs in CI
 /// (#1515); that overlap is the suspected cause, not a shown one.
 #[derive(Default)]
@@ -170,6 +171,15 @@ pub struct SlotInputWork {
 /// still short next to a publisher's wait for a first picture, which is what a
 /// stalled slot costs it.
 pub const INPUT_RESTART_BOUND: Duration = Duration::from_secs(3);
+
+/// How long `run` waits, with the pad blocked, for a decoder flush in flight
+/// before it gives up and leaves its work queued (#906). Longer than a flush
+/// normally takes (it ends as soon as the stream lock is free), short enough
+/// that a publisher is not left without a picture behind a stalled consumer.
+const UNSTICK_WAIT_BOUND: Duration = Duration::from_secs(2);
+
+/// How often `lock_unstick` polls the lock.
+const UNSTICK_POLL: Duration = Duration::from_millis(10);
 
 /// A slot's `SlotInputWork`, one per input.
 #[derive(Default)]
@@ -340,6 +350,25 @@ impl SlotInputWork {
         flush_slot_decoder(&appsrc, restart, slot);
     }
 
+    /// Wait for `unstick` for at most `bound`, polling with `try_lock`. `None`
+    /// if a flush or restart still holds it then.
+    fn lock_unstick(&self, bound: Duration) -> Option<std::sync::MutexGuard<'_, ()>> {
+        use std::sync::TryLockError;
+        let deadline = Instant::now() + bound;
+        loop {
+            match self.unstick.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(UNSTICK_POLL);
+                }
+            }
+        }
+    }
+
     /// Run the queued work, and any queued while it ran, with the input's pad
     /// blocked by the probe `schedule` installed.
     fn run(
@@ -349,10 +378,36 @@ impl SlotInputWork {
         restart: &[gst::glib::WeakRef<gst::Element>],
         slot: usize,
     ) {
+        self.run_within(UNSTICK_WAIT_BOUND, appsrc, src, restart, slot);
+    }
+
+    /// `run`, waiting at most `unstick_bound` for a decoder flush in flight.
+    ///
+    /// The pad is blocked all that time, so the wait is bounded. On giving up
+    /// the work stays queued (`pending` is not touched) and the probe is let
+    /// go: the pad runs again, and the next `schedule`, a new claim or the
+    /// slot's release, arms a new probe that picks the work up. The slot is
+    /// then in the state it would have been in had the pad never gone idle.
+    fn run_within(
+        &self,
+        unstick_bound: Duration,
+        appsrc: Option<&gst_app::AppSrc>,
+        src: &gst::Pad,
+        restart: &[gst::glib::WeakRef<gst::Element>],
+        slot: usize,
+    ) {
         // A decoder flush from an overdue claim may still be going into the
         // decodebin that INPUT_RESTART replaces. Wait for it: the restart's
         // unlink and NULL must not race a flush event travelling through.
-        let _no_flush = self.unstick.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(_no_flush) = self.lock_unstick(unstick_bound) else {
+            warn!(
+                "WhipEndpointConfig: Slot {} input work not run: a decoder flush was still \
+                 going {:?} after the pad was blocked; leaving it queued and releasing the pad",
+                slot, unstick_bound
+            );
+            self.armed.store(false, Ordering::SeqCst);
+            return;
+        };
         loop {
             let ops = self.pending.swap(0, Ordering::SeqCst);
             if ops & INPUT_FLUSH != 0 {
@@ -1904,6 +1959,54 @@ impl Default for WhipSessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `run_within` with a decoder flush in flight (`unstick` held) waits for
+    /// the bound, then leaves the work queued and the slot's probe disarmed.
+    /// With the flush done, the same call runs the work.
+    #[test]
+    fn run_gives_up_on_a_flush_in_flight_and_keeps_the_work_queued() {
+        let _ = gst::init();
+        let work = SlotInputWork::default();
+        let pad = gst::Pad::builder(gst::PadDirection::Src).build();
+        work.pending.store(INPUT_RESTART, Ordering::SeqCst);
+        work.armed.store(true, Ordering::SeqCst);
+
+        let flushing = work.unstick.lock().unwrap();
+        let started = Instant::now();
+        work.run_within(Duration::from_millis(100), None, &pad, &[], 0);
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(100), "gave up early: {waited:?}");
+        assert!(waited < Duration::from_secs(5), "waited too long: {waited:?}");
+        assert_eq!(work.pending.load(Ordering::SeqCst), INPUT_RESTART);
+        assert!(!work.armed.load(Ordering::SeqCst));
+        drop(flushing);
+
+        work.armed.store(true, Ordering::SeqCst);
+        work.run_within(Duration::from_millis(100), None, &pad, &[], 0);
+        assert_eq!(work.pending.load(Ordering::SeqCst), 0);
+    }
+
+    /// A flush that ends within the bound is waited for, and the work runs.
+    #[test]
+    fn run_waits_for_a_flush_that_ends_within_the_bound() {
+        let _ = gst::init();
+        let work = Arc::new(SlotInputWork::default());
+        let pad = gst::Pad::builder(gst::PadDirection::Src).build();
+        work.pending.store(INPUT_RESTART, Ordering::SeqCst);
+        work.armed.store(true, Ordering::SeqCst);
+
+        let flusher = work.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let flush = std::thread::spawn(move || {
+            let _flushing = flusher.unstick.lock().unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        held_rx.recv().unwrap();
+        work.run_within(Duration::from_secs(10), None, &pad, &[], 0);
+        flush.join().unwrap();
+        assert_eq!(work.pending.load(Ordering::SeqCst), 0);
+    }
 
     fn dummy_session() -> (gst::Element, gst::Pipeline, Arc<AtomicBool>) {
         let _ = gst::init();
