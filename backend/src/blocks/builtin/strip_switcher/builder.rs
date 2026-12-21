@@ -1912,7 +1912,10 @@ mod tests {
             // the block reports and what the gates must agree with.
             let reported = program_of(&pgm, ACTIVE_INPUT_PROPERTY);
             let Some(PropertyValue::UInt(on_pad)) = reported else {
-                panic!("round {}: the block reports no input: {:?}", round, reported);
+                panic!(
+                    "round {}: the block reports no input: {:?}",
+                    round, reported
+                );
             };
             let on_pad = on_pad as usize;
             assert!(
