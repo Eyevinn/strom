@@ -306,7 +306,15 @@ const SEGMENT_PREFIX: &str = "seg_";
 /// Create the fragment channel for one flow.
 /// The drainer watches its queue (see [`crate::tams::drain::LiveBusy`]).
 pub fn channel() -> (mpsc::Sender<FragmentReady>, mpsc::Receiver<FragmentReady>) {
-    let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+    channel_with_capacity(CHANNEL_CAPACITY)
+}
+
+/// [`channel`] holding `capacity` fragments (offline mode, see
+/// [`crate::tams::offline`]).
+pub fn channel_with_capacity(
+    capacity: usize,
+) -> (mpsc::Sender<FragmentReady>, mpsc::Receiver<FragmentReady>) {
+    let (tx, rx) = mpsc::channel(capacity);
     crate::tams::drain::live().watch(&tx);
     (tx, rx)
 }
