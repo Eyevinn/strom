@@ -74,6 +74,7 @@ pub mod mpegtssrt_arrival_retiming_test;
 pub mod mpegtssrt_input_audio_pid_order_test;
 pub mod mpegtssrt_input_dual_audio_test;
 pub mod mpegtssrt_input_program_change_test;
+pub mod mpegtssrt_late_caller_stall_test;
 pub mod mpegtssrt_multi_video_test;
 pub mod mpegtssrt_output_pid_order_test;
 pub mod mpegtssrt_streamheader_test;
