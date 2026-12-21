@@ -8,7 +8,8 @@
 //! cut can be traced to the moment it was produced.
 //!
 //! * Criterion 1: no buffer of a hidden input reaches `input_<i>` (where a GPU
-//!   host downloads it), yet its caps reach `videoconvert_<i>`.
+//!   host downloads or uploads it), yet its caps reach `videoconvert_<i>`
+//!   (`upload_<i>` on the GPU backend).
 //! * Criterion 4: after each cut to an input that was hidden, the first frame
 //!   of the new input on the output was made after the cut was asked for. An
 //!   input that was already shown has frames in flight, so one made just
@@ -432,7 +433,8 @@ fn run(backend: Option<&str>) {
             i,
             i
         );
-        let convert = pad_of(&pipeline, &format!("t:videoconvert_{}", i), "sink");
+        let front = if gpu { "upload" } else { "videoconvert" };
+        let convert = pad_of(&pipeline, &format!("t:{}_{}", front, i), "sink");
         assert!(
             convert.current_caps().is_some(),
             "the caps of hidden input {} did not pass",
