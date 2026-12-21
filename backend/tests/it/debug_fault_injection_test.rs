@@ -82,21 +82,32 @@ fn flow(name: &str) -> Flow {
 }
 
 async fn inject(app: &Router, flow_id: FlowId, element_id: &str) -> (StatusCode, Vec<u8>) {
+    inject_with(app, flow_id, element_id, None).await
+}
+
+/// As `inject`, with an optional `Authorization: Bearer` token.
+async fn inject_with(
+    app: &Router,
+    flow_id: FlowId,
+    element_id: &str,
+    bearer: Option<&str>,
+) -> (StatusCode, Vec<u8>) {
     let body = serde_json::json!({
         "element_id": element_id,
         "mode": "error",
         "message": "injected by the test",
     });
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/flows/{flow_id}/debug/fault"))
+        .header("content-type", "application/json");
+    if let Some(token) = bearer {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
     let response = tokio::time::timeout(
         DEADLINE,
-        app.clone().oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/api/flows/{flow_id}/debug/fault"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        ),
+        app.clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap()),
     )
     .await
     .expect("the fault route did not answer in time")
@@ -245,4 +256,39 @@ async fn an_error_in_one_flow_leaves_the_other_flow_running() {
     for id in [a_id, b_id] {
         let _ = state.stop_flow(&id).await;
     }
+}
+
+/// The route is behind authentication. With auth on and the feature on, a call
+/// without credentials gets 401, and one with the API key reaches the handler
+/// (here a 404 for a flow that is not there). This fails if the route moves to
+/// the public router.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_route_needs_credentials_when_auth_is_on() {
+    gst::init().unwrap();
+    let state = common::state::new();
+    state.set_fault_injection(true);
+    let auth = AuthConfig {
+        admin_user: None,
+        admin_password_hash: None,
+        api_key: Some("test-api-key".to_string()),
+        native_gui_token: None,
+        enabled: true,
+        session_key: strom::auth::SessionKey::random(),
+        session_cookie_secure: false,
+    };
+    let app = create_app_with_state_and_auth(state.app(), auth).await;
+    let flow_id = FlowId::from(uuid::Uuid::new_v4());
+
+    let (status, _) = inject_with(&app, flow_id, "sink", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "no credentials");
+
+    let (status, _) = inject_with(&app, flow_id, "sink", Some("wrong-key")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "wrong key");
+
+    let (status, _) = inject_with(&app, flow_id, "sink", Some("test-api-key")).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a valid key should reach the handler"
+    );
 }
