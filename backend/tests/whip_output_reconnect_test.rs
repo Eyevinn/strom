@@ -129,7 +129,12 @@ struct Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
+        // whipserversrc stops its signaller with `Runtime::block_on` on its own
+        // tokio runtime, which panics (and aborts, inside the C callback) when
+        // the calling thread is a tokio worker. The tests drop the server from
+        // inside an async test, so stop it on a plain thread.
+        let pipeline = self.pipeline.clone();
+        let _ = std::thread::spawn(move || pipeline.set_state(gst::State::Null)).join();
     }
 }
 
@@ -262,7 +267,9 @@ struct Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
+        // On a plain thread, as for `Server`: the signaller blocks on its runtime.
+        let pipeline = self.pipeline.clone();
+        let _ = std::thread::spawn(move || pipeline.set_state(gst::State::Null)).join();
     }
 }
 
