@@ -29,7 +29,7 @@
 //! `Stopped` cannot be told apart from the common case and is not reported.
 
 use crate::blocks::builtin::branch_guard::is_in_latched_branch;
-use crate::whip_session_manager::StallSide;
+use crate::whip_session_manager::{StallSide, WhipSessionManager};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -218,6 +218,22 @@ fn merge_whip_stalls(
         .extend(stalls.iter().map(|(slot, side)| whip_cause(*slot, *side)));
 }
 
+/// Fold the stalls of every WHIP Input block of one flow into `snapshot`.
+///
+/// `whip_blocks` is the flow's own `(block_id, endpoint_id)` pairs: from a block
+/// to its endpoint, never the reverse, because block ids repeat across flows.
+/// The health task calls this on every poll, with the manager the app gave the
+/// flow.
+fn merge_whip_slot_stalls(
+    snapshot: &mut Vec<BlockHealth>,
+    whip_blocks: &[(String, String)],
+    sessions: &WhipSessionManager,
+) {
+    for (block_id, endpoint_id) in whip_blocks {
+        merge_whip_stalls(snapshot, block_id, &sessions.slot_stalls(endpoint_id));
+    }
+}
+
 /// A change in one block's health worth announcing.
 #[derive(Debug, PartialEq, Eq)]
 enum Transition {
@@ -369,13 +385,7 @@ impl super::PipelineManager {
                 // A stalled WHIP slot is already judged over time by
                 // `SessionActivity::idle`, so it skips the strike count.
                 if let Some(sessions) = &whip_sessions {
-                    for (block_id, endpoint_id) in &whip_blocks {
-                        merge_whip_stalls(
-                            &mut snapshot,
-                            block_id,
-                            &sessions.slot_stalls(endpoint_id),
-                        );
-                    }
+                    merge_whip_slot_stalls(&mut snapshot, &whip_blocks, sessions);
                 }
 
                 // Blocks whose elements have gone away drop out of the scan
@@ -712,6 +722,50 @@ mod tests {
         );
         let (_, next) = poll(&mut announced, &[(0, &camera_off)]);
         assert_eq!(next, None);
+    }
+
+    /// The per-poll merge the health task runs, against a real manager: only
+    /// the block whose own `(block_id, endpoint_id)` pair names the stalled
+    /// endpoint gets the cause. A second block with the same id on another
+    /// endpoint (a block id is only unique within a flow) gets nothing.
+    #[test]
+    fn the_poll_merge_reads_the_manager_by_block_and_endpoint() {
+        let manager = WhipSessionManager::new();
+        let gone = Arc::new(session(QUIET, QUIET, None));
+        manager.register_stalled_session_for_tests("stalled-endpoint", gone);
+
+        let entry = |block_id: &str| BlockHealth {
+            block_id: block_id.to_string(),
+            status: BlockHealthStatus::Ok,
+            detail: None,
+            causes: Vec::new(),
+        };
+        let pair = |block: &str, endpoint: &str| (block.to_string(), endpoint.to_string());
+
+        let mut snapshot = vec![entry("whip"), entry("other")];
+        merge_whip_slot_stalls(
+            &mut snapshot,
+            &[pair("whip", "stalled-endpoint"), pair("other", "quiet")],
+            &manager,
+        );
+        let find = |id: &str| snapshot.iter().find(|h| h.block_id == id).unwrap();
+        assert_eq!(find("whip").status, BlockHealthStatus::Failed);
+        assert_eq!(
+            find("whip").causes,
+            vec![whip(
+                0,
+                WhipStallMedium::Audio,
+                WhipStallFault::PublisherStopped
+            )]
+        );
+        assert_eq!(find("other").status, BlockHealthStatus::Ok);
+        assert!(find("other").causes.is_empty());
+
+        // A flow with no pair for the endpoint reports nothing, whatever the
+        // manager holds.
+        let mut unrelated = vec![entry("whip")];
+        merge_whip_slot_stalls(&mut unrelated, &[pair("whip", "quiet")], &manager);
+        assert_eq!(unrelated[0].status, BlockHealthStatus::Ok);
     }
 
     #[test]

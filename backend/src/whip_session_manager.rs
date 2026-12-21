@@ -1534,6 +1534,41 @@ impl WhipSessionManager {
         stalls
     }
 
+    /// Register a session on `endpoint_id`, slot 0, with the given liveness, on
+    /// a config with no pipeline behind it. For tests of what reads the
+    /// manager.
+    #[cfg(test)]
+    pub(crate) fn register_stalled_session_for_tests(
+        &self,
+        endpoint_id: &str,
+        activity: Arc<SessionActivity>,
+    ) {
+        let _ = gst::init();
+        self.register_endpoint(
+            endpoint_id.to_string(),
+            WhipEndpointConfig::for_tests(endpoint_id, 1),
+        );
+        let config = self
+            .get_endpoint_config(endpoint_id)
+            .expect("endpoint was just registered");
+        let resource_id = format!("{endpoint_id}-session");
+        assert_eq!(config.allocate_slot(&resource_id), Some(0));
+        let registered = self.register_session(NewWhipSession {
+            resource_id,
+            port: 0,
+            element: gst::ElementFactory::make("fakesrc")
+                .build()
+                .expect("fakesrc is part of gstreamer core"),
+            session_pipeline: gst::Pipeline::new(),
+            endpoint_id: endpoint_id.to_string(),
+            slot: 0,
+            config,
+            cleanup_sent: Arc::new(AtomicBool::new(false)),
+            activity,
+        });
+        assert!(registered, "session should register");
+    }
+
     /// Look up the port for a session by resource_id.
     pub fn get_session_port(&self, resource_id: &str) -> Option<u16> {
         let sessions = self.sessions.read().unwrap();
