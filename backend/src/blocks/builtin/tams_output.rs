@@ -30,7 +30,7 @@ use crate::tams::offline::{
     OFFLINE_CHANNEL_CAPACITY,
 };
 use crate::tams::retention::Retention;
-use crate::tams::segmenter::{MuxStream, OpenDecision, OpenRequest, Segmenter};
+use crate::tams::segmenter::{MuxStream, OpenDecision, OpenRequest, Segmenter, Skew};
 use crate::tams::tai_mapping::{
     first_on_grid_fragment, grid_miss_ns, reference_tai_ns, shared_pipeline_mapping, AnchorKind,
     FragmentTimeline, HostTai,
@@ -1594,6 +1594,10 @@ fn build_flow_chain(
             Box::new(on_open),
             Box::new(deliver),
         );
+        if offline.is_some() {
+            // No real-time pacing: one essence can be segments ahead.
+            segmenter.set_skew(Skew::UNPACED);
+        }
         if let Ok(mut slot) = segmenter_slot.lock() {
             *slot = Some(Arc::downgrade(&segmenter));
         }

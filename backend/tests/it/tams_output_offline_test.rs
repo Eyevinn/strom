@@ -70,14 +70,15 @@ const HUNG: Duration = Duration::from_secs(3600);
 
 type Registered = Arc<Mutex<Vec<(String, String)>>>;
 type Segments = Arc<Mutex<Vec<(String, axum::body::Bytes)>>>;
+/// Each segment registration's `(timerange, ts_offset)`.
+type TsOffsets = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
 /// What else the stub keeps of what it was sent.
 #[derive(Clone, Default)]
 struct Recorded {
     /// Each flow registration body (`PUT /flows/{id}`), in order.
     flows: Arc<Mutex<Vec<serde_json::Value>>>,
-    /// Each segment registration's `(timerange, ts_offset)`.
-    ts_offsets: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    ts_offsets: TsOffsets,
 }
 
 #[derive(Clone)]

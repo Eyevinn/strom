@@ -1,7 +1,7 @@
 //! Offline mode of TAMS Output: writing one media file into a store faster
 //! than real time (#1618, item 1 of #1611).
 //!
-//! Two things differ from the live mode, which is the default and unchanged:
+//! Three things differ from the live mode, which is the default and unchanged:
 //!
 //! - **Time model.** A segment's TAI is `start_tai + running time`, with no
 //!   re-anchoring against host TAI and no capture time from a reference
@@ -16,6 +16,9 @@
 //!   finisher thread), so a file goes as fast as the encoders and the upload
 //!   take it. The offline channel is short ([`OFFLINE_CHANNEL_CAPACITY`]), so
 //!   that this also bounds the segment files waiting on disk.
+//! - **Essence skew.** Nothing paces video against audio, so the segmenter
+//!   waits for a lagging essence over several segments
+//!   ([`crate::tams::segmenter::Skew::UNPACED`]).
 //!
 //! The wait on the streaming thread holds no lock and no GStreamer object
 //! beyond the appsink the callback was given. It ends on every one of: room
