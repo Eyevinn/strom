@@ -560,12 +560,20 @@ fn removed_session_is_driven_to_null() {
         .expect("whep_input builder")
         .build("cli", &props, &ctx)
         .expect("WHEP Input builds");
+    // The block exposes a stable bin under that id (so a lost session can be
+    // replaced, #1358); the session whepclientsrc is its only child.
     let bin = built
         .elements
         .iter()
         .find(|(id, _)| id == "cli:whepclientsrc")
         .map(|(_, e)| e.clone())
         .expect("the block has a whepclientsrc")
+        .downcast::<gst::Bin>()
+        .expect("the block's whepclientsrc is a bin")
+        .children()
+        .into_iter()
+        .find(|c| c.factory().is_some_and(|f| f.name() == "whepclientsrc"))
+        .expect("the bin holds a whepclientsrc")
         .downcast::<gst::Bin>()
         .expect("whepclientsrc is a bin");
 

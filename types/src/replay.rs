@@ -35,6 +35,7 @@ pub const REPLAY_FEATURES: &[&str] = &[
     "audio_levels",
     "audio_tracks",
     "still",
+    "clip_source",
 ];
 
 /// Largest time offset of a source (or a player), ms: 24 h either way.
@@ -1047,6 +1048,7 @@ mod tests {
         .is_err());
         assert!(REPLAY_FEATURES.contains(&"audio_tracks"));
         assert!(REPLAY_FEATURES.contains(&"still"));
+        assert!(REPLAY_FEATURES.contains(&"clip_source"));
     }
 
     #[test]
