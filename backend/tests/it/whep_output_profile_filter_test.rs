@@ -26,7 +26,7 @@ use crate::common;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -223,6 +223,10 @@ struct Viewer {
     problems: Vec<String>,
 }
 
+/// How long a viewer may take to get its first payloaded buffer. Returns as
+/// soon as one arrives, so only a failing run waits this long.
+const PAYLOAD_WAIT: Duration = Duration::from_secs(30);
+
 /// What reaches the WHEP Output block's video input.
 enum Input<'a> {
     /// Raw video; the block encodes it.
@@ -361,14 +365,26 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
             Some(false.to_value())
         });
     }
+    // Set before the pipeline goes to NULL, so a consumer removed by the
+    // teardown is told apart from one removed while the test still waits (#1500).
+    let tearing_down = Arc::new(AtomicBool::new(false));
+    let removed_early = Arc::new(AtomicBool::new(false));
     {
         let problems = problems.clone();
+        let tearing_down = tearing_down.clone();
+        let removed_early = removed_early.clone();
         sink.connect("consumer-removed", false, move |values| {
             let consumer_id = values[1].get::<String>().unwrap_or_default();
+            let when = if tearing_down.load(Ordering::SeqCst) {
+                "during teardown"
+            } else {
+                removed_early.store(true, Ordering::SeqCst);
+                "while the test was still waiting"
+            };
             problems
                 .lock()
                 .unwrap()
-                .push(format!("consumer {} removed", consumer_id));
+                .push(format!("consumer {} removed {}", consumer_id, when));
             None
         });
     }
@@ -385,11 +401,19 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
             .push(format!("offer answered with {:?}", status));
     }
 
-    // Keyframes come every 15 frames, so the first one reaches the viewer's
-    // session within about half a second of it starting.
+    // Wait for the state, not for a time: the first payloaded buffer. On a
+    // healthy machine it comes within about half a second (a keyframe every 15
+    // frames), but a loaded macOS runner took longer than the 5 s this used to
+    // wait (#1500). The deadline only bounds a session that never produces a
+    // buffer, and the failure message names it. The wait also ends at once if
+    // the session is removed, since no buffer can follow.
     let bus = pipeline.bus().expect("pipeline bus");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && payloaded.load(Ordering::Relaxed) == 0 {
+    let started = Instant::now();
+    let deadline = started + PAYLOAD_WAIT;
+    while Instant::now() < deadline
+        && payloaded.load(Ordering::Relaxed) == 0
+        && !removed_early.load(Ordering::SeqCst)
+    {
         if let Some(msg) = bus.timed_pop_filtered(
             gst::ClockTime::from_mseconds(100),
             &[gst::MessageType::Error],
@@ -404,6 +428,20 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
         }
     }
 
+    if payloaded.load(Ordering::Relaxed) == 0 {
+        let (_, current, pending) = pipeline.state(gst::ClockTime::ZERO);
+        problems.lock().unwrap().push(format!(
+            "no payloaded buffer after {:?} (limit {:?}); payloaders created: {}; \
+             session removed early: {}; pipeline state {:?} pending {:?}",
+            started.elapsed(),
+            PAYLOAD_WAIT,
+            payloaders.lock().unwrap().len(),
+            removed_early.load(Ordering::SeqCst),
+            current,
+            pending
+        ));
+    }
+
     let payloader_caps = payloaders
         .lock()
         .unwrap()
@@ -415,6 +453,7 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
     let level = structure.and_then(|s| s.get::<String>("level").ok());
     let media_type = structure.map(|s| s.name().to_string());
     let video_caps = sink.property::<gst::Caps>("video-caps").to_string();
+    tearing_down.store(true, Ordering::SeqCst);
     let _ = pipeline.set_state(gst::State::Null);
     let problems = problems.lock().unwrap().clone();
     Viewer {
@@ -519,13 +558,6 @@ fn vp8_offer_gets_vp8_from_the_video_encoder_block() {
 /// "Unknown video codec" and keeps every codec in `video-caps`).
 #[test]
 fn browser_offer_gets_vp8_from_the_video_encoder_block() {
-    // Still runs on Linux and Windows.
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the browser offer does not get VP8 on the macOS runner, #1500",
-    ) {
-        return;
-    }
     if !plugins_available() || !common::plugins_available(&["vp8enc", "rtpvp8pay"]) {
         return;
     }
