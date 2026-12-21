@@ -1,7 +1,5 @@
 use super::{PipelineError, PipelineManager, QoSAggregator};
-use crate::blocks::builtin::branch_guard::{
-    branch_guard_mixer_output, branch_guard_mixer_output_flushing,
-};
+use crate::blocks::builtin::branch_guard::branch_guard_mixer_output;
 use crate::blocks::builtin::html_input;
 use crate::blocks::BlockRegistry;
 use crate::events::EventBroadcaster;
@@ -261,12 +259,11 @@ impl PipelineManager {
         manager.whip_endpoint_configs = expanded.whip_endpoint_configs;
 
         // Analyze links and auto-insert tee elements where needed
-        // Each consumer of a mixer's outputs gets a guard first, so the
+        // Each consumer of a vision mixer's outputs gets a guard first, so the
         // tee, if one is needed, feeds the guards (#1429).
         let guarded = Self::guard_mixer_output_consumers(expanded.links, &flow.blocks);
         for guard_id in &guarded.guards {
-            let contain_flushing = guarded.contain_flushing.contains(guard_id);
-            manager.add_mixer_output_guard(guard_id, contain_flushing)?;
+            manager.add_mixer_output_guard(guard_id)?;
         }
         let all_links = guarded.links;
         debug!("Analyzing links and inserting tee elements if needed...");
@@ -482,19 +479,10 @@ impl PipelineManager {
     /// production on an error from the mixer's block. The guard posts one
     /// warning when it latches, which the bus handler sends as a
     /// `PipelineWarning`, and stays off until the flow restarts.
-    pub(super) fn add_mixer_output_guard(
-        &mut self,
-        guard_id: &str,
-        contain_flushing: bool,
-    ) -> Result<(), PipelineError> {
+    pub(super) fn add_mixer_output_guard(&mut self, guard_id: &str) -> Result<(), PipelineError> {
         debug!("Creating mixer output guard: {}", guard_id);
 
-        let made = if contain_flushing {
-            branch_guard_mixer_output_flushing(guard_id)
-        } else {
-            branch_guard_mixer_output(guard_id)
-        };
-        let guard = made.map_err(|e| {
+        let guard = branch_guard_mixer_output(guard_id).map_err(|e| {
             PipelineError::ElementCreation(format!("Failed to create guard {}: {}", guard_id, e))
         })?;
 

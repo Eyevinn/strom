@@ -41,9 +41,6 @@ struct GuardedLinks {
     links: Vec<Link>,
     /// Element ids of the guards to create
     guards: Vec<String>,
-    /// The ids in `guards` that also contain `FLUSHING` from their consumer:
-    /// the guards at the outputs of the audio mixer (#933)
-    contain_flushing: Vec<String>,
 }
 
 /// Aggregated QoS statistics for a single element.

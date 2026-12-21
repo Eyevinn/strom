@@ -140,23 +140,6 @@ pub(crate) fn branch_guard_mixer_output(name: &str) -> Result<gst::Element, Bloc
     Ok(guard)
 }
 
-/// [`branch_guard_mixer_output`] for an output of the audio mixer (#933): the
-/// guard also contains `FLUSHING` from its consumer. A consumer that ends, or
-/// is torn down on its own, answers `FLUSHING` or `EOS` to the push, and either
-/// would reach the channel and silence it. A `FLUSHING` seen while this guard
-/// is not itself flushing can only come from the consumer, so latching on it
-/// does not hide a flush of the whole pipeline. The other guards keep passing
-/// `FLUSHING` upstream.
-pub(crate) fn branch_guard_mixer_output_flushing(
-    name: &str,
-) -> Result<gst::Element, BlockBuildError> {
-    let guard = branch_guard_mixer_output(name)?;
-    if let Some(guard) = guard.downcast_ref::<BranchGuard>() {
-        guard.imp().contain_flushing.store(true, Ordering::Relaxed);
-    }
-    Ok(guard)
-}
-
 /// A guard in front of one input of the vision mixer's multiview (#1431): at
 /// each pad a tee, the overlay or an underlay feeds into it. It is a branch
 /// guard, so an error from an element of the multiview is a contained failure
@@ -325,9 +308,6 @@ mod imp {
         /// What follows the guard is a contained branch: an error from an
         /// element in it is reported as a warning. Set once, at build time.
         pub(super) branch: AtomicBool,
-        /// A `FLUSHING` from the branch is a failure too, as any other return.
-        /// Set once, at build time, for the audio mixer's output guards.
-        pub(super) contain_flushing: AtomicBool,
         /// The part of the block this guard stands for, for the warning's
         /// details. Set once, at build time, or never.
         pub(super) part: OnceLock<String>,
@@ -383,12 +363,7 @@ mod imp {
             }
             match self.srcpad.push(buffer) {
                 Ok(success) => Ok(success),
-                Err(gst::FlowError::Flushing)
-                    if !self.contain_flushing.load(Ordering::Relaxed)
-                        || self.srcpad.pad_flags().contains(gst::PadFlags::FLUSHING) =>
-                {
-                    Err(gst::FlowError::Flushing)
-                }
+                Err(gst::FlowError::Flushing) => Err(gst::FlowError::Flushing),
                 Err(err) => {
                     if !self.failed.swap(true, Ordering::SeqCst) {
                         if self.report.load(Ordering::Relaxed) {
@@ -439,7 +414,6 @@ mod imp {
                 failed: AtomicBool::new(false),
                 report: AtomicBool::new(false),
                 branch: AtomicBool::new(false),
-                contain_flushing: AtomicBool::new(false),
                 part: OnceLock::new(),
             }
         }
@@ -536,15 +510,6 @@ mod tests {
             Self::build(name, true)
         }
 
-        /// A guard from [`branch_guard_mixer_output_flushing`].
-        fn mixer_output_flushing(name: &str) -> Self {
-            gst::init().unwrap();
-            Self::with_guard(
-                name,
-                branch_guard_mixer_output_flushing(name).expect("guard builds"),
-            )
-        }
-
         fn build(name: &str, report: bool) -> Self {
             gst::init().unwrap();
             let guard = if report {
@@ -553,10 +518,6 @@ mod tests {
                 branch_guard_input(name)
             }
             .expect("guard builds");
-            Self::with_guard(name, guard)
-        }
-
-        fn with_guard(name: &str, guard: gst::Element) -> Self {
             let bus = gst::Bus::new();
             guard.set_bus(Some(&bus));
 
@@ -709,26 +670,6 @@ mod tests {
         h.set_branch_answer(ANSWER_OK);
         assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
         assert_eq!(h.reached_branch(), 3);
-    }
-
-    /// An audio mixer output guard contains `FLUSHING` from its consumer: one
-    /// warning, then the input is dropped. The plain guard test above is the
-    /// counterpart: it fails if the flag leaks to the other users.
-    #[test]
-    fn a_mixer_output_flushing_guard_contains_flushing() {
-        let h = Harness::mixer_output_flushing("cons:mixer_out_guard_0");
-        h.set_branch_answer(ANSWER_FLUSHING);
-        assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
-        h.set_branch_answer(ANSWER_OK);
-        assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
-        assert_eq!(
-            h.reached_branch(),
-            1,
-            "the input is dropped after the latch"
-        );
-        let warnings = h.warnings();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(is_latched(&h.guard));
     }
 
     /// A reporting guard posts exactly one warning per latch, from itself, and
