@@ -279,6 +279,92 @@ fn next_transition(
     next
 }
 
+/// One poll of the health task: scan `elements`, confirm failures, fold in
+/// the stalls of the flow's WHIP slots, and work out what to announce.
+///
+/// Returns the new snapshot and the `BlockHealthChanged` events for the
+/// blocks whose health changed since the last poll. The task is a thin loop
+/// over this, so the whole path is testable without a timer.
+fn poll_block_health(
+    elements: &HashMap<String, gst::Element>,
+    strikes: &mut HashMap<String, u32>,
+    failed: &mut HashMap<String, Vec<BlockHealthCause>>,
+    whip_blocks: &[(String, String)],
+    whip_sessions: Option<&WhipSessionManager>,
+    flow_id: strom_types::FlowId,
+    flow_name: &str,
+) -> (Vec<BlockHealth>, Vec<strom_types::StromEvent>) {
+    let mut snapshot = scan_block_health(elements);
+
+    // Downgrade unconfirmed failures before anything observes the snapshot.
+    confirm_failures(&mut snapshot, strikes);
+
+    // A stalled WHIP slot is already judged over time by
+    // `SessionActivity::idle`, so it skips the strike count.
+    if let Some(sessions) = whip_sessions {
+        merge_whip_slot_stalls(&mut snapshot, whip_blocks, sessions);
+    }
+
+    // Blocks whose elements have gone away drop out of the scan entirely;
+    // forget them rather than leaving a stale entry that no later iteration
+    // can clear.
+    failed.retain(|block_id, _| snapshot.iter().any(|h| &h.block_id == block_id));
+    strikes.retain(|block_id, _| snapshot.iter().any(|h| &h.block_id == block_id));
+
+    let mut announcements = Vec::new();
+    for health in &snapshot {
+        match next_transition(health, failed) {
+            Some(Transition::Failed) => {
+                tracing::error!(
+                    "Block '{}' in flow '{}' has stopped: {}. The pipeline still reports Playing",
+                    health.block_id,
+                    flow_name,
+                    health.detail.as_deref().unwrap_or("no detail")
+                );
+                announcements.push(strom_types::StromEvent::BlockHealthChanged {
+                    flow_id,
+                    block_id: health.block_id.clone(),
+                    status: health.status,
+                    detail: health.detail.clone(),
+                    causes: health.causes.clone(),
+                });
+            }
+            Some(Transition::CausesChanged) => {
+                tracing::error!(
+                    "Block '{}' in flow '{}' is still stopped: {}",
+                    health.block_id,
+                    flow_name,
+                    health.detail.as_deref().unwrap_or("no detail")
+                );
+                announcements.push(strom_types::StromEvent::BlockHealthChanged {
+                    flow_id,
+                    block_id: health.block_id.clone(),
+                    status: health.status,
+                    detail: health.detail.clone(),
+                    causes: health.causes.clone(),
+                });
+            }
+            Some(Transition::Recovered) => {
+                tracing::info!(
+                    "Block '{}' in flow '{}' resumed passing data",
+                    health.block_id,
+                    flow_name
+                );
+                announcements.push(strom_types::StromEvent::BlockHealthChanged {
+                    flow_id,
+                    block_id: health.block_id.clone(),
+                    status: health.status,
+                    detail: None,
+                    causes: Vec::new(),
+                });
+            }
+            None => {}
+        }
+    }
+
+    (snapshot, announcements)
+}
+
 /// How often the running pipeline is scanned for stalled pad tasks.
 const HEALTH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -376,74 +462,18 @@ impl super::PipelineManager {
                     continue;
                 }
 
-                let mut snapshot = scan_block_health(&elements);
-
-                // Downgrade unconfirmed failures before anything observes the
-                // snapshot.
-                confirm_failures(&mut snapshot, &mut strikes);
-
-                // A stalled WHIP slot is already judged over time by
-                // `SessionActivity::idle`, so it skips the strike count.
-                if let Some(sessions) = &whip_sessions {
-                    merge_whip_slot_stalls(&mut snapshot, &whip_blocks, sessions);
+                let (snapshot, announcements) = poll_block_health(
+                    &elements,
+                    &mut strikes,
+                    &mut failed,
+                    &whip_blocks,
+                    whip_sessions.as_ref(),
+                    flow_id,
+                    &flow_name,
+                );
+                for event in announcements {
+                    events.broadcast(event);
                 }
-
-                // Blocks whose elements have gone away drop out of the scan
-                // entirely; forget them rather than leaving a stale entry that
-                // no later iteration can clear.
-                failed.retain(|block_id, _| snapshot.iter().any(|h| &h.block_id == block_id));
-                strikes.retain(|block_id, _| snapshot.iter().any(|h| &h.block_id == block_id));
-
-                for health in &snapshot {
-                    match next_transition(health, &mut failed) {
-                        Some(Transition::Failed) => {
-                            tracing::error!(
-                                "Block '{}' in flow '{}' has stopped: {}. The pipeline still reports Playing",
-                                health.block_id,
-                                flow_name,
-                                health.detail.as_deref().unwrap_or("no detail")
-                            );
-                            events.broadcast(strom_types::StromEvent::BlockHealthChanged {
-                                flow_id,
-                                block_id: health.block_id.clone(),
-                                status: health.status,
-                                detail: health.detail.clone(),
-                                causes: health.causes.clone(),
-                            });
-                        }
-                        Some(Transition::CausesChanged) => {
-                            tracing::error!(
-                                "Block '{}' in flow '{}' is still stopped: {}",
-                                health.block_id,
-                                flow_name,
-                                health.detail.as_deref().unwrap_or("no detail")
-                            );
-                            events.broadcast(strom_types::StromEvent::BlockHealthChanged {
-                                flow_id,
-                                block_id: health.block_id.clone(),
-                                status: health.status,
-                                detail: health.detail.clone(),
-                                causes: health.causes.clone(),
-                            });
-                        }
-                        Some(Transition::Recovered) => {
-                            tracing::info!(
-                                "Block '{}' in flow '{}' resumed passing data",
-                                health.block_id,
-                                flow_name
-                            );
-                            events.broadcast(strom_types::StromEvent::BlockHealthChanged {
-                                flow_id,
-                                block_id: health.block_id.clone(),
-                                status: health.status,
-                                detail: None,
-                                causes: Vec::new(),
-                            });
-                        }
-                        None => {}
-                    }
-                }
-
                 *block_health.write().unwrap() = snapshot;
             }
         });
@@ -767,6 +797,79 @@ mod tests {
         let mut unrelated = vec![entry("whip")];
         merge_whip_slot_stalls(&mut unrelated, &[pair("whip", "quiet")], &manager);
         assert_eq!(unrelated[0].status, BlockHealthStatus::Ok);
+    }
+
+    /// The whole per-poll path the health task runs, with a real manager
+    /// holding a stalled session: the poll announces the block with the
+    /// `WhipMedium` cause. With no manager the same poll announces nothing, so
+    /// removing the WHIP merge from `poll_block_health` fails the first half.
+    #[test]
+    fn a_poll_announces_a_stalled_whip_slot_only_when_the_flow_has_a_manager() {
+        gst::init().unwrap();
+        let manager = WhipSessionManager::new();
+        let gone = Arc::new(session(QUIET, QUIET, None));
+        manager.register_stalled_session_for_tests("stalled-endpoint", gone, gst::Pipeline::new());
+        let whip_blocks = vec![("whip".to_string(), "stalled-endpoint".to_string())];
+        let flow_id = uuid::Uuid::new_v4();
+        let elements = HashMap::new();
+
+        let mut strikes = HashMap::new();
+        let mut failed = HashMap::new();
+        let (snapshot, announced) = poll_block_health(
+            &elements,
+            &mut strikes,
+            &mut failed,
+            &whip_blocks,
+            Some(&manager),
+            flow_id,
+            "test flow",
+        );
+        let stall = whip(0, WhipStallMedium::Audio, WhipStallFault::PublisherStopped);
+        let expected = vec![stall];
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].causes, expected);
+        assert_eq!(announced.len(), 1);
+        match &announced[0] {
+            strom_types::StromEvent::BlockHealthChanged {
+                flow_id: event_flow,
+                block_id,
+                status,
+                causes,
+                ..
+            } => {
+                assert_eq!(*event_flow, flow_id);
+                assert_eq!(block_id, "whip");
+                assert_eq!(*status, BlockHealthStatus::Failed);
+                assert_eq!(*causes, expected);
+            }
+            other => panic!("expected BlockHealthChanged, got {other:?}"),
+        }
+
+        // Still stalled with the same causes on the next poll: not announced
+        // again.
+        let (_, again) = poll_block_health(
+            &elements,
+            &mut strikes,
+            &mut failed,
+            &whip_blocks,
+            Some(&manager),
+            flow_id,
+            "test flow",
+        );
+        assert!(again.is_empty());
+
+        // The same flow without a manager has nothing to read.
+        let (snapshot, announced) = poll_block_health(
+            &elements,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &whip_blocks,
+            None,
+            flow_id,
+            "test flow",
+        );
+        assert!(snapshot.is_empty());
+        assert!(announced.is_empty());
     }
 
     #[test]
