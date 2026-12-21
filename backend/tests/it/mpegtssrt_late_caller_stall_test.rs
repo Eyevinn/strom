@@ -88,10 +88,7 @@ fn build_receiver(port: u16, sync: bool, decode: bool) -> Receiver {
         PropertyValue::String(format!("srt://:{}?mode=listener", port)),
     );
     props.insert("latency".to_string(), PropertyValue::Int(125));
-    props.insert(
-        "decode".to_string(),
-        PropertyValue::Bool(decode),
-    );
+    props.insert("decode".to_string(), PropertyValue::Bool(decode));
 
     let ctx = BlockBuildContext::new(vec![], "all".to_string());
     let built = MpegTsSrtInputBuilder
