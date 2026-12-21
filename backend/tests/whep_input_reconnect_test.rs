@@ -1,4 +1,5 @@
-//! `builtin.whep_input` (`whepsrc`) rebuilds a lost session in place (#1356).
+//! `builtin.whep_input` rebuilds a lost session in place: `whepsrc` (#1356) and
+//! `whepclientsrc` (#1358), each in its own test, through the same rig.
 //!
 //! Strom's own `builtin.whep_output` hosts the WHEP endpoint on localhost, fed
 //! by live test sources. A WHEP Input built through its real builder pulls
@@ -8,8 +9,8 @@
 //!   output sees EOS;
 //! - audio and video arrive at the block's outputs again, within
 //!   [`RECOVERY_BOUND`], without the client pipeline being restarted;
-//! - the whepsrc of the lost session is NULL and out of the pipeline once it is
-//!   replaced (not finalized: upstream keeps the element alive, see
+//! - the session element of the lost session is NULL and out of the pipeline
+//!   once it is replaced (not finalized: upstream keeps the element alive, see
 //!   `docs/UPSTREAM_NOTES.md` and the last test here).
 //!
 //! The leak of failed attempts against a server that is down is measured in
@@ -19,13 +20,13 @@ pub mod common;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use gstreamer_webrtc::WebRTCPeerConnectionState;
+use gstreamer_webrtc::{WebRTCICEConnectionState, WebRTCPeerConnectionState};
 use strom::blocks::builtin::get_builder;
 use strom_types::PropertyValue;
 
@@ -180,7 +181,10 @@ fn start_server(endpoint: &str, port: Option<u16>) -> Server {
 /// What one block output has delivered.
 #[derive(Default)]
 struct Counter {
+    /// Buffers the appsink rendered (`new_sample`, only in PLAYING).
     buffers: AtomicU64,
+    /// Buffers the appsink prerolled on (`new_preroll`, also in PAUSED).
+    prerolled: AtomicU64,
     eos: AtomicBool,
 }
 
@@ -188,11 +192,17 @@ struct Counter {
 /// callbacks are the appsink's own API.
 fn counting_sink(counter: &Arc<Counter>) -> gst_app::AppSink {
     let on_sample = Arc::clone(counter);
+    let on_preroll = Arc::clone(counter);
     let on_eos = Arc::clone(counter);
     gst_app::AppSink::builder()
         .sync(false)
         .callbacks(
             gst_app::AppSinkCallbacks::builder()
+                .new_preroll(move |sink| {
+                    let _ = sink.pull_preroll();
+                    on_preroll.prerolled.fetch_add(1, Ordering::SeqCst);
+                    Ok(gst::FlowSuccess::Ok)
+                })
                 .new_sample(move |sink| {
                     let _ = sink.pull_sample();
                     on_sample.buffers.fetch_add(1, Ordering::SeqCst);
@@ -209,8 +219,13 @@ fn counting_sink(counter: &Arc<Counter>) -> gst_app::AppSink {
 /// The WHEP Input pipeline under test.
 struct Client {
     pipeline: gst::Pipeline,
+    /// The element id of the block's bin, which holds the session element.
+    session_bin: String,
     audio: Arc<Counter>,
     video: Arc<Counter>,
+    /// State-change messages the pipeline's bus saw, newest last, kept so a
+    /// failed PLAYING check can name the element that posted the change.
+    bus_log: Arc<Mutex<Vec<String>>>,
 }
 
 impl Drop for Client {
@@ -222,7 +237,7 @@ impl Drop for Client {
 /// Build the client through the real builder, with both outputs linked. The
 /// setup hooks run after linking, as the pipeline manager runs them; they
 /// start the reconnect supervisor.
-fn build_client(url: &str) -> Client {
+fn build_client(url: &str, implementation: &str) -> Client {
     let props: HashMap<String, PropertyValue> = [
         (
             "whep_endpoint".to_string(),
@@ -230,7 +245,7 @@ fn build_client(url: &str) -> Client {
         ),
         (
             "implementation".to_string(),
-            PropertyValue::String("whepsrc".to_string()),
+            PropertyValue::String(implementation.to_string()),
         ),
         ("num_video_tracks".to_string(), PropertyValue::UInt(1)),
     ]
@@ -271,6 +286,65 @@ fn build_client(url: &str) -> Client {
             .expect("link block output");
     }
 
+    let bus_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let started = Instant::now();
+    if let Some(bus) = pipeline.bus() {
+        let log = Arc::clone(&bus_log);
+        bus.set_sync_handler(move |_, msg| {
+            use gst::MessageView;
+            let what = match msg.view() {
+                MessageView::AsyncStart(_) => "async-start".to_string(),
+                MessageView::AsyncDone(_) => "async-done".to_string(),
+                MessageView::Latency(_) => "latency".to_string(),
+                MessageView::Eos(_) => "eos".to_string(),
+                MessageView::RequestState(r) => {
+                    format!("request-state {:?}", r.requested_state())
+                }
+                MessageView::StateChanged(s) => {
+                    format!(
+                        "{:?}->{:?} (pending {:?})",
+                        s.old(),
+                        s.current(),
+                        s.pending()
+                    )
+                }
+                _ => return gst::BusSyncReply::Pass,
+            };
+            let src = msg
+                .src()
+                .map(|s| s.path_string().to_string())
+                .unwrap_or_default();
+            // Only the pipeline's and a block bin's own changes, to keep it short.
+            let depth = src.matches('/').count();
+            if matches!(msg.view(), MessageView::StateChanged(_)) && depth > 2 {
+                return gst::BusSyncReply::Pass;
+            }
+            note(&log, started, format!("{} {}", src, what));
+            gst::BusSyncReply::Pass
+        });
+    }
+
+    // Name the pad a flush or EOS comes through: an appsink that sees a
+    // flush-stop in PLAYING loses its state (PAUSED, pending PLAYING) until
+    // the next buffer prerolls it, and with no media coming that is for good.
+    // The probes sit on the outputs, on the liveadder's output and on each
+    // liveadder input, so the first hop that carries the event shows where it
+    // starts.
+    for sink in pipeline.children() {
+        if sink.is::<gst_app::AppSink>() {
+            if let Some(pad) = sink.static_pad("sink") {
+                trace_events(&pad, &bus_log, started);
+            }
+        }
+    }
+    if let Some(liveadder) = by_id.get("cli:liveadder") {
+        if let Some(pad) = liveadder.static_pad("src") {
+            trace_events(&pad, &bus_log, started);
+        }
+        let log = Arc::clone(&bus_log);
+        liveadder.connect_pad_added(move |_, pad| trace_events(pad, &log, started));
+    }
+
     common::block::run_setups(&ctx);
     pipeline
         .set_state(gst::State::Playing)
@@ -281,19 +355,82 @@ fn build_client(url: &str) -> Client {
     drop(built);
     Client {
         pipeline,
+        session_bin: format!("cli:{}", implementation),
         audio,
         video,
+        bus_log,
     }
+}
+
+fn note(log: &Arc<Mutex<Vec<String>>>, started: Instant, text: String) {
+    if let Ok(mut log) = log.lock() {
+        if log.len() < 400 {
+            log.push(format!("{:?} {}", started.elapsed(), text));
+        }
+    }
+}
+
+/// Log flush and EOS events that pass `pad`, downstream. The probe does not
+/// hold a GStreamer object.
+fn trace_events(pad: &gst::Pad, log: &Arc<Mutex<Vec<String>>>, started: Instant) {
+    let log = Arc::clone(log);
+    pad.add_probe(
+        gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::EVENT_FLUSH,
+        move |pad, info| {
+            if let Some(gst::PadProbeData::Event(ref event)) = info.data {
+                if matches!(
+                    event.type_(),
+                    gst::EventType::FlushStart | gst::EventType::FlushStop | gst::EventType::Eos
+                ) {
+                    let path = pad
+                        .parent()
+                        .map(|p| p.path_string().to_string())
+                        .unwrap_or_default();
+                    note(
+                        &log,
+                        started,
+                        format!("{}:{} event {:?}", path, pad.name(), event.type_()),
+                    );
+                }
+            }
+            gst::PadProbeReturn::Pass
+        },
+    );
+}
+
+/// The state and pending state of every element, to name the one still
+/// changing state.
+fn element_states(pipeline: &gst::Pipeline) -> String {
+    let mut lines = Vec::new();
+    for element in pipeline.iterate_recurse().into_iter().flatten() {
+        let (result, current, pending) = element.state(gst::ClockTime::ZERO);
+        if current != gst::State::Playing || pending != gst::State::VoidPending {
+            lines.push(format!(
+                "{}: {:?}, pending {:?}, {:?}",
+                element.path_string(),
+                current,
+                pending,
+                result
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 impl Client {
     /// Panic if the pipeline left PLAYING or an output saw EOS.
     fn assert_alive(&self, when: &str) {
-        assert_eq!(
-            self.pipeline.current_state(),
-            gst::State::Playing,
-            "client pipeline left PLAYING {}",
-            when
+        let state = self.pipeline.current_state();
+        assert!(
+            state == gst::State::Playing,
+            "client pipeline left PLAYING {}: now {:?}; elements not PLAYING or still changing:\n{}\nbus messages:\n{}",
+            when,
+            state,
+            element_states(&self.pipeline),
+            self.bus_log
+                .lock()
+                .map(|l| l.join("\n"))
+                .unwrap_or_default()
         );
         assert!(
             !self.audio.eos.load(Ordering::SeqCst),
@@ -307,39 +444,103 @@ impl Client {
         );
     }
 
-    fn whepsrc(&self) -> gst::glib::WeakRef<gst::Element> {
-        // The block exposes a stable bin as `cli:whepsrc`; the whepsrc of the
-        // current session is its only child.
+    fn session_element(&self) -> gst::glib::WeakRef<gst::Element> {
+        // The block exposes a stable bin under the implementation's id; the
+        // element of the current session is its only child.
         let wrapper = self
             .pipeline
-            .by_name("cli:whepsrc")
-            .expect("the block has a whepsrc bin")
+            .by_name(&self.session_bin)
+            .expect("the block has a session bin")
             .downcast::<gst::Bin>()
-            .expect("the block's whepsrc is a bin");
+            .expect("the block's session element is a bin");
         let children = wrapper.children();
-        assert_eq!(children.len(), 1, "the bin holds one whepsrc");
+        assert_eq!(children.len(), 1, "the bin holds one session element");
         children[0].downgrade()
     }
 
     /// Wait for the first session's media, without the PLAYING check (the
     /// pipeline is still completing its state change until media flows).
     fn wait_for_first_media(&self, more: (u64, u64), bound: Duration) {
+        if let Err(report) = self.try_wait_for_first_media(more, bound) {
+            panic!("{}", report);
+        }
+    }
+
+    /// As [`Self::wait_for_first_media`], but returns the report instead of
+    /// panicking, so a test can check what it names.
+    fn try_wait_for_first_media(&self, more: (u64, u64), bound: Duration) -> Result<(), String> {
         let start = Instant::now();
         loop {
             let audio = self.audio.buffers.load(Ordering::SeqCst);
             let video = self.video.buffers.load(Ordering::SeqCst);
             if audio >= more.0 && video >= more.1 {
-                return;
+                return Ok(());
             }
-            assert!(
-                start.elapsed() < bound,
-                "no first media after {:?}: audio {}, video {}",
-                bound,
-                audio,
-                video
-            );
+            if start.elapsed() >= bound {
+                return Err(format!(
+                    "no first media after {:?}: audio {}, video {}\n{}",
+                    bound,
+                    audio,
+                    video,
+                    self.stage_report()
+                ));
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// Where a session that gave no media stands, from the test thread, with
+    /// no closure holding a GStreamer object. "0 rendered" alone cannot tell
+    /// a session that never connected (case a) from one whose media arrived
+    /// but whose pipeline never reached PLAYING (case b): prerolled counts and
+    /// the states tell them apart (#1603).
+    fn stage_report(&self) -> String {
+        let (_, current, pending) = self.pipeline.state(gst::ClockTime::ZERO);
+        let mut out = format!("pipeline state {:?}, pending {:?}\n", current, pending);
+        for (name, counter) in [("audio", &self.audio), ("video", &self.video)] {
+            out.push_str(&format!(
+                "{}: prerolled {}, rendered {}\n",
+                name,
+                counter.prerolled.load(Ordering::SeqCst),
+                counter.buffers.load(Ordering::SeqCst)
+            ));
+        }
+        let mut found = false;
+        for element in self.pipeline.iterate_recurse().into_iter().flatten() {
+            let is_webrtcbin = element
+                .factory()
+                .is_some_and(|f| f.name().as_str() == "webrtcbin");
+            if !is_webrtcbin {
+                continue;
+            }
+            found = true;
+            let connection = element
+                .has_property("connection-state")
+                .then(|| element.property_value("connection-state"))
+                .and_then(|v| v.get::<WebRTCPeerConnectionState>().ok());
+            let ice = element
+                .has_property("ice-connection-state")
+                .then(|| element.property_value("ice-connection-state"))
+                .and_then(|v| v.get::<WebRTCICEConnectionState>().ok());
+            out.push_str(&format!(
+                "session webrtcbin {}: connection-state {:?}, ice-connection-state {:?}\n",
+                element.path_string(),
+                connection,
+                ice
+            ));
+        }
+        if !found {
+            out.push_str("session webrtcbin: none in the pipeline\n");
+        }
+        out.push_str(&format!(
+            "elements not PLAYING or still changing:\n{}\nbus messages:\n{}",
+            element_states(&self.pipeline),
+            self.bus_log
+                .lock()
+                .map(|l| l.join("\n"))
+                .unwrap_or_default()
+        ));
+        out
     }
 
     /// Wait until both outputs have delivered `audio_more` and `video_more`
@@ -370,12 +571,25 @@ impl Client {
 
 #[test]
 fn whep_input_reconnects_after_the_server_restarts_twice() {
-    if !available() {
+    reconnects_after_the_server_restarts_twice("whepsrc");
+}
+
+/// #1358: the same, for the signaller-based `whepclientsrc`. With the
+/// reconnect removed the block keeps the session webrtcsrc ended and no media
+/// returns, so this fails at "no media after".
+#[test]
+fn whep_input_whepclientsrc_reconnects_after_the_server_restarts_twice() {
+    reconnects_after_the_server_restarts_twice("whepclientsrc");
+}
+
+fn reconnects_after_the_server_restarts_twice(implementation: &str) {
+    if !available() || !common::plugins_available(&[implementation]) {
         return;
     }
-    let mut server = start_server("whep-in-reconnect", None);
+    let endpoint = format!("whep-in-reconnect-{}", implementation);
+    let mut server = start_server(&endpoint, None);
     let port = server.port;
-    let client = build_client(&server.url());
+    let client = build_client(&server.url(), implementation);
 
     // Until the first session connects, the live appsinks keep the pipeline
     // in PAUSED (async state change), so PLAYING is asserted only once media
@@ -384,7 +598,7 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
     client.assert_alive("after the first media");
 
     for restart in 1..=2 {
-        let old_whepsrc = client.whepsrc();
+        let old_session = client.session_element();
 
         // The server goes away: the client has no session until it notices.
         let lost_at = Instant::now();
@@ -394,7 +608,7 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
             client.assert_alive("while the server is down");
             std::thread::sleep(Duration::from_millis(100));
         }
-        server = start_server("whep-in-reconnect", Some(port));
+        server = start_server(&endpoint, Some(port));
 
         let from = (
             client.audio.buffers.load(Ordering::SeqCst),
@@ -410,12 +624,12 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
             waited
         );
 
-        // The lost session's whepsrc is NULL and out of the pipeline once
+        // The lost session's element is NULL and out of the pipeline once
         // replaced. Whether it is also finalized is up to upstream (see the
         // last test here), so a live element is fine if nothing uses it.
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match old_whepsrc.upgrade() {
+            match old_session.upgrade() {
                 None => break,
                 Some(old) => {
                     let state = old.current_state();
@@ -429,9 +643,9 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
                     }
                     if Instant::now() >= deadline {
                         panic!(
-                            "the old whepsrc of restart {} is still in use 10 s after the \
+                            "the old {} of restart {} is still in use 10 s after the \
                              rebuild (state {:?}/{:?}, parent {:?})",
-                            restart, state, pending, parent
+                            implementation, restart, state, pending, parent
                         );
                     }
                 }
@@ -443,6 +657,46 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
     client.assert_alive("after two restarts");
     drop(client);
     drop(server);
+}
+
+/// #1603: a first-media timeout names the stage. Nothing listens on the
+/// endpoint, so no media comes; the report must carry the pipeline state, the
+/// prerolled and rendered counts per output and the session's states. Bound of
+/// a few seconds, not the 30 s of the reconnect tests.
+#[test]
+fn first_media_timeout_names_the_stage() {
+    if !available() || !common::plugins_available(&["whepsrc"]) {
+        return;
+    }
+    // A port that was free a moment ago and has no listener now.
+    let port = {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a free port");
+        listener.local_addr().expect("local address").port()
+    };
+    let url = format!("http://127.0.0.1:{}/whep/endpoint", port);
+    let client = build_client(&url, "whepsrc");
+
+    let report = client
+        .try_wait_for_first_media((1, 1), Duration::from_secs(4))
+        .expect_err("nothing listens, so no media can arrive");
+    for field in [
+        "no first media after",
+        "pipeline state",
+        "pending",
+        "audio: prerolled ",
+        "video: prerolled ",
+        ", rendered ",
+        "session webrtcbin",
+        "elements not PLAYING or still changing",
+        "bus messages",
+    ] {
+        assert!(
+            report.contains(field),
+            "report lacks {:?}:\n{}",
+            field,
+            report
+        );
+    }
 }
 
 /// What is left of an element that should have been finalized, to name what

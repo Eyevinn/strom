@@ -24,13 +24,14 @@
 pub(crate) mod definition;
 mod video;
 mod whipclientsink;
-mod whipsink;
+pub(crate) mod whipsink;
 
 use crate::blocks::builtin::inputs::{explicit_track_count, input_is_connected};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use crate::gst::ice_preflight;
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_video as gst_video;
 use std::collections::HashMap;
 use strom_types::{block::*, MediaType, PropertyValue};
 use tracing::{debug, error, info, warn};
@@ -353,6 +354,55 @@ fn unwrap_pad(wrapper: &gst::Bin, pad_name: &str) {
     let name = format!("{}{}{}", wrapper.name(), VALVE_INFIX, pad_name);
     if let Some(valve) = wrapper.by_name(&name) {
         let _ = wrapper.remove(&valve);
+    }
+}
+
+/// The valves in front of the session inside `wrapper`, with the sink pad name
+/// each one feeds.
+pub(super) fn valves(wrapper: &gst::Bin) -> Vec<(String, gst::Element)> {
+    let prefix = format!("{}{}", wrapper.name(), VALVE_INFIX);
+    wrapper
+        .children()
+        .into_iter()
+        .filter_map(|child| {
+            let pad = child.name().strip_prefix(prefix.as_str())?.to_string();
+            Some((pad, child))
+        })
+        .collect()
+}
+
+/// Drop everything that arrives at the block, or let it through again.
+pub(super) fn set_dropping(wrapper: &gst::Bin, drop: bool) {
+    for (_, valve) in valves(wrapper) {
+        valve.set_property("drop", drop);
+    }
+}
+
+/// Free every valve from the session pad it fed, so the session can be
+/// removed.
+pub(super) fn unlink_valves(wrapper: &gst::Bin) {
+    for (_, valve) in valves(wrapper) {
+        if let Some(src) = valve.static_pad("src") {
+            if let Some(peer) = src.peer() {
+                if let Err(e) = src.unlink(&peer) {
+                    debug!("WHIP Output: could not unlink an old session pad: {}", e);
+                }
+            }
+        }
+    }
+}
+
+/// A new session starts mid-stream: ask upstream for a key frame with headers
+/// so a receiver can decode from the first frame it gets.
+pub(super) fn request_key_frames(wrapper: &gst::Bin) {
+    for (_, valve) in valves(wrapper) {
+        if let Some(pad) = valve.static_pad("sink") {
+            pad.push_event(
+                gst_video::UpstreamForceKeyUnitEvent::builder()
+                    .all_headers(true)
+                    .build(),
+            );
+        }
     }
 }
 

@@ -28,11 +28,20 @@
 //! Hardware: CI has no CUDA or D3D; the GL tests here run on software GL and
 //! stand for the GPU path, whose builder is the same call.
 //!
-//! The GL tests run with the other GL tests (`serial(gl)`, #1095). They skip
+//! Every test runs one at a time (`serial(gl)`, #1095), the CPU ones too: each
+//! calls `strom::gpu::detect_gpu_capabilities`, which creates an EGL display and
+//! context, and that races the GL probe of the GPU tests (#1602). The same rule
+//! and its reason are in `vision_mixer_input_format_test.rs`. The GL tests skip
 //! when the host cannot create a GL context, unless `STROM_REQUIRE_GL` is set.
+//!
+//! Own test target, because a containment that fails here can abort the process:
+//! `GstVideoAggregator` asserts, and does not return an error, on a buffer that
+//! reaches `mv_comp` before a segment (#1568).
 
-use crate::common;
-use crate::vision_mixer_input_format::{elem, link, mixer_block, ready, Backend};
+pub mod common;
+pub mod vision_mixer_input_format;
+
+use vision_mixer_input_format::{elem, link, mixer_block, ready, Backend};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -172,6 +181,33 @@ fn flow_with(block_id: &str, backend: Backend, num_pips: u32) -> Flow {
     flow
 }
 
+/// Send what the failing element's sink pad holds (stream-start, caps, segment)
+/// on to its src pad, if the src pad has no segment yet.
+///
+/// The chain function made by `make_fail` replaces the element's own, and
+/// pushes the buffer straight out of the src pad. An element that forwards
+/// events itself (a capsfilter) has sent them by then. A `queue` has not: it
+/// hands serialized events to its streaming task, which sends them on its own
+/// thread, so on a loaded runner the first buffer reached the compositor before
+/// the segment. `GstVideoAggregator` asserts on that (`fill_queues`, SIGABRT),
+/// which ended the whole `it` binary on unrelated PRs (#1568). A real queue
+/// never does this: its task sends the events before the first buffer it pops.
+fn send_sticky_events(sink: &gst::Pad, src: &gst::Pad) {
+    if src.sticky_event::<gst::event::Segment>(0).is_some() {
+        return;
+    }
+    let mut held = Vec::new();
+    sink.sticky_events_foreach(|event| {
+        if event.type_() != gst::EventType::Eos {
+            held.push(event.clone());
+        }
+        std::ops::ControlFlow::Continue(gst::EventForeachAction::Keep)
+    });
+    for event in held {
+        src.push_event(event);
+    }
+}
+
 /// Make `element` fail as a real one does: after `PASS_FIRST` buffers its chain
 /// function posts an element error and answers `Error`. Until then it passes
 /// the buffer on its src pad, which is all a passthrough capsfilter does. The
@@ -182,13 +218,16 @@ fn make_fail(element: &gst::Element) {
     // SAFETY: set before the flow starts, from the test thread, and the
     // closure does not panic: it reads its arguments checked.
     unsafe {
-        sink.set_chain_function(move |_pad, parent, buffer| {
+        sink.set_chain_function(move |pad, parent, buffer| {
             let Some(element) = parent.and_then(|p| p.downcast_ref::<gst::Element>()) else {
                 return Err(gst::FlowError::Error);
             };
             if passed.fetch_add(1, Ordering::Relaxed) < PASS_FIRST {
                 return match element.static_pad("src") {
-                    Some(src) => src.push(buffer),
+                    Some(src) => {
+                        send_sticky_events(pad, &src);
+                        src.push(buffer)
+                    }
                     None => Err(gst::FlowError::NotLinked),
                 };
             }
@@ -334,11 +373,13 @@ fn run(block_id: &str, backend: Backend, num_pips: u32, fail: Fail) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn a_failing_element_behind_the_cpu_multiview_compositor_is_contained() {
     run("vm_mvc_cpu_after", Backend::Cpu, 0, Fail::AfterCompositor);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn a_failing_element_behind_the_cpu_multiview_compositor_with_pips_is_contained() {
     run(
         "vm_mvc_cpu_pip_after",
@@ -349,6 +390,7 @@ async fn a_failing_element_behind_the_cpu_multiview_compositor_with_pips_is_cont
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn a_failing_element_in_the_cpu_multiview_program_feed_is_contained() {
     run("vm_mvc_cpu_pgm", Backend::Cpu, 0, Fail::PgmFeed);
 }

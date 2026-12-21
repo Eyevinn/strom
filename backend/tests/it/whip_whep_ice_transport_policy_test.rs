@@ -342,6 +342,17 @@ fn whep_input_whepclientsrc_carries_the_turn_server() {
         .find(|(id, _)| id.ends_with(":whepclientsrc"))
         .expect("WHEP Input has a whepclientsrc element");
 
+    // The block exposes a stable bin under that id and keeps the session
+    // whepclientsrc inside it, so the servers are read off that child.
+    let element = match element.downcast_ref::<gstreamer::Bin>() {
+        Some(bin) if !element.has_property("turn-servers") => bin
+            .children()
+            .into_iter()
+            .find(|child| child.has_property("turn-servers"))
+            .expect("the bin holds a whepclientsrc"),
+        _ => element.clone(),
+    };
+
     let servers: Vec<String> = element
         .property::<gstreamer::Array>("turn-servers")
         .iter()

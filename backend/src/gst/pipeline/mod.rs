@@ -10,6 +10,7 @@ pub use lifecycle::{StopDrainOutcome, StopDrains};
 mod linking;
 pub(crate) mod properties;
 mod srt;
+mod start_errors;
 mod state;
 mod warning_gate;
 mod webrtc;
@@ -197,6 +198,9 @@ pub struct PipelineManager {
     pad_properties: HashMap<String, HashMap<String, HashMap<String, PropertyValue>>>,
     /// Block-specific bus message handler IDs (allows blocks to register their own bus message handlers)
     block_message_handlers: Vec<gst::glib::SignalHandlerId>,
+    /// Bus errors posted since `start()` began, put in the error of a failed
+    /// start (#1362). Collected by its own handler, disconnected with the others.
+    start_errors: start_errors::StartErrorLog,
     /// Number of `add_signal_watch()` calls made on the flow bus, counted at
     /// the call site. `remove_signal_watch()` is ref-counted and one call past
     /// the matching add is a GStreamer CRITICAL, so the removes are driven by
@@ -257,6 +261,9 @@ pub struct PipelineManager {
     whep_endpoints: Vec<crate::blocks::WhepEndpointInfo>,
     /// WHIP endpoints registered by blocks
     whip_endpoints: Vec<crate::blocks::WhipEndpointInfo>,
+    /// The instance's WHIP sessions, for the health task's slot stall check.
+    /// Set before `start()`; `None` in a pipeline built outside the app state.
+    whip_session_manager: Option<std::sync::Arc<crate::whip_session_manager::WhipSessionManager>>,
     /// WHIP endpoint configs for session manager (collected from block expansion)
     whip_endpoint_configs: Vec<(String, crate::whip_session_manager::WhipEndpointConfig)>,
     /// Dynamically created webrtcbins (from webrtcsink/whepserversink consumer-added callbacks).

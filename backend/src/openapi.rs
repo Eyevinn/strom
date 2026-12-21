@@ -7,17 +7,18 @@ use strom_types::api::{
     CreateDirectoryRequest, DskToggleRequest, DskToggleResponse, DynamicPadsResponse,
     ElementInfoResponse, ElementListResponse, ElementPropertiesResponse, ErrorResponse,
     ExportGstLaunchRequest, ExportGstLaunchResponse, FadeToBlackRequest, FadeToBlackResponse,
-    FlowDebugInfo, FlowListResponse, FlowResponse, FlowStatsResponse, GstLogLevelResponse,
-    IceCandidateStats, LatencyResponse, ListMediaResponse, LogLevelResponse, MediaFileEntry,
-    MediaOperationResponse, OscAuthStatusResponse, OverlayAlphaRequest, OverlayAlphaResponse,
-    PadPropertiesResponse, ParseGstLaunchRequest, ParseGstLaunchResponse, PipState, ProbeInfo,
-    ProbeResponse, RenameMediaRequest, RtpStreamStats, SelectPreviewRequest, SelectPreviewResponse,
-    ServerMessage, SetGstLogLevelRequest, SetLogLevelRequest, SetOscPatRequest, SourceFlowInfo,
-    SrtCallerStats, SrtConnectionStats, SrtMode, SrtRole, SrtStats, SrtStatsResponse,
-    SystemClockInfo, SystemInfo, TransitionResponse, TransportStats, TriggerTransitionRequest,
-    UpdateBlockPropertiesRequest, UpdateFlowPropertiesRequest, UpdatePadPropertyRequest,
-    UpdatePipConfigRequest, UpdatePipConfigResponse, UpdatePropertyRequest, VisionMixerState,
-    WebRtcConnectionStats, WebRtcStats, WebRtcStatsResponse,
+    FaultMode, FlowDebugInfo, FlowListResponse, FlowResponse, FlowStatsResponse,
+    GstLogLevelResponse, IceCandidateStats, InjectFaultRequest, InjectFaultResponse,
+    LatencyResponse, ListMediaResponse, LogLevelResponse, MediaFileEntry, MediaOperationResponse,
+    OscAuthStatusResponse, OverlayAlphaRequest, OverlayAlphaResponse, PadPropertiesResponse,
+    ParseGstLaunchRequest, ParseGstLaunchResponse, PipState, ProbeInfo, ProbeResponse,
+    RenameMediaRequest, RtpStreamStats, SelectPreviewRequest, SelectPreviewResponse, ServerMessage,
+    SetGstLogLevelRequest, SetLogLevelRequest, SetOscPatRequest, SourceFlowInfo, SrtCallerStats,
+    SrtConnectionStats, SrtMode, SrtRole, SrtStats, SrtStatsResponse, SystemClockInfo, SystemInfo,
+    TransitionResponse, TransportStats, TriggerTransitionRequest, UpdateBlockPropertiesRequest,
+    UpdateFlowPropertiesRequest, UpdatePadPropertyRequest, UpdatePipConfigRequest,
+    UpdatePipConfigResponse, UpdatePropertyRequest, VisionMixerState, WebRtcConnectionStats,
+    WebRtcStats, WebRtcStatsResponse,
 };
 use strom_types::api::{GpuReprobe, GpuSessionFailure, GpuSessionInfo, GpuSessionState};
 use strom_types::audioprocessor::AudioProcessorGovernorState;
@@ -212,6 +213,8 @@ use utoipa::OpenApi;
         crate::api::probes::activate_probe,
         crate::api::probes::list_probes,
         crate::api::probes::deactivate_probe,
+        // Fault injection (testing only)
+        crate::api::debug_fault::inject_fault,
         // WebSocket endpoint
         crate::api::websocket::websocket_handler,
         // Remote control of HTML source browsers
@@ -442,6 +445,10 @@ use utoipa::OpenApi;
             ProbeResponse,
             ProbeInfo,
             ActiveProbesResponse,
+            // Fault injection types
+            FaultMode,
+            InjectFaultRequest,
+            InjectFaultResponse,
             // MCP types
             JsonRpcRequest,
             // WebSocket event types
@@ -468,6 +475,7 @@ use utoipa::OpenApi;
         (name = "media_player", description = "Media player control endpoints"),
         (name = "replay", description = "Replay groups (API version 2): discovery, commands, state, diagnostics"),
         (name = "probes", description = "Buffer age probe endpoints"),
+        (name = "debug", description = "Testing aids, off unless switched on at startup"),
         (name = "websocket", description = "WebSocket real-time communication"),
         (name = "devtools", description = "Remote control of the browsers behind HTML sources")
     ),
