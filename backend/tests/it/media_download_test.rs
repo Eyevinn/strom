@@ -881,11 +881,12 @@ impl LogCapture {
 }
 
 /// The header carries a service token, so "never written to the log" is a
-/// security property. The capture is thread-local (`set_default`) and the
-/// test runs on a current-thread runtime, so the spawned download job logs on
-/// the thread the capture sees. Everything is logged at TRACE, unfiltered.
-#[tokio::test]
-async fn header_value_never_reaches_the_log() {
+/// security property. The capture is thread-local (`set_default`), so the
+/// runtime is built here, after it, and driven by `block_on` on this thread:
+/// every poll of the spawned download job happens on the capturing thread.
+/// Everything is logged at TRACE, unfiltered.
+#[test]
+fn header_value_never_reaches_the_log() {
     let capture = LogCapture::default();
     let writer = capture.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -895,6 +896,14 @@ async fn header_value_never_reaches_the_log() {
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
 
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(header_value_never_reaches_the_log_body(&capture));
+}
+
+async fn header_value_never_reaches_the_log_body(capture: &LogCapture) {
     let server = TestServer::start().await;
     let mut app = TestApp::new(lab_settings()).await;
     let mut small_app = TestApp::new(MediaDownloadSettings {
