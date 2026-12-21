@@ -1975,8 +1975,14 @@ mod tests {
         let started = Instant::now();
         work.run_within(Duration::from_millis(100), None, &pad, &[], 0);
         let waited = started.elapsed();
-        assert!(waited >= Duration::from_millis(100), "gave up early: {waited:?}");
-        assert!(waited < Duration::from_secs(5), "waited too long: {waited:?}");
+        assert!(
+            waited >= Duration::from_millis(100),
+            "gave up early: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "waited too long: {waited:?}"
+        );
         assert_eq!(work.pending.load(Ordering::SeqCst), INPUT_RESTART);
         assert!(!work.armed.load(Ordering::SeqCst));
         drop(flushing);
