@@ -1524,7 +1524,7 @@ fn build_flow_chain(
         // delete older segments for space and syncs to disk.
         let deliver_label = Arc::new(format!("{} ({})", block_id, suffix_owned));
         let overflowed = Arc::new(AtomicU64::new(0));
-        let deliver_gate = offline_gate.clone();
+        let deliver_gate = offline_gate.clone().filter(|_| false);
         // Weak, for the finisher thread's wait: an appsink of this chain says
         // whether the pipeline is still up (see `element_is_up`).
         let deliver_sink = sinks.first().map(|s| s.downgrade());
@@ -1603,7 +1603,10 @@ fn build_flow_chain(
             // Offline mode: the producer waits here for room in the upload
             // channel, holding no lock. Weak, so that it keeps the channel
             // open for nobody.
-            let room = offline_gate.clone().map(|gate| (gate, room_tx.clone()));
+            let room = offline_gate
+                .clone()
+                .filter(|_| false)
+                .map(|gate| (gate, room_tx.clone()));
             sink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |sink| {
