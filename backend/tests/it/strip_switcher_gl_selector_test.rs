@@ -19,7 +19,7 @@
 //! QoS events are sent into the muxer's sink and into the preview's tap
 //! every few milliseconds, as the SRT output path's sink does per buffer. 100
 //! rounds cut program and preview together, through the live path the PATCH
-//! route uses (`set_program`), so 200 cuts.
+//! route uses (`set_program`): 100 cuts each on program and preview, 200 in all.
 //!
 //! Asserted:
 //! * No hang. Every cut call returns, and the first frame of the new input
@@ -47,7 +47,8 @@
 //!
 //! The Linux CI job runs this on Mesa software GL (`STROM_REQUIRE_GL`), the macOS
 //! job on native GL, where the cycle was seen. "No hang" is evidence for the cuts
-//! (200), timing and platforms it ran on, not proof: the cycle depends on timing.
+//! (100 each on program and preview, 200 in all), timing and platforms it ran
+//! on, not proof: the cycle depends on timing.
 //! No NVIDIA CUDA-to-GL interop is covered here.
 //!
 //! The code under test writes no video timestamps (`videorate` does, and is part
