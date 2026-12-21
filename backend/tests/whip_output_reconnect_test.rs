@@ -56,6 +56,7 @@ use strom::blocks::builtin::webrtc_reconnect::{
 use strom::blocks::builtin::whip::WHIPOutputBuilder;
 use strom::blocks::BlockBuilder;
 use strom::events::EventBroadcaster;
+use strom::gst::pipeline::PipelineManager;
 use strom_types::{BlockInstance, Element, Flow, Link, PipelineState, PropertyValue, StromEvent};
 use tokio::sync::broadcast::{error::TryRecvError, Receiver};
 
@@ -203,23 +204,32 @@ impl Server {
     /// Wait until `audio` and `video` more buffers than at the call have
     /// arrived, or panic at `bound`.
     fn wait_for_more(&self, audio: u64, video: u64, bound: Duration, what: &str) -> Duration {
+        self.try_wait_for_more(audio, video, bound, what)
+            .unwrap_or_else(|e| panic!("{}", e))
+    }
+
+    /// [`Self::wait_for_more`], returning the failure at `bound` so a caller can
+    /// say more about the flow before it panics.
+    fn try_wait_for_more(
+        &self,
+        audio: u64,
+        video: u64,
+        bound: Duration,
+        what: &str,
+    ) -> Result<Duration, String> {
         let (audio_from, video_from) = self.received();
         let start = Instant::now();
         loop {
             let (a, v) = self.received();
             if a >= audio_from + audio && v >= video_from + video {
-                return start.elapsed();
+                return Ok(start.elapsed());
             }
-            assert!(
-                start.elapsed() < bound,
-                "{}: after {:?} the server has {} audio (from {}) and {} video (from {})",
-                what,
-                bound,
-                a,
-                audio_from,
-                v,
-                video_from
-            );
+            if start.elapsed() >= bound {
+                return Err(format!(
+                    "{}: after {:?} the server has {} audio (from {}) and {} video (from {})",
+                    what, bound, a, audio_from, v, video_from
+                ));
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
@@ -706,6 +716,8 @@ struct Reported {
     errors: Vec<String>,
     /// `PipelineWarning`s that report an error from a session being rebuilt.
     session_warnings: Vec<String>,
+    /// Every other `PipelineWarning`, as "source: warning", for a failure report.
+    other_warnings: Vec<String>,
 }
 
 impl Reported {
@@ -725,13 +737,17 @@ impl Reported {
                     warning,
                     source,
                     contained,
-                }) if id == flow_id && warning.contains("being reconnected") => {
-                    assert!(
-                        contained.is_none(),
-                        "a rebuilt session's warning must not be contained: {:?}",
-                        source
-                    );
-                    self.session_warnings.push(warning);
+                }) if id == flow_id => {
+                    if warning.contains("being reconnected") {
+                        assert!(
+                            contained.is_none(),
+                            "a rebuilt session's warning must not be contained: {:?}",
+                            source
+                        );
+                        self.session_warnings.push(warning);
+                    } else {
+                        self.other_warnings.push(format!("{:?}: {}", source, warning));
+                    }
                 }
                 Ok(_) | Err(TryRecvError::Lagged(_)) => {}
                 Err(TryRecvError::Empty | TryRecvError::Closed) => return,
@@ -747,6 +763,80 @@ impl Reported {
             self.errors
         );
     }
+}
+
+/// Every element of `pipeline` (and of the bins in it) whose state is not
+/// PLAYING, as `name (factory): current=.., pending=..`.
+fn not_playing(pipeline: &gst::Pipeline) -> Vec<String> {
+    let mut elements: Vec<gst::Element> = vec![pipeline.clone().upcast()];
+    elements.extend(
+        pipeline
+            .iterate_recurse()
+            .into_iter()
+            .filter_map(Result::ok),
+    );
+    elements
+        .iter()
+        .filter_map(|element| {
+            let (_, current, pending) = element.state(gst::ClockTime::ZERO);
+            let factory = element.factory().map(|f| f.name().to_string());
+            (current != gst::State::Playing).then(|| {
+                format!(
+                    "{} ({}): current={:?}, pending={:?}",
+                    element.name(),
+                    factory.unwrap_or_default(),
+                    current,
+                    pending
+                )
+            })
+        })
+        .collect()
+}
+
+/// What the test knows about a flow that has not delivered media: the state the
+/// manager and GStreamer report, the elements not in PLAYING, every error and
+/// warning the flow broadcast, and what the server holds.
+fn describe_flow(manager: &PipelineManager, reported: &Reported, server: &Server) -> String {
+    let mut text = format!(
+        "flow state per PipelineManager: {:?}; pipeline state: {:?}",
+        manager.get_state(),
+        manager.pipeline().current_state()
+    );
+    text.push_str("\nelements of the flow not in PLAYING:");
+    let stuck = not_playing(manager.pipeline());
+    if stuck.is_empty() {
+        text.push_str(" none");
+    }
+    for line in stuck {
+        text.push_str(&format!("\n  {}", line));
+    }
+    for (what, lines) in [
+        ("PipelineError", &reported.errors),
+        ("PipelineWarning", &reported.other_warnings),
+        ("session PipelineWarning", &reported.session_warnings),
+    ] {
+        text.push_str(&format!("\n{}s seen: ", what));
+        if lines.is_empty() {
+            text.push_str("none");
+        }
+        for line in lines {
+            text.push_str(&format!("\n  {}", line));
+        }
+    }
+    let server_elements: Vec<String> = server
+        .pipeline
+        .iterate_recurse()
+        .into_iter()
+        .filter_map(Result::ok)
+        .map(|e| e.name().to_string())
+        .collect();
+    text.push_str(&format!(
+        "\nserver: pipeline {:?}, received {:?} (audio, video), elements {:?}",
+        server.pipeline.current_state(),
+        server.received(),
+        server_elements
+    ));
+    text
 }
 
 /// #1564: a flow whose WHIP Output reconnects reports no `PipelineError`.
@@ -766,6 +856,15 @@ async fn whip_output_flow_reports_no_pipeline_error_while_reconnecting() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     set_timing_for_test(Duration::from_secs(8), BACKOFF);
     strom::gst::start_glib_main_loop();
+    // The block logs why it links no input, or refuses a pad, at warn and
+    // error; the harness shows the log of a failed test.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,strom=info")),
+        )
+        .with_test_writer()
+        .try_init();
 
     let server = Server::start(None);
     let port = server.port;
@@ -778,7 +877,15 @@ async fn whip_output_flow_reports_no_pipeline_error_while_reconnecting() {
     manager.start().expect("start the flow");
     let mut reported = Reported::default();
 
-    server.wait_for_more(25, 10, Duration::from_secs(40), "first media");
+    let first = server.try_wait_for_more(25, 10, Duration::from_secs(40), "first media");
+    if let Err(failure) = first {
+        // Say why, and stop the flow in order, so the panic does not unwind
+        // through a flow that is still running.
+        reported.drain(&mut rx, flow_id);
+        let report = describe_flow(&manager, &reported, &server);
+        let _ = manager.stop();
+        panic!("{}\n{}", failure, report);
+    }
     reported.drain(&mut rx, flow_id);
     reported.assert_no_error("while the server was healthy");
 
