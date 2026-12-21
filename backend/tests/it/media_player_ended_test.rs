@@ -3,7 +3,9 @@
 //! `playing` (#1348).
 
 use crate::common;
-use crate::common::media_player::{build_player_flow, run_glib_main_loop, write_h264_clip, BLOCK_ID};
+use crate::common::media_player::{
+    build_player_flow, run_glib_main_loop, write_h264_clip, BLOCK_ID,
+};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
