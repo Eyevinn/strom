@@ -129,12 +129,47 @@ const INPUT_RESTART: u8 = 2;
 ///   tokio worker holding the endpoint's slot lock.
 ///
 /// If the pad never goes idle (a chain stalled downstream, #906), the work
-/// waits, as before, and nothing else does.
+/// would wait for ever. A claim's restart is therefore timed: if it has not
+/// run `INPUT_RESTART_BOUND` after the claim, `expire` logs it and flushes the
+/// slot's decoder, contained before the slot's output tee, so the stalled
+/// chain unwinds and the pad goes idle. A consumer stalled past the tee is out
+/// of reach of that flush; there the warning is all that happens.
+///
+/// The flush and the restart never overlap: the flush holds `unstick`, and
+/// `run` takes it before it unlinks and replaces the decodebin. The first
+/// version of this fix let them overlap, and its test failed 4 of 6 runs in CI
+/// (#1515); that overlap is the suspected cause, not a shown one.
 #[derive(Default)]
 pub struct SlotInputWork {
     pending: AtomicU8,
     armed: AtomicBool,
+    /// Counts the claims that queued a restart. A watchdog only acts for the
+    /// claim that started it.
+    claims: AtomicU64,
+    /// Claims whose restart had not run within `INPUT_RESTART_BOUND`.
+    expired: AtomicU64,
+    /// Held for the whole of a decoder flush (`flush_slot_decoder`). The flush
+    /// can wait for a stalled consumer, so a later claim does not start a
+    /// second one behind it (`try_lock`), and `run` takes the lock first, so
+    /// the decoder restart never runs while a flush is still going into the
+    /// decodebin it replaces.
+    unstick: Mutex<()>,
+    /// The bound in milliseconds when it is not `INPUT_RESTART_BOUND`; 0 for
+    /// the default. Set by tests only, so a repeat run needs seconds, not
+    /// minutes.
+    bound_ms: AtomicU64,
 }
+
+/// How long a claim's decoder restart may stay queued before it is logged and
+/// the decoder side is flushed (#906).
+///
+/// The restart runs at the next gap between buffers on the slot's appsrc, so
+/// normally within a frame interval of the claim, and the publisher's ICE and
+/// DTLS setup comes before its first packet. A second is already long for
+/// that; three leaves room for a loaded machine without a false alarm, and is
+/// still short next to a publisher's wait for a first picture, which is what a
+/// stalled slot costs it.
+pub const INPUT_RESTART_BOUND: Duration = Duration::from_secs(3);
 
 /// A slot's `SlotInputWork`, one per input.
 #[derive(Default)]
@@ -144,6 +179,19 @@ pub struct SlotInputs {
 }
 
 impl SlotInputWork {
+    /// Use `bound` instead of `INPUT_RESTART_BOUND` for later claims. For tests.
+    pub fn set_restart_bound(&self, bound: Duration) {
+        let ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX).max(1);
+        self.bound_ms.store(ms, Ordering::SeqCst);
+    }
+
+    fn restart_bound(&self) -> Duration {
+        match self.bound_ms.load(Ordering::SeqCst) {
+            0 => INPUT_RESTART_BOUND,
+            ms => Duration::from_millis(ms),
+        }
+    }
+
     /// Queue `ops` on the input fed by `appsrc`. `restart` is the slot's
     /// decodebins that `INPUT_RESTART` restarts; it only touches one fed by
     /// this appsrc.
@@ -155,6 +203,9 @@ impl SlotInputWork {
         ops: u8,
     ) {
         self.pending.fetch_or(ops, Ordering::SeqCst);
+        if ops & INPUT_RESTART != 0 {
+            self.watch_restart(appsrc, restart.clone(), slot);
+        }
         if self.armed.swap(true, Ordering::SeqCst) {
             // The installed probe runs it.
             return;
@@ -207,6 +258,88 @@ impl SlotInputWork {
         });
     }
 
+    /// Number of claims whose restart was still queued `INPUT_RESTART_BOUND`
+    /// after the claim.
+    pub fn expired_restarts(&self) -> u64 {
+        self.expired.load(Ordering::SeqCst)
+    }
+
+    /// Start the timer for a claim's restart. A thread of its own that holds
+    /// only weak references: it must not keep the appsrc or a decodebin alive,
+    /// and it never touches the slot lock the claim is made under.
+    fn watch_restart(
+        self: &Arc<Self>,
+        appsrc: &gst_app::AppSrc,
+        restart: Vec<gst::glib::WeakRef<gst::Element>>,
+        slot: usize,
+    ) {
+        let claim = self.claims.fetch_add(1, Ordering::SeqCst) + 1;
+        let work = self.clone();
+        let appsrc_weak = appsrc.downgrade();
+        let bound = self.restart_bound();
+        let spawned = std::thread::Builder::new()
+            .name(format!("whip-slot{}-watch", slot))
+            .spawn(move || {
+                std::thread::sleep(bound);
+                work.expire(claim, &appsrc_weak, &restart, slot);
+            });
+        if let Err(e) = spawned {
+            error!(
+                "WhipEndpointConfig: Cannot start the restart timer for slot {}: {}",
+                slot, e
+            );
+        }
+    }
+
+    /// The timer of `claim` ran out. If the claim's restart is still queued,
+    /// say so and flush the slot's decoder; see `flush_slot_decoder`.
+    fn expire(
+        &self,
+        claim: u64,
+        appsrc: &gst::glib::WeakRef<gst_app::AppSrc>,
+        restart: &[gst::glib::WeakRef<gst::Element>],
+        slot: usize,
+    ) {
+        if self.claims.load(Ordering::SeqCst) != claim
+            || self.pending.load(Ordering::SeqCst) & INPUT_RESTART == 0
+        {
+            // Done, or a later claim has its own timer.
+            return;
+        }
+        let Some(appsrc) = appsrc.upgrade() else {
+            // Pipeline already torn down.
+            return;
+        };
+        self.expired.fetch_add(1, Ordering::SeqCst);
+        // The pipeline is named after its flow; the appsrc after its block and slot.
+        let flow = appsrc
+            .parent()
+            .map(|p| p.name().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        warn!(
+            "WhipEndpointConfig: Decoder restart for slot {} not run {:?} after the claim \
+             (flow pipeline {}, input {}): the slot's video chain is not going idle, \
+             flushing the decoder",
+            slot,
+            self.restart_bound(),
+            flow,
+            appsrc.name()
+        );
+        let _flushing = match self.unstick.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                debug!(
+                    "WhipEndpointConfig: Decoder flush for slot {} a flush or restart is already running, \
+                     not starting another",
+                    slot
+                );
+                return;
+            }
+        };
+        flush_slot_decoder(&appsrc, restart, slot);
+    }
+
     /// Run the queued work, and any queued while it ran, with the input's pad
     /// blocked by the probe `schedule` installed.
     fn run(
@@ -216,6 +349,10 @@ impl SlotInputWork {
         restart: &[gst::glib::WeakRef<gst::Element>],
         slot: usize,
     ) {
+        // A decoder flush from an overdue claim may still be going into the
+        // decodebin that INPUT_RESTART replaces. Wait for it: the restart's
+        // unlink and NULL must not race a flush event travelling through.
+        let _no_flush = self.unstick.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let ops = self.pending.swap(0, Ordering::SeqCst);
             if ops & INPUT_FLUSH != 0 {
@@ -276,6 +413,50 @@ fn flush_slot_appsrc(appsrc: &gst_app::AppSrc, src: &gst::Pad, slot: usize) {
         appsrc.name(),
         slot,
         queued
+    );
+}
+
+/// Unstick a slot's decoder chain that keeps the appsrc's pad from going idle.
+///
+/// The flush goes in through the appsrc, as in `flush_slot_appsrc`, but is let
+/// into the decodebin: flush-start sets its pads flushing, which wakes a
+/// streaming thread held in or behind the decoder, and flush-stop makes them
+/// accept data again. A probe on each peer of a decodebin's source pad, the
+/// slot's output tee, drops the flush events there: past the tee they would
+/// flush every consumer of the flow, and a flush on a live consumer is a
+/// glitch in the output. The decoder's sticky events are re-sent on the next
+/// buffer, and the queued restart replaces the decoder when the pad goes idle.
+///
+/// The flush-stop waits for the appsrc's stream lock. A thread stalled in a
+/// consumer past the tee does not release it, so this can wait until that
+/// consumer moves; it runs on the timer's own thread, and takes nothing the
+/// pipeline or the slot lock needs. The probes stay until it returns.
+fn flush_slot_decoder(
+    appsrc: &gst_app::AppSrc,
+    decodebins: &[gst::glib::WeakRef<gst::Element>],
+    slot: usize,
+) {
+    let mut contained: Vec<(gst::Pad, gst::PadProbeId)> = Vec::new();
+    for decodebin in decodebins.iter().filter_map(|d| d.upgrade()) {
+        for out in decodebin.src_pads() {
+            if let Some(peer) = out.peer() {
+                if let Some(id) = peer.add_probe(gst::PadProbeType::EVENT_FLUSH, |_, _| {
+                    gst::PadProbeReturn::Handled
+                }) {
+                    contained.push((peer, id));
+                }
+            }
+        }
+    }
+    appsrc.send_event(gst::event::FlushStart::new());
+    appsrc.send_event(gst::event::FlushStop::new(false));
+    for (peer, id) in contained {
+        peer.remove_probe(id);
+    }
+    debug!(
+        "WhipEndpointConfig: Flushed the decoder of {} for slot {}",
+        appsrc.name(),
+        slot
     );
 }
 
