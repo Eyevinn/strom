@@ -24,8 +24,10 @@
 //! `FLUSHING` (#1353) is injected like the other returns. Two more tests make a
 //! real failure, two Recorders on one source of which one writes into a folder
 //! that does not exist. What flow return that gives the failing input is not
-//! known: in the first CI run neither saw a refusal at all. A timeout there
-//! now reports what the branch did.
+//! known: in the first two CI runs neither saw a refusal at all. In the second
+//! the mp4 case stopped after one buffer with the failing branch not yet in
+//! PLAYING, and the TS case passed no buffer at all. A timeout there reports
+//! the pipeline, its elements and its state changes.
 //!
 //! TAMS Output is guarded the same way (#1354):
 //! `an_error_from_the_tams_branch_does_not_stop_the_source` builds it through the
@@ -93,6 +95,9 @@ fn source_with_counting_leg(pipeline: &gst::Pipeline) -> (gst::Element, Arc<Atom
     counting_leg(pipeline, &encoder)
 }
 
+/// Element name of the counting `appsink`.
+const COUNTING_LEG: &str = "counting_leg";
+
 /// `encoder` into a `tee`, with a counting `appsink` on one leg.
 fn counting_leg(
     pipeline: &gst::Pipeline,
@@ -106,6 +111,7 @@ fn counting_leg(
     let counter = Arc::new(AtomicU64::new(0));
     let count = Arc::clone(&counter);
     let appsink = gst_app::AppSink::builder().build();
+    appsink.set_property("name", COUNTING_LEG);
     appsink.set_property("sync", false);
     appsink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
@@ -515,33 +521,36 @@ fn describe_element(element: &gst::Element, report: &mut String) {
     report.push('\n');
 }
 
-/// DIAGNOSTIC (#1353): what the failing branch did instead of refusing a
-/// buffer at its input. It reads the chain from the input on, the sink's
-/// children, the bus, the buffer counts and the folder that should not exist.
+/// DIAGNOSTIC (#1353): what happened instead of the branch refusing a buffer
+/// at its input. It reads the buffer counts, the pipeline and every element
+/// directly in it, the chain from the input on, the sink's children, the bus
+/// with its state changes in order, and the folder that should not exist.
 /// Remove it once a CI run has named the cause.
+///
+/// A pad that was never activated reports `Flushing` as its last flow, so that
+/// value on a pad with the `FLUSHING` flag is not a return anything gave.
 fn describe_unrefused_branch(
     pipeline: &gst::Pipeline,
     input: &gst::Element,
     sink: &gst::Element,
-    arrived: &AtomicU64,
-    pushed: &AtomicU64,
-    counter: &AtomicU64,
+    counts: &dyn Fn() -> [u64; 4],
     media_root: &std::path::Path,
 ) -> String {
-    let counts = || {
-        (
-            arrived.load(Ordering::SeqCst),
-            pushed.load(Ordering::SeqCst),
-            counter.load(Ordering::Relaxed),
-        )
-    };
     let first = counts();
     std::thread::sleep(WINDOW);
     let second = counts();
     let mut report = format!(
-        "buffers (at the input, pushed by it into the branch, at the counting leg): \
-         {first:?}, {WINDOW:?} later {second:?}\n"
+        "buffers (at the input, pushed by it into the branch, into the sink, at the counting \
+         leg): {first:?}, {WINDOW:?} later {second:?}\n"
     );
+    report.push_str(&format!(
+        "pipeline (result, current, pending): {:?}\n",
+        pipeline.state(gst::ClockTime::ZERO)
+    ));
+    report.push_str("elements directly in the pipeline:\n");
+    for element in pipeline.iterate_elements().into_iter().flatten() {
+        describe_element(&element, &mut report);
+    }
 
     report.push_str("branch, from the input on:\n");
     let mut next = Some(input.clone());
@@ -566,16 +575,24 @@ fn describe_unrefused_branch(
         }
     }
 
-    report.push_str("bus errors and warnings:\n");
+    report.push_str("bus, in order:\n");
     let bus = pipeline.bus().expect("pipeline bus");
     while let Some(msg) = bus.pop() {
         let src = msg.src().map(|s| s.name().to_string()).unwrap_or_default();
-        let (kind, error, debug) = match msg.view() {
-            gst::MessageView::Error(e) => ("error", e.error(), e.debug()),
-            gst::MessageView::Warning(w) => ("warning", w.error(), w.debug()),
+        let what = match msg.view() {
+            gst::MessageView::Error(e) => format!("error: {} ({:?})", e.error(), e.debug()),
+            gst::MessageView::Warning(w) => format!("warning: {} ({:?})", w.error(), w.debug()),
+            gst::MessageView::StateChanged(c) => format!(
+                "state {:?} -> {:?}, pending {:?}",
+                c.old(),
+                c.current(),
+                c.pending()
+            ),
+            gst::MessageView::AsyncStart(_) => "async-start".to_string(),
+            gst::MessageView::AsyncDone(_) => "async-done".to_string(),
             _ => continue,
         };
-        report.push_str(&format!("  {kind} from {src}: {error} ({debug:?})\n"));
+        report.push_str(&format!("  {src}: {what}\n"));
     }
 
     let folder = media_root.join("recordings").join("no_such_folder");
@@ -650,16 +667,34 @@ fn run_two_recorders_one_unwritable(
     let sink = pipeline
         .by_name(&format!("{bad_id}:{bad_sink}"))
         .expect("failing recorder has its sink");
-    // DIAGNOSTIC (#1353): what reaches the input. Test-only, so SeqCst.
+    // DIAGNOSTIC (#1353): what reaches the input and the sink. Test-only, so
+    // SeqCst.
     let arrived = Arc::new(AtomicU64::new(0));
     let seen = Arc::clone(&arrived);
-    input
-        .static_pad("sink")
-        .expect("input sink pad")
-        .add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
+    input.static_pad("sink").expect("input sink pad").add_probe(
+        gst::PadProbeType::BUFFER,
+        move |_pad, _info| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            gst::PadProbeReturn::Ok
+        },
+    );
+    let into_sink = Arc::new(AtomicU64::new(0));
+    for pad in sink.sink_pads() {
+        let seen = Arc::clone(&into_sink);
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
             seen.fetch_add(1, Ordering::SeqCst);
             gst::PadProbeReturn::Ok
         });
+    }
+
+    // The counting leg is there to count, so it does not preroll. Inferred from
+    // CI, not measured: prerolling, it holds the one source thread, and the TS
+    // recorder's `multifilesink`, brought in on the first caps, then waits for a
+    // buffer that thread cannot deliver.
+    pipeline
+        .by_name(COUNTING_LEG)
+        .expect("counting leg")
+        .set_property("async", false);
 
     let running = Stoppable(Some(pipeline.clone()));
     pipeline
@@ -669,15 +704,15 @@ fn run_two_recorders_one_unwritable(
     let deadline = Instant::now() + DEADLINE;
     while !(pushed.load(Ordering::SeqCst) >= 1 && input_src.last_flow_result().is_err()) {
         if Instant::now() >= deadline {
-            let report = describe_unrefused_branch(
-                &pipeline,
-                &input,
-                &sink,
-                &arrived,
-                &pushed,
-                &counter,
-                tmp.path(),
-            );
+            let counts = || {
+                [
+                    arrived.load(Ordering::SeqCst),
+                    pushed.load(Ordering::SeqCst),
+                    into_sink.load(Ordering::SeqCst),
+                    counter.load(Ordering::Relaxed),
+                ]
+            };
+            let report = describe_unrefused_branch(&pipeline, &input, &sink, &counts, tmp.path());
             panic!("timed out waiting for the unwritable branch to refuse a buffer\n{report}");
         }
         std::thread::sleep(Duration::from_millis(20));
