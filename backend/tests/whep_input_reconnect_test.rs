@@ -258,18 +258,12 @@ fn capture_gstreamer_debug() {
                     return;
                 }
                 let text = message.get().map(|m| m.to_string()).unwrap_or_default();
+                let line = format!("{level:?} {} {function} {object}: {text}", category.name());
                 if let Ok(mut lines) = DEBUG_LOG.lock() {
                     if lines.len() >= DEBUG_LINES {
                         lines.pop_front();
                     }
-                    lines.push_back(format!(
-                        "{:?} {} {} {}: {}",
-                        level,
-                        category.name(),
-                        function,
-                        object,
-                        text
-                    ));
+                    lines.push_back(line);
                 }
             },
         );
