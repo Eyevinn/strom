@@ -52,6 +52,10 @@ pub struct MediaPlayerState {
     pub playlist: RwLock<Playlist>,
     /// Whether playback is paused
     pub is_paused: AtomicBool,
+    /// Set when a playlist that does not loop has played to its end, so
+    /// nothing plays although the playlist is not empty. Cleared by whatever
+    /// loads, seeks, resumes or replaces the playlist.
+    pub ended: AtomicBool,
     /// Whether to loop the playlist
     pub loop_playlist: AtomicBool,
     /// Block ID for event broadcasting
@@ -338,6 +342,8 @@ impl MediaPlayerState {
                 pl.current_index = 0;
             }
             pl.files = files;
+            // Under the lock the EOS handler marks the end under.
+            self.ended.store(false, Ordering::SeqCst);
         }
     }
 
@@ -559,6 +565,20 @@ impl MediaPlayerState {
         {
             return Ok(false);
         }
+        // Marked here, not in `next_locked`: a `next` on the last file fails
+        // the same way while that file still plays.
+        {
+            let pl = self
+                .playlist
+                .read()
+                .map_err(|e| format!("Lock error: {}", e))?;
+            if !self.loop_playlist.load(Ordering::SeqCst)
+                && !pl.files.is_empty()
+                && pl.current_index + 1 >= pl.files.len()
+            {
+                self.ended.store(true, Ordering::SeqCst);
+            }
+        }
         self.next_locked().map(|()| true)
     }
 
@@ -641,6 +661,8 @@ impl MediaPlayerState {
             error!("Failed to set internal pipeline to Ready: {:?}", e);
             "Failed to prepare pipeline for file switch".to_string()
         })?;
+        // The file that ran out is gone.
+        self.ended.store(false, Ordering::SeqCst);
 
         // Remove dynamically-created clocksync and appsink elements from previous file.
         // The source element (uridecodebin/urisourcebin) stays — only the bridge chain
@@ -776,6 +798,7 @@ impl MediaPlayerState {
         // after resume — prevents accumulated drift from pause duration.
         self.timing.reset(Some(pipeline), &self.main_pipeline);
         self.is_paused.store(false, Ordering::SeqCst);
+        self.ended.store(false, Ordering::SeqCst);
         self.start(pipeline, "Failed to resume playback")
     }
 
@@ -1229,6 +1252,9 @@ impl MediaPlayerState {
 
         match seek_result {
             Ok(_) => {
+                // A seek after the end plays the file again. `stop` ends up
+                // here too.
+                self.ended.store(false, Ordering::SeqCst);
                 info!("Seek completed to {} ns", position_ns);
                 Ok(())
             }
@@ -1292,7 +1318,7 @@ impl MediaPlayerState {
         use strom_types::mediaplayer::PlayerState;
         if self.is_paused.load(Ordering::SeqCst) {
             PlayerState::Paused
-        } else if self.playlist_len() == 0 {
+        } else if self.ended.load(Ordering::SeqCst) || self.playlist_len() == 0 {
             PlayerState::Stopped
         } else {
             PlayerState::Playing

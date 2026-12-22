@@ -484,14 +484,6 @@ impl StripSwitcherBuilder {
                 mixer_pad.set_property_from_str("sizing-policy", "keep-aspect-ratio");
             }
             let mixer_pad_ref = ElementPadRef::pad(&strip_mixer_id, mixer_pad.name().as_str());
-            // On the GPU the tile's feed ends at `glupload` and the mixer pad
-            // is behind `glcolorconvert`. The input's gate is further up, in
-            // front of everything.
-            let mixer_pad_ref = if gpu {
-                backend::tile_feed(instance_id, t, mixer_pad_ref, &mut elements, &mut links)?
-            } else {
-                mixer_pad_ref
-            };
             if sets > 1 {
                 // Inactive pads are dropped at once: a deselected set must
                 // never hold back the tee that feeds the tile's other uses.
@@ -530,7 +522,6 @@ impl StripSwitcherBuilder {
         for i in 0..settings.num_inputs {
             let queue_id = id(&format!("queue_{}", i));
             let input_id = id(&format!("input_{}", i));
-            let convert_id = id(&format!("videoconvert_{}", i));
 
             // `flush-on-eos`: the CLAUDE.md exception for an input queue, as in
             // the compositor block.
@@ -539,8 +530,6 @@ impl StripSwitcherBuilder {
                 .property("flush-on-eos", true)
                 .build()
                 .map_err(|e| BlockBuildError::ElementCreation(format!("queue_{}: {}", i, e)))?;
-            // GPU memory is downloaded in front of the converter: the CPU
-            // compositor and selector path take system memory.
             let input = gst::ElementFactory::make("identity")
                 .name(&input_id)
                 .property("silent", true)
@@ -549,27 +538,38 @@ impl StripSwitcherBuilder {
             if let Some(sink) = input.static_pad("sink") {
                 gates.install(&sink, i);
             }
-            let convert = make("videoconvert", &convert_id)?;
-            let convert_sink = convert.static_pad("sink").ok_or_else(|| {
-                BlockBuildError::ElementCreation(format!("videoconvert_{} has no sink pad", i))
-            })?;
-            download_front::install(
-                &input,
-                &convert_sink,
-                &input_id,
-                &format!("Strip Switcher input {}", i),
-            );
             links.push((
                 ElementPadRef::pad(&queue_id, "src"),
                 ElementPadRef::pad(&input_id, "sink"),
             ));
-            links.push((
-                ElementPadRef::pad(&input_id, "src"),
-                ElementPadRef::pad(&convert_id, "sink"),
-            ));
+            // The element of the input's chain that feeds its branches.
+            let feed_id = if gpu {
+                // One upload per input, in front of the tee; GPU memory stays
+                // on the GPU (#1625).
+                gl_bus::input_feed(instance_id, i, &input, &mut elements, &mut links)?
+            } else {
+                // GPU memory is downloaded in front of the converter: the CPU
+                // compositor and selector path take system memory.
+                let convert_id = id(&format!("videoconvert_{}", i));
+                let convert = make("videoconvert", &convert_id)?;
+                let convert_sink = convert.static_pad("sink").ok_or_else(|| {
+                    BlockBuildError::ElementCreation(format!("videoconvert_{} has no sink pad", i))
+                })?;
+                download_front::install(
+                    &input,
+                    &convert_sink,
+                    &input_id,
+                    &format!("Strip Switcher input {}", i),
+                );
+                links.push((
+                    ElementPadRef::pad(&input_id, "src"),
+                    ElementPadRef::pad(&convert_id, "sink"),
+                ));
+                elements.push((convert_id.clone(), convert));
+                convert_id
+            };
             elements.push((queue_id, queue));
             elements.push((input_id, input));
-            elements.push((convert_id.clone(), convert));
 
             // Where this input goes, in this order: its strip tile, the
             // bus branches.
@@ -614,27 +614,14 @@ impl StripSwitcherBuilder {
                 })?;
                 let selector_pad_ref =
                     ElementPadRef::pad(selector_id.as_str(), selector_pad.name().as_str());
-                if gpu {
-                    // The GPU backend: the selector carries GL memory (#1601).
-                    let (up_sink, cc_src) = gl_bus::selector_feed(
-                        instance_id,
-                        bus_prefixes[bus],
-                        i,
-                        &mut elements,
-                        &mut links,
-                    )?;
-                    links.push((ElementPadRef::pad(&bus_queue_id, "src"), up_sink));
-                    links.push((cc_src, selector_pad_ref));
-                } else {
-                    links.push((ElementPadRef::pad(&bus_queue_id, "src"), selector_pad_ref));
-                }
+                links.push((ElementPadRef::pad(&bus_queue_id, "src"), selector_pad_ref));
                 pads.push(selector_pad);
                 branches.push(ElementPadRef::pad(&bus_queue_id, "sink"));
                 elements.push((bus_queue_id, bus_queue));
             }
 
             if branches.len() == 1 {
-                links.push((ElementPadRef::pad(&convert_id, "src"), branches.remove(0)));
+                links.push((ElementPadRef::pad(&feed_id, "src"), branches.remove(0)));
             } else {
                 let tee_id = id(&format!("tee_{}", i));
                 let tee = gst::ElementFactory::make("tee")
@@ -643,7 +630,7 @@ impl StripSwitcherBuilder {
                     .build()
                     .map_err(|e| BlockBuildError::ElementCreation(format!("tee_{}: {}", i, e)))?;
                 links.push((
-                    ElementPadRef::pad(&convert_id, "src"),
+                    ElementPadRef::pad(&feed_id, "src"),
                     ElementPadRef::pad(&tee_id, "sink"),
                 ));
                 for (k, to) in branches.into_iter().enumerate() {

@@ -81,6 +81,24 @@ workaround can go once we move past that version.
 - **Upstream:** a quick search found no report. Not reported.
 - **Found in:** [#1156](https://github.com/Eyevinn/strom/issues/1156)
 
+### GL elements pick a pixel aspect ratio of 1/2147483647 for caps that state none
+- **Seen on:** GStreamer 1.28.2 (Ubuntu 26.04, Mesa software GL, CI). Other versions not
+  checked.
+- **Symptom:** raw caps without `pixel-aspect-ratio` (which means 1/1) go through
+  `glupload ! glcolorconvert` to a downstream that offers a range of ratios, and the output
+  gets the lowest one. `glvideomixerelement` with `sizing-policy=keep-aspect-ratio` then
+  computes a tile of no width and logs `gst_video_meta_transform_matrix_init: assertion
+  'out_rectangle->w > 0' failed` for every frame.
+- **Cause (from reading the 1.28.2 source, not traced in a debugger):**
+  `gst_gl_color_convert_fixate_caps` intersects the offered caps with the input caps, which
+  are empty when the formats differ, and fixates what was offered; fixating a fraction range
+  takes its low end.
+- **Workaround:** the Strip Switcher adds `pixel-aspect-ratio=1/1` to caps that state none, at
+  the sink pad of each input's `glupload`
+  (`backend/src/blocks/builtin/strip_switcher/gl_bus.rs`).
+- **Upstream:** not searched.
+- **Found in:** [#1625](https://github.com/Eyevinn/strom/issues/1625)
+
 ### `autovideoconvert` behind `gldownload` crashes or hangs
 - **Seen on:** GStreamer 1.24.2 (Ubuntu 24.04, surfaceless EGL). Later versions not checked.
 - **Symptom:** 9 of 20 runs crashed or hung with
@@ -795,9 +813,9 @@ workaround can go once we move past that version.
 - **Symptom:** two muxer threads panic with `attempt to subtract with overflow` at `gstreamer-0.25.3/src/format/clock_time.rs:623`, from `add_elst_info` (`src/isobmff/fmp4mux/imp.rs:584`) <- `pop_buffer` (`:1008`) <- `queue_available_buffers` (`:1473`) <- `aggregate` (`:5133`). The aggregator then stops, nothing is recorded, and the Live Recorder cases time out. Measured: three of three PR runs (job 156224460862 and two others) panic the same way.
 - **Repro:** untested. Sketch: `audiotestsrc is-live=true ! audioconvert ! audioresample ! avenc_aac ! aacparse ! isofmp4mux` with a video pad, on macOS.
 - **Hint:** guess, from reading `add_elst_info` only (the input values were not logged). The function takes the buffer's `AudioClippingMeta` and, when the meta has an `end` value, computes `duration = buffer.end_pts - end` on `ClockTime`, which panics when `end` is larger than `end_pts`. For a clip in samples that is a duration to remove, not a position, so it looks like a mix-up of a trim length and a timestamp; it only underflows on a buffer whose end PTS is small, such as the first ones of a live stream. Why only macOS is not known: possibly the AAC encoder there (the existing skips in `live_recorder_test.rs` name FFmpeg 9.1 AAC, #1334) sets a clipping meta on a buffer that the Linux one does not. Strom feeds the muxer ordinary parsed AAC from `aacparse`; no Strom-side input fix is known.
-- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the two Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`.
+- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the two Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`. `backend/tests/it/vision_mixer_bframe_join_srt_test.rs`, all four cases (skipped on macOS CI; job 157210314302 shows the same panic and no file recorded).
 - **Upstream:** not searched, not reported.
-- **Found in:** strom#1571. Workaround: none in the code; the two cases are skipped on macOS and run on Linux. A fix needs a patch to the fork (a decision on the pin) or the first PTS/DTS and the clipping meta logged on the macOS job.
+- **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases listed under **Tests** are skipped on macOS and run on Linux. A fix needs a patch to the fork (a decision on the pin) or the first PTS/DTS and the clipping meta logged on the macOS job.
 
 ### `splitmuxsink`: a fragment is closed one GOP after its last frame
 - **Seen on:** GStreamer 1.28.2 (Linux, Docker) and 1.28.6 (Homebrew, macOS); the code is

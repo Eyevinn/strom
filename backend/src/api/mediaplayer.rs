@@ -151,17 +151,20 @@ pub async fn set_playlist(
     };
 
     if let Some(player) = MEDIA_PLAYER_REGISTRY.get(&key) {
-        let was_stopped = player.state() == strom_types::mediaplayer::PlayerState::Stopped;
+        // Not `state()`: it also reads stopped after a playlist has played to
+        // its end, and a playlist set then does not start by itself.
+        let was_empty = player.playlist_len() == 0
+            && !player.is_paused.load(std::sync::atomic::Ordering::SeqCst);
         player.set_playlist(req.files);
 
-        // Only auto-start from the beginning if the player was stopped. A
-        // stinger clip source parks its first clip instead of playing it.
+        // Only auto-start from the beginning if the player had nothing to play.
+        // A stinger clip source parks its first clip instead of playing it.
         if player.stinger.enabled {
             if player.playlist_len() > 0 && !player.is_parked_on(player.current_index()) {
                 let index = player.current_index();
                 let _ = control(move || player.cue(index).map(|_| ())).await;
             }
-        } else if was_stopped && player.playlist_len() > 0 {
+        } else if was_empty && player.playlist_len() > 0 {
             let _ = control(move || player.goto(0)).await;
         }
     }
