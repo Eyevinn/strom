@@ -293,7 +293,11 @@ impl Segmenter {
             .spawn(move || {
                 for job in rx {
                     finish(&thread_label, job, &deliver);
-                    thread_finishing.fetch_sub(1, Ordering::AcqRel);
+                    let queued = thread_finishing.fetch_sub(1, Ordering::AcqRel) - 1;
+                    debug!(
+                        "TAMS {}: segment done, {} queued on the finisher",
+                        thread_label, queued
+                    );
                 }
             });
         if let Err(e) = &spawned {
@@ -341,6 +345,17 @@ impl Segmenter {
     /// before the first buffer.
     pub fn set_skew(&self, skew: Skew) {
         self.lock().skew = skew;
+    }
+
+    /// Fragments handed to the finisher and not delivered yet. Takes no lock.
+    pub fn finishing(&self) -> usize {
+        self.finishing.load(Ordering::Acquire)
+    }
+
+    /// Stand in for `queued` fragments on the finisher.
+    #[cfg(test)]
+    pub(crate) fn set_finishing(&self, queued: usize) {
+        self.finishing.store(queued, Ordering::Release);
     }
 
     /// A buffer of essence `idx` arrived at the `appsink` `element`.
