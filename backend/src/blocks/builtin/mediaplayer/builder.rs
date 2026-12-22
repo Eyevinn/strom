@@ -295,9 +295,18 @@ fn build_media_player(
             let queue_id = format!("{}:queue_{}{}", instance_id, kind, sfx);
             let out_id = format!("{}:{}_out{}", instance_id, kind, sfx);
 
+            // A full queue drops the new buffer. With sync off nothing paces
+            // the player, so there the bridge waits for room instead (see
+            // `backpressure`), and what it pushes when a control call ends
+            // that wait must be kept.
+            let leaky = if sync {
+                gst_app::AppLeakyType::Upstream
+            } else {
+                gst_app::AppLeakyType::None
+            };
             let appsrc = live_bridge_appsrc(max_bytes)
                 .name(&appsrc_id)
-                .leaky_type(gst_app::AppLeakyType::Upstream)
+                .leaky_type(leaky)
                 .build();
             let queue = gst::ElementFactory::make("queue")
                 .name(&queue_id)
@@ -333,6 +342,7 @@ fn build_media_player(
     let player_instance_id = Uuid::new_v4();
     let source_element_weak = gst::glib::WeakRef::new();
     let state = Arc::new(MediaPlayerState {
+        backpressure: Default::default(),
         instance_id: player_instance_id,
         source_element: source_element_weak,
         internal_pipeline: RwLock::new(None),
