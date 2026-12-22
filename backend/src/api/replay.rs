@@ -725,7 +725,7 @@ mod tests {
         assert_eq!(res.motion.speed, 0.0);
         assert_eq!(tl.cursor_now(), Some((FAR + S, 0.0)));
         assert_eq!(ra.begun.lock().unwrap().len(), 1);
-        post(command("cue_next", FAR + 5 * S)).await.unwrap();
+        let _ = post(command("cue_next", FAR + 5 * S)).await.unwrap();
         assert_eq!(tl.state().queue.waiting, 1);
         let ack = ws_reply(&tl, &command("cue", FAR + 3 * S).to_string()).await;
         assert!(matches!(ack, ReplayWsMessage::Ack(_)), "{:?}", ack);
