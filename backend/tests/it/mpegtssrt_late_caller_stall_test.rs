@@ -3,25 +3,28 @@
 //! reading: the sender's `packets-sent-dropped` grows as fast as
 //! `packets-sent`.
 //!
-//! Diagnosis only (#1277): no assertion, the RESULT line is the output.
+//! Diagnosis only (#1277): no assertion, the `RESULT` line is the output, and
+//! the test is `#[ignore]`. The cause is not named. Run it by hand:
+//! `cargo test --test it mpegtssrt_late_caller_stall -- --ignored`
 //!
-//! The temporary CI form runs a fixed matrix (see `late_caller_with_synced_consumer`):
-//! caller running 10 s before the receiver, watched for 30 s, with a leaky or a
-//! blocking caller, synced or free-running sinks, `decode` on or off, and a
-//! receiver-first control.
+//! Parameters come from the environment (defaults in parentheses):
+//! - `STALL_EARLY_S`: how long the caller runs before the receiver (30).
+//! - `STALL_CALLER`: `leaky` (Strom's SRT output, #1259) or `blocking` (a bare
+//!   `srtsink`, Strom 0.8.1) (`leaky`).
+//! - `STALL_SYNC`: receiver sinks sync (true).
+//! - `STALL_RUN_S`: how long to watch after the receiver starts (60).
+//! - `STALL_DECODE`: the block's `decode` property (true).
+//! - `STALL_RECEIVER_FIRST`: control, start the receiver 3 s before the
+//!   caller instead (false).
+//!
+//! GStreamer logging is left to `GST_DEBUG`, for example
+//! `2,decodebin:4,multiqueue:4,basesink:4,fakesink:4`.
 
 use crate::common;
-
-// TEMPORARY (#1277 diagnosis): libtest captures `eprintln!` of a passing test;
-// write to the real stderr so the CI log shows the RESULT lines.
-macro_rules! eprintln {
-    ($($arg:tt)*) => {{
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr(), $($arg)*);
-    }};
-}
+use crate::common::bounded::{run_within, Progress};
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,6 +51,27 @@ const REQUIRED: &[&str] = &[
     "queue",
     "fakesink",
 ];
+
+/// Time allowed on top of the scenario's own waits for builds, state changes and
+/// teardown before it counts as stuck.
+const MARGIN: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+struct Case {
+    early: u64,
+    leaky: bool,
+    sync: bool,
+    run: u64,
+    receiver_first: bool,
+    decode: bool,
+}
+
+fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
 
 fn srt_port() -> u16 {
     let spread = (std::process::id() % 500) as u16 * 20;
@@ -172,12 +196,15 @@ fn start_caller(port: u16, leaky: bool) -> gst::Pipeline {
         ""
     };
     let caller = gst::parse::launch(&format!(
-        "videotestsrc is-live=true pattern=smpte ! video/x-raw,width=1280,height=720,framerate=30/1 \
+        "videotestsrc is-live=true pattern=smpte \
+         ! video/x-raw,width=1280,height=720,framerate=30/1 \
          ! x264enc tune=zerolatency speed-preset=ultrafast bitrate=6000 key-int-max=25 \
          ! h264parse ! mux. \
-         audiotestsrc is-live=true ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! mux. \
+         audiotestsrc is-live=true ! audio/x-raw,rate=48000,channels=2 \
+         ! avenc_aac ! aacparse ! mux. \
          mpegtsmux name=mux alignment=7 ! {queue} \
-         srtsink name=caller uri=srt://127.0.0.1:{port}?mode=caller&latency=200 wait-for-connection=true"
+         srtsink name=caller uri=srt://127.0.0.1:{port}?mode=caller&latency=200 \
+         wait-for-connection=true"
     ))
     .expect("caller pipeline")
     .downcast::<gst::Pipeline>()
@@ -202,58 +229,62 @@ fn caller_stats(caller: &gst::Pipeline) -> (u64, u64) {
     (get("packets-sent"), get("packets-sent-dropped"))
 }
 
-/// TEMPORARY (#1277 diagnosis): runs the matrix below so PR CI on Linux and
-/// macOS executes the repro several times. Reverted to `#[ignore]` before merge.
 #[test]
 #[serial_test::serial(srt)]
+#[ignore = "diagnosis of #1277: no assertion, about 90 s, run by hand"]
 fn late_caller_with_synced_consumer() {
-    gst::init().unwrap();
-    // Only for this test, no global env change: decodebin, multiqueue and the
-    // sinks at INFO, the rest at WARNING. Restored at the end.
-    let previous = gst::log::get_default_threshold();
-    gst::log::set_threshold_from_string("2,decodebin:4,multiqueue:4,basesink:4,fakesink:4", true);
-    // (early_s, leaky, sync, run_s, receiver_first, decode): the failing case
-    // three times, an un-synced sink, no decoder, and the receiver-first control.
-    let cases = [
-        (10u64, true, true, 30u64, false, true),
-        (10, true, true, 30, false, true),
-        (10, true, true, 30, false, true),
-        (10, true, false, 30, false, true),
-        (10, true, true, 30, false, false),
-        (10, false, true, 30, false, true),
-        (10, true, true, 30, true, true),
-    ];
-    for (early, leaky, sync, run, receiver_first, decode) in cases {
-        run_case(early, leaky, sync, run, receiver_first, decode);
-    }
-    // `reset = true` drops the per-category thresholds set above.
-    gst::log::set_threshold_from_string("", true);
-    gst::log::set_default_threshold(previous);
+    let case = Case {
+        early: env("STALL_EARLY_S", 30),
+        leaky: env("STALL_CALLER", "leaky".to_string()) == "leaky",
+        sync: env("STALL_SYNC", true),
+        run: env("STALL_RUN_S", 60),
+        receiver_first: env("STALL_RECEIVER_FIRST", false),
+        decode: env("STALL_DECODE", true),
+    };
+    let timeout = Duration::from_secs(case.early) + Duration::from_secs(case.run) + MARGIN;
+    run_within(timeout, move |progress| scenario(progress, case));
 }
 
-fn run_case(early: u64, leaky: bool, sync: bool, run: u64, receiver_first: bool, decode: bool) {
+fn scenario(progress: &Progress, case: Case) {
+    let Case {
+        early,
+        leaky,
+        sync,
+        run,
+        receiver_first,
+        decode,
+    } = case;
+    progress.at("initialising GStreamer");
     gst::init().unwrap();
     common::init_static_plugins();
     if !common::plugins_available(REQUIRED) {
         panic!("missing elements");
     }
-    eprintln!(
-        "case: early={early}s decode={decode} caller={} sync={sync} receiver_first={receiver_first} gst={}",
-        if leaky { "leaky" } else { "blocking" },
+    let caller_kind = if leaky { "leaky" } else { "blocking" };
+    let _ = writeln!(
+        std::io::stderr(),
+        "case: early={early}s decode={decode} caller={caller_kind} sync={sync} \
+         receiver_first={receiver_first} gst={}",
         gst::version_string()
     );
 
     let port = srt_port();
+    progress.at("building the receiver");
     let r = build_receiver(port, sync, decode);
     let caller = if receiver_first {
+        progress.at("starting the receiver");
         r.pipeline
             .set_state(gst::State::Playing)
             .expect("receiver plays");
         std::thread::sleep(Duration::from_secs(3));
+        progress.at("starting the caller");
         start_caller(port, leaky)
     } else {
+        progress.at("starting the caller");
         let caller = start_caller(port, leaky);
+        progress.at("running the caller alone");
         std::thread::sleep(Duration::from_secs(early));
+        progress.at("starting the receiver");
         r.pipeline
             .set_state(gst::State::Playing)
             .expect("receiver plays");
@@ -273,14 +304,13 @@ fn run_case(early: u64, leaky: bool, sync: bool, run: u64, receiver_first: bool,
     let mut sent_total = 0u64;
     let mut dropped_total = 0u64;
     for step in 1..=(run / 5) {
+        progress.at(format!("watching, up to +{}s", step * 5));
         std::thread::sleep(Duration::from_secs(5));
         let (sent, dropped) = caller_stats(&caller);
         if step == 1 {
             if let Some(sink) = caller.by_name("caller") {
-                eprintln!(
-                    "caller stats: {:?}",
-                    sink.property::<gst::Structure>("stats")
-                );
+                let stats = sink.property::<gst::Structure>("stats");
+                let _ = writeln!(std::io::stderr(), "caller stats: {stats:?}");
             }
         }
         let levels: Vec<String> = r
@@ -296,13 +326,11 @@ fn run_case(early: u64, leaky: bool, sync: bool, run: u64, receiver_first: bool,
         };
         sent_total += ds;
         dropped_total += dd;
-        eprintln!(
-            "+{:>3}s sent {:>7} (+{:>6}) dropped {:>7} (+{:>6})  rx video {:>5} lead {} ms, audio {:>5} lead {} ms, queues {}",
+        let _ = writeln!(
+            std::io::stderr(),
+            "+{:>3}s sent {sent:>7} (+{ds:>6}) dropped {dropped:>7} (+{dd:>6})  \
+             rx video {:>5} lead {} ms, audio {:>5} lead {} ms, queues {}",
             step * 5,
-            sent,
-            ds,
-            dropped,
-            dd,
             r.video.load(Ordering::Relaxed),
             lead_ms(&r.video_rt),
             r.audio.load(Ordering::Relaxed),
@@ -311,17 +339,26 @@ fn run_case(early: u64, leaky: bool, sync: bool, run: u64, receiver_first: bool,
         );
         prev = (sent, dropped);
     }
-    eprintln!(
-        "RESULT early={early} decode={decode} caller={} sync={sync} receiver_first={receiver_first}: sent {sent_total} dropped {dropped_total} ({:.1} %)",
-        if leaky { "leaky" } else { "blocking" },
-        100.0 * dropped_total as f64 / sent_total.max(1) as f64
+    let percent = 100.0 * dropped_total as f64 / sent_total.max(1) as f64;
+    let _ = writeln!(
+        std::io::stderr(),
+        "RESULT early={early} decode={decode} caller={caller_kind} sync={sync} \
+         receiver_first={receiver_first}: sent {sent_total} dropped {dropped_total} \
+         ({percent:.1} %)"
     );
-    eprintln!("elapsed {:?}", t0.elapsed());
+    let _ = writeln!(std::io::stderr(), "elapsed {:?}", t0.elapsed());
     if let Some(sink) = caller.by_name("caller") {
+        progress.at("teardown: caller srtsink to Null");
         let _ = sink.set_state(gst::State::Null);
     }
+    progress.at("teardown: caller pipeline to Null");
     caller.set_state(gst::State::Null).unwrap();
     std::thread::sleep(Duration::from_millis(500));
+    progress.at("teardown: receiver srtsrc to Null");
     let _ = r.srtsrc.set_state(gst::State::Null);
+    progress.at("teardown: receiver pipeline to Null");
     r.pipeline.set_state(gst::State::Null).unwrap();
+    progress.at("teardown: dropping the pipelines");
+    drop(caller);
+    drop(r);
 }
