@@ -36,6 +36,9 @@
 //! * Video spacing unchanged. The program's and preview's timestamps step by one
 //!   frame interval (`videorate` makes the grid) and the output never pauses for
 //!   a second.
+//! * Each output shows at least half the frames that the time of the cut rounds
+//!   holds at 25 fps. A round ends when the new input's first frame arrives, so
+//!   the number of frames follows how long the run took (#1631).
 //! * The selectors really carry GL memory: the caps on their source pads have
 //!   the `memory:GLMemory` feature.
 //!
@@ -1236,6 +1239,9 @@ fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
         .downgrade();
     let (mut program, mut preview) = (0usize, 1usize);
     let mut cuts = 0usize;
+    // The window of the frame-count floor: the rounds and the tail.
+    let run_start = Instant::now();
+    let frames_before = [checks[0].frames, checks[1].frames];
     for n in 0..ROUNDS {
         // Settle while the frames of the last cut flow: vary the phase of the
         // cut against the frames.
@@ -1321,6 +1327,7 @@ fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
     if let Err(e) = pump(&mut checks, &sources, tail, never) {
         panic!("after the last cut: {}", e);
     }
+    let elapsed = run_start.elapsed();
 
     stop.store(true, Ordering::SeqCst);
     for h in threads {
@@ -1355,12 +1362,28 @@ fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
     // Or the check of the gate pass never ran.
     let gate_checked: u64 = checks.iter().map(|c| c.gate_checked).sum();
     assert!(gate_checked > 0, "no cut went to a hidden input");
-    for c in &checks {
+    // Both outputs run at 25 fps (one frame per `FRAME`). Require half the frames
+    // the measured time holds. Not a fixed count: a round ends when the new
+    // input's first frame arrives, so faster cuts make a shorter run with fewer
+    // frames (#1631). Program frames and longest gap over the whole test in seven
+    // CI jobs: 423/227 ms and 396/168 ms before #1630; 301/86, 324/104, 338/149,
+    // 349/144 and 297/83 ms with it (the last failed a floor of 300).
+    let frame_periods = (elapsed.as_nanos() / FRAME.as_nanos()) as u64;
+    let floor = frame_periods / 2;
+    for (c, before) in checks.iter().zip(frames_before) {
+        let frames = c.frames - before;
+        say(&format!(
+            "strip switcher GL selectors: {}: {} frames in {:?} of cuts ({} frame periods), \
+             floor {}",
+            c.name, frames, elapsed, frame_periods, floor
+        ));
         assert!(
-            c.frames >= ROUNDS as u64 * 3,
-            "{}: {} frames",
+            frames >= floor,
+            "{}: {} frames in {:?}, the floor is {}",
             c.name,
-            c.frames
+            frames,
+            elapsed,
+            floor
         );
         assert!(c.max_gap < MAX_GAP, "{} paused for {:?}", c.name, c.max_gap);
     }
