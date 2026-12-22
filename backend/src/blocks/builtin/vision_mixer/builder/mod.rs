@@ -10,7 +10,9 @@ use super::elements::CompositorBackend;
 use super::layout;
 use super::overlay::{self, OverlayRenderer, VisionMixerOverlayState};
 use super::properties;
-use crate::blocks::builtin::branch_guard::branch_guard_input_reporting_part;
+use crate::blocks::builtin::branch_guard::{
+    branch_guard_input_reporting_part, branch_guard_multiviewer,
+};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use gstreamer as gst;
 use gstreamer_app as gst_app;
@@ -288,6 +290,30 @@ impl<'a> PipelineParams<'a> {
             ElementPadRef::pad(queue_id, "sink"),
         ));
         elems.push((guard_id, guard));
+        Ok(())
+    }
+
+    /// Link `from` to `to` through a multiview guard named `guard_name`, so
+    /// the multiview's pad that `to` leads to is a contained branch: a failure
+    /// in the multiview stops at the guard and does not travel back to the tee
+    /// (the program, the other inputs and their recordings), and an error
+    /// from an element behind the guard is reported as a contained warning
+    /// (#1431). Every link that enters the multiview goes through this, from
+    /// every element upstream of the multiview compositor: if one does not,
+    /// `contain_branch_of` finds a way in from outside and the error stays an
+    /// error.
+    pub(super) fn link_to_multiview(
+        &self,
+        guard_name: &str,
+        from: ElementPadRef,
+        to: ElementPadRef,
+        elems: &mut Vec<(String, gst::Element)>,
+        links: &mut Vec<(ElementPadRef, ElementPadRef)>,
+    ) -> Result<(), BlockBuildError> {
+        let guard_id = self.id(guard_name);
+        elems.push((guard_id.clone(), branch_guard_multiviewer(&guard_id)?));
+        links.push((from, ElementPadRef::pad(&guard_id, "sink")));
+        links.push((ElementPadRef::pad(&guard_id, "src"), to));
         Ok(())
     }
 

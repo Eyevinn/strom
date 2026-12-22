@@ -20,9 +20,9 @@
 
 use crate::common;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::get_builder;
 use strom_types::PropertyValue;
@@ -220,6 +220,126 @@ fn bus_errors(pipeline: &gst::Pipeline) -> Vec<String> {
     errors
 }
 
+/// The libsrt-facing GStreamer debug categories whose output explains a
+/// reconnect that does not happen (#1598).
+const CAPTURED_CATEGORIES: &[&str] = &["srtobject", "srtsink", "srtsrc"];
+
+/// The most captured debug lines the failure message carries (the last ones).
+const CAPTURED_LINES: usize = 150;
+
+/// How long reading the sink's `stats` may take before the report gives up on it.
+const STATS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Collects the SRT debug output of the test, stamped from `start`, so that a
+/// failed reconnect says what the caller did between the listener going away
+/// and the deadline (#1598). The log function and the raised thresholds are
+/// process-wide; both are undone in `Drop`, which also runs when the test
+/// panics. The thresholds are raised only for the SRT categories, which only
+/// the tests serialised on `srt` emit, and only for the part of the test that
+/// follows the first listener going away, so a passing run prints little.
+struct DebugCapture {
+    start: Instant,
+    lines: Arc<Mutex<VecDeque<(u128, String)>>>,
+    notes: Vec<(u128, String)>,
+    log_function: Option<gst::log::DebugLogFunction>,
+    thresholds: Vec<(&'static str, gst::DebugLevel)>,
+}
+
+impl DebugCapture {
+    fn start() -> Self {
+        let start = Instant::now();
+        let lines: Arc<Mutex<VecDeque<(u128, String)>>> = Arc::default();
+        let sink = lines.clone();
+        let log_function = gst::log::add_log_function(
+            move |category, level, _file, _function, _line, _object, message| {
+                if !CAPTURED_CATEGORIES.contains(&category.name()) {
+                    return;
+                }
+                let text = message.get().map(|m| m.to_string()).unwrap_or_default();
+                if let Ok(mut lines) = sink.lock() {
+                    if lines.len() >= CAPTURED_LINES {
+                        lines.pop_front();
+                    }
+                    lines.push_back((
+                        start.elapsed().as_millis(),
+                        format!("{:?} {}: {}", level, category.name(), text),
+                    ));
+                }
+            },
+        );
+        let mut thresholds = Vec::new();
+        for name in CAPTURED_CATEGORIES {
+            if let Some(category) = gst::DebugCategory::get(name) {
+                thresholds.push((*name, category.threshold()));
+                gst::log::set_threshold_for_name(name, gst::DebugLevel::Debug);
+            }
+        }
+        Self {
+            start,
+            lines,
+            notes: Vec::new(),
+            log_function: Some(log_function),
+            thresholds,
+        }
+    }
+
+    /// Record what the test itself did, on the same time line as the debug output.
+    fn note(&mut self, text: impl Into<String>) {
+        let ms = self.start.elapsed().as_millis();
+        self.notes.push((ms, format!("test: {}", text.into())));
+    }
+
+    /// The notes and the last captured lines in time order, one per line.
+    fn report(&self) -> String {
+        let mut all: Vec<(u128, String)> = self.notes.clone();
+        if let Ok(lines) = self.lines.lock() {
+            all.extend(lines.iter().cloned());
+        }
+        all.sort_by_key(|(ms, _)| *ms);
+        let mut out = format!(
+            "SRT debug output and test steps since the first listener went away \
+             (last {CAPTURED_LINES} debug lines, ms from the drop):"
+        );
+        for (ms, line) in all {
+            out.push_str(&format!("\n  +{ms:>6} ms {line}"));
+        }
+        out
+    }
+}
+
+impl Drop for DebugCapture {
+    fn drop(&mut self) {
+        if let Some(log_function) = self.log_function.take() {
+            gst::log::remove_log_function(log_function);
+        }
+        for (name, level) in &self.thresholds {
+            gst::log::set_threshold_for_name(name, *level);
+        }
+    }
+}
+
+/// The `stats` of the sender's `srtsink`, as text. Read on a helper thread so
+/// that a property that blocks on a connect attempt cannot stall the test.
+fn srtsink_stats(pipeline: &gst::Pipeline) -> String {
+    let Some(sink) = pipeline.iterate_recurse().into_iter().flatten().find(|e| {
+        e.factory()
+            .map(|f| f.name().as_str() == "srtsink")
+            .unwrap_or(false)
+    }) else {
+        return "no srtsink in the sender".to_string();
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let stats = match sink.property::<Option<gst::Structure>>("stats") {
+            Some(stats) => stats.to_string(),
+            None => "no stats".to_string(),
+        };
+        let _ = tx.send(stats);
+    });
+    rx.recv_timeout(STATS_TIMEOUT)
+        .unwrap_or_else(|_| format!("srtsink stats not readable within {STATS_TIMEOUT:?}"))
+}
+
 /// How long the flow branch is watched while the output has no peer: several
 /// ~3 s connect attempts.
 const PEERLESS_WINDOW: Duration = Duration::from_secs(10);
@@ -230,7 +350,7 @@ fn flow_keeps_running_with_no_listener(definition_id: &str) {
         return;
     }
 
-    let sender = build_sender(definition_id, common::free_udp_port());
+    let sender = build_sender(definition_id, common::listener_port());
     sender
         .pipeline
         .set_state(gst::State::Playing)
@@ -250,7 +370,7 @@ fn flow_keeps_running_after_the_listener_goes_away(definition_id: &str) {
         return;
     }
 
-    let port = common::free_udp_port();
+    let port = common::listener_port();
     let (listener, received) = start_listener(port);
     let sender = build_sender(definition_id, port);
     sender
@@ -265,39 +385,56 @@ fn flow_keeps_running_after_the_listener_goes_away(definition_id: &str) {
         bus_errors(&sender.pipeline)
     );
 
-    // The receiver goes away, as in the field case.
+    // The receiver goes away, as in the field case. From here the SRT debug
+    // output is captured, for the failure message of the reconnect below.
+    let mut capture = DebugCapture::start();
     stop(&listener);
     drop(listener);
+    capture.note("first listener stopped");
 
     let (flow_received, longest_gap) = watch(&sender.flow_buffers, PEERLESS_WINDOW);
     assert_flow_kept_running(definition_id, flow_received, longest_gap, PEERLESS_WINDOW);
 
     // A receiver comes back: the output must reconnect on its own.
+    capture.note("second listener starts");
     let (listener, received) = start_listener(port);
     let reconnected = wait_for_data(&received, Duration::from_secs(15));
+    let listener_errors = bus_errors(&listener);
     let errors = bus_errors(&sender.pipeline);
+    let diagnostics = (!reconnected).then(|| {
+        capture.note(format!(
+            "deadline after 15 s; sink stats: {}",
+            srtsink_stats(&sender.pipeline)
+        ));
+        capture.report()
+    });
     stop(&listener);
     stop(&sender.pipeline);
 
     assert!(errors.is_empty(), "sender errored: {errors:?}");
     assert!(
         reconnected,
-        "{definition_id}: the output did not reconnect to a listener that came back"
+        "{definition_id}: the output did not reconnect to a listener that came back \
+         within 15 s; second listener errors: {listener_errors:?}\n{}",
+        diagnostics.unwrap_or_default()
     );
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn mpegtssrt_output_flow_keeps_running_with_no_listener() {
     flow_keeps_running_with_no_listener("builtin.mpegtssrt_output");
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn mpegtssrt_output_flow_keeps_running_after_the_listener_goes_away() {
     flow_keeps_running_after_the_listener_goes_away("builtin.mpegtssrt_output");
 }
 
 #[cfg(feature = "efp")]
 #[test]
+#[serial_test::serial(srt)]
 fn efpsrt_output_flow_keeps_running_with_no_listener() {
     flow_keeps_running_with_no_listener("builtin.efpsrt_output");
 }

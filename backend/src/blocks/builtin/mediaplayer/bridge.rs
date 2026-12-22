@@ -904,6 +904,9 @@ fn link_pad_through_clocksync(
     let appsrc_weak = appsrc.downgrade();
     let media_type_owned = media_type.to_string();
     let timing = Arc::clone(&state.timing);
+    let is_paused = Arc::clone(&state.is_paused);
+    // Sync off: nothing paces the player, so the consumer does.
+    let backpressure = (!sync).then(|| Arc::clone(&state.backpressure));
     let main_pipeline_weak = state.main_pipeline.clone();
     let internal_pipeline_weak = pipeline.downgrade();
     let instance = clocksync_name
@@ -923,6 +926,13 @@ fn link_pad_through_clocksync(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                // A paused player sends nothing, whatever state its elements
+                // report: a stream that starts late has reached this callback
+                // after a pause (#1469). Before the timing below, so a dropped
+                // buffer sets no baseline.
+                if is_paused.load(Ordering::SeqCst) {
+                    return Ok(gst::FlowSuccess::Ok);
+                }
                 let appsrc = match appsrc_weak.upgrade() {
                     Some(a) => a,
                     None => {
@@ -933,6 +943,16 @@ fn link_pad_through_clocksync(
                         return Err(gst::FlowError::Eos);
                     }
                 };
+                // Before the timing below, and a buffer whose wait a seek
+                // ended is dropped, so that it sets no baseline from before it.
+                if let Some(backpressure) = &backpressure {
+                    let pad = sink.static_pad("sink").ok_or(gst::FlowError::Error)?;
+                    if !backpressure.wait_for_room(&appsrc, &pad, &is_paused)
+                        || is_paused.load(Ordering::SeqCst)
+                    {
+                        return Ok(gst::FlowSuccess::Ok);
+                    }
+                }
 
                 let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                 let pts = buffer.pts();
@@ -1245,6 +1265,7 @@ mod tests {
     /// stash a weak ref to the source element, nothing else, before returning.
     fn test_state() -> Arc<MediaPlayerState> {
         Arc::new(MediaPlayerState {
+            backpressure: Default::default(),
             instance_id: uuid::Uuid::new_v4(),
             source_element: gst::glib::WeakRef::new(),
             internal_pipeline: RwLock::new(None),
@@ -1254,8 +1275,10 @@ mod tests {
                 files: Vec::new(),
                 current_index: 0,
             }),
-            is_paused: AtomicBool::new(false),
+            is_paused: Arc::new(AtomicBool::new(false)),
+            ended: AtomicBool::new(false),
             loop_playlist: AtomicBool::new(false),
+            eos_at_end: false,
             block_id: "test".to_string(),
             flow_id: uuid::Uuid::new_v4(),
             control: Mutex::new(()),
@@ -2247,5 +2270,172 @@ mod tests {
         ] {
             assert!(!text.contains("TLS"), "{}", text);
         }
+    }
+
+    /// A clocksync takes its clock from the pipeline when it is added, and one
+    /// without a clock lets a new stream through at decode speed.
+    #[test]
+    fn an_element_added_before_the_first_play_has_the_flow_clock() {
+        let _ = gst::init();
+        let main = gst::Pipeline::new();
+        main.set_state(gst::State::Playing).unwrap();
+        main.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+        let state = test_state();
+        state.main_pipeline.set(Some(&main));
+
+        let internal = gst::Pipeline::new();
+        assert!(state.follow_main_clock(&internal));
+        let clocksync = gst::ElementFactory::make("clocksync").build().unwrap();
+        internal.add(&clocksync).unwrap();
+
+        assert!(clocksync.clock().is_some());
+        assert_eq!(clocksync.base_time(), main.base_time());
+        main.set_state(gst::State::Null).unwrap();
+    }
+
+    /// The first load of a player that has not had the flow's clock yet: the
+    /// bridge chain the source brings up on its way to PAUSED needs it then,
+    /// not only once the pipeline is told to play.
+    #[test]
+    fn a_first_load_gives_the_bridge_chain_the_flow_clock() {
+        let _ = gst::init();
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("a.wav");
+        let writer = gst::parse::launch(
+            "audiotestsrc num-buffers=50 ! audio/x-raw,rate=48000 ! wavenc ! filesink name=out",
+        )
+        .unwrap();
+        writer
+            .downcast_ref::<gst::Bin>()
+            .unwrap()
+            .by_name("out")
+            .unwrap()
+            .set_property("location", &clip);
+        writer.set_state(gst::State::Playing).unwrap();
+        writer
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(gst::ClockTime::from_seconds(10), &[gst::MessageType::Eos])
+            .expect("writing the clip finishes");
+        writer.set_state(gst::State::Null).unwrap();
+
+        let main = gst::Pipeline::new();
+        main.set_state(gst::State::Playing).unwrap();
+        main.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+        let mut state = Arc::into_inner(test_state()).unwrap();
+        state.audio_appsrcs = vec![gst_app::AppSrc::builder().build()];
+        state.audio_slots = MediaPlayerState::free_slots(1);
+        let state = Arc::new(state);
+        state.main_pipeline.set(Some(&main));
+        let internal = create_decode_pipeline(
+            "first-load",
+            &state,
+            None,
+            Decoder::Decodebin3,
+            NetworkBuffer::default(),
+        )
+        .unwrap();
+        *state.internal_pipeline.write().unwrap() = Some(internal.clone());
+
+        // Read as the element is added: a later `set_clock` on the pipeline
+        // would reach it too.
+        let (tx, rx) = std::sync::mpsc::channel();
+        internal.connect_element_added(move |_, element| {
+            if element.factory().is_some_and(|f| f.name() == "clocksync") {
+                let _ = tx.send((element.clock().is_some(), element.base_time()));
+            }
+        });
+        state.set_playlist(vec![gst::glib::filename_to_uri(&clip, None)
+            .unwrap()
+            .to_string()]);
+        state.goto(0).unwrap();
+
+        let (has_clock, base_time) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the bridge chain was built");
+        assert!(has_clock, "the clocksync was added without a clock");
+        assert_eq!(base_time, main.base_time());
+        state.shutdown();
+        main.set_state(gst::State::Null).unwrap();
+    }
+
+    /// An appsink that gets no further buffer must not stay PLAYING, pending
+    /// PAUSED (#1469).
+    #[test]
+    fn a_pause_completes_when_no_further_buffer_arrives() {
+        let _ = gst::init();
+        let state = test_state();
+        let pipeline = gst::Pipeline::new();
+        let src = gst_app::AppSrc::builder().format(gst::Format::Time).build();
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        pipeline
+            .add_many([src.upcast_ref::<gst::Element>(), sink.upcast_ref()])
+            .unwrap();
+        src.link(&sink).unwrap();
+        *state.internal_pipeline.write().unwrap() = Some(pipeline.clone());
+
+        pipeline.set_state(gst::State::Paused).unwrap();
+        let mut buffer = gst::Buffer::with_size(4).unwrap();
+        buffer.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+        src.push_buffer(buffer).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        pipeline.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+        assert_eq!(sink.current_state(), gst::State::Playing);
+
+        state.pause().unwrap();
+        assert_eq!(sink.current_state(), gst::State::Paused);
+        assert_eq!(sink.pending_state(), gst::State::VoidPending);
+        assert!(
+            sink.property::<bool>("async"),
+            "only the pause is synchronous"
+        );
+        state.shutdown();
+    }
+
+    /// A pipeline that gains a sink while playing loses its state, and a pause
+    /// sent then only changes its target.
+    #[test]
+    fn a_pause_after_a_late_link_reaches_every_appsink() {
+        let _ = gst::init();
+        let mut state = Arc::into_inner(test_state()).unwrap();
+        state.video_appsrcs = vec![gst_app::AppSrc::builder().build()];
+        state.audio_appsrcs = vec![gst_app::AppSrc::builder().build()];
+        state.video_slots = MediaPlayerState::free_slots(1);
+        state.audio_slots = MediaPlayerState::free_slots(1);
+        state.sync = false;
+        let state = Arc::new(state);
+        let pipeline = gst::Pipeline::new();
+        *state.internal_pipeline.write().unwrap() = Some(pipeline.clone());
+
+        let link = |factory: &str, kind: TrackKind| {
+            let bin = gst::parse::bin_from_description(factory, true).unwrap();
+            pipeline.add(&bin).unwrap();
+            let pad = bin.static_pad("src").unwrap();
+            let hold = pad
+                .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
+                    gst::PadProbeReturn::Ok
+                })
+                .unwrap();
+            bin.sync_state_with_parent().unwrap();
+            route_pad(&pipeline, &pad, &state, "late", false, kind, "");
+            pad.remove_probe(hold);
+        };
+        link("audiotestsrc", TrackKind::Audio);
+        pipeline.set_state(gst::State::Playing).unwrap();
+        pipeline.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+
+        link("videotestsrc", TrackKind::Video);
+        state.pause().unwrap();
+        pipeline.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+
+        for sink in pipeline
+            .iterate_elements()
+            .into_iter()
+            .flatten()
+            .filter(|e| e.is::<gst_app::AppSink>())
+        {
+            assert_eq!(sink.current_state(), gst::State::Paused, "{}", sink.name());
+        }
+        state.shutdown();
     }
 }

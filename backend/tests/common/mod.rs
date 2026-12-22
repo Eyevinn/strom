@@ -4,6 +4,7 @@
 //! test binary does not call from being reported as dead code.
 
 pub mod block;
+pub mod bounded;
 pub mod bus;
 pub mod download;
 pub mod latency;
@@ -39,10 +40,10 @@ pub fn require_or_skip(missing: &[&str]) -> bool {
         "STROM_REQUIRE_GST_PLUGINS is set but these elements are missing: {}",
         missing.join(", ")
     );
-    eprintln!(
+    skip_notice(&format!(
         "SKIP: required GStreamer elements missing: {}",
         missing.join(", ")
-    );
+    ));
     false
 }
 
@@ -76,8 +77,19 @@ pub fn skip_known_ci_failure(platforms: &[&str], reason: &str) -> bool {
     {
         return false;
     }
-    eprintln!("SKIP: known CI runner failure: {reason}");
+    skip_notice(&format!("SKIP: known CI runner failure: {reason}"));
     true
+}
+
+/// Print a skip line so it reaches the CI log of a passing test.
+///
+/// libtest captures output from the `print!`/`eprint!` macros of a passing
+/// test, so `eprintln!` hides a skip: the log shows only `... ok` and a skip
+/// cannot be told from a pass. A direct write to the stderr handle bypasses
+/// that capture (#1528).
+pub fn skip_notice(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// Fail outright if any element in `required` is missing, whatever
@@ -212,18 +224,28 @@ pub fn gl_available(required: &[&str]) -> bool {
          platform is supposed to render, so a skip here would hide a GL regression",
         error
     );
-    eprintln!("SKIP: GL environment unavailable ({})", error);
+    skip_notice(&format!("SKIP: GL environment unavailable ({})", error));
     false
 }
 
-/// A free UDP port on 127.0.0.1. Binding one and dropping it races with
-/// anything else on the host, so a caller whose listener fails to bind should
-/// name the element in its error rather than read it as the regression.
-pub fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|s| s.local_addr())
-        .map(|a| a.port())
-        .expect("no free UDP port")
+/// A UDP port for a listener a test starts later, such as an SRT listener.
+///
+/// The port is below every OS's ephemeral range (Linux from 32768, macOS and
+/// Windows from 49152), so no socket that binds port 0 is handed it while the
+/// listener does not hold it yet. A port from port 0 could be taken by a test
+/// running beside this one, and the listener then failed to start (#1681).
+///
+/// A counter keeps two calls in one process apart, and the process id spreads
+/// processes over the range. A port that is bound right now is skipped; another
+/// process can still take one later.
+pub fn listener_port() -> u16 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let spread = (std::process::id() % 500) * 20;
+    (0..1000)
+        .map(|_| 20_000 + ((spread + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000) as u16)
+        .find(|&port| std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok())
+        .expect("no free UDP port for a listener")
 }
 
 /// What takes one entry of a GPU Vision Mixer input's answer to a CAPS query.

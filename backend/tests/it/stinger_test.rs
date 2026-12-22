@@ -16,6 +16,7 @@ use rig::*;
 use strom_types::stinger::{StingerLayout, StingerVariant};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn gpu_stingers_land_frame_accurately() {
     if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
@@ -171,6 +172,7 @@ async fn gpu_stingers_land_frame_accurately() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn cpu_stingers_play_classic() {
     if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
@@ -231,6 +233,7 @@ async fn cpu_stingers_play_classic() {
 /// A mask-only clip on the CPU mixer plays as a classic mix across the
 /// matte's movement. It has no graphic: its grey frames never go on air.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_downgraded_mask_never_shows_its_matte() {
     if !common::plugins_available(CODEC_ELEMENTS) {
@@ -272,19 +275,16 @@ async fn a_downgraded_mask_never_shows_its_matte() {
 /// refused rather than wiping the take's pads, and the program the take
 /// ends on is on air with no fade-to-black flagged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn fade_to_black_waits_for_a_stinger() {
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
-    let r = start("ftb", "cpu").await;
-    r.state
-        .stinger_take(&r.flow_id, &r.mixer(), Some(0), None)
-        .await
-        .expect("take");
+    let r = bounded_for("start", START_LIMIT, start("ftb", "cpu")).await;
+    r.take(0).await.expect("take");
     let err = r
-        .state
-        .fade_to_black(&r.flow_id, &r.mixer(), 0)
+        .fade_to_black()
         .await
         .expect_err("fade-to-black during a stinger");
     assert!(err.to_string().contains("stinger"), "{err}");
@@ -306,18 +306,15 @@ async fn fade_to_black_waits_for_a_stinger() {
         "the take's new source is on air"
     );
     // Once the take is over, fade-to-black works.
-    assert!(r
-        .state
-        .fade_to_black(&r.flow_id, &r.mixer(), 0)
-        .await
-        .unwrap());
-    r.state.stop_flow(&r.flow_id).await.unwrap();
+    assert!(r.fade_to_black().await.unwrap());
+    r.stop().await;
 }
 
 /// The park probe on a stinger clip's video path catches the one frame that
 /// parks and takes itself off. Left on, it ran for every frame of every take;
 /// it shows as the parked-frame count moving once per frame of the clip.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_take_plays_with_no_park_probe_on_its_path() {
     if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
@@ -327,7 +324,7 @@ async fn a_take_plays_with_no_park_probe_on_its_path() {
         return;
     }
     let tag = "oneshot";
-    let r = start(tag, "cpu").await;
+    let r = bounded_for("start", START_LIMIT, start(tag, "cpu")).await;
     let player = strom::blocks::builtin::mediaplayer::MEDIA_PLAYER_REGISTRY
         .get(&strom::blocks::builtin::mediaplayer::MediaPlayerKey {
             flow_id: r.flow_id,
@@ -342,10 +339,7 @@ async fn a_take_plays_with_no_park_probe_on_its_path() {
             .load(std::sync::atomic::Ordering::Acquire)
     };
     let before = parked();
-    r.state
-        .stinger_take(&r.flow_id, &r.mixer(), Some(0), None)
-        .await
-        .expect("take");
+    r.take(0).await.expect("take");
     let report = r.wait_for_report(0).await;
     let n = r.clip_frames(0).await;
     assert_eq!(report.frames_arrived, n, "{report:?}");
@@ -358,7 +352,7 @@ async fn a_take_plays_with_no_park_probe_on_its_path() {
         "the park probe saw {moved} frames over a take of {n}: it stayed on the clip's path"
     );
 
-    r.state.stop_flow(&r.flow_id).await.unwrap();
+    r.stop().await;
 }
 
 /// A clip whose first load never delivers a frame is loaded again, and then
@@ -366,6 +360,7 @@ async fn a_take_plays_with_no_park_probe_on_its_path() {
 /// freshly loaded clip's stream through (issue #1069); without the second
 /// load the stinger stayed unready for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_clip_that_delivers_no_frame_is_loaded_again() {
     if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
@@ -400,6 +395,7 @@ async fn a_clip_that_delivers_no_frame_is_loaded_again() {
 /// A flow stopped in the middle of a take releases its pipeline, and the
 /// take left waiting for its clip's end does not touch the next run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn stopping_mid_take_releases_the_pipeline() {
     if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
@@ -413,24 +409,15 @@ async fn stopping_mid_take_releases_the_pipeline() {
     } else {
         "cpu"
     };
-    let r = start("stop", backend).await;
+    let r = bounded_for("start", START_LIMIT, start("stop", backend)).await;
     let pipeline = {
-        let pipelines = r.state.pipelines_read().await;
+        let pipelines = bounded("pipelines_read", r.state.pipelines_read()).await;
         pipelines.get(&r.flow_id).unwrap().pipeline().downgrade()
     };
-    r.state
-        .stinger_take(&r.flow_id, &r.mixer(), Some(1), None)
-        .await
-        .expect("take");
+    r.take(1).await.expect("take");
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    assert!(
-        r.state
-            .stinger_state(&r.flow_id, &r.mixer())
-            .await
-            .unwrap()
-            .running
-    );
-    r.state.stop_flow(&r.flow_id).await.unwrap();
+    assert!(r.stinger_state_now().await.running);
+    r.stop().await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while pipeline.upgrade().is_some() {
         assert!(
@@ -441,22 +428,13 @@ async fn stopping_mid_take_releases_the_pipeline() {
     }
 
     // The next run takes stingers as if nothing had happened.
-    r.state.start_flow(&r.flow_id).await.unwrap();
+    r.restart().await;
     r.wait_until_parked().await;
-    assert!(
-        !r.state
-            .stinger_state(&r.flow_id, &r.mixer())
-            .await
-            .unwrap()
-            .running
-    );
-    r.state
-        .stinger_take(&r.flow_id, &r.mixer(), Some(0), None)
-        .await
-        .expect("take after restart");
+    assert!(!r.stinger_state_now().await.running);
+    r.take(0).await.expect("take after restart");
     let report = r.wait_for_report(0).await;
     assert_eq!(report.frames_arrived, r.clip_frames(0).await, "{report:?}");
-    r.state.stop_flow(&r.flow_id).await.unwrap();
+    r.stop().await;
 }
 
 /// A take whose request is dropped while it cues its clip (the client went
@@ -513,6 +491,7 @@ async fn a_dropped_take_request_still_frees_the_mixer() {
 /// without touching the new run: it neither programs the new mixer nor cuts
 /// its program, and the next take on the new run lands as usual.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_take_outlived_by_a_restart_leaves_the_new_run_alone() {
     if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
@@ -580,6 +559,7 @@ async fn a_take_outlived_by_a_restart_leaves_the_new_run_alone() {
 /// the clip plays), but its report says so, and counts only the frames that
 /// arrived in time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_late_cut_frame_is_reported() {
     if !common::plugins_available(CODEC_ELEMENTS) {
@@ -656,6 +636,7 @@ async fn a_late_cut_frame_is_reported() {
 /// tells clients the fade-to-black ended, and leaves the mixer ready for the
 /// next take.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_take_that_fails_to_program_leaves_the_old_source_on_air() {
     if common::skip_known_ci_failure(
@@ -681,6 +662,9 @@ async fn a_take_that_fails_to_program_leaves_the_old_source_on_air() {
         )
         .await
         .unwrap();
+    // The old source on air first: a flow's first output frames show the
+    // background, not the old source (#1143, #1550).
+    r.wait_for_program(Colour::Red).await;
     assert!(r
         .state
         .fade_to_black(&r.flow_id, &r.mixer(), 0)
@@ -689,7 +673,6 @@ async fn a_take_that_fails_to_program_leaves_the_old_source_on_air() {
     let mut events = r.state.events().subscribe();
 
     strom::state::fail_stinger_programming_for_tests(r.flow_id, true);
-    r.drain().await;
     let err = r
         .state
         .stinger_take(&r.flow_id, &r.mixer(), Some(0), None)
@@ -698,21 +681,55 @@ async fn a_take_that_fails_to_program_leaves_the_old_source_on_air() {
     strom::state::fail_stinger_programming_for_tests(r.flow_id, false);
     assert!(err.to_string().contains("on purpose"), "{err}");
 
+    // The rollback has run. Frames the mixer made while the fade-to-black
+    // held the program black, up to this point and one more frame (the one
+    // it may have been making as the pads changed), are black on purpose:
+    // they are not the old source and not a failure. Everything after is.
+    let rolled_back_at = r
+        .mixer_position_ns()
+        .await
+        .expect("the mixer's position after the failed take");
+    let last_before = rolled_back_at + FRAME_NS;
+    r.drain().await;
+
     // Past where the clip and its cut would have aired: the old source alone,
     // out of black, with no graphic and no cut.
     let frames = r.collect(1800).await;
+    let mut checked = 0;
     for (t, f) in &frames {
+        let right = px(f, 3 * W / 4, H / 2);
+        let left = px(f, W / 4, H / 2);
+        if *t <= last_before {
+            // Names the case when it fails: a frame before the rollback
+            // (a start-up or black frame) against one after it.
+            if colour(right) != Colour::Red || colour(left) != Colour::Red {
+                common::skip_notice(&format!(
+                    "stinger 1550: frame at {t} is not the old source but was made before \
+                     the rollback (mixer position {rolled_back_at}): right {right:?}, left {left:?}"
+                ));
+            }
+            continue;
+        }
+        checked += 1;
         assert_eq!(
-            colour(px(f, 3 * W / 4, H / 2)),
+            colour(right),
             Colour::Red,
-            "frame at {t}: the old source must stay on air"
+            "frame at {t}: the old source must stay on air; right {right:?}, left {left:?}, \
+             the failed take returned at mixer position {rolled_back_at}"
         );
         assert_eq!(
-            colour(px(f, W / 4, H / 2)),
+            colour(left),
             Colour::Red,
-            "frame at {t}: no graphic after a failed take"
+            "frame at {t}: no graphic after a failed take; right {right:?}, left {left:?}, \
+             the failed take returned at mixer position {rolled_back_at}"
         );
     }
+    assert!(
+        checked >= 30,
+        "only {checked} of {} frames came after the rollback (mixer position \
+         {rolled_back_at})",
+        frames.len()
+    );
     let mut ftb_ended = false;
     while let Ok(event) = events.try_recv() {
         if let strom_types::StromEvent::VisionMixerFtbChanged { active: false, .. } = event {
@@ -730,6 +747,7 @@ async fn a_take_that_fails_to_program_leaves_the_old_source_on_air() {
 /// A clip that will not load costs the graphic, not the change: the take
 /// fails, says so, and the program cuts to PVW anyway.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_clip_that_will_not_play_still_changes_the_program() {
     if !common::plugins_available(CODEC_ELEMENTS) {
@@ -773,6 +791,7 @@ async fn a_clip_that_will_not_play_still_changes_the_program() {
 /// 200 ms (six frames) after the frame the mixer was programmed for, cutting
 /// its last frames, and the cut beneath it came early.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_clip_with_early_audio_lands_its_first_video_frame_on_the_take() {
     if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
@@ -836,6 +855,7 @@ async fn a_clip_with_early_audio_lands_its_first_video_frame_on_the_take() {
 /// started instead of decoding the clip a second time: on a 4K ProRes clip
 /// that second decode cost the take most of a second.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_clip_taken_straight_after_it_was_added_is_analysed_once() {
     if !common::plugins_available(CODEC_ELEMENTS) {
@@ -878,6 +898,7 @@ async fn a_clip_taken_straight_after_it_was_added_is_analysed_once() {
 /// each poll, about twenty a second, without ever saying why. The failure
 /// is on the clip, and a reload tries again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_failed_analysis_is_kept_and_shown_until_a_reload() {
     if !common::plugins_available(CODEC_ELEMENTS) {
@@ -939,4 +960,60 @@ async fn a_failed_analysis_is_kept_and_shown_until_a_reload() {
     }
 
     r.state.stop_flow(&r.flow_id).await.unwrap();
+}
+
+/// The deadline helper the stinger tests wrap their awaited calls in fails a
+/// stalled call with the test's and the call's name and the deadline (#1339).
+/// Without it a stalled test ends only when the whole binary is killed, with
+/// nothing saying which call it was in. A helper that dropped the deadline
+/// would let the future run forever, so the guard here fails that case rather
+/// than hanging. No GStreamer in it, so no `gst::init`.
+#[tokio::test]
+async fn a_stalled_call_is_reported_with_its_name_and_deadline() {
+    let limit = std::time::Duration::from_millis(100);
+    let guard = std::time::Duration::from_secs(30);
+
+    let stalled = tokio::time::timeout(
+        guard,
+        within("never_returns", limit, std::future::pending::<()>()),
+    )
+    .await
+    .expect("`within` did not apply its deadline to a call that never completes")
+    .expect_err("a call that never completes cannot succeed");
+    let message = stalled.to_string();
+    assert!(message.contains("never_returns"), "no call name: {message}");
+    assert!(message.contains("100ms"), "no deadline: {message}");
+    // The test's name is the name of the thread the harness runs it on.
+    if let Some(test) = std::thread::current().name() {
+        assert!(message.contains(test), "no test name: {message}");
+    }
+
+    // A call that finishes in time passes its value through.
+    let value = within("ready", limit, async { 7 }).await;
+    assert_eq!(value.unwrap(), 7);
+}
+
+/// [`bounded_for`], the form the tests call, turns a stall into a panic
+/// whose message names the call.
+#[tokio::test]
+async fn a_stalled_bounded_call_panics_with_its_name() {
+    let limit = std::time::Duration::from_millis(100);
+    let guard = std::time::Duration::from_secs(30);
+
+    let task = tokio::spawn(bounded_for(
+        "never_returns",
+        limit,
+        std::future::pending::<()>(),
+    ));
+    let error = tokio::time::timeout(guard, task)
+        .await
+        .expect("`bounded_for` did not apply its deadline")
+        .expect_err("a call that never completes must not return");
+    assert!(error.is_panic(), "the stall was not a panic: {error}");
+    let payload = error.into_panic();
+    let message = payload
+        .downcast_ref::<String>()
+        .expect("a formatted panic message");
+    assert!(message.contains("never_returns"), "no call name: {message}");
+    assert!(message.contains("100ms"), "no deadline: {message}");
 }

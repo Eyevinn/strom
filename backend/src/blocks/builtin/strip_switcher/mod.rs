@@ -49,8 +49,8 @@
 //! An input is *shown* when it is on `program`, on `preview`, or a tile of the
 //! current strip set (with one set: one of the first `strip_inputs` inputs). The
 //! video buffers of an input that is not shown are dropped at the sink pad of
-//! `input_<i>`, before the GPU-to-system download and `videoconvert_<i>`, so a
-//! hidden input costs no download and no conversion. Events still pass. The set
+//! `input_<i>`, before the download and conversion (`cpu`) or the upload
+//! (`gpu`), so a hidden input costs none of them. Events still pass. The set
 //! of shown inputs is computed at build and on every `program`, `preview` and
 //! `strip_set` change; a gate opens before the selector switches to its input
 //! and shuts when no bus and no tile uses the input. See `input_gate`.
@@ -62,6 +62,7 @@
 //!
 //! ```text
 //! queue_i -> input_i -> videoconvert_i -> tee_i        [no tee with one branch]
+//!   (backend = gpu: upload_i -> glconvert_i -> glcaps_i instead of videoconvert_i)
 //!   tee_i.src_0 -> strip compositor (tile i)           [strip_sets = 1, in the strip]
 //!   tee_i.src_0 -> strip_sel_<i mod strip_inputs>.sink_<i div strip_inputs> [strip_sets > 1]
 //!   tee_i -> pgm_queue_i -> selector.sink_i
@@ -77,18 +78,26 @@
 //!
 //! # Backend
 //!
-//! The property `backend` is `cpu` (the default) or `gpu`; any other value is
-//! refused.
+//! The property `backend` is `auto` (the default), `cpu` or `gpu`; any other
+//! value is refused.
 //!
-//! - `cpu`: the strip is composed by the CPU `compositor`. GPU frames are
-//!   downloaded in front of each input's `videoconvert`.
+//! - `auto`: `gpu` when the host has all the GL elements and hardware OpenGL
+//!   (not a software renderer such as llvmpipe), otherwise `cpu`. It never fails
+//!   the build for missing GL, and logs its choice at info. A block with no
+//!   `backend` value is `auto`.
+//! - `cpu`: the strip is composed by the CPU `compositor`, and the selectors and
+//!   the scaling stay in system memory. GPU frames are downloaded in front of
+//!   each input's `videoconvert`.
 //! - `gpu`: the strip is composed by `glvideomixerelement`: each tile has a
 //!   `glupload` and a `glcolorconvert` in front of its mixer pad, and the strip
-//!   is downloaded with `gldownload` behind the mixer. The inputs, the bus
-//!   selectors and the cut stay in system memory, exactly as with `cpu`, so the
+//!   is downloaded with `gldownload` behind the mixer. The program and preview
+//!   buses run on GL memory: an upload per input and bus after its leaky queue,
+//!   the selector and the cut on GL memory, and behind the selector's queue a GL
+//!   scaler that keeps the aspect ratio, then `gldownload` (see `gl_bus`). The
 //!   outputs (`pgm_out`, `prv_out`, `strip_out`) are in system memory on both
 //!   backends, as with the `compositor` block's GPU backend. `gpu` on a host
-//!   without the GL elements fails the build; it does not fall back to `cpu`.
+//!   without the GL elements fails the build; it does not fall back to `cpu`
+//!   (only `auto` does).
 //!
 //! The gate in front of each input is the same on both: a hidden input is
 //! dropped before any upload, download or conversion. See `backend`.
@@ -96,9 +105,11 @@
 mod backend;
 mod builder;
 mod definition;
+mod gl_bus;
 mod input_gate;
 pub mod layout;
 
+pub use backend::{missing_on_this_host, resolve, Backend, Resolved};
 pub use builder::{
     apply_rank, order_patch, program_of, set_program, Settings, StripSwitcherBuilder,
     ACTIVE_INPUT_PROPERTY, AUDIO_PREVIEW_SELECTOR_ID, AUDIO_SELECTOR_ID, PREVIEW_SELECTOR_ID,

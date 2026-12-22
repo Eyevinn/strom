@@ -17,9 +17,10 @@
 //!   owns, so the element can be read back straight after the build.
 //!
 //! `whepclientsrc` (WHEP Input, new implementation) is the one path left
-//! unchecked: it exposes no such property, so its policy is applied to the
-//! child webrtcbin from a `deep-element-added` handler that needs a negotiated
-//! session to observe.
+//! unchecked for the policy: it exposes no such property, so its policy is
+//! applied to the child webrtcbin from a `deep-element-added` handler that
+//! needs a negotiated session to observe. Its TURN server is checked at the
+//! end of this file.
 
 use crate::common;
 
@@ -307,4 +308,55 @@ fn server_policy_reaches_the_element_when_the_block_does_not_override_it() {
         ),
         "relay"
     );
+}
+
+/// `whepclientsrc` is built on webrtcsrc, which has `turn-servers` (a list) and
+/// no `turn-server`. Setting the singular property panicked the build whenever
+/// a TURN server was configured (#1502).
+#[test]
+fn whep_input_whepclientsrc_carries_the_turn_server() {
+    use gstreamer::prelude::*;
+
+    if !webrtc_elements_available(&["whepclientsrc", "liveadder"]) {
+        return;
+    }
+    gstreamer::init().expect("GStreamer initialises");
+
+    let mut properties = impl_props("whepclientsrc", None);
+    properties.insert(
+        "whep_endpoint".to_string(),
+        PropertyValue::String("http://192.0.2.10/whep".to_string()),
+    );
+    let ctx = BlockBuildContext::new(
+        vec!["turn:user:secret@192.0.2.20:3478".to_string()],
+        "all".to_string(),
+    );
+    let built = get_builder("builtin.whep_input")
+        .expect("builder for builtin.whep_input")
+        .build("turn_servers", &properties, &ctx)
+        .unwrap_or_else(|e| panic!("WHEP Input (whepclientsrc) builds: {:?}", e));
+
+    let (_, element) = built
+        .elements
+        .iter()
+        .find(|(id, _)| id.ends_with(":whepclientsrc"))
+        .expect("WHEP Input has a whepclientsrc element");
+
+    // The block exposes a stable bin under that id and keeps the session
+    // whepclientsrc inside it, so the servers are read off that child.
+    let element = match element.downcast_ref::<gstreamer::Bin>() {
+        Some(bin) if !element.has_property("turn-servers") => bin
+            .children()
+            .into_iter()
+            .find(|child| child.has_property("turn-servers"))
+            .expect("the bin holds a whepclientsrc"),
+        _ => element.clone(),
+    };
+
+    let servers: Vec<String> = element
+        .property::<gstreamer::Array>("turn-servers")
+        .iter()
+        .map(|v| v.get::<String>().expect("turn server is a string"))
+        .collect();
+    assert_eq!(servers, vec!["turn://user:secret@192.0.2.20:3478"]);
 }

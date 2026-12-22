@@ -69,14 +69,6 @@ fn link(flow: &mut Flow, from: &str, to: &str) {
     });
 }
 
-/// A free UDP port for the SRT listener.
-fn srt_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|s| s.local_addr())
-        .map(|a| a.port())
-        .expect("no free UDP port for the SRT listener")
-}
-
 fn issue_flow(port: u16) -> Flow {
     let mut flow = Flow::new("latency_redistribute");
     flow.elements.push(elem(
@@ -141,6 +133,7 @@ fn issue_flow(port: u16) -> Flow {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn a_live_flow_into_srt_output_drops_no_frames_to_qos() {
     if common::skip_known_ci_failure(
         &["macos"],
@@ -160,7 +153,7 @@ async fn a_live_flow_into_srt_output_drops_no_frames_to_qos() {
         "missing GStreamer elements: {missing:?}"
     );
 
-    let port = srt_port();
+    let port = common::listener_port();
     let receiver = gst::parse::launch(&format!(
         "srtsrc uri=srt://127.0.0.1:{port}?mode=listener latency=200 ! fakesink sync=false"
     ))

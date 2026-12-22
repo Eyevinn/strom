@@ -12,10 +12,14 @@ use std::sync::Arc;
 use strom_types::{block::*, element::ElementPadRef, PropertyValue};
 use tracing::{debug, error, info, warn};
 
-use super::reconnect::{supervise, watch_webrtcbin, FlowState, Session, SessionWatch};
-use super::stream::{get_pipeline_from_element, setup_stream_with_caps_detection};
+use super::stream::{
+    get_pipeline_from_element, remove_audio_chains, setup_stream_with_caps_detection,
+};
 use super::video::{build_video_slots, VideoSlots};
 use crate::blocks::builtin::webrtc_props::parse_drop_on_latency;
+use crate::blocks::builtin::webrtc_reconnect::{
+    supervise, watch_webrtcbin, FlowState, Session, SessionWatch,
+};
 
 /// Build using the stable whepsrc implementation
 pub(super) fn build_whepsrc(
@@ -482,51 +486,12 @@ impl WhepSession {
                 }
             }
         }
-        // A stream's audio chain is decodebin_N -> stream_audioconvert_N ->
-        // stream_audioresample_N -> a liveadder request pad, behind
-        // stream_identity_N. Video streams free their own elements when their
-        // pad goes away.
-        let id = &self.config.instance_id;
-        let liveadder = self.config.liveadder.upgrade();
-        for n in 0..cut {
-            let probe = format!("{}:decodebin_{}", id, n);
-            if pipeline.by_name(&probe).is_none() {
-                continue;
-            }
-            let names = [
-                format!("{}:stream_identity_{}", id, n),
-                format!("{}:decodebin_{}", id, n),
-                format!("{}:stream_audioconvert_{}", id, n),
-                format!("{}:stream_audioresample_{}", id, n),
-            ];
-            let mut elements = Vec::new();
-            for name in &names {
-                if let Some(element) = pipeline.by_name(name) {
-                    elements.push(element);
-                }
-            }
-            let resample_src = pipeline
-                .by_name(&names[3])
-                .and_then(|e| e.static_pad("src"));
-            let mixer_pad = resample_src.and_then(|pad| pad.peer());
-            for element in &elements {
-                if let Err(e) = element.set_state(gst::State::Null) {
-                    debug!(
-                        "WHEP Input: old audio chain element did not reach NULL: {}",
-                        e
-                    );
-                }
-                if let Err(e) = pipeline.remove(element) {
-                    debug!(
-                        "WHEP Input: could not remove an old audio chain element: {}",
-                        e
-                    );
-                }
-            }
-            if let (Some(liveadder), Some(pad)) = (&liveadder, mixer_pad) {
-                liveadder.release_request_pad(&pad);
-            }
-        }
+        remove_audio_chains(
+            pipeline,
+            &self.config.instance_id,
+            self.config.liveadder.upgrade().as_ref(),
+            cut,
+        );
     }
 }
 
@@ -565,7 +530,7 @@ impl Session for WhepSession {
     }
 
     fn endpoint_answers(&mut self) -> bool {
-        super::reconnect::endpoint_answers(&self.config.whep_endpoint)
+        crate::blocks::builtin::webrtc_reconnect::endpoint_answers(&self.config.whep_endpoint)
     }
 
     fn rebuild(&mut self, generation: u64) -> Result<(), String> {

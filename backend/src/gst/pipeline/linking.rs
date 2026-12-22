@@ -37,15 +37,25 @@ fn adapt_element_link(
 /// Block definition id of the vision mixer.
 const VISION_MIXER_BLOCK_ID: &str = "builtin.vision_mixer";
 
-/// The resolved `element:pad` specs of a vision mixer's output pads, as they
-/// appear as the `from` side of an expanded link. Empty for any other block.
+/// Block definition id of the audio mixer.
+const AUDIO_MIXER_BLOCK_ID: &str = crate::blocks::builtin::mixer::MIXER_BLOCK_ID;
+
+/// Whether `id` is a block whose every output is guarded: a mixing block
+/// (#1429 for the vision mixer, #933 for the audio mixer).
+fn is_mixing_block(id: &str) -> bool {
+    id == VISION_MIXER_BLOCK_ID || id == AUDIO_MIXER_BLOCK_ID
+}
+
+/// The resolved `element:pad` specs of a mixing block's output pads (the vision
+/// mixer's and the audio mixer's), as they appear as the `from` side of an
+/// expanded link. Empty for any other block.
 fn mixer_output_specs(block: &BlockInstance) -> Vec<String> {
-    if block.block_definition_id != VISION_MIXER_BLOCK_ID {
+    if !is_mixing_block(&block.block_definition_id) {
         return Vec::new();
     }
     let outputs = match &block.computed_external_pads {
         Some(pads) => pads.outputs.clone(),
-        None => match crate::blocks::builtin::builtin_definition(VISION_MIXER_BLOCK_ID) {
+        None => match crate::blocks::builtin::builtin_definition(&block.block_definition_id) {
             Some(definition) => definition.external_pads.outputs.clone(),
             None => return Vec::new(),
         },
@@ -729,33 +739,46 @@ impl PipelineManager {
     /// colon, and ends the production on an error from the mixer's block, so the
     /// name never carries the mixer's id.
     ///
-    /// A consumer that is itself a vision mixer is not guarded here: its inputs
+    /// A consumer that is itself a mixing block is not guarded here: a guard
+    /// would turn its own errors into warnings, and a vision mixer's inputs
     /// start with a guard of their own.
+    ///
+    /// Every output of the audio mixer (main, monitor, aux, group) is guarded
+    /// the same way, and those guards also contain `FLUSHING`: the ids are in
+    /// `contain_flushing` (#933).
     pub(super) fn guard_mixer_output_consumers(
         links: Vec<Link>,
         blocks: &[BlockInstance],
     ) -> GuardedLinks {
-        let outputs: std::collections::HashSet<String> =
-            blocks.iter().flat_map(mixer_output_specs).collect();
+        let mut outputs: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        for block in blocks {
+            // The audio mixer's guards also contain FLUSHING (#933).
+            let audio = block.block_definition_id == AUDIO_MIXER_BLOCK_ID;
+            for spec in mixer_output_specs(block) {
+                outputs.insert(spec, audio);
+            }
+        }
         if outputs.is_empty() {
             return GuardedLinks {
                 links,
                 guards: Vec::new(),
+                contain_flushing: Vec::new(),
             };
         }
 
         let mut guarded = Vec::with_capacity(links.len());
         let mut guards: Vec<String> = Vec::new();
+        let mut contain_flushing: Vec<String> = Vec::new();
         for link in links {
-            if !outputs.contains(&link.from) {
+            let Some(&flushing) = outputs.get(&link.from) else {
                 guarded.push(link);
                 continue;
-            }
+            };
             let consumer_element = ElementPadRef::from_string(&link.to).element_id;
             let consumer = blocks
                 .iter()
                 .find(|b| consumer_element.starts_with(&format!("{}:", b.id)));
-            if consumer.is_some_and(|b| b.block_definition_id == VISION_MIXER_BLOCK_ID) {
+            if consumer.is_some_and(|b| is_mixing_block(&b.block_definition_id)) {
                 guarded.push(link);
                 continue;
             }
@@ -769,11 +792,15 @@ impl PipelineManager {
                 from: format!("{}:src", guard_id),
                 to: link.to,
             });
+            if flushing {
+                contain_flushing.push(guard_id.clone());
+            }
             guards.push(guard_id);
         }
         GuardedLinks {
             links: guarded,
             guards,
+            contain_flushing,
         }
     }
 
@@ -954,5 +981,34 @@ mod guard_tests {
         let out = PipelineManager::guard_mixer_output_consumers(links.clone(), &blocks);
         assert_eq!(pairs(&out.links), pairs(&links));
         assert!(out.guards.is_empty());
+    }
+
+    /// The audio mixer's outputs are guarded too, and only those guards also
+    /// contain `FLUSHING` (#933). A vision mixer's guard does not.
+    #[test]
+    fn audio_mixer_output_guards_contain_flushing() {
+        let blocks = vec![
+            block("mix", "builtin.mixer"),
+            block("vm", "builtin.vision_mixer"),
+            block("rec", "builtin.recorder"),
+        ];
+        let links = vec![
+            link("mix:main_out_tee:src_%u", "rec:audio_in:sink"),
+            link("mix:monitor_out_tee:src_%u", "mon:sink"),
+            link("vm:queue_dist_out:src", "pgm:sink"),
+        ];
+        let out = PipelineManager::guard_mixer_output_consumers(links, &blocks);
+        assert_eq!(
+            out.guards,
+            vec![
+                "rec:mixer_out_guard_0",
+                "mon:mixer_out_guard_1",
+                "pgm:mixer_out_guard_2",
+            ]
+        );
+        assert_eq!(
+            out.contain_flushing,
+            vec!["rec:mixer_out_guard_0", "mon:mixer_out_guard_1"]
+        );
     }
 }

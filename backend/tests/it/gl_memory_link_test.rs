@@ -195,6 +195,7 @@ async fn a_system_memory_producer_is_left_alone() {
 /// takes GL memory directly) and is decided by the block's input front from
 /// the negotiated caps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn a_gl_only_producer_reaches_the_video_encoder_block() {
     gstreamer::init().unwrap();
     common::require_elements(GL_ELEMENTS);

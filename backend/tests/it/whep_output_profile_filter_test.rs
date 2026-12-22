@@ -26,7 +26,7 @@ use crate::common;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -181,19 +181,74 @@ a=rtpmap:96 VP8/90000\r\n\
 a=rtcp-fb:96 nack\r\n\
 a=rtcp-fb:96 nack pli\r\n";
 
-/// POST `offer` to the block's internal WHEP endpoint and return the status
-/// line. Retries until the sink's HTTP server is listening.
-fn post_offer(port: u16, offer: &str) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
+/// What came back from the block's WHEP endpoint, or what went wrong asking.
+/// The helper used to return the first line of the response and turn every
+/// failure into `""`, so a read timeout and a connection closed with no
+/// reply looked the same (#1548).
+#[derive(Debug)]
+enum OfferOutcome {
+    /// The sink's HTTP server never accepted a connection.
+    ConnectFailed(String),
+    /// The request could not be sent.
+    SendFailed(String),
+    /// Nothing was read before the read timeout.
+    ReadTimeout(Duration),
+    /// The server closed the connection without a byte.
+    ClosedWithNoBytes,
+    /// A read failed with no bytes read, and it was not a timeout.
+    ReadFailed(String),
+    /// A response arrived: its status line and the start of its body.
+    Response { status: String, body_start: String },
+}
+
+impl OfferOutcome {
+    /// `Ok` only for a 201 answer.
+    fn check(&self) -> Result<(), String> {
+        match self {
+            OfferOutcome::Response { status, .. } if status.contains(" 201 ") => Ok(()),
+            OfferOutcome::Response { status, body_start } => Err(format!(
+                "offer not accepted: status line {:?}, body starts {:?}",
+                status, body_start
+            )),
+            OfferOutcome::ConnectFailed(e) => {
+                Err(format!("offer not sent: could not connect: {}", e))
+            }
+            OfferOutcome::SendFailed(e) => Err(format!("offer not sent: write failed: {}", e)),
+            OfferOutcome::ReadTimeout(limit) => Err(format!(
+                "offer not answered: no byte read within the {:?} read timeout",
+                limit
+            )),
+            OfferOutcome::ClosedWithNoBytes => {
+                Err("offer not answered: the server closed the connection with no reply".into())
+            }
+            OfferOutcome::ReadFailed(e) => Err(format!("offer not answered: read failed: {}", e)),
+        }
+    }
+}
+
+/// How long `post_offer` waits for the sink's HTTP server to accept, and how
+/// long it waits for a reply after that.
+const CONNECT_WAIT: Duration = Duration::from_secs(10);
+const REPLY_WAIT: Duration = Duration::from_secs(10);
+
+/// POST `offer` to the block's internal WHEP endpoint. Retries the connect
+/// until the sink's HTTP server is listening, then says what happened.
+fn post_offer(port: u16, offer: &str) -> OfferOutcome {
+    let deadline = Instant::now() + CONNECT_WAIT;
     let mut stream = loop {
         match TcpStream::connect(("127.0.0.1", port)) {
             Ok(s) => break s,
             Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => panic!("WHEP endpoint on port {} never listened: {}", port, e),
+            Err(e) => {
+                return OfferOutcome::ConnectFailed(format!(
+                    "WHEP endpoint on port {} never listened within {:?}: {}",
+                    port, CONNECT_WAIT, e
+                ))
+            }
         }
     };
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(REPLY_WAIT))
         .expect("read timeout");
     let request = format!(
         "POST /whep/endpoint HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/sdp\r\n\
@@ -202,10 +257,36 @@ fn post_offer(port: u16, offer: &str) -> String {
         offer.len(),
         offer
     );
-    stream.write_all(request.as_bytes()).expect("send offer");
-    let mut response = String::new();
-    let _ = stream.read_to_string(&mut response);
-    response.lines().next().unwrap_or_default().to_string()
+    if let Err(e) = stream.write_all(request.as_bytes()) {
+        return OfferOutcome::SendFailed(e.to_string());
+    }
+    let mut bytes = Vec::new();
+    let read = stream.read_to_end(&mut bytes);
+    if bytes.is_empty() {
+        return match read {
+            Ok(_) => OfferOutcome::ClosedWithNoBytes,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                OfferOutcome::ReadTimeout(REPLY_WAIT)
+            }
+            Err(e) => OfferOutcome::ReadFailed(e.to_string()),
+        };
+    }
+    // A reply that was cut short still carries its status line.
+    let response = String::from_utf8_lossy(&bytes);
+    let status = response.lines().next().unwrap_or_default().to_string();
+    let body_start: String = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap_or_default()
+        .chars()
+        .take(200)
+        .collect();
+    OfferOutcome::Response { status, body_start }
 }
 
 /// What one viewer got from the block.
@@ -219,9 +300,26 @@ struct Viewer {
     /// The sink's `video-caps` once the input's caps arrived: what it may
     /// offer viewers.
     video_caps: String,
-    /// Anything that went wrong along the way.
+    /// `Err` with what happened if the offer did not get a 201 answer. Check
+    /// it before the media assertions: nothing else can be right then.
+    offer: Result<(), String>,
+    /// Anything that went wrong along the way, with times in seconds from the
+    /// start of the helper.
     problems: Vec<String>,
 }
+
+impl Viewer {
+    /// Fail on the offer first, with what the helper saw.
+    fn assert_offer_accepted(&self) {
+        if let Err(e) = &self.offer {
+            panic!("{} ({:?})", e, self.problems);
+        }
+    }
+}
+
+/// How long a viewer may take to get its first payloaded buffer. Returns as
+/// soon as one arrives, so only a failing run waits this long.
+const PAYLOAD_WAIT: Duration = Duration::from_secs(30);
 
 /// What reaches the WHEP Output block's video input.
 enum Input<'a> {
@@ -361,14 +459,30 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
             Some(false.to_value())
         });
     }
+    // Set before the pipeline goes to NULL, so a consumer removed by the
+    // teardown is told apart from one removed while the test still waits (#1500).
+    let tearing_down = Arc::new(AtomicBool::new(false));
+    let removed_early = Arc::new(AtomicBool::new(false));
+    let t0 = Instant::now();
     {
         let problems = problems.clone();
+        let tearing_down = tearing_down.clone();
+        let removed_early = removed_early.clone();
         sink.connect("consumer-removed", false, move |values| {
             let consumer_id = values[1].get::<String>().unwrap_or_default();
-            problems
-                .lock()
-                .unwrap()
-                .push(format!("consumer {} removed", consumer_id));
+            let when = if tearing_down.load(Ordering::SeqCst) {
+                "during teardown"
+            } else {
+                removed_early.store(true, Ordering::SeqCst);
+                "while the test was still waiting"
+            };
+            let line = format!(
+                "consumer {} removed {} at +{:.3?}",
+                consumer_id,
+                when,
+                t0.elapsed()
+            );
+            problems.lock().unwrap().push(line);
             None
         });
     }
@@ -377,19 +491,31 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
         .set_state(gst::State::Playing)
         .expect("pipeline goes to PLAYING");
 
-    let status = post_offer(port, offer);
-    if !status.contains(" 201 ") {
-        problems
-            .lock()
-            .unwrap()
-            .push(format!("offer answered with {:?}", status));
-    }
+    let posted_at = t0.elapsed();
+    let outcome = post_offer(port, offer);
+    let offer_result = outcome.check();
+    problems.lock().unwrap().push(format!(
+        "offer POST sent at +{:.3?}, returned at +{:.3?}: {:?}",
+        posted_at,
+        t0.elapsed(),
+        outcome
+    ));
 
-    // Keyframes come every 15 frames, so the first one reaches the viewer's
-    // session within about half a second of it starting.
+    // Wait for the state, not for a time: the first payloaded buffer. On a
+    // healthy machine it comes within about half a second (a keyframe every 15
+    // frames), but a loaded macOS runner took longer than the 5 s this used to
+    // wait (#1500). The deadline only bounds a session that never produces a
+    // buffer, and the failure message names it. The wait also ends at once if
+    // the session is removed, since no buffer can follow.
     let bus = pipeline.bus().expect("pipeline bus");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && payloaded.load(Ordering::Relaxed) == 0 {
+    let started = Instant::now();
+    let deadline = started + PAYLOAD_WAIT;
+    // A refused or unanswered offer ends the wait too: no session exists.
+    while offer_result.is_ok()
+        && Instant::now() < deadline
+        && payloaded.load(Ordering::Relaxed) == 0
+        && !removed_early.load(Ordering::SeqCst)
+    {
         if let Some(msg) = bus.timed_pop_filtered(
             gst::ClockTime::from_mseconds(100),
             &[gst::MessageType::Error],
@@ -404,6 +530,20 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
         }
     }
 
+    if payloaded.load(Ordering::Relaxed) == 0 {
+        let (_, current, pending) = pipeline.state(gst::ClockTime::ZERO);
+        problems.lock().unwrap().push(format!(
+            "no payloaded buffer after {:?} (limit {:?}); payloaders created: {}; \
+             session removed early: {}; pipeline state {:?} pending {:?}",
+            started.elapsed(),
+            PAYLOAD_WAIT,
+            payloaders.lock().unwrap().len(),
+            removed_early.load(Ordering::SeqCst),
+            current,
+            pending
+        ));
+    }
+
     let payloader_caps = payloaders
         .lock()
         .unwrap()
@@ -415,6 +555,7 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
     let level = structure.and_then(|s| s.get::<String>("level").ok());
     let media_type = structure.map(|s| s.name().to_string());
     let video_caps = sink.property::<gst::Caps>("video-caps").to_string();
+    tearing_down.store(true, Ordering::SeqCst);
     let _ = pipeline.set_state(gst::State::Null);
     let problems = problems.lock().unwrap().clone();
     Viewer {
@@ -422,16 +563,19 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
         level,
         media_type,
         video_caps,
+        offer: offer_result,
         problems,
     }
 }
 
 #[test]
+#[serial_test::serial(gl)]
 fn baseline_offer_gets_high_profile_video() {
     if !plugins_available() {
         return;
     }
     let viewer = viewer_payloaded_buffers(Some("high"), 320, 240, 30);
+    viewer.assert_offer_accepted();
     assert!(
         viewer.payloaded > 0,
         "a viewer offering H.264 Baseline got no High profile video \
@@ -444,11 +588,13 @@ fn baseline_offer_gets_high_profile_video() {
 /// 720p at 60 fps is level 3.2, one step above the 3.1 every Chrome H.264
 /// payload type offers.
 #[test]
+#[serial_test::serial(gl)]
 fn level_3_1_offer_gets_720p60_video() {
     if !plugins_available() {
         return;
     }
     let viewer = viewer_payloaded_buffers(Some("high"), 1280, 720, 60);
+    viewer.assert_offer_accepted();
     assert_eq!(
         viewer.level.as_deref(),
         Some("3.2"),
@@ -469,6 +615,7 @@ fn level_3_1_offer_gets_720p60_video() {
 /// level list: without the strip, x264enc refuses 1080p ("Frame size larger
 /// than level 31 allows") and the viewer gets nothing.
 #[test]
+#[serial_test::serial(gl)]
 fn level_3_1_offer_gets_1080p_video_encoded_by_the_block() {
     if common::skip_known_ci_failure(
         &["windows"],
@@ -480,6 +627,7 @@ fn level_3_1_offer_gets_1080p_video_encoded_by_the_block() {
         return;
     }
     let viewer = viewer_payloaded_buffers(None, 1920, 1080, 30);
+    viewer.assert_offer_accepted();
     assert!(
         viewer.payloaded > 0,
         "a viewer offering H.264 level 3.1 got no 1080p video from the \
@@ -499,11 +647,13 @@ fn level_3_1_offer_gets_1080p_video_encoded_by_the_block() {
 /// Fails if the block's VP8 output cannot be payloaded, or if WHEP Output
 /// stops passing encoded VP8 through to a viewer.
 #[test]
+#[serial_test::serial(gl)]
 fn vp8_offer_gets_vp8_from_the_video_encoder_block() {
     if !plugins_available() || !common::plugins_available(&["vp8enc", "rtpvp8pay"]) {
         return;
     }
     let viewer = viewer_payloaded(Input::Vp8Block, VP8_OFFER, 320, 240, 30);
+    viewer.assert_offer_accepted();
     assert!(
         viewer.payloaded > 0,
         "a viewer offering VP8 got no VP8 from the Video Encoder block \
@@ -518,11 +668,13 @@ fn vp8_offer_gets_vp8_from_the_video_encoder_block() {
 /// WHEP Output stops limiting `video-caps` to encoded VP8 input (it then logs
 /// "Unknown video codec" and keeps every codec in `video-caps`).
 #[test]
+#[serial_test::serial(gl)]
 fn browser_offer_gets_vp8_from_the_video_encoder_block() {
     if !plugins_available() || !common::plugins_available(&["vp8enc", "rtpvp8pay"]) {
         return;
     }
     let viewer = viewer_payloaded(Input::Vp8Block, BROWSER_OFFER, 320, 240, 30);
+    viewer.assert_offer_accepted();
     assert_eq!(
         viewer.video_caps, "video/x-vp8",
         "WHEP Output did not limit video-caps to the VP8 that arrived ({:?})",

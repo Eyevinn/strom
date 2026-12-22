@@ -710,12 +710,12 @@ pub async fn delete_directory(
     request_body = MediaDownloadRequest,
     responses(
         (status = 202, description = "Download started", body = MediaDownloadJob),
-        (status = 400, description = "Invalid URL, path or file name", body = ErrorResponse),
+        (status = 400, description = "Invalid URL, path, file name or request header", body = ErrorResponse),
         (status = 403, description = "The URL leads to an address downloads may not connect to", body = ErrorResponse),
         (status = 404, description = "Target directory not found", body = ErrorResponse),
         (status = 409, description = "The file exists and overwrite is not set, or another download is writing it", body = ErrorResponse),
         (status = 413, description = "The file is larger than the configured limit", body = ErrorResponse),
-        (status = 422, description = "The request failed validation (URL or file name too long)", body = ErrorResponse),
+        (status = 422, description = "The request failed validation (URL or file name too long, or more than 8 headers)", body = ErrorResponse),
         (status = 502, description = "The remote server failed or answered with an error", body = ErrorResponse),
         (status = 504, description = "The remote server did not answer in time", body = ErrorResponse)
     )
@@ -757,12 +757,13 @@ pub async fn download_url(
     path = "/api/media/downloads",
     tag = "Media",
     responses(
-        (status = 200, description = "Downloads, oldest first", body = MediaDownloadListResponse)
+        (status = 200, description = "Downloads, oldest first, and the largest file a download may write", body = MediaDownloadListResponse)
     )
 )]
 pub async fn list_downloads(State(state): State<AppState>) -> Json<MediaDownloadListResponse> {
     Json(MediaDownloadListResponse {
         downloads: state.media_downloads().list(),
+        download_max_bytes: state.media_downloads().settings().max_bytes,
     })
 }
 

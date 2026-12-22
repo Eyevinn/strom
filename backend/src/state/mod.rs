@@ -145,6 +145,8 @@ struct AppStateInner {
     relays: parking_lot::RwLock<crate::relay::Relays>,
     /// Whether locally bound ports are reachable from outside.
     reachability: parking_lot::Mutex<crate::capabilities::ReachabilitySettings>,
+    /// Whether the fault injection route is on. Off until main switches it on.
+    fault_injection: std::sync::atomic::AtomicBool,
 }
 
 /// Pick the ramp_ms that should apply to a single property in a batched
@@ -215,6 +217,7 @@ impl AppState {
                 port_probe: parking_lot::Mutex::new(true),
                 relays: parking_lot::RwLock::new(Default::default()),
                 reachability: parking_lot::Mutex::new(Default::default()),
+                fault_injection: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -377,6 +380,22 @@ impl AppState {
     /// once from main after the configuration is loaded.
     pub fn set_reachability(&self, settings: crate::capabilities::ReachabilitySettings) {
         *self.inner.reachability.lock() = settings;
+    }
+
+    /// Switch the fault injection route (`POST /api/flows/{id}/debug/fault`)
+    /// on or off. Called once from main after the configuration is loaded.
+    /// Testing only.
+    pub fn set_fault_injection(&self, enabled: bool) {
+        self.inner
+            .fault_injection
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the fault injection route is on.
+    pub fn fault_injection_enabled(&self) -> bool {
+        self.inner
+            .fault_injection
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// What this Strom can do on the network it runs on.
@@ -749,9 +768,11 @@ impl AppState {
                     }
                     flow.properties.ntp_info = pipeline.get_ntp_info();
                     flow.properties.thread_priority_status = pipeline.get_thread_priority_status();
+                    flow.block_health = pipeline.get_block_health();
                 } else {
                     // Clear runtime-only status when no pipeline is running
                     flow.set_gst_state(None);
+                    flow.block_health.clear();
                     flow.properties.thread_priority_status = None;
                     flow.properties.clock_sync_status = None;
                     flow.properties.ptp_info = None;
@@ -783,9 +804,11 @@ impl AppState {
                 }
                 flow.properties.ntp_info = pipeline.get_ntp_info();
                 flow.properties.thread_priority_status = pipeline.get_thread_priority_status();
+                flow.block_health = pipeline.get_block_health();
             } else {
                 // Clear runtime-only status when no pipeline is running
                 flow.set_gst_state(None);
+                flow.block_health.clear();
                 flow.properties.thread_priority_status = None;
                 flow.properties.clock_sync_status = None;
                 flow.properties.ptp_info = None;
@@ -1169,6 +1192,7 @@ impl AppState {
 
         // Set thread registry for CPU monitoring
         manager.set_thread_registry(self.inner.thread_registry.clone());
+        manager.set_whip_session_manager(self.inner.whip_session_manager.clone());
 
         // Allocate CPU core for SingleCore affinity
         if matches!(
