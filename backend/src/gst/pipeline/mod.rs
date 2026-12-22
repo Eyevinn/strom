@@ -331,9 +331,10 @@ impl Drop for PipelineManager {
             lifecycle::NULL_STATE_TIMEOUT,
         ) {
             error!(
-                "Pipeline '{}': set_state(NULL) on drop did not complete within {}s — abandoning it, its resources will leak",
+                "Pipeline '{}': set_state(NULL) on drop did not complete within {}s — abandoning it, its resources will leak. Elements still above NULL: {}",
                 self.flow_name,
-                lifecycle::NULL_STATE_TIMEOUT.as_secs()
+                lifecycle::NULL_STATE_TIMEOUT.as_secs(),
+                lifecycle::elements_above_null(&self.pipeline)
             );
         }
     }
@@ -489,6 +490,54 @@ mod tests {
         start_playing(&mut manager);
         manager.stop().unwrap();
         assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// A stop whose `set_state(Null)` misses its deadline names what is still
+    /// up in the error it returns (#1647).
+    ///
+    /// The wedge is the stream lock of the sink's pad: deactivating a pad takes
+    /// it, so the sink cannot leave PAUSED for as long as it is held.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_that_times_out_names_the_wedged_element() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mut manager = build_test_manager(EventBroadcaster::default());
+        start_playing(&mut manager);
+        let sink = manager.pipeline.by_name("sink").unwrap();
+        let pad = sink.static_pad("sink").unwrap().downgrade();
+
+        // The lock is held on its own thread, which lets go when `release` is
+        // dropped (so also if this test panics) and after a minute at the
+        // latest, so that a stop that ignored its deadline cannot hang the run.
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let pad = pad.upgrade().expect("the sink pad");
+            let _stream_lock = pad.stream_lock();
+            locked_tx.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(60));
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the stream lock was not taken");
+
+        let result = manager.stop_with_deadline(Duration::from_secs(1));
+
+        drop(release);
+        holder.join().unwrap();
+        // The abandoned state change finishes once the lock is free.
+        test_utils::poll_until(
+            || manager.pipeline.current_state() == gst::State::Null,
+            Duration::from_millis(10),
+            Duration::from_secs(10),
+            "the pipeline did not reach NULL after the stream lock was released",
+        );
+
+        let Err(PipelineError::StateChange(message)) = result else {
+            panic!("expected the stop to time out, got {result:?}");
+        };
+        assert!(message.contains("sink (fakesink) "), "{message}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
