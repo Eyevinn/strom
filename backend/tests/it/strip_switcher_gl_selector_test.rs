@@ -28,9 +28,11 @@
 //!   and stall the whole `it` binary. The pipeline is leaked instead.
 //! * No blended or stale frame. Each frame decodes to one input and a clean
 //!   counter; after the first frame of the new input no frame of another input
-//!   follows; counters of one input never go back; the first frame of the new
-//!   input was not made before the cut (a frame of an input that was already
-//!   shown may be a few frames old, one that was hidden may not).
+//!   follows; counters of one input never go back. The first frame of an input
+//!   that was hidden passed the input's gate at or after the cut was asked for
+//!   (a probe behind the gate records when; the time the source made the frame
+//!   also holds how late a loaded runner was in bringing it to the gate, #1631).
+//!   The first frame of an input that was already shown may be a few frames old.
 //! * Video spacing unchanged. The program's and preview's timestamps step by one
 //!   frame interval (`videorate` makes the grid) and the output never pauses for
 //!   a second.
@@ -61,7 +63,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::strip_switcher::{
@@ -238,8 +240,56 @@ fn the_gpu_backend_carries_gl_memory_on_the_selectors_and_scales_before_the_down
     }
 }
 
+/// Frames per input whose gate pass is recorded: ten minutes at 25 fps.
+const GATE_SLOTS: usize = 15_000;
+
+/// When each frame of one input passed the input's gate, by the frame counter,
+/// which the source writes into the buffer's offset. A slot holds the
+/// nanoseconds since `epoch`, 0 for a frame that has not passed.
+struct GatePasses {
+    epoch: Instant,
+    at: Vec<AtomicU64>,
+}
+
+impl GatePasses {
+    /// Watch the src pad of the block's `input_<i>`. The gate is a probe on that
+    /// element's sink pad, so only buffers the gate let through get here.
+    fn watch(pad: &gst::Pad) -> Arc<Self> {
+        let passes = Arc::new(GatePasses {
+            epoch: Instant::now(),
+            at: (0..GATE_SLOTS).map(|_| AtomicU64::new(0)).collect(),
+        });
+        let p = passes.clone();
+        // A BUFFER probe of the test only: the time of a gate pass can be seen
+        // nowhere else. Per buffer: the clock and one atomic store.
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(buffer) = info.buffer() {
+                let slot = usize::try_from(buffer.offset())
+                    .ok()
+                    .and_then(|counter| p.at.get(counter));
+                if let Some(slot) = slot {
+                    let ns = p.epoch.elapsed().as_nanos() as u64;
+                    slot.store(ns.max(1), Ordering::SeqCst);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+        passes
+    }
+
+    /// When the frame with `counter` passed the gate, if it did.
+    fn passed(&self, counter: u64) -> Option<Instant> {
+        let slot = self.at.get(usize::try_from(counter).ok()?)?;
+        match slot.load(Ordering::SeqCst) {
+            0 => None,
+            ns => Some(self.epoch + Duration::from_nanos(ns)),
+        }
+    }
+}
+
 struct Source {
     made: Arc<Mutex<Vec<Instant>>>,
+    gate: Arc<GatePasses>,
 }
 
 fn pad_of(pipeline: &gst::Pipeline, id: &str, pad: &str) -> gst::Pad {
@@ -501,6 +551,7 @@ fn start_video_source(
     pipeline.add(&src).unwrap();
     let queue_sink = pad_of(pipeline, &format!("t:queue_{}", input), "sink");
     src.static_pad("src").unwrap().link(&queue_sink).unwrap();
+    let gate = GatePasses::watch(&pad_of(pipeline, &format!("t:input_{}", input), "src"));
     let made: Arc<Mutex<Vec<Instant>>> = Arc::default();
     let m = made.clone();
     // The thread holds the appsrc weakly: it must not keep the pipeline alive.
@@ -518,7 +569,9 @@ fn start_video_source(
                 std::thread::sleep(wait);
             }
             let Some(src) = weak.upgrade() else { return };
-            let buffer = gst::Buffer::from_slice(paint(input, counter));
+            let mut buffer = gst::Buffer::from_slice(paint(input, counter));
+            // The key of the gate passes (see `GatePasses`).
+            buffer.get_mut().expect("a new buffer").set_offset(counter);
             // Recorded before the push: the frame is made no later than this.
             m.lock().unwrap().push(Instant::now());
             if src.push_buffer(buffer).is_err() {
@@ -527,7 +580,7 @@ fn start_video_source(
             counter += 1;
         }
     });
-    (Source { made }, handle)
+    (Source { made, gate }, handle)
 }
 
 fn start_audio_source(pipeline: &gst::Pipeline, input: usize) {
@@ -556,6 +609,17 @@ fn made_with(src: &Source, residue: u64) -> Option<(u64, Instant)> {
     }
 }
 
+/// What the first frame of the new input is held to.
+#[derive(Clone, Copy)]
+enum FirstFrame {
+    /// The input was shown before the cut, so frames of it were in flight: the
+    /// frame may have been made this long before the cut was asked for.
+    MadeWithin(Duration),
+    /// The input was hidden: the frame passed its gate at or after the moment
+    /// the cut was asked for.
+    GatedAfterAsk,
+}
+
 /// What one output (program or preview) must show, and what it has shown.
 struct Check {
     name: &'static str,
@@ -564,9 +628,13 @@ struct Check {
     target: usize,
     seen_new: bool,
     asked: Instant,
-    /// How long before the cut the first frame of the new input may have been
-    /// made.
-    made_slack: Duration,
+    /// The bound on the first frame of the new input of this cut.
+    first: FirstFrame,
+    /// Cuts to a hidden input whose first frame passed the gate after the ask.
+    gate_checked: u64,
+    /// Of those, the ones made more than a frame period before the ask: the
+    /// runner was late in bringing the frame to the gate.
+    late_to_gate: u64,
     /// When `set_program` returned for this cut: the selector had switched.
     switched: Option<Instant>,
     last: Option<(usize, u64)>,
@@ -585,7 +653,9 @@ impl Check {
             target: input,
             seen_new: true,
             asked: Instant::now(),
-            made_slack: Duration::ZERO,
+            first: FirstFrame::MadeWithin(Duration::ZERO),
+            gate_checked: 0,
+            late_to_gate: 0,
             switched: None,
             last: None,
             last_pts: None,
@@ -595,12 +665,12 @@ impl Check {
         }
     }
 
-    fn arm(&mut self, target: usize, asked: Instant, made_slack: Duration) {
+    fn arm(&mut self, target: usize, asked: Instant, first: FirstFrame) {
         self.old = self.target;
         self.target = target;
         self.seen_new = false;
         self.asked = asked;
-        self.made_slack = made_slack;
+        self.first = first;
         self.switched = None;
     }
 
@@ -631,6 +701,74 @@ impl Check {
         Ok(())
     }
 
+    /// The first frame of the new input is not a stale one.
+    fn check_first_frame(
+        &mut self,
+        source: &Source,
+        input: usize,
+        counter: u64,
+        made: Instant,
+        f: &Frame,
+    ) -> Result<(), String> {
+        let asked = self.asked;
+        // Times after the cut was asked for, to tell a frame that was queued
+        // ahead of the gate from one that came after the switch.
+        let after_ask = |t: Instant| t.saturating_duration_since(asked);
+        let made_before = asked.saturating_duration_since(made);
+        let why = match self.first {
+            FirstFrame::MadeWithin(slack) => {
+                if made + slack >= asked {
+                    return Ok(());
+                }
+                format!(
+                    "was made {:?} before the cut was asked for (allowed {:?})",
+                    made_before, slack
+                )
+            }
+            FirstFrame::GatedAfterAsk => match source.gate.passed(counter) {
+                Some(passed) if passed >= asked => {
+                    self.gate_checked += 1;
+                    if made_before > FRAME {
+                        self.late_to_gate += 1;
+                        say(&format!(
+                            "strip switcher GL selectors: {}: runner lag, not a stale frame: \
+                             input {} counter {} was made {:?} before the cut was asked for \
+                             and passed the gate {:?} after it",
+                            self.name,
+                            input,
+                            counter,
+                            made_before,
+                            after_ask(passed)
+                        ));
+                    }
+                    return Ok(());
+                }
+                Some(passed) => format!(
+                    "passed the gate {:?} before the cut was asked for, while the input was \
+                     hidden (made {:?} before it)",
+                    asked.saturating_duration_since(passed),
+                    made_before
+                ),
+                None => format!(
+                    "was never seen passing the gate (made {:?} before the cut was asked for)",
+                    made_before
+                ),
+            },
+        };
+        Err(format!(
+            "{}: stale frame: the first frame of input {} (counter {}, pts {:?}) {}; the \
+             selector had switched {:?} after the cut was asked for; the frame reached the tap \
+             {:?} after it",
+            self.name,
+            input,
+            counter,
+            f.pts,
+            why,
+            self.switched.map(after_ask),
+            after_ask(f.at)
+        ))
+    }
+
     fn feed(&mut self, f: Frame, sources: &[Source]) -> Result<(), String> {
         let name = self.name;
         let (input, residue) = match f.decoded {
@@ -651,26 +789,7 @@ impl Check {
             }
         } else if input == self.target {
             self.seen_new = true;
-            if made + self.made_slack < self.asked {
-                let before = self.asked.saturating_duration_since(made);
-                // Times after the cut was asked for, to tell a frame that was
-                // queued ahead of the gate from one that came after the switch.
-                let after_ask = |t: Instant| t.saturating_duration_since(self.asked);
-                let switched = self.switched.map(after_ask);
-                return Err(format!(
-                    "{}: stale frame: the first frame of input {} (counter {}, pts {:?}) was made \
-                     {:?} before the cut was asked for (allowed {:?}); the selector had switched \
-                     {:?} after the cut was asked for; the frame reached the tap {:?} after it",
-                    name,
-                    input,
-                    counter,
-                    f.pts,
-                    before,
-                    self.made_slack,
-                    switched,
-                    after_ask(f.at)
-                ));
-            }
+            self.check_first_frame(&sources[input], input, counter, made, &f)?;
         } else if input != self.old {
             return Err(format!(
                 "{}: a frame of input {}, neither the old {} nor the new {}",
@@ -1126,26 +1245,23 @@ fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
         }
         let new_program = (program + 1 + (n / 2) % 3) % INPUTS;
         let new_preview = (preview + 1 + (n / 3) % 3) % INPUTS;
-        // An input is shown when it is on a bus or a tile of set 0. A frame of
-        // one that was hidden cannot have been made before the cut; one that was
-        // shown may have frames in flight. A frame can also wait a few
-        // milliseconds in the input's queue before the gate opens; one that was
-        // processed while the input was hidden is at least a frame (40 ms) older.
-        // A hidden input's gate is shut, and the gate drops a frame when the
-        // frame reaches it, not when it is made: the newest frame made before
-        // the cut can still wait in the input's queue (a plain `queue` in front of
-        // the gate) when the gate opens, and on a loaded runner (software GL,
-        // two cuts at once) its thread may run late. That frame is up to one
-        // frame period old when the cut is asked for, so a period is the bound:
-        // a frame older than that is not the newest one, and the gate drops
-        // every frame it sees while shut. 20 ms (half a period) failed in CI at
-        // 24 ms (round 27, input 2 hidden). The CPU test's eighth of a period
-        // is for its own timing and path.
+        // An input is shown when it is on a bus or a tile of set 0. A hidden
+        // input's gate is shut, so the first frame of one passes the gate after
+        // the cut was asked for. It may have been made well before: the gate
+        // drops a frame when the frame reaches it, and on a loaded runner
+        // (software GL, two cuts at once) the thread of the input's queue may
+        // run late (#1631). One that was shown may have frames in flight.
         let shown = |i: usize| i == program || i == preview || i / STRIP_INPUTS == 0;
-        let slack = |i: usize| if shown(i) { FRAME * 5 } else { FRAME };
+        let first = |i: usize| {
+            if shown(i) {
+                FirstFrame::MadeWithin(FRAME * 5)
+            } else {
+                FirstFrame::GatedAfterAsk
+            }
+        };
         let asked = Instant::now();
-        checks[0].arm(new_program, asked, slack(new_program));
-        checks[1].arm(new_preview, asked, slack(new_preview));
+        checks[0].arm(new_program, asked, first(new_program));
+        checks[1].arm(new_preview, asked, first(new_preview));
         // Both cuts at once, each on a thread of its own, so that a hang in the
         // selector's lock is a timeout here and not a stuck test.
         let p = spawn_bounded(format!("round {} program cut", n), {
@@ -1228,9 +1344,17 @@ fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
             "strip switcher GL selectors: {}: {} frames, longest gap {:?}",
             c.name, c.frames, c.max_gap
         ));
+        say(&format!(
+            "strip switcher GL selectors: {}: {} cuts to a hidden input gated after the ask, \
+             {} of them late to the gate",
+            c.name, c.gate_checked, c.late_to_gate
+        ));
     }
     assert_eq!(cuts, 2 * ROUNDS);
     assert!(sent >= 200, "only {} QoS events were sent", sent);
+    // Or the check of the gate pass never ran.
+    let gate_checked: u64 = checks.iter().map(|c| c.gate_checked).sum();
+    assert!(gate_checked > 0, "no cut went to a hidden input");
     for c in &checks {
         assert!(
             c.frames >= ROUNDS as u64 * 3,
