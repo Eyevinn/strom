@@ -69,7 +69,10 @@ pub(super) fn elements_above_null(pipeline: &gst::Pipeline) -> String {
                 above.clear();
                 continue;
             }
-            Err(gst::IteratorError::Error) => break,
+            Err(gst::IteratorError::Error) => {
+                above.push("(walk stopped: iterator error)".to_string());
+                break;
+            }
         };
         let current = element.current_state();
         if current > gst::State::Null {
@@ -451,6 +454,15 @@ impl PipelineManager {
 
     /// Stop the pipeline (set to NULL state).
     pub fn stop(&mut self) -> Result<PipelineState, PipelineError> {
+        self.stop_with_deadline(NULL_STATE_TIMEOUT)
+    }
+
+    /// [`Self::stop`], with the time it gives `set_state(Null)`, so that a test
+    /// can reach the timeout without waiting [`NULL_STATE_TIMEOUT`].
+    pub(super) fn stop_with_deadline(
+        &mut self,
+        null_deadline: Duration,
+    ) -> Result<PipelineState, PipelineError> {
         info!("Stopping pipeline: {}", self.flow_name);
 
         // Let blocks finish their output (EOS through a muxer) first, while
@@ -496,10 +508,7 @@ impl PipelineManager {
         // sinks go to PAUSED (see quiesce_underlay_restarts).
         crate::gst::underlay::quiesce_underlay_restarts(self.pipeline.upcast_ref());
         let pipeline = self.pipeline.clone();
-        match run_with_deadline(
-            move || pipeline.set_state(gst::State::Null),
-            NULL_STATE_TIMEOUT,
-        ) {
+        match run_with_deadline(move || pipeline.set_state(gst::State::Null), null_deadline) {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 return Err(PipelineError::StateChange(format!("Failed to stop: {}", e)));
@@ -511,7 +520,7 @@ impl PipelineManager {
                     error!(
                         "Pipeline '{}': set_state(NULL) did not complete within {}s — abandoning it, its resources will leak. {}",
                         self.flow_name,
-                        NULL_STATE_TIMEOUT.as_secs(),
+                        null_deadline.as_secs(),
                         message
                     );
                     return Err(PipelineError::StateChange(message));
