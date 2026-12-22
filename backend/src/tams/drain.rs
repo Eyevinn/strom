@@ -715,6 +715,7 @@ impl Job {
                     auth_reported_at: flow.auth_reported_at,
                     auth_refused: false,
                     manifest: None,
+                    write: None,
                 };
                 let outcomes = upload_batch(&mut ctx, &frags, RECOVERY_ATTEMPTS).await;
                 flow.auth_reported_at = ctx.auth_reported_at;
