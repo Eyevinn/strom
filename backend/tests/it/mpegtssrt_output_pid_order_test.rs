@@ -210,7 +210,7 @@ fn run_once(nv: usize, na: usize) -> Observed {
         "srt_uri".to_string(),
         PropertyValue::String(format!(
             "srt://127.0.0.1:{}?mode=listener",
-            common::free_udp_port()
+            common::listener_port()
         )),
     );
     props.insert(

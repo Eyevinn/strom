@@ -350,7 +350,7 @@ fn flow_keeps_running_with_no_listener(definition_id: &str) {
         return;
     }
 
-    let sender = build_sender(definition_id, common::free_udp_port());
+    let sender = build_sender(definition_id, common::listener_port());
     sender
         .pipeline
         .set_state(gst::State::Playing)
@@ -370,7 +370,7 @@ fn flow_keeps_running_after_the_listener_goes_away(definition_id: &str) {
         return;
     }
 
-    let port = common::free_udp_port();
+    let port = common::listener_port();
     let (listener, received) = start_listener(port);
     let sender = build_sender(definition_id, port);
     sender

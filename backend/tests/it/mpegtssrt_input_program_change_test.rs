@@ -60,7 +60,7 @@ fn caller(port: u16, mux_pad: &str) -> gst::Pipeline {
 /// the first error the block's pipeline posted.
 fn buffers_across_pid_change(decode: bool, progress: &Progress) -> (u64, u64, Option<String>) {
     let instance_id = "tsin";
-    let port = common::free_udp_port();
+    let port = common::listener_port();
 
     let mut props: HashMap<String, PropertyValue> = HashMap::new();
     props.insert("decode".to_string(), PropertyValue::Bool(decode));
