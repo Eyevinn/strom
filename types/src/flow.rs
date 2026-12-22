@@ -649,8 +649,8 @@ pub enum WhipStallMedium {
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WhipStallFault {
-    /// Nothing is arriving from the publisher any more. The suspect is the
-    /// client or its transport.
+    /// Nothing of this medium is arriving from the publisher any more. The
+    /// suspect is the client or its transport.
     PublisherStopped,
     /// The medium is still arriving, but nothing usable leaves the slot's
     /// chain. The suspect is inside the flow: a decoder that never got its
