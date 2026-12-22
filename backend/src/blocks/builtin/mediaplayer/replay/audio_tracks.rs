@@ -624,7 +624,10 @@ mod tests {
 
         cmd(serde_json::json!({"cmd": "audio", "on": true, "audio_tracks": [0, 2, 3]}));
         let muted = wait_for(&sinks, "track 1 taken out", |h| {
-            silent(&h[2]) && [0usize, 2, 3].iter().all(|k| carries(&h[1 + k], HZ[*k], &HZ))
+            silent(&h[2])
+                && [0usize, 2, 3]
+                    .iter()
+                    .all(|k| carries(&h[1 + k], HZ[*k], &HZ))
         });
         assert_sum(&muted);
 
