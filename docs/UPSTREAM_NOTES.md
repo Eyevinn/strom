@@ -92,6 +92,24 @@ workaround can go once we move past that version.
 - **Upstream:** a quick search found no report. Not reported.
 - **Found in:** [#1156](https://github.com/Eyevinn/strom/issues/1156)
 
+### GL elements pick a pixel aspect ratio of 1/2147483647 for caps that state none
+- **Seen on:** GStreamer 1.28.2 (Ubuntu 26.04, Mesa software GL, CI). Other versions not
+  checked.
+- **Symptom:** raw caps without `pixel-aspect-ratio` (which means 1/1) go through
+  `glupload ! glcolorconvert` to a downstream that offers a range of ratios, and the output
+  gets the lowest one. `glvideomixerelement` with `sizing-policy=keep-aspect-ratio` then
+  computes a tile of no width and logs `gst_video_meta_transform_matrix_init: assertion
+  'out_rectangle->w > 0' failed` for every frame.
+- **Cause (from reading the 1.28.2 source, not traced in a debugger):**
+  `gst_gl_color_convert_fixate_caps` intersects the offered caps with the input caps, which
+  are empty when the formats differ, and fixates what was offered; fixating a fraction range
+  takes its low end.
+- **Workaround:** the Strip Switcher adds `pixel-aspect-ratio=1/1` to caps that state none, at
+  the sink pad of each input's `glupload`
+  (`backend/src/blocks/builtin/strip_switcher/gl_bus.rs`).
+- **Upstream:** not searched.
+- **Found in:** [#1625](https://github.com/Eyevinn/strom/issues/1625)
+
 ### `autovideoconvert` behind `gldownload` crashes or hangs
 - **Seen on:** GStreamer 1.24.2 (Ubuntu 24.04, surfaceless EGL). Later versions not checked.
 - **Symptom:** 9 of 20 runs crashed or hung with

@@ -5,10 +5,10 @@
 //! tile of the current strip set. With one strip set that is the first
 //! `strip_inputs` inputs; with more sets it is the inputs of `strip_set`. A
 //! hidden input's video buffers are dropped by a BUFFER probe on the sink pad of
-//! `input_<i>`, in front of the GPU-to-system download and the converter, so a
-//! hidden input costs a queue and a probe and no more. Events (stream-start,
-//! caps, segment, EOS, flush) are not touched: a caps change on a hidden input
-//! is handled when it happens, not at the moment of a cut.
+//! `input_<i>`, in front of the download and converter (`cpu`) or the upload
+//! (`gpu`), so a hidden input costs a queue and a probe and no more. Events
+//! (stream-start, caps, segment, EOS, flush) are not touched: a caps change on a
+//! hidden input is handled when it happens, not at the moment of a cut.
 //!
 //! The probe is a BUFFER probe, not a `valve`: on GStreamer 1.22 a closed
 //! `valve` (`drop-mode` `forward-sticky-events`) also drops flush events and

@@ -49,8 +49,8 @@
 //! An input is *shown* when it is on `program`, on `preview`, or a tile of the
 //! current strip set (with one set: one of the first `strip_inputs` inputs). The
 //! video buffers of an input that is not shown are dropped at the sink pad of
-//! `input_<i>`, before the GPU-to-system download and `videoconvert_<i>`, so a
-//! hidden input costs no download and no conversion. Events still pass. The set
+//! `input_<i>`, before the download and conversion (`cpu`) or the upload
+//! (`gpu`), so a hidden input costs none of them. Events still pass. The set
 //! of shown inputs is computed at build and on every `program`, `preview` and
 //! `strip_set` change; a gate opens before the selector switches to its input
 //! and shuts when no bus and no tile uses the input. See `input_gate`.
@@ -62,6 +62,7 @@
 //!
 //! ```text
 //! queue_i -> input_i -> videoconvert_i -> tee_i        [no tee with one branch]
+//!   (backend = gpu: upload_i -> glconvert_i -> glcaps_i instead of videoconvert_i)
 //!   tee_i.src_0 -> strip compositor (tile i)           [strip_sets = 1, in the strip]
 //!   tee_i.src_0 -> strip_sel_<i mod strip_inputs>.sink_<i div strip_inputs> [strip_sets > 1]
 //!   tee_i -> pgm_queue_i -> selector.sink_i

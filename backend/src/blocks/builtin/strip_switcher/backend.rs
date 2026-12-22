@@ -9,27 +9,22 @@
 //!
 //! `cpu` builds what the block always built: a `compositor` for
 //! the strip, and the program and preview selectors in system memory. `gpu`
-//! composes the strip with `glvideomixerelement` and carries the program and
-//! preview in GL memory: the inputs are downloaded and converted in system
-//! memory once, at the block's input, then each bus uploads its own copy after
-//! its leaky queue, the selector and the cut run on GL memory, and the picture
-//! is scaled on the GPU behind the selector's queue (keeping its aspect ratio,
-//! with borders added after the download) and then downloaded (`gl_bus`). The
-//! strip's output is downloaded too, so the block's outputs are in system
+//! composes the strip with `glvideomixerelement` and keeps every input in GL
+//! memory from its own chain to the mixer and the selectors: one upload per
+//! input, in front of the input's tee (`gl_bus`). CUDA memory is brought into
+//! GL by `cudadownload` (CUDA-GL interop) and GL memory passes through, so
+//! neither goes through system memory (`gst::gl_input_front`). The program and
+//! preview are scaled on the GPU behind the selector's queue (keeping the
+//! aspect ratio, with borders added after the download) and then downloaded.
+//! The strip's output is downloaded too, so the block's outputs are in system
 //! memory on both backends, as with the `compositor` block (its `gl_output`
 //! off).
 //!
-//! The GPU chain of one strip tile and of the strip's output:
+//! The GPU chain of one input, the strip's output and one bus:
 //!
 //! ```text
-//! tile feed -> strip_up_<t> (glupload) -> strip_cc_<t> (glcolorconvert) -> strip_mixer (tile t)
-//! strip_mixer -> strip_gldownload -> strip_caps                          => strip_out
-//! ```
-//!
-//! The GPU chain of one bus (program or preview), in `gl_bus`:
-//!
-//! ```text
-//! bus_queue_<i> (leaky) -> <bus>_up_<i> -> <bus>_cc_<i> -> selector
+//! queue_<i> -> input_<i> -> upload_<i> -> glconvert_<i> -> glcaps_<i> (RGBA) -> tee_<i>
+//! strip_mixer -> strip_gldownload -> strip_caps                              => strip_out
 //! selector -> selector_q (leaky) -> <bus>_glscale -> <bus>_glfit -> <bus>_gldownload
 //!          -> <bus>_convert -> <bus>_scale (add-borders) -> <bus>_rate -> <bus>_caps
 //! ```
@@ -187,29 +182,6 @@ pub fn gl_strip_mixer(mixer_id: &str, latency_ms: u64) -> Result<gst::Element, B
     }
     crate::gst::aggregator_start::disarm_start_time_selection(&mixer);
     Ok(mixer)
-}
-
-/// Put `glupload` and `glcolorconvert` in front of the mixer pad of tile `t`.
-/// Returns the pad the tile's feed links to.
-pub fn tile_feed(
-    instance_id: &str,
-    t: usize,
-    mixer_pad: ElementPadRef,
-    elements: &mut Vec<(String, gst::Element)>,
-    links: &mut Vec<(ElementPadRef, ElementPadRef)>,
-) -> Result<ElementPadRef, BlockBuildError> {
-    let up_id = format!("{}:strip_up_{}", instance_id, t);
-    let cc_id = format!("{}:strip_cc_{}", instance_id, t);
-    let upload = make("glupload", &up_id)?;
-    let convert = make("glcolorconvert", &cc_id)?;
-    links.push((
-        ElementPadRef::pad(&up_id, "src"),
-        ElementPadRef::pad(&cc_id, "sink"),
-    ));
-    links.push((ElementPadRef::pad(&cc_id, "src"), mixer_pad));
-    elements.push((up_id.clone(), upload));
-    elements.push((cc_id, convert));
-    Ok(ElementPadRef::pad(&up_id, "sink"))
 }
 
 /// Download the strip's mixer output to system memory, in front of
@@ -400,7 +372,7 @@ mod tests {
             assert!(elements.contains(&"t:strip_mixer compositor".to_string()));
             for e in &elements {
                 assert!(
-                    GL_ELEMENTS.iter().all(|gl| !e.ends_with(gl)) && !e.contains("strip_up"),
+                    GL_ELEMENTS.iter().all(|gl| !e.ends_with(gl)) && !e.contains("upload_"),
                     "GL element in the CPU block: {}",
                     e
                 );
