@@ -65,6 +65,12 @@ impl TrackMask {
         k < MAX_TRACKS && self.0 & (1 << k) != 0
     }
 
+    /// Track `k` alone when the mask has it, else no track.
+    pub fn just(self, k: usize) -> Self {
+        let bit: u8 = if k < MAX_TRACKS { 1 << k } else { 0 };
+        Self(self.0 & bit)
+    }
+
     fn only(self, other: Self) -> Self {
         Self(self.0 & !other.0)
     }
@@ -428,11 +434,22 @@ pub struct AudioOut {
     /// The tracks the last chunk with audio was made from.
     tracks: TrackMask,
     limiter: Limiter,
+    /// Leave the limiter out.
+    unlimited: bool,
 }
 
 impl AudioOut {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An output without the limiter, for one track on its own: nothing is
+    /// summed, so it goes out at unity as decoded.
+    pub fn unlimited() -> Self {
+        Self {
+            unlimited: true,
+            ..Self::default()
+        }
     }
 
     /// The audio for the tick that spans running time `[rt, rt + period)`.
@@ -532,7 +549,9 @@ impl AudioOut {
         }
         // The sum of the tracks (and of a crossfade) is kept within full
         // scale.
-        self.limiter.process(&mut samples);
+        if !self.unlimited {
+            self.limiter.process(&mut samples);
+        }
         Some(Chunk {
             pts_ns: ns_of(first),
             duration_ns: ns_of(first + n as i64) - ns_of(first),
