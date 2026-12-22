@@ -8,7 +8,8 @@
 //! cut can be traced to the moment it was produced.
 //!
 //! * Criterion 1: no buffer of a hidden input reaches `input_<i>` (where a GPU
-//!   host downloads it), yet its caps reach `videoconvert_<i>`.
+//!   host downloads or uploads it), yet its caps reach `videoconvert_<i>`
+//!   (`upload_<i>` on the GPU backend).
 //! * Criterion 4: after each cut to an input that was hidden, the first frame
 //!   of the new input on the output was made after the cut was asked for. An
 //!   input that was already shown has frames in flight, so one made just
@@ -269,6 +270,25 @@ impl Shown {
     }
 }
 
+/// A test that panics leaves its pipeline running, and dropping the last
+/// reference to a running pipeline ends the whole test binary in a crash. On a
+/// panic this keeps one reference for ever and tells the sources to stop. It
+/// does not set the pipeline to Null, which would wait on a streaming thread
+/// that may be the one that hung.
+struct LeakOnPanic {
+    pipeline: gst::Pipeline,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for LeakOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.stop.store(true, Ordering::SeqCst);
+            std::mem::forget(self.pipeline.clone());
+        }
+    }
+}
+
 fn median(v: &mut [Duration]) -> Duration {
     v.sort();
     v[v.len() / 2]
@@ -352,6 +372,11 @@ fn run(backend: Option<&str>) {
 
     let stop = Arc::new(AtomicBool::new(false));
     let go = Arc::new(AtomicBool::new(false));
+    // Declared after `pipeline`, so dropped before it.
+    let _leak = LeakOnPanic {
+        pipeline: pipeline.clone(),
+        stop: stop.clone(),
+    };
     let mut sources = Vec::new();
     let mut threads = Vec::new();
     for i in 0..INPUTS {
@@ -432,7 +457,8 @@ fn run(backend: Option<&str>) {
             i,
             i
         );
-        let convert = pad_of(&pipeline, &format!("t:videoconvert_{}", i), "sink");
+        let front = if gpu { "upload" } else { "videoconvert" };
+        let convert = pad_of(&pipeline, &format!("t:{}_{}", front, i), "sink");
         assert!(
             convert.current_caps().is_some(),
             "the caps of hidden input {} did not pass",

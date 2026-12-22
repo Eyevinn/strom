@@ -1,25 +1,30 @@
-//! The GPU backend's bus chain: the program and preview selectors carry GL
-//! memory, and the picture is scaled on the GPU before it is downloaded (#1601,
-//! decided on #1388 after the spike in #1575).
+//! The GPU backend's GL chains: one upload per input (#1625), and behind each
+//! bus selector the GPU scaler and the download (#1601).
 //!
 //! `docs/UPSTREAM_NOTES.md` (Switching) records a lock cycle in GStreamer's
 //! `input-selector` that an earlier layout with the selectors on GPU memory hit.
 //! The block's workaround is a leaky queue in front of every selector sink pad
-//! and one behind the selector, and `sync-streams` off. The spike showed that
-//! this topology carries GL memory through the selectors without the hang, so
-//! the `gpu` backend builds it. The `cpu` backend builds none of this.
-//!
-//! One bus, per input `i` and then once for the bus:
+//! and one behind the selector, and `sync-streams` off. The `gpu` backend keeps
+//! that topology and carries GL memory through it, the queues in front of the
+//! selectors included. The `cpu` backend builds none of this.
 //!
 //! ```text
-//! tee_i -> <bus>_queue_i (leaky) -> <bus>_up_i (glupload) -> <bus>_cc_i (glcolorconvert) -> selector.sink_i
+//! queue_i -> input_i -> upload_i (glupload) -> glconvert_i (glcolorconvert) -> glcaps_i -> tee_i
+//! tee_i -> <bus>_queue_i (leaky) -> selector.sink_i
 //! selector -> selector_q (leaky) -> <bus>_glscale (glcolorscale) -> <bus>_glfit (capsfilter)
 //!          -> <bus>_gldownload -> <bus>_convert -> <bus>_scale (videoscale, add-borders)
 //!          -> <bus>_rate -> <bus>_caps                                    => pgm_out / prv_out
 //! ```
 //!
-//! The gate (`input_gate`) is still in front of every upload, so a hidden input
-//! is never uploaded.
+//! The gate (`input_gate`) is in front of the upload, so a hidden input is
+//! never uploaded. What the producer needs in front of `glupload`
+//! (`cudadownload` for CUDA memory, which outputs GL memory) is spliced in
+//! behind the gate by [`gl_input_front`].
+//!
+//! An input whose caps state no pixel aspect ratio is given 1/1 on its way into
+//! `glupload` ([`state_square_pixels`]). Without it the GL converter takes the
+//! lowest value of the range downstream offers, the strip mixer computes a tile
+//! of no width and the outputs show no picture (`docs/UPSTREAM_NOTES.md`).
 //!
 //! # Scaling keeps the aspect ratio
 //!
@@ -40,36 +45,91 @@
 
 use super::builder::make;
 use crate::blocks::BlockBuildError;
+use crate::gst::gl_input_front;
 use crate::gst::thumbnail_tap::fit_size;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use strom_types::element::ElementPadRef;
 
-/// The upload chain in front of one selector sink pad: `glupload` then
-/// `glcolorconvert`. Returns the pad the leaky queue links to and the pad that
-/// links to the selector.
-pub(super) fn selector_feed(
+/// The GL chain of one input, behind `input` (its `input_<i>`): `glupload`,
+/// `glcolorconvert` and an RGBA capsfilter, which the strip's mixer and the GL
+/// scaler both take, so no branch converts again. Returns the id of the element
+/// that feeds the input's branches.
+pub(super) fn input_feed(
     instance_id: &str,
-    bus_prefix: &str,
-    input: usize,
+    input_index: usize,
+    input: &gst::Element,
     elements: &mut Vec<(String, gst::Element)>,
     links: &mut Vec<(ElementPadRef, ElementPadRef)>,
-) -> Result<(ElementPadRef, ElementPadRef), BlockBuildError> {
-    let up_id = format!("{}:{}_up_{}", instance_id, bus_prefix, input);
-    let cc_id = format!("{}:{}_cc_{}", instance_id, bus_prefix, input);
+) -> Result<String, BlockBuildError> {
+    let input_id = format!("{}:input_{}", instance_id, input_index);
+    let up_id = format!("{}:upload_{}", instance_id, input_index);
+    let cc_id = format!("{}:glconvert_{}", instance_id, input_index);
+    let caps_id = format!("{}:glcaps_{}", instance_id, input_index);
     let upload = make("glupload", &up_id)?;
     let convert = make("glcolorconvert", &cc_id)?;
-    links.push((
-        ElementPadRef::pad(&up_id, "src"),
-        ElementPadRef::pad(&cc_id, "sink"),
-    ));
-    let feed = (
-        ElementPadRef::pad(&up_id, "sink"),
-        ElementPadRef::pad(&cc_id, "src"),
-    );
+    let caps = gst::ElementFactory::make("capsfilter")
+        .name(&caps_id)
+        .property(
+            "caps",
+            gst::Caps::builder("video/x-raw")
+                .features(["memory:GLMemory"])
+                .field("format", "RGBA")
+                .build(),
+        )
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", caps_id, e)))?;
+    if let Some(sink) = input.static_pad("sink") {
+        gl_input_front::install(
+            &sink,
+            &upload,
+            &format!("Strip Switcher input {}", input_index),
+        );
+    }
+    state_square_pixels(&upload);
+    for (from, to) in [(&input_id, &up_id), (&up_id, &cc_id), (&cc_id, &caps_id)] {
+        links.push((
+            ElementPadRef::pad(from, "src"),
+            ElementPadRef::pad(to, "sink"),
+        ));
+    }
     elements.push((up_id, upload));
     elements.push((cc_id, convert));
-    Ok(feed)
+    elements.push((caps_id.clone(), caps));
+    Ok(caps_id)
+}
+
+/// Give the caps that reach `upload` a pixel aspect ratio of 1/1 when they
+/// state none. Caps that state one keep it. An event probe: it runs once per
+/// caps change, not per buffer.
+fn state_square_pixels(upload: &gst::Element) {
+    let Some(sink) = upload.static_pad("sink") else {
+        return;
+    };
+    sink.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+        let Some(gst::PadProbeData::Event(ref event)) = info.data else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let gst::EventView::Caps(c) = event.view() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        if let Some(caps) = with_square_pixels(c.caps()) {
+            info.data = Some(gst::PadProbeData::Event(gst::event::Caps::new(&caps)));
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+/// `caps` with a pixel aspect ratio of 1/1, or `None` when they state one.
+fn with_square_pixels(caps: &gst::CapsRef) -> Option<gst::Caps> {
+    if caps.structure(0)?.has_field("pixel-aspect-ratio") {
+        return None;
+    }
+    let mut caps = caps.to_owned();
+    caps.get_mut()?
+        .structure_mut(0)?
+        .set("pixel-aspect-ratio", gst::Fraction::new(1, 1));
+    Some(caps)
 }
 
 /// The chain behind a bus's `selector_q`: the GL scaler, the capsfilter that
@@ -205,6 +265,18 @@ mod tests {
         gst::init().unwrap();
         let c = gst::Caps::builder("video/x-raw").build();
         assert_eq!(size_for(&c, (1280, 720)), None);
+    }
+
+    #[test]
+    fn only_caps_without_a_pixel_aspect_ratio_are_given_square_pixels() {
+        let added = with_square_pixels(&caps(320, 180, None)).expect("a ratio is added");
+        let par = added
+            .structure(0)
+            .unwrap()
+            .get::<gst::Fraction>("pixel-aspect-ratio")
+            .unwrap();
+        assert_eq!(par, gst::Fraction::new(1, 1));
+        assert!(with_square_pixels(&caps(960, 720, Some((4, 3)))).is_none());
     }
 
     #[test]
