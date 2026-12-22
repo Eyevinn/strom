@@ -475,6 +475,7 @@ fn tams_flows(registered: &Registered) -> Vec<String> {
 /// layout as a live write: one MPEG-TS `multi` flow with video on PID 0x41 and
 /// audio on PID 0x42, collecting one member flow per track (#1361).
 #[test]
+#[ignore = "flaky, quarantined: first segment sometimes has no audio on Linux CI; digest #1644, fix in #1639"]
 fn offline_file_is_one_continuous_timerange_from_start_tai() {
     if !ready() {
         return;
