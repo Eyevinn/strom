@@ -828,6 +828,18 @@ workaround can go once we move past that version.
 - **Upstream:** not searched, not reported.
 - **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases listed under **Tests** are skipped on macOS and run on Linux. A fix needs a patch to the fork (a decision on the pin) or the first PTS/DTS and the clipping meta logged on the macOS job.
 
+### `multifilesink`: `next-file=max-duration` assumes PTS never steps back
+- **Seen on:** read in the 1.22.0 source; not observed or measured.
+- **Symptom (expected):** a buffer with a PTS below that of the file's first buffer starts a
+  new file at once. A file whose first buffer has no PTS is never split by time.
+- **Repro:** none, untested.
+- **Hint:** `gst/multifile/gstmultifilesink.c`: the `max-duration` case computes
+  `GST_BUFFER_PTS (buffer) - file_pts` unsigned, and sets `file_pts` only when a file opens.
+- **Tests:** none hits it: `mpegtsmux` stamps its output from the DTS of the PCR stream, so
+  B-frames do not step it back (`ts_passthrough_splits_by_time`).
+- **Upstream:** not searched.
+- **Found in:** https://github.com/Eyevinn/strom/issues/1684
+
 ### `splitmuxsink`: a fragment is closed one GOP after its last frame
 - **Seen on:** GStreamer 1.28.2 (Linux, Docker) and 1.28.6 (Homebrew, macOS); the code is
   the same in both.

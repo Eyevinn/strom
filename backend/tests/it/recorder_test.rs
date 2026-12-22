@@ -451,6 +451,51 @@ mod ts_passthrough_idle {
     }
 }
 
+/// The size and time limits of a `ts_passthrough` recorder, which set the
+/// `next-file` mode of its `multifilesink` (#1684).
+mod ts_passthrough_split {
+    use super::*;
+
+    fn record(num_buffers: i32, pattern: &str, limit: (&str, u64), media_root: &Path) {
+        let pipeline = gst::Pipeline::new();
+        let rec = add_recorder(
+            &pipeline,
+            "ts_split",
+            media_root,
+            &[
+                ("container", PropertyValue::String("ts_passthrough".into())),
+                (limit.0, PropertyValue::UInt(limit.1)),
+            ],
+        );
+        b_frame_ts_source(&pipeline, num_buffers, pattern)
+            .link(&rec.input("ts_input"))
+            .expect("link muxer into recorder");
+        play_to_eos(&pipeline);
+    }
+
+    #[test]
+    fn ts_passthrough_splits_by_time() {
+        if !plugins_available() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        record(390, "smpte", ("max_size_time_secs", 4), tmp.path());
+        assert_split_every_four_seconds(&recordings(tmp.path(), "ts_split"));
+    }
+
+    #[test]
+    fn ts_passthrough_splits_by_size() {
+        if !plugins_available() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        record(150, "snow", ("max_size_mb", 1), tmp.path());
+        assert_split_by_size(&recordings(tmp.path(), "ts_split"), 1024 * 1024);
+    }
+}
+
 /// How the recorder hands out `splitmuxsink` sink pads.
 ///
 /// `splitmuxsink` releases a GOP only once every requested pad has reached the
