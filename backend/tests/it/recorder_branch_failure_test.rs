@@ -105,11 +105,8 @@ fn tear_down(pipeline: &gst::Pipeline) {
     std::thread::spawn(move || {
         let changed = stopping.set_state(gst::State::Null).is_ok();
         if !(changed && all_null(&stopping)) {
-            let elements: Vec<gst::Element> = stopping
-                .iterate_recurse()
-                .into_iter()
-                .flatten()
-                .collect();
+            let elements: Vec<gst::Element> =
+                stopping.iterate_recurse().into_iter().flatten().collect();
             for element in elements {
                 let _ = element.set_state(gst::State::Null);
             }
@@ -141,7 +138,9 @@ impl Running {
         });
         match result.recv_timeout(DEADLINE) {
             Ok(changed) => changed.map_err(|e| format!("stopping the flow failed: {e}")),
-            Err(_) => Err(format!("set_state(NULL) did not return within {DEADLINE:?}")),
+            Err(_) => Err(format!(
+                "set_state(NULL) did not return within {DEADLINE:?}"
+            )),
         }
     }
 }
