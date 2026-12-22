@@ -2058,6 +2058,15 @@ mod audio_pairs {
         assert!(segments.len() >= 3, "too few segments: {}", segments.len());
         for (i, (tr, bytes)) in segments.iter().enumerate() {
             let streams = audio_streams(bytes);
+            // Diagnostics for #1596, on every run: which segment has which
+            // audio PIDs, so a macOS failure names the segment index.
+            common::skip_notice(&format!(
+                "tams audio pairs: segment {} of {} {}: audio streams {:?}",
+                i,
+                segments.len(),
+                tr,
+                streams
+            ));
             if i == 0 || i == segments.len() - 1 {
                 assert!(
                     !streams.is_empty() && streams.iter().all(|s| both.contains(s)),
@@ -2786,13 +2795,32 @@ mod ts_timeline {
         found
     }
 
-    /// The first PES packet of `pid`.
-    fn first(ts: &[u8], pid: u16) -> (u64, Option<u64>) {
+    /// How many PES packets each PID carries in `ts`, by PID.
+    fn pes_per_pid(ts: &[u8]) -> std::collections::BTreeMap<u16, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for (pid, _, _) in pes_timestamps(ts) {
+            *counts.entry(pid).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// The first PES packet of `pid`. `what` names the segment (index and
+    /// timerange) in the failure message, which also lists the PES packets per
+    /// PID the segment does have (#1596: macOS segments came without PID 0x42
+    /// and the message did not say which one).
+    fn first(ts: &[u8], pid: u16, what: &str) -> (u64, Option<u64>) {
         pes_timestamps(ts)
             .into_iter()
             .find(|(p, _, _)| *p == pid)
             .map(|(_, pts, dts)| (pts, dts))
-            .unwrap_or_else(|| panic!("no PES packet on PID {:#x}", pid))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{}: no PES packet on PID {:#x}; PES packets per PID in it: {:?}",
+                    what,
+                    pid,
+                    pes_per_pid(ts)
+                )
+            })
     }
 
     /// Distance between two 33-bit timestamps, the short way round.
@@ -2891,7 +2919,7 @@ mod ts_timeline {
         let offsets = offsets.lock().unwrap().clone();
         runtime.shutdown_background();
         assert_eq!(error, None, "the pipeline posted an error");
-        bytes
+        let segs: Vec<_> = bytes
             .into_iter()
             .map(|(tr, b)| {
                 let off = offsets
@@ -2900,7 +2928,19 @@ mod ts_timeline {
                     .and_then(|(_, o)| o.clone());
                 (tr, off, b)
             })
-            .collect()
+            .collect();
+        // Diagnostics for #1596, written on every run (stderr handle, so a
+        // passing run shows them too): each segment's PES packets per PID, so
+        // a failure on macOS says which segment lacked which PID.
+        for (i, (tr, _, b)) in segs.iter().enumerate() {
+            common::skip_notice(&format!(
+                "tams ts_timeline: segment {} {}: PES packets per PID (0x41 video, 0x42 audio) {:?}",
+                i,
+                tr,
+                pes_per_pid(b)
+            ));
+        }
+        segs
     }
 
     /// In every segment the first video PTS is the start of its timerange
@@ -2914,10 +2954,11 @@ mod ts_timeline {
         }
         let segs = record();
         assert!(segs.len() >= 3, "too few segments: {}", segs.len());
-        for (tr, off, ts) in &segs {
+        for (i, (tr, off, ts)) in segs.iter().enumerate() {
+            let what = format!("segment {} {}", i, tr);
             let start_ns = timerange_start_ns(tr);
             let start = ticks(start_ns) % WRAP;
-            let (v_pts, v_dts) = first(ts, VIDEO_PID);
+            let (v_pts, v_dts) = first(ts, VIDEO_PID, &what);
             assert!(
                 apart(v_pts, start) <= VIDEO_FRAME,
                 "{}: first video PTS {} is {} ticks from the timerange start {}",
@@ -2926,7 +2967,7 @@ mod ts_timeline {
                 apart(v_pts, start),
                 start
             );
-            let (a_pts, _) = first(ts, AUDIO_PID);
+            let (a_pts, _) = first(ts, AUDIO_PID, &what);
             assert!(
                 apart(a_pts, start) <= AUDIO_FRAME,
                 "{}: first audio PTS {} is {} ticks from the timerange start {}",
@@ -2986,20 +3027,21 @@ mod ts_timeline {
             return;
         }
         let segs = record();
-        let (_, _, ts) = segs.first().expect("a segment");
-        let (_, was_dts) = first(ts, VIDEO_PID);
+        let (tr, _, ts) = segs.first().expect("a segment");
+        let what = format!("segment 0 {}", tr);
+        let (_, was_dts) = first(ts, VIDEO_PID, &what);
         assert!(was_dts.is_some());
 
         // Just past a rollover: the first PTS is 0.
         let mut past = ts.to_vec();
         strom::tams::ts_rebase::rebase(&mut past, Some(VIDEO_PID), 0).unwrap();
-        let (pts, dts) = first(&past, VIDEO_PID);
+        let (pts, dts) = first(&past, VIDEO_PID, &what);
         assert_eq!(pts, 0);
         let dts = dts.unwrap();
         // The DTS is before the PTS, so it is below zero: just under 2^33.
         assert!(dts > WRAP - 90_000, "DTS {} did not wrap", dts);
         assert!(pts.wrapping_sub(dts) % WRAP <= 90_000);
-        let (a_pts, _) = first(&past, AUDIO_PID);
+        let (a_pts, _) = first(&past, AUDIO_PID, &what);
         assert!(apart(a_pts, 0) <= AUDIO_FRAME, "audio PTS {}", a_pts);
         for (_, p, d) in pes_timestamps(&past) {
             assert!(p < WRAP && d.is_none_or(|d| d < WRAP));
