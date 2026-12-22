@@ -909,9 +909,14 @@ mod tests {
         bin.sync_state_with_parent().unwrap();
 
         out.pipeline.set_state(gst::State::Playing).unwrap();
-        wait_until("the flow to play", || {
-            out.pipeline.current_state() == gst::State::Playing
-        });
+        wait_until_or(
+            "the flow to play",
+            || out.pipeline.current_state() == gst::State::Playing,
+            || {
+                let (_, current, pending) = out.pipeline.state(gst::ClockTime::ZERO);
+                format!("pipeline: state {current:?}, pending {pending:?}")
+            },
+        );
         let bus = out.pipeline.bus().unwrap();
         while bus.pop().is_some() {}
 
@@ -927,10 +932,20 @@ mod tests {
                 .find(|e| e.factory().is_some_and(|f| f.name() == "decodebin"))
         };
         let went_paused = std::cell::Cell::new(false);
+        // The pipeline's state changes, for the timeout report (#1665).
+        let seen = std::cell::RefCell::new(Vec::new());
         let drain = || {
             while let Some(msg) = bus.pop() {
                 if let gst::MessageView::StateChanged(sc) = msg.view() {
                     let from_pipeline = msg.src() == Some(out.pipeline.upcast_ref::<gst::Object>());
+                    if from_pipeline {
+                        seen.borrow_mut().push(format!(
+                            "{:?} -> {:?} (pending {:?})",
+                            sc.old(),
+                            sc.current(),
+                            sc.pending()
+                        ));
+                    }
                     if from_pipeline && sc.current() == gst::State::Paused {
                         went_paused.set(true);
                     }
@@ -940,10 +955,30 @@ mod tests {
 
         // Give the decoder the time to take its state change, and watch the
         // pipeline meanwhile.
-        wait_until("the audio decoder to play or the flow to pause", || {
-            drain();
-            went_paused.get() || decoder().is_some_and(|d| d.current_state() == gst::State::Playing)
-        });
+        wait_until_or(
+            "the audio decoder to play or the flow to pause",
+            || {
+                drain();
+                went_paused.get()
+                    || decoder().is_some_and(|d| d.current_state() == gst::State::Playing)
+            },
+            || {
+                let decodebin = match decoder() {
+                    Some(d) => {
+                        let (_, current, pending) = d.state(gst::ClockTime::ZERO);
+                        format!("state {current:?}, pending {pending:?}")
+                    }
+                    None => "not in the pipeline".into(),
+                };
+                let (_, current, pending) = out.pipeline.state(gst::ClockTime::ZERO);
+                format!(
+                    "decodebin: {decodebin}\n\
+                     pipeline: state {current:?}, pending {pending:?}\n\
+                     pipeline state changes since the flow played: {:?}",
+                    seen.borrow()
+                )
+            },
+        );
         // The decoder may get to PLAYING before the pipeline's change is
         // posted: keep reading after it, as the video twin does.
         std::thread::sleep(Duration::from_millis(750));
