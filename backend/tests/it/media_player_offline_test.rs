@@ -8,7 +8,7 @@ use crate::media_player_stop_test::build_player_flow;
 
 use gstreamer::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::mediaplayer::{
     MediaPlayerKey, MediaPlayerState, MEDIA_PLAYER_REGISTRY,
@@ -313,4 +313,111 @@ async fn control_calls_return_while_the_consumer_is_stalled() {
         .expect("delete_flow did not answer")
         .expect("delete_flow failed");
     assert!(deleted);
+}
+
+/// A seek while the bridge waits behind a stalled consumer: the buffer that
+/// waits is from before the seek, and must not set the timing after it. The
+/// clip has B-frames.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seek_behind_a_stalled_consumer_keeps_video_time_going_forward() {
+    gstreamer::init().unwrap();
+    run_glib_main_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let clip = write_clip(dir.path());
+
+    let state = common::state::new();
+    let (flow_id, player, pipeline) = start_player(&state, "media_player_stalled_seek").await;
+    // Stall both outputs just ahead of the sinks, so that a probe on a sink
+    // sees every buffer once they are let go.
+    let blocks: Vec<_> = ["vsink", "asink"]
+        .into_iter()
+        .map(|sink| {
+            let pad = pipeline
+                .by_name(sink)
+                .unwrap()
+                .static_pad("sink")
+                .unwrap()
+                .peer()
+                .expect("the sink is linked");
+            let probe = pad
+                .add_probe(gstreamer::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
+                    gstreamer::PadProbeReturn::Ok
+                })
+                .unwrap();
+            (pad, probe)
+        })
+        .collect();
+    let stamps = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let seen = Arc::clone(&stamps);
+    pipeline
+        .by_name("vsink")
+        .unwrap()
+        .static_pad("sink")
+        .unwrap()
+        .add_probe(gstreamer::PadProbeType::BUFFER, move |_, info| {
+            if let Some(gstreamer::PadProbeData::Buffer(buffer)) = info.data.as_ref() {
+                let pts = buffer.pts().expect("a PTS");
+                seen.lock().unwrap().push(pts.nseconds());
+            }
+            gstreamer::PadProbeReturn::Ok
+        });
+
+    player.set_playlist(vec![clip]);
+    control(&player, "goto", |p| p.goto(0)).await;
+    fills_up(&player, "before the seek").await;
+    // Longer than what the queues hold, so that the clock passes every
+    // timestamp queued before the seek.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let seek_at = pipeline
+        .current_running_time()
+        .expect("the flow plays")
+        .nseconds();
+    control(&player, "seek", |p| p.seek(11_000_000_000)).await;
+    for (pad, probe) in blocks {
+        pad.remove_probe(probe);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last = 0;
+    let mut unchanged_since = Instant::now();
+    while player.state() != PlayerState::Stopped || unchanged_since.elapsed().as_secs() < 3 {
+        assert!(Instant::now() < deadline, "never played to the end");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = stamps.lock().unwrap().len();
+        if now != last {
+            last = now;
+            unchanged_since = Instant::now();
+        }
+    }
+    let stamps = stamps.lock().unwrap().clone();
+
+    drop((player, pipeline));
+    tokio::time::timeout(CALL_TIMEOUT, state.stop_flow(&flow_id))
+        .await
+        .expect("stop_flow did not answer")
+        .expect("stop_flow failed");
+
+    for (i, pair) in stamps.windows(2).enumerate() {
+        assert!(
+            pair[1] >= pair[0],
+            "video PTS stepped back after frame {}: {} ns, then {} ns (seek at {} ns)",
+            i,
+            pair[0],
+            pair[1],
+            seek_at
+        );
+    }
+    // What was stamped from the seek on is the file from the seek position on:
+    // the keyframe at or before 11 s, 2 s apart at most.
+    let after = stamps
+        .iter()
+        .filter(|&&pts| pts + 200_000_000 >= seek_at)
+        .count();
+    assert!(
+        (CLIP_FRAMES - 11 * 25..=CLIP_FRAMES - 9 * 25).contains(&after),
+        "{} of {} frames are stamped from the seek at {} ns on",
+        after,
+        stamps.len(),
+        seek_at
+    );
 }
