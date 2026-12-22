@@ -248,6 +248,27 @@ impl PipelineManager {
         self.thread_registry = Some(registry);
     }
 
+    /// Give the health task the WHIP sessions to read slot stalls from.
+    /// Call before `start()`.
+    pub fn set_whip_session_manager(
+        &mut self,
+        manager: std::sync::Arc<crate::whip_session_manager::WhipSessionManager>,
+    ) {
+        self.whip_session_manager = Some(manager);
+    }
+
+    /// Whether the health task reads WHIP stalls from `manager` itself. The app
+    /// hands its manager over at flow start; without it no stall is reported
+    /// and nothing else shows.
+    pub fn reads_whip_sessions_from(
+        &self,
+        manager: &std::sync::Arc<crate::whip_session_manager::WhipSessionManager>,
+    ) -> bool {
+        self.whip_session_manager
+            .as_ref()
+            .is_some_and(|own| std::sync::Arc::ptr_eq(own, manager))
+    }
+
     /// Set the assigned CPU set for SingleCore affinity.
     ///
     /// This should be called before start() so the thread priority handler

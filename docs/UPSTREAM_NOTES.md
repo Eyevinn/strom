@@ -26,6 +26,35 @@ workaround can go once we move past that version.
 
 ---
 
+## Core
+
+### A pause sent to a changing pipeline does not reach its elements
+- **Seen on:** GStreamer 1.28.8 (Homebrew, macOS).
+- **Symptom:** `set_state(Paused)` on a pipeline that is on its way to PLAYING, or that lost
+  its state because a sink was added while it played, returns without error and leaves sinks
+  PLAYING: data keeps flowing with the pipeline reporting its target as PAUSED. The player
+  pauses its appsinks itself.
+- **Also seen:** GStreamer 1.28.2 (Linux, CI), audio starting 1 s after video, player paused
+  within 10 ms of a load: with the player pausing its appsinks too, audio buffers (1, 29 or 70
+  per run) still reached the output, in 77 of 100 runs, and no appsink reported PLAYING as its
+  current or pending state 2 s later. The cause inside GStreamer is not identified. The bridge drops
+  samples while the player is paused (#1469); test
+  `media_player_pause_late_audio_test::pause_right_after_a_load_keeps_late_audio_silent`.
+- **Also:** an `async=true` sink going from PLAYING to PAUSED is not PAUSED until another buffer
+  reaches it, and a paused `clocksync` in front of it lets none through, so it stays PLAYING,
+  pending PAUSED (`gstbasesink.c` and `gstclocksync.c` at 1.28.2, read, not traced). Expected
+  GStreamer behaviour, not a bug. The player turns `async` off on its appsinks for the pause;
+  test `bridge::tests::a_pause_completes_when_no_further_buffer_arrives`.
+- **Repro:** not possible with `gst-launch-1.0`; the two tests below.
+- **Hint:** read in `gstelement.c` at 1.28.8, not traced: while a change is under way,
+  `gst_element_set_state_func` returns after updating the target and pending state (`was_busy`)
+  if the pending state is at or below the requested one, or the next state is already the
+  requested one. A pause after a sink was added while playing is the first case.
+- **Tests:** `media_player_stop_test::stop_right_after_a_load_stops_both_streams` and
+  `bridge::tests::a_pause_after_a_late_link_reaches_every_appsink`.
+- **Upstream:** not searched.
+- **Found in:** #1341.
+
 ## Clocks
 
 ### `GstSystemClock` with `clock-type=tai` reads monotonic time on macOS
@@ -62,6 +91,24 @@ workaround can go once we move past that version.
   scaler itself.
 - **Upstream:** a quick search found no report. Not reported.
 - **Found in:** [#1156](https://github.com/Eyevinn/strom/issues/1156)
+
+### GL elements pick a pixel aspect ratio of 1/2147483647 for caps that state none
+- **Seen on:** GStreamer 1.28.2 (Ubuntu 26.04, Mesa software GL, CI). Other versions not
+  checked.
+- **Symptom:** raw caps without `pixel-aspect-ratio` (which means 1/1) go through
+  `glupload ! glcolorconvert` to a downstream that offers a range of ratios, and the output
+  gets the lowest one. `glvideomixerelement` with `sizing-policy=keep-aspect-ratio` then
+  computes a tile of no width and logs `gst_video_meta_transform_matrix_init: assertion
+  'out_rectangle->w > 0' failed` for every frame.
+- **Cause (from reading the 1.28.2 source, not traced in a debugger):**
+  `gst_gl_color_convert_fixate_caps` intersects the offered caps with the input caps, which
+  are empty when the formats differ, and fixates what was offered; fixating a fraction range
+  takes its low end.
+- **Workaround:** the Strip Switcher adds `pixel-aspect-ratio=1/1` to caps that state none, at
+  the sink pad of each input's `glupload`
+  (`backend/src/blocks/builtin/strip_switcher/gl_bus.rs`).
+- **Upstream:** not searched.
+- **Found in:** [#1625](https://github.com/Eyevinn/strom/issues/1625)
 
 ### `autovideoconvert` behind `gldownload` crashes or hangs
 - **Seen on:** GStreamer 1.24.2 (Ubuntu 24.04, surfaceless EGL). Later versions not checked.
@@ -727,7 +774,71 @@ workaround can go once we move past that version.
 - **Found in:** #1252, #1514. Strom registers the RTP plugin first
   (`strom::gst::register_static_plugins`).
 
+### `whipserversrc` (webrtcsrc, WHIP server signaller): stopping it from a tokio worker aborts the process
+- **Seen on:** gst-plugin-webrtc 0.15.4, tokio 1.54.1, GStreamer 1.28 (Linux CI image). Other
+  platforms and 1.22 not checked.
+- **Symptom:** `set_state(Null)` on a pipeline holding a `whipserversrc`, called from a thread
+  that drives a tokio runtime (a `#[tokio::test(flavor = "multi_thread")]` body), panics with
+  "Cannot start a runtime from within a runtime". The panic is raised inside GStreamer's
+  `extern "C"` state-change callback, so it cannot unwind: "panic in a function that cannot
+  unwind", SIGABRT, and the whole test binary stops. Seen once, CI job 156744291449, test
+  `whip_output_flow_reports_no_pipeline_error_while_reconnecting`.
+- **Repro:** untested as `gst-launch` (it needs a tokio caller). In Rust: inside a multi-thread
+  tokio test, play a pipeline `whipserversrc ! fakesink`, then set it to NULL on the test's own
+  thread.
+- **Hint (from the backtrace, source not read further):** the state change reaches
+  `webrtcsrc/imp.rs:2267`, `:1704`, `:1967`, then the WHIP signaller's stop, which calls
+  `Runtime::block_on` on the plugin's runtime at `whip_signaller/imp.rs:1162`. tokio refuses
+  `block_on` on a thread that already runs a runtime.
+- **Tests:** `whip_output_reconnect_test` stops its server and client pipelines on a plain
+  `std::thread`, which is the workaround. Not checked: whether any Strom product path stops a
+  `whipserversrc` from a tokio worker (the WHIP Input block's own shutdown path was not read for
+  this entry).
+- **Upstream:** not searched, not reported.
+- **Found in:** #1593, for #1564.
+
+## Data flow
+
+### `GstAggregator` stops on `not-negotiated` without posting to the bus
+- **Seen on:** GStreamer 1.28.8 (macOS, Homebrew).
+- **Symptom:** after a downstream `not-negotiated`, the aggregator pauses its source pad
+  task and posts nothing. No element changes state, so the pipeline reports `PLAYING`
+  while that branch carries nothing. Measured with a `videotestsrc` input: the source
+  posts `Internal data stream error` (not-negotiated) and names itself, so the only
+  error points at the wrong element.
+- **Repro:** not one `gst-launch` line, the caps have to change while running:
+  `videotestsrc is-live=true ! compositor ! capsfilter ! fakesink`, then set the
+  `capsfilter` to `video/x-bayer`.
+- **Hint:** `gstaggregator.c`: on a flow return other than OK or EOS, `gst_aggregator_loop`
+  marks the sink pads flushing and `gst_aggregator_aggregate_func` pauses the task. It
+  pushes EOS for `GST_FLOW_ERROR` only, and posts nothing for `not-negotiated` (read in
+  the 1.29.2.1 development source, not the 1.28.8 build).
+- **Tests:** `aggregator_stall_posts_nothing_itself_and_leaves_pipeline_playing`.
+- **Upstream:** not searched.
+- **Found in:** [#786](https://github.com/Eyevinn/strom/pull/786).
+
 ## Muxing
+
+### `isofmp4mux` (gst-plugin-isobmff): `add_elst_info` subtracts with overflow on a clipped AAC buffer
+- **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin), with `gstreamer-rs` 0.25.3, on the `Build (macOS)` CI runner (GitHub-hosted, Homebrew GStreamer; version not read from the log). Not seen on `Check (Linux)`.
+- **Symptom:** two muxer threads panic with `attempt to subtract with overflow` at `gstreamer-0.25.3/src/format/clock_time.rs:623`, from `add_elst_info` (`src/isobmff/fmp4mux/imp.rs:584`) <- `pop_buffer` (`:1008`) <- `queue_available_buffers` (`:1473`) <- `aggregate` (`:5133`). The aggregator then stops, nothing is recorded, and the Live Recorder cases time out. Measured: three of three PR runs (job 156224460862 and two others) panic the same way.
+- **Repro:** untested. Sketch: `audiotestsrc is-live=true ! audioconvert ! audioresample ! avenc_aac ! aacparse ! isofmp4mux` with a video pad, on macOS.
+- **Hint:** guess, from reading `add_elst_info` only (the input values were not logged). The function takes the buffer's `AudioClippingMeta` and, when the meta has an `end` value, computes `duration = buffer.end_pts - end` on `ClockTime`, which panics when `end` is larger than `end_pts`. For a clip in samples that is a duration to remove, not a position, so it looks like a mix-up of a trim length and a timestamp; it only underflows on a buffer whose end PTS is small, such as the first ones of a live stream. Why only macOS is not known: possibly the AAC encoder there (the existing skips in `live_recorder_test.rs` name FFmpeg 9.1 AAC, #1334) sets a clipping meta on a buffer that the Linux one does not. Strom feeds the muxer ordinary parsed AAC from `aacparse`; no Strom-side input fix is known.
+- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the two Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`. `backend/tests/it/vision_mixer_bframe_join_srt_test.rs`, all four cases (skipped on macOS CI; job 157210314302 shows the same panic and no file recorded).
+- **Upstream:** not searched, not reported.
+- **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases listed under **Tests** are skipped on macOS and run on Linux. A fix needs a patch to the fork (a decision on the pin) or the first PTS/DTS and the clipping meta logged on the macOS job.
+
+### `multifilesink`: `next-file=max-duration` assumes PTS never steps back
+- **Seen on:** read in the 1.22.0 source; not observed or measured.
+- **Symptom (expected):** a buffer with a PTS below that of the file's first buffer starts a
+  new file at once. A file whose first buffer has no PTS is never split by time.
+- **Repro:** none, untested.
+- **Hint:** `gst/multifile/gstmultifilesink.c`: the `max-duration` case computes
+  `GST_BUFFER_PTS (buffer) - file_pts` unsigned, and sets `file_pts` only when a file opens.
+- **Tests:** none hits it: `mpegtsmux` stamps its output from the DTS of the PCR stream, so
+  B-frames do not step it back (`ts_passthrough_splits_by_time`).
+- **Upstream:** not searched.
+- **Found in:** https://github.com/Eyevinn/strom/issues/1684
 
 ### `splitmuxsink`: a fragment is closed one GOP after its last frame
 - **Seen on:** GStreamer 1.28.2 (Linux, Docker) and 1.28.6 (Homebrew, macOS); the code is
@@ -779,6 +890,28 @@ workaround can go once we move past that version.
 - **Tests:** `backend/tests/it/recorder_stall_test.rs`, module `reserved_header`.
 - **Upstream:** not searched.
 - **Found in:** strom#932. Workaround: the Recorder (`backend/src/blocks/builtin/recorder/reservation.rs`) sets the muxer's reservation to `max-size-time` plus one hour and puts it back from a `notify` handler whenever `splitmuxsink` lowers it. Audio-only stretches past that hour are not handled.
+
+### `splitmuxsink`: a file sink that cannot open its file pauses the source behind a `tee`
+- **Seen on:** GStreamer 1.28.2 (Strom beta build at `aeaa62dc`).
+- **Symptom:** an `mp4` recording into a folder that does not exist logs "Could not open file" and
+  "Could not start new output sink", and a source feeding the branch through a `tee` pauses a few
+  seconds later without an error of its own.
+- **Repro:** untested as `gst-launch`: `videotestsrc is-live=true ! x264enc ! h264parse !
+  splitmuxsink location=/no/such/folder/f%05d.mp4`.
+- **Hint:** measured in CI: the push into the failed branch returns `FLUSHING` to the recorder's
+  input, which a `tee` hands on to the source. With the input guard containing it, the other leg
+  of the `tee` received 60 buffers in the next 2 s. Also measured: a pipeline holding the failed
+  `splitmuxsink` did not reach `NULL`: the sink stays in `READY` with `PAUSED` pending, and
+  `set_state(NULL)` on the pipeline fails with the other elements still `PLAYING`. Inferred from
+  the bus errors: on the way down the pipeline asks the sink for `PAUSED`, which opens the file
+  again and fails.
+- **Tests:** `recorder_branch_failure_test::an_mp4_recorder_that_cannot_open_its_file_does_not_stop_the_others`
+  reports what the branch did.
+- **Upstream:** not searched.
+- **Found in:** strom#1353. Workaround: the recording guard treats `FLUSHING` as a failure of the
+  branch (`backend/src/blocks/builtin/branch_guard.rs`), and a flow stop locks such a sink and sets it
+  to `NULL` by itself (`set_pipeline_null` in `backend/src/gst/pipeline/lifecycle.rs`). Not yet
+  repeated on a beta build.
 
 ## Switching
 

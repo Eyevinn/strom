@@ -7,7 +7,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Setup a stream from whepclientsrc/whepsrc with caps detection.
 /// Uses an identity element to immediately claim the pad (preventing auto-tee),
@@ -187,6 +187,60 @@ pub(super) fn setup_stream_with_caps_detection(
     Ok(())
 }
 
+/// Take the audio chains of the first `cut` streams out of `pipeline`: a lost
+/// session leaves them behind, and its replacement counts its streams on.
+///
+/// A stream's audio chain is decodebin_N -> stream_audioconvert_N ->
+/// stream_audioresample_N -> a liveadder request pad, behind stream_identity_N.
+/// Video streams free their own elements when their pad goes away. Runs on the
+/// supervisor thread, never a streaming one.
+pub(super) fn remove_audio_chains(
+    pipeline: &gst::Pipeline,
+    instance_id: &str,
+    liveadder: Option<&gst::Element>,
+    cut: usize,
+) {
+    for n in 0..cut {
+        let probe = format!("{}:decodebin_{}", instance_id, n);
+        if pipeline.by_name(&probe).is_none() {
+            continue;
+        }
+        let names = [
+            format!("{}:stream_identity_{}", instance_id, n),
+            format!("{}:decodebin_{}", instance_id, n),
+            format!("{}:stream_audioconvert_{}", instance_id, n),
+            format!("{}:stream_audioresample_{}", instance_id, n),
+        ];
+        let mut elements = Vec::new();
+        for name in &names {
+            if let Some(element) = pipeline.by_name(name) {
+                elements.push(element);
+            }
+        }
+        let resample_src = pipeline
+            .by_name(&names[3])
+            .and_then(|e| e.static_pad("src"));
+        let mixer_pad = resample_src.and_then(|pad| pad.peer());
+        for element in &elements {
+            if let Err(e) = element.set_state(gst::State::Null) {
+                debug!(
+                    "WHEP Input: old audio chain element did not reach NULL: {}",
+                    e
+                );
+            }
+            if let Err(e) = pipeline.remove(element) {
+                debug!(
+                    "WHEP Input: could not remove an old audio chain element: {}",
+                    e
+                );
+            }
+        }
+        if let (Some(liveadder), Some(pad)) = (liveadder, mixer_pad) {
+            liveadder.release_request_pad(&pad);
+        }
+    }
+}
+
 /// Get the pipeline from an element, handling nested bins
 pub(super) fn get_pipeline_from_element(element: &gst::Element) -> Result<gst::Pipeline, String> {
     let parent = element
@@ -234,6 +288,11 @@ fn setup_audio_decode_chain(
     // Create decodebin for audio decoding
     let decodebin = gst::ElementFactory::make("decodebin")
         .name(&decodebin_name)
+        // Added to a running pipeline: its async preroll must stay inside it.
+        // Posted to the pipeline, it would put the whole flow back to PAUSED
+        // until every sink prerolls, and a decoder added while the pipeline
+        // is changing state then stays in READY (#1594).
+        .property("async-handling", true)
         .build()
         .map_err(|e| format!("Failed to create decodebin: {}", e))?;
 
@@ -337,6 +396,23 @@ fn setup_audio_decode_chain(
                         );
                         // Enable QoS messages on this pad so we can see if buffers are being dropped
                         liveadder_sink.set_property("qos-messages", true);
+                        // Probe reason: this is an event probe on the liveadder
+                        // sink pad, not a buffer probe; it fires once per flush
+                        // event, which only a session teardown sends. When a
+                        // WHEP session is lost, webrtcsrc takes the session's bin
+                        // down on its own thread and the audio chain pushes
+                        // FLUSH_START/FLUSH_STOP into the block's shared
+                        // liveadder. liveadder forwards a flush from any one sink
+                        // pad to its src pad, so the block's output sink loses
+                        // its preroll and the whole flow pipeline drops to PAUSED
+                        // (#1358). This stream is dead after such a flush and the
+                        // supervisor removes its chain and pad, so the flush is
+                        // dropped here. The block never seeks, and a flush on
+                        // another sink pad or on liveadder's src pad is not
+                        // touched. The closure holds no element.
+                        liveadder_sink.add_probe(gst::PadProbeType::EVENT_FLUSH, |_pad, _info| {
+                            gst::PadProbeReturn::Drop
+                        });
                         let audioresample_src = audioresample.static_pad("src").unwrap();
                         if let Err(e) = audioresample_src.link(&liveadder_sink) {
                             error!("Failed to link audioresample to liveadder: {:?}", e);
@@ -475,9 +551,21 @@ mod tests {
     }
 
     fn wait_until(what: &str, done: impl Fn() -> bool) {
+        wait_until_or(what, done, String::new);
+    }
+
+    /// Like `wait_until`, and on timeout the panic also carries what
+    /// `describe` reports, so a failure on CI names the stage reached (#1587).
+    fn wait_until_or(what: &str, done: impl Fn() -> bool, describe: impl Fn() -> String) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            if Instant::now() >= deadline {
+                let detail = describe();
+                if detail.is_empty() {
+                    panic!("timed out waiting for {what}");
+                }
+                panic!("timed out waiting for {what}\n{detail}");
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -560,6 +648,113 @@ mod tests {
                 .and_then(|c| c.structure(0).and_then(|s| s.get::<i32>("width").ok()))
         }
 
+        /// Where a stream that did not decode stopped (diagnostic, #1587): the
+        /// caps and link state of its pad, every video decodebin with its
+        /// state, caps and pads, the selector's active pad, the decoded count
+        /// now against `before`, and the errors and warnings on the bus.
+        /// Drains the bus's errors and warnings, so call it once, on failure.
+        fn describe(&self, pad: &gst::Pad, before: usize) -> String {
+            use std::fmt::Write as _;
+            let mut out = String::new();
+            let caps = |p: &gst::Pad| {
+                p.current_caps()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "none".into())
+            };
+            let _ = writeln!(
+                out,
+                "new pad {}: caps {}, linked {}",
+                pad.name(),
+                caps(pad),
+                pad.is_linked()
+            );
+            let mut found = false;
+            for e in self.pipeline.children() {
+                if !e.name().starts_with("whep:video_decodebin_") {
+                    continue;
+                }
+                found = true;
+                let (_, cur, pending) = e.state(gst::ClockTime::ZERO);
+                let _ = writeln!(
+                    out,
+                    "decodebin {}: state {:?}, pending {:?}",
+                    e.name(),
+                    cur,
+                    pending
+                );
+                for p in e.pads() {
+                    let _ = writeln!(
+                        out,
+                        "  pad {} ({:?}): caps {}, linked {}",
+                        p.name(),
+                        p.direction(),
+                        caps(&p),
+                        p.is_linked()
+                    );
+                }
+            }
+            if !found {
+                out.push_str("no whep:video_decodebin_* child in the pipeline\n");
+            }
+            match self.pipeline.by_name("selector") {
+                Some(sel) => {
+                    let active = sel.property::<Option<gst::Pad>>("active-pad");
+                    let _ = writeln!(
+                        out,
+                        "selector active-pad: {}",
+                        active
+                            .map(|p| p.name().to_string())
+                            .unwrap_or_else(|| "none".into())
+                    );
+                    for p in sel.sink_pads() {
+                        let _ = writeln!(out, "  selector {}: caps {}", p.name(), caps(&p));
+                    }
+                }
+                None => out.push_str("selector not found\n"),
+            }
+            let _ = writeln!(
+                out,
+                "decoded before {before}, now {}; output width {:?}",
+                self.decoded(),
+                self.width()
+            );
+            if let Some(bus) = self.pipeline.bus() {
+                let mut any = false;
+                while let Some(msg) =
+                    bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Warning])
+                {
+                    any = true;
+                    let src = msg
+                        .src()
+                        .map(|s| s.path_string().to_string())
+                        .unwrap_or_default();
+                    match msg.view() {
+                        gst::MessageView::Error(e) => {
+                            let _ = writeln!(
+                                out,
+                                "bus error from {src}: {} ({:?})",
+                                e.error(),
+                                e.debug()
+                            );
+                        }
+                        gst::MessageView::Warning(w) => {
+                            let _ = writeln!(
+                                out,
+                                "bus warning from {src}: {} ({:?})",
+                                w.error(),
+                                w.debug()
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                if !any {
+                    out.push_str("no error or warning on the bus\n");
+                }
+            }
+            out
+        }
+
         /// Wait until frames of `width` keep arriving at the output.
         fn wait_for_width(&self, what: &str, width: i32) {
             wait_until(what, || self.width() == Some(width));
@@ -603,9 +798,11 @@ mod tests {
         let second = expose(&bin, &source_tee);
         out.connect(&bin, &second, 1);
         let before = out.decoded();
-        wait_until("the second stream to decode into the same slot", || {
-            out.decoded() >= before + 5
-        });
+        wait_until_or(
+            "the second stream to decode into the same slot",
+            || out.decoded() >= before + 5,
+            || out.describe(&second, before),
+        );
     }
 
     /// A decoder added to a running flow must not put the flow back to
@@ -639,6 +836,200 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// What `run_audio_decoder_case` saw.
+    struct AudioCase {
+        /// The pipeline posted a state change to PAUSED, while the decoder was
+        /// added or in the settle window after it.
+        went_paused: bool,
+        /// The pipeline's state at the end.
+        pipeline_state: gst::State,
+        /// The audio decodebin's state at the end, `None` if it was not added.
+        decoder_state: Option<gst::State>,
+    }
+
+    /// Add a stream's audio decoder to a running flow the way the block does
+    /// and report whether the flow left PLAYING. With `async_handling` false
+    /// the decodebin is built as before the fix: a hook on the pipeline turns
+    /// the property off on the element `setup_audio_decode_chain` adds, so the
+    /// control runs the product code and differs from the guard in that one
+    /// property. `None` when a plugin is missing.
+    fn run_audio_decoder_case(async_handling: bool) -> Option<AudioCase> {
+        const AUDIO: [&str; 4] = ["audiotestsrc", "mulawenc", "rtppcmupay", "mulawdec"];
+        if !plugins_available() {
+            return None;
+        }
+        for factory in AUDIO {
+            if gst::ElementFactory::find(factory).is_none() {
+                assert!(
+                    std::env::var("STROM_REQUIRE_GST_PLUGINS").is_err(),
+                    "{factory} is missing"
+                );
+                return None;
+            }
+        }
+        let out = Output::new(Assignment::Fill, 1000);
+        if !async_handling {
+            // Runs inside `gst_bin_add`, before the decodebin changes state.
+            // Holds no element, only the one it is given.
+            out.pipeline.connect_element_added(|_, element| {
+                if element.factory().is_some_and(|f| f.name() == "decodebin") {
+                    element.set_property("async-handling", false);
+                }
+            });
+        }
+
+        // A live audio source that exposes RTP PCMU through a ghost pad.
+        let bin = gst::Bin::new();
+        let src = gst::ElementFactory::make("audiotestsrc")
+            .property("is-live", true)
+            .build()
+            .unwrap();
+        let caps = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("audio/x-raw")
+                    .field("format", "S16LE")
+                    .field("rate", 8000i32)
+                    .field("channels", 1i32)
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let enc = gst::ElementFactory::make("mulawenc").build().unwrap();
+        let pay = gst::ElementFactory::make("rtppcmupay").build().unwrap();
+        let tee = gst::ElementFactory::make("tee")
+            .property("allow-not-linked", true)
+            .build()
+            .unwrap();
+        bin.add_many([&src, &caps, &enc, &pay, &tee]).unwrap();
+        gst::Element::link_many([&src, &caps, &enc, &pay, &tee]).unwrap();
+        out.pipeline.add(&bin).unwrap();
+        bin.sync_state_with_parent().unwrap();
+
+        out.pipeline.set_state(gst::State::Playing).unwrap();
+        wait_until_or(
+            "the flow to play",
+            || out.pipeline.current_state() == gst::State::Playing,
+            || {
+                let (_, current, pending) = out.pipeline.state(gst::ClockTime::ZERO);
+                format!("pipeline: state {current:?}, pending {pending:?}")
+            },
+        );
+        let bus = out.pipeline.bus().unwrap();
+        while bus.pop().is_some() {}
+
+        let pad = expose(&bin, &tee);
+        out.connect(&bin, &pad, 0);
+
+        // The decoder is added once the stream's caps arrive. Find it by its
+        // factory, not by the name the block gives it.
+        let decoder = || {
+            out.pipeline
+                .children()
+                .into_iter()
+                .find(|e| e.factory().is_some_and(|f| f.name() == "decodebin"))
+        };
+        let went_paused = std::cell::Cell::new(false);
+        // The pipeline's state changes, for the timeout report (#1665).
+        let seen = std::cell::RefCell::new(Vec::new());
+        let drain = || {
+            while let Some(msg) = bus.pop() {
+                if let gst::MessageView::StateChanged(sc) = msg.view() {
+                    let from_pipeline = msg.src() == Some(out.pipeline.upcast_ref::<gst::Object>());
+                    if from_pipeline {
+                        seen.borrow_mut().push(format!(
+                            "{:?} -> {:?} (pending {:?})",
+                            sc.old(),
+                            sc.current(),
+                            sc.pending()
+                        ));
+                    }
+                    if from_pipeline && sc.current() == gst::State::Paused {
+                        went_paused.set(true);
+                    }
+                }
+            }
+        };
+
+        // Give the decoder the time to take its state change, and watch the
+        // pipeline meanwhile.
+        wait_until_or(
+            "the audio decoder to play or the flow to pause",
+            || {
+                drain();
+                went_paused.get()
+                    || decoder().is_some_and(|d| d.current_state() == gst::State::Playing)
+            },
+            || {
+                let decodebin = match decoder() {
+                    Some(d) => {
+                        let (_, current, pending) = d.state(gst::ClockTime::ZERO);
+                        format!("state {current:?}, pending {pending:?}")
+                    }
+                    None => "not in the pipeline".into(),
+                };
+                let (_, current, pending) = out.pipeline.state(gst::ClockTime::ZERO);
+                format!(
+                    "decodebin: {decodebin}\n\
+                     pipeline: state {current:?}, pending {pending:?}\n\
+                     pipeline state changes since the flow played: {:?}",
+                    seen.borrow()
+                )
+            },
+        );
+        // The decoder may get to PLAYING before the pipeline's change is
+        // posted: keep reading after it, as the video twin does.
+        std::thread::sleep(Duration::from_millis(750));
+        drain();
+
+        Some(AudioCase {
+            went_paused: went_paused.get(),
+            pipeline_state: out.pipeline.current_state(),
+            decoder_state: decoder().map(|d| d.current_state()),
+        })
+    }
+
+    /// The audio twin of `adding_a_decoder_keeps_the_flow_playing`: the audio
+    /// decodebin that a stream adds to a running flow must keep its async
+    /// preroll to itself. Without `async-handling` it reaches the pipeline,
+    /// which leaves PLAYING for PAUSED and can stay there (#1594). The control
+    /// below shows this test can see that.
+    #[test]
+    fn adding_an_audio_decoder_keeps_the_flow_playing() {
+        let Some(case) = run_audio_decoder_case(true) else {
+            return;
+        };
+        assert!(
+            !case.went_paused,
+            "the flow went back to PAUSED when the audio decoder was added"
+        );
+        assert_eq!(
+            case.pipeline_state,
+            gst::State::Playing,
+            "the flow is not PLAYING after the audio decoder was added"
+        );
+        assert_eq!(
+            case.decoder_state,
+            Some(gst::State::Playing),
+            "the audio decoder did not reach PLAYING"
+        );
+    }
+
+    /// Negative control for `adding_an_audio_decoder_keeps_the_flow_playing`
+    /// (#1594): the same flow with the decodebin's `async-handling` off, as it
+    /// was before the fix. The pipeline must then post a change to PAUSED. If
+    /// this fails, the guard cannot tell the bug from its absence.
+    #[test]
+    fn an_audio_decoder_without_async_handling_pauses_the_flow() {
+        let Some(case) = run_audio_decoder_case(false) else {
+            return;
+        };
+        assert!(
+            case.went_paused,
+            "the flow stayed PLAYING without async-handling: the guard cannot see the bug"
+        );
     }
 
     /// Fill: a second stream waits while the first holds the only output.

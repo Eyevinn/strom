@@ -1,6 +1,7 @@
 //! Events for real-time updates across clients.
 
 use crate::element::PropertyValue;
+use crate::flow::{BlockHealthCause, BlockHealthStatus};
 use crate::system_monitor::SystemStats;
 use crate::thread_stats::ThreadStats;
 use crate::vision_mixer::{PipTransforms, Zone};
@@ -236,6 +237,26 @@ pub enum StromEvent {
         output_name: String,
         connected: bool,
     },
+    /// A block stopped passing data, or resumed: a pad task in its element
+    /// chain stopped, or a WHIP Input slot stopped producing usable media.
+    ///
+    /// Emitted on a change of status, and on a change of `causes` while the
+    /// block stays failed; not on every health poll.
+    BlockHealthChanged {
+        #[cfg_attr(feature = "openapi", schema(value_type = String, format = Uuid))]
+        flow_id: FlowId,
+        /// Block instance ID, or element ID for a standalone element
+        block_id: String,
+        /// Whether the block is passing data or has stopped
+        status: BlockHealthStatus,
+        /// Element and pad whose task stopped, or the WHIP slot that stalled;
+        /// None when the block recovered
+        detail: Option<String>,
+        /// Structured reasons for the failure; empty when the block recovered
+        /// or the failure has none. See `BlockHealth::causes`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        causes: Vec<BlockHealthCause>,
+    },
     /// Quality of Service statistics (aggregated buffer drop info)
     QoSStats {
         #[cfg_attr(feature = "openapi", schema(value_type = String, format = Uuid))]
@@ -377,6 +398,24 @@ pub enum StromEvent {
         block_id: String,
         /// Human-readable error description
         error: String,
+    },
+    /// TAMS Output block in offline mode finished its write, complete or failed
+    TamsWriteFinished {
+        #[cfg_attr(feature = "openapi", schema(value_type = String, format = Uuid))]
+        flow_id: FlowId,
+        block_id: String,
+        /// TAMS source id of what the block wrote
+        tams_source_id: String,
+        /// TAMS flow id of the block: its multi flow, or its only essence flow
+        tams_flow_id: String,
+        /// TAMS timerange covering the registered segments; absent when none was registered
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timerange: Option<String>,
+        /// Whether the whole write is in the store
+        result: TamsWriteResult,
+        /// Why the write failed
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Buffer age warning (buffer is older than threshold)
     BufferAgeWarning {
@@ -572,6 +611,15 @@ pub struct ContainedFailure {
     pub part: Option<String>,
 }
 
+/// How the write reported by [`StromEvent::TamsWriteFinished`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum TamsWriteResult {
+    Complete,
+    Failed,
+}
+
 impl StromEvent {
     /// Get a human-readable description of the event
     pub fn description(&self) -> String {
@@ -731,6 +779,23 @@ impl StromEvent {
             StromEvent::ThreadStats(stats) => {
                 format!("Thread stats: {} active threads", stats.threads.len())
             }
+            StromEvent::BlockHealthChanged {
+                flow_id,
+                block_id,
+                status,
+                detail,
+                ..
+            } => match status {
+                BlockHealthStatus::Failed => format!(
+                    "Block {} in flow {} stopped passing data: {}",
+                    block_id,
+                    flow_id,
+                    detail.as_deref().unwrap_or("no detail")
+                ),
+                BlockHealthStatus::Ok => {
+                    format!("Block {} in flow {} resumed", block_id, flow_id)
+                }
+            },
             StromEvent::QoSStats {
                 flow_id,
                 block_id,
@@ -934,6 +999,28 @@ impl StromEvent {
                 error,
             } => {
                 format!("TAMS {} in flow {} error: {}", block_id, flow_id, error)
+            }
+            StromEvent::TamsWriteFinished {
+                flow_id,
+                block_id,
+                tams_source_id: _,
+                tams_flow_id,
+                timerange,
+                result,
+                reason,
+            } => {
+                format!(
+                    "TAMS {} in flow {} write {:?} on tams flow {}, timerange {}{}",
+                    block_id,
+                    flow_id,
+                    result,
+                    tams_flow_id,
+                    timerange.as_deref().unwrap_or("none"),
+                    reason
+                        .as_deref()
+                        .map(|r| format!(": {}", r))
+                        .unwrap_or_default()
+                )
             }
             StromEvent::BufferAgeWarning {
                 flow_id,
@@ -1185,6 +1272,7 @@ impl StromEvent {
             StromEvent::SourceOutputAvailable { .. } => "SourceOutputAvailable",
             StromEvent::SourceOutputUnavailable { .. } => "SourceOutputUnavailable",
             StromEvent::SubscriptionStatusChanged { .. } => "SubscriptionStatusChanged",
+            StromEvent::BlockHealthChanged { .. } => "BlockHealthChanged",
             StromEvent::QoSStats { .. } => "QoSStats",
             StromEvent::StreamDiscovered { .. } => "StreamDiscovered",
             StromEvent::StreamUpdated { .. } => "StreamUpdated",
@@ -1197,6 +1285,7 @@ impl StromEvent {
             StromEvent::RecorderAutoStop { .. } => "RecorderAutoStop",
             StromEvent::TamsSegmentRegistered { .. } => "TamsSegmentRegistered",
             StromEvent::TamsError { .. } => "TamsError",
+            StromEvent::TamsWriteFinished { .. } => "TamsWriteFinished",
             StromEvent::BufferAgeWarning { .. } => "BufferAgeWarning",
             StromEvent::BufferAgeProbe { .. } => "BufferAgeProbe",
             StromEvent::BufferAgeProbeActivated { .. } => "BufferAgeProbeActivated",
@@ -1235,6 +1324,7 @@ impl StromEvent {
             | StromEvent::PipelineEos { flow_id }
             | StromEvent::PropertyChanged { flow_id, .. }
             | StromEvent::PadPropertyChanged { flow_id, .. }
+            | StromEvent::BlockHealthChanged { flow_id, .. }
             | StromEvent::MeterData { flow_id, .. }
             | StromEvent::SpectrumData { flow_id, .. }
             | StromEvent::LoudnessData { flow_id, .. }
@@ -1250,6 +1340,7 @@ impl StromEvent {
             | StromEvent::RecorderAutoStop { flow_id, .. }
             | StromEvent::TamsSegmentRegistered { flow_id, .. }
             | StromEvent::TamsError { flow_id, .. }
+            | StromEvent::TamsWriteFinished { flow_id, .. }
             | StromEvent::BufferAgeWarning { flow_id, .. }
             | StromEvent::BufferAgeProbe { flow_id, .. }
             | StromEvent::BufferAgeProbeActivated { flow_id, .. }
@@ -1328,6 +1419,7 @@ impl StromEvent {
             | StromEvent::SourceOutputAvailable { .. }
             | StromEvent::SourceOutputUnavailable { .. }
             | StromEvent::SubscriptionStatusChanged { .. }
+            | StromEvent::BlockHealthChanged { .. }
             | StromEvent::StreamDiscovered { .. }
             | StromEvent::StreamUpdated { .. }
             | StromEvent::StreamRemoved { .. }
@@ -1337,6 +1429,7 @@ impl StromEvent {
             | StromEvent::RecorderAutoStop { .. }
             | StromEvent::TamsSegmentRegistered { .. }
             | StromEvent::TamsError { .. }
+            | StromEvent::TamsWriteFinished { .. }
             | StromEvent::BufferAgeWarning { .. }
             | StromEvent::BufferAgeProbeActivated { .. }
             | StromEvent::BufferAgeProbeDeactivated { .. }
@@ -1583,6 +1676,13 @@ mod event_accessor_tests {
                 output_name: "out".to_string(),
                 connected: true,
             },
+            StromEvent::BlockHealthChanged {
+                flow_id: id,
+                block_id: "b0".to_string(),
+                status: BlockHealthStatus::Failed,
+                detail: None,
+                causes: Vec::new(),
+            },
             StromEvent::QoSStats {
                 flow_id: id,
                 block_id: None,
@@ -1662,6 +1762,15 @@ mod event_accessor_tests {
                 flow_id: id,
                 block_id: "tams0".to_string(),
                 error: "boom".to_string(),
+            },
+            StromEvent::TamsWriteFinished {
+                flow_id: id,
+                block_id: "tams0".to_string(),
+                tams_source_id: "ts0".to_string(),
+                tams_flow_id: "tf0".to_string(),
+                timerange: None,
+                result: TamsWriteResult::Failed,
+                reason: Some("boom".to_string()),
             },
             StromEvent::BufferAgeWarning {
                 flow_id: id,
@@ -1794,10 +1903,24 @@ mod event_accessor_tests {
     }
 
     #[test]
+    fn an_event_with_a_cause_kind_this_build_does_not_know_still_reads() {
+        let event = r#"{"type":"BlockHealthChanged","data":{
+            "flow_id":"00000000-0000-0000-0000-000000000000",
+            "block_id":"whip","status":"failed","detail":null,
+            "causes":[{"kind":"a_later_kind","slot":0}]}}"#;
+        match serde_json::from_str::<StromEvent>(event).expect("event should read") {
+            StromEvent::BlockHealthChanged { causes, .. } => {
+                assert_eq!(causes, vec![BlockHealthCause::Unknown]);
+            }
+            other => panic!("read as {}", other.event_type()),
+        }
+    }
+
+    #[test]
     fn every_variant_event_type_matches_its_serde_wire_tag() {
         let events = one_of_each_variant();
 
-        let variant_count = 51;
+        let variant_count = 53;
         assert_eq!(
             events.len(),
             variant_count,

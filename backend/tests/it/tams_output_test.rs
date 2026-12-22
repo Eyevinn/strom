@@ -827,6 +827,9 @@ mod stub_gateway {
     /// Each segment deletion (`DELETE /flows/{id}/segments`): `(tams flow id,
     /// timerange)`, in order.
     pub type Deleted = Arc<Mutex<Vec<(String, String)>>>;
+    /// Each segment registration's `(timerange, ts_offset)`, in order; `None`
+    /// when the registration carried no `ts_offset`.
+    pub type TsOffsets = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
     #[derive(Clone)]
     struct Stub {
@@ -836,6 +839,7 @@ mod stub_gateway {
         segments: Segments,
         flows: Flows,
         deleted: Deleted,
+        ts_offsets: TsOffsets,
     }
 
     /// Start the stub on a free local port; returns its base URL.
@@ -852,11 +856,20 @@ mod stub_gateway {
         (base, registered, segments)
     }
 
+    /// As [`start_keeping_bytes`], also recording each registration's
+    /// `ts_offset`.
+    pub fn start_with_ts_offsets(
+        runtime: &tokio::runtime::Runtime,
+    ) -> (String, Segments, TsOffsets) {
+        let (base, _, segments, _, _, ts_offsets) = start_all(runtime);
+        (base, segments, ts_offsets)
+    }
+
     /// As [`start_keeping_bytes`], also recording each flow registration.
     pub fn start_recording(
         runtime: &tokio::runtime::Runtime,
     ) -> (String, Registered, Segments, Flows) {
-        let (base, registered, segments, flows, _) = start_all(runtime);
+        let (base, registered, segments, flows, _, _) = start_all(runtime);
         (base, registered, segments, flows)
     }
 
@@ -864,13 +877,13 @@ mod stub_gateway {
     pub fn start_with_deletions(
         runtime: &tokio::runtime::Runtime,
     ) -> (String, Registered, Deleted) {
-        let (base, registered, _, _, deleted) = start_all(runtime);
+        let (base, registered, _, _, deleted, _) = start_all(runtime);
         (base, registered, deleted)
     }
 
     fn start_all(
         runtime: &tokio::runtime::Runtime,
-    ) -> (String, Registered, Segments, Flows, Deleted) {
+    ) -> (String, Registered, Segments, Flows, Deleted, TsOffsets) {
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .expect("bind stub gateway");
@@ -879,6 +892,7 @@ mod stub_gateway {
         let segments: Segments = Arc::default();
         let flows: Flows = Arc::default();
         let deleted: Deleted = Arc::default();
+        let ts_offsets: TsOffsets = Arc::default();
         let stub = Stub {
             base: base.clone(),
             registered: registered.clone(),
@@ -886,6 +900,7 @@ mod stub_gateway {
             segments: segments.clone(),
             flows: flows.clone(),
             deleted: deleted.clone(),
+            ts_offsets: ts_offsets.clone(),
         };
         let app =
             Router::new()
@@ -936,6 +951,8 @@ mod stub_gateway {
                             if let Some(bytes) = s.uploads.lock().unwrap().remove(obj) {
                                 s.segments.lock().unwrap().push((tr.clone(), bytes));
                             }
+                            let off = body["ts_offset"].as_str().map(String::from);
+                            s.ts_offsets.lock().unwrap().push((tr.clone(), off));
                             s.registered.lock().unwrap().push((id, tr));
                             axum::http::StatusCode::CREATED
                         },
@@ -954,7 +971,7 @@ mod stub_gateway {
         runtime.spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        (base, registered, segments, flows, deleted)
+        (base, registered, segments, flows, deleted, ts_offsets)
     }
 }
 
@@ -1614,6 +1631,18 @@ mod close_at_boundary {
             feed_audio(&pipeline, &out.input("audio_input_0"), -1);
         }
 
+        let video_arrival = Arc::new(std::sync::atomic::AtomicU64::new(NONE));
+        let audio_arrival = Arc::new(std::sync::atomic::AtomicU64::new(NONE));
+        let audio_pts = Arc::new(std::sync::atomic::AtomicU64::new(NONE));
+        probe_first_buffer(&out.input("video_input_0"), &video_arrival, None);
+        if audio {
+            probe_first_buffer(
+                &out.input("audio_input_0"),
+                &audio_arrival,
+                Some(&audio_pts),
+            );
+        }
+
         out.run_setups_in_flow(&runtime, uuid::Uuid::new_v4());
         pipeline.set_state(gst::State::Playing).unwrap();
         // Note when each segment shows up at the gateway.
@@ -1636,6 +1665,15 @@ mod close_at_boundary {
         std::thread::sleep(Duration::from_millis(500));
         let bytes = segments.lock().unwrap().clone();
         runtime.shutdown_background();
+        let load =
+            |a: &Arc<std::sync::atomic::AtomicU64>| a.load(std::sync::atomic::Ordering::SeqCst);
+        FIRST_BUFFERS.with(|f| {
+            f.set(FirstBuffers {
+                video_arrival_tai: load(&video_arrival),
+                audio_arrival_tai: load(&audio_arrival),
+                audio_pts: load(&audio_pts),
+            })
+        });
         assert_eq!(error, None, "the pipeline posted an error");
         seen.into_iter()
             .map(|(tr, age)| {
@@ -1653,13 +1691,70 @@ mod close_at_boundary {
     /// video frames a decoder gets out of it. `mpegtsmux` numbers its
     /// elementary streams from PID 0x41 in pad order: video, then audio.
     fn tracks_and_frames(ts: &[u8]) -> (bool, bool, u64) {
+        let (video, audio) = ts_packet_counts(ts);
+        (video > 0, audio > 0, last_segment::decoded_frames(ts))
+    }
+
+    /// The MPEG-TS packets of the video (PID 0x41) and audio (PID 0x42)
+    /// streams in a segment.
+    fn ts_packet_counts(ts: &[u8]) -> (usize, usize) {
         let pid_packets = |pid: u16| {
             ts.chunks(188)
                 .filter(|p| p.len() == 188 && (((p[1] as u16 & 0x1f) << 8) | p[2] as u16) == pid)
                 .count()
         };
-        let (video, audio) = (pid_packets(0x41) > 0, pid_packets(0x42) > 0);
-        (video, audio, last_segment::decoded_frames(ts))
+        (pid_packets(0x41), pid_packets(0x42))
+    }
+
+    /// "No buffer seen" in [`FirstBuffers`].
+    const NONE: u64 = u64::MAX;
+
+    /// When the first video and audio buffers reached TAMS Output in the last
+    /// [`run_in`] on this thread: the host clock as TAI ns at arrival, and the
+    /// audio buffer's PTS. [`NONE`] where no buffer came. Diagnostics for
+    /// #1554, to tell a late audio start from audio that arrived but was not
+    /// written to the segment.
+    #[derive(Clone, Copy)]
+    struct FirstBuffers {
+        video_arrival_tai: u64,
+        audio_arrival_tai: u64,
+        audio_pts: u64,
+    }
+
+    thread_local! {
+        static FIRST_BUFFERS: std::cell::Cell<FirstBuffers> = const {
+            std::cell::Cell::new(FirstBuffers {
+                video_arrival_tai: NONE,
+                audio_arrival_tai: NONE,
+                audio_pts: NONE,
+            })
+        };
+    }
+
+    /// Record the arrival time (and PTS, if `pts` is given) of the first buffer
+    /// on `target`'s sink pad. A buffer probe is used because the block exposes
+    /// no other point to see data arrive; it only stores numbers in atomics, so
+    /// it holds no GStreamer object.
+    fn probe_first_buffer(
+        target: &gst::Element,
+        arrival_tai: &Arc<std::sync::atomic::AtomicU64>,
+        pts: Option<&Arc<std::sync::atomic::AtomicU64>>,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let arrival = arrival_tai.clone();
+        let pts = pts.cloned();
+        let pad = target.static_pad("sink").expect("TAMS Output input sink");
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if arrival
+                .compare_exchange(NONE, now_tai_ns(), SeqCst, SeqCst)
+                .is_ok()
+            {
+                if let (Some(pts), Some(gst::PadProbeData::Buffer(b))) = (&pts, &info.data) {
+                    pts.store(b.pts().map_or(NONE, |t| t.nseconds()), SeqCst);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
     }
 
     fn required() -> bool {
@@ -1715,15 +1810,42 @@ mod close_at_boundary {
                 pair[1].0
             );
         }
+        // Diagnostics for #1554, written on every run (stderr handle, not
+        // `eprintln!`, so a passing test shows them too): when the first audio
+        // buffer reached TAMS Output against where segment 1 starts. The
+        // arrival times are the host clock as TAI; the segment ranges are media
+        // time on the same grid, so the difference includes the pipeline's
+        // latency. A negative lag means audio was there before segment 1 began.
+        let first = FIRST_BUFFERS.with(|f| f.get());
+        let seg1_start = segs.get(1).map(|(tr, _, _)| timerange_start_ns(tr));
+        let lag_ms = match (seg1_start, first.audio_arrival_tai) {
+            (Some(s), a) if a != NONE => Some((a as i128 - s as i128) / 1_000_000),
+            _ => None,
+        };
+        common::skip_notice(&format!(
+            "tams boundary: first buffer at TAMS Output, TAI ns: video {:?}, audio {:?}, \
+             audio pts ns {:?}; segment 1 starts {:?}; audio arrival minus segment 1 start: {:?} ms",
+            Some(first.video_arrival_tai).filter(|v| *v != NONE),
+            Some(first.audio_arrival_tai).filter(|v| *v != NONE),
+            Some(first.audio_pts).filter(|v| *v != NONE),
+            seg1_start,
+            lag_ms
+        ));
         for (i, (tr, _, bytes)) in segs.iter().enumerate() {
             if let Ok(dir) = std::env::var("TAMS_TEST_DUMP") {
                 std::fs::write(format!("{}/seg{}.ts", dir, i), bytes).unwrap();
             }
             let (video, audio, frames) = tracks_and_frames(bytes);
+            let (video_packets, audio_packets) = ts_packet_counts(bytes);
+            common::skip_notice(&format!(
+                "tams boundary: segment {} {}: video packets {}, audio packets {}, decoded frames {}",
+                i, tr, video_packets, audio_packets, frames
+            ));
             // The first segment may open before the audio caps are known.
             assert!(
                 video && (audio || i == 0),
-                "segment {} lacks a track (video {}, audio {})",
+                "segment {} {} lacks a track (video {}, audio {})",
+                i,
                 tr,
                 video,
                 audio
@@ -1936,6 +2058,15 @@ mod audio_pairs {
         assert!(segments.len() >= 3, "too few segments: {}", segments.len());
         for (i, (tr, bytes)) in segments.iter().enumerate() {
             let streams = audio_streams(bytes);
+            // Diagnostics for #1596, on every run: which segment has which
+            // audio PIDs, so a macOS failure names the segment index.
+            common::skip_notice(&format!(
+                "tams audio pairs: segment {} of {} {}: audio streams {:?}",
+                i,
+                segments.len(),
+                tr,
+                streams
+            ));
             if i == 0 || i == segments.len() - 1 {
                 assert!(
                     !streams.is_empty() && streams.iter().all(|s| both.contains(s)),
@@ -2608,6 +2739,365 @@ mod parked_drain {
     }
 }
 
+/// MPEG-TS segments carry the flow time (TAMS app note 0002, #1536): the PTS
+/// and DTS of a segment are the flow's timestamp at 90 kHz modulo 2^33, so the
+/// first video PTS matches the start of the segment's `timerange`, and the
+/// segment is registered with the `ts_offset` that puts it back on the
+/// timeline. Before, the PTS was the flow's running time plus the muxer's own
+/// base, and no `ts_offset` was sent.
+pub(crate) mod ts_timeline {
+    use super::*;
+
+    /// 2^33: the 33-bit PTS counter.
+    const WRAP: u64 = 1 << 33;
+    const VIDEO_PID: u16 = 0x41;
+    const AUDIO_PID: u16 = 0x42;
+    /// One video frame at 50 fps, and one AAC frame at 48 kHz (and 1 ms for
+    /// rounding), in 90 kHz ticks.
+    const VIDEO_FRAME: u64 = 1_800;
+    const AUDIO_FRAME: u64 = 1_920 + 90;
+
+    fn required() -> bool {
+        plugins_available() && common::plugins_available(&["videotestsrc", "x264enc", "capsfilter"])
+    }
+
+    /// The PTS and DTS of every PES packet in `ts`, in file order, read from
+    /// the PES headers (33 bits each) without a demuxer, which would rebase
+    /// them: `(pid, pts, dts)`.
+    fn pes_timestamps(ts: &[u8]) -> Vec<(u16, u64, Option<u64>)> {
+        let read = |b: &[u8]| {
+            (((b[0] as u64 >> 1) & 7) << 30)
+                | ((b[1] as u64) << 22)
+                | ((b[2] as u64 >> 1) << 15)
+                | ((b[3] as u64) << 7)
+                | (b[4] as u64 >> 1)
+        };
+        let mut found = Vec::new();
+        for p in ts.as_chunks::<188>().0 {
+            assert_eq!(p[0], 0x47, "lost sync");
+            let pid = ((p[1] as u16 & 0x1f) << 8) | p[2] as u16;
+            // Starts a PES packet, and has a payload.
+            if p[1] & 0x40 == 0 || p[3] & 0x10 == 0 {
+                continue;
+            }
+            let at = if p[3] & 0x20 != 0 {
+                5 + p[4] as usize
+            } else {
+                4
+            };
+            if at + 14 > 188 || p[at..at + 3] != [0, 0, 1] || p[at + 7] >> 6 < 2 {
+                continue;
+            }
+            let pts = read(&p[at + 9..at + 14]);
+            let dts = (p[at + 7] >> 6 == 3).then(|| read(&p[at + 14..at + 19]));
+            found.push((pid, pts, dts));
+        }
+        found
+    }
+
+    /// How many PES packets each PID carries in `ts`, by PID.
+    pub(crate) fn pes_per_pid(ts: &[u8]) -> std::collections::BTreeMap<u16, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for (pid, _, _) in pes_timestamps(ts) {
+            *counts.entry(pid).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// The first PES packet of `pid`. `what` names the segment (index and
+    /// timerange) in the failure message, which also lists the PES packets per
+    /// PID the segment does have (#1596: macOS segments came without PID 0x42
+    /// and the message did not say which one).
+    fn first(ts: &[u8], pid: u16, what: &str) -> (u64, Option<u64>) {
+        pes_timestamps(ts)
+            .into_iter()
+            .find(|(p, _, _)| *p == pid)
+            .map(|(_, pts, dts)| (pts, dts))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{}: no PES packet on PID {:#x}; PES packets per PID in it: {:?}",
+                    what,
+                    pid,
+                    pes_per_pid(ts)
+                )
+            })
+    }
+
+    /// Distance between two 33-bit timestamps, the short way round.
+    fn apart(a: u64, b: u64) -> u64 {
+        let d = a.wrapping_sub(b) % WRAP;
+        d.min(WRAP - d)
+    }
+
+    /// 90 kHz ticks of a time in nanoseconds.
+    fn ticks(ns: u64) -> u64 {
+        (ns as u128 * 90_000 / 1_000_000_000) as u64
+    }
+
+    /// Live AAC at 48 kHz from `audiotestsrc` into `target`, until the pipeline
+    /// stops. The rate is pinned because `AUDIO_FRAME` is one AAC frame at
+    /// 48 kHz. With no caps, `audiotestsrc` fixates to GStreamer's default rate
+    /// of 44.1 kHz, which `avenc_aac` accepts; a frame is then 1024 / 44100 s,
+    /// about 2090 ticks, and the first audio PTS after a segment boundary can
+    /// be up to that far from it, over the bound (#1579). `feed_audio` is left
+    /// as it is for the tests that do not bound frame timing.
+    fn feed_audio_48k(pipeline: &gst::Pipeline, target: &gst::Element) {
+        let src = gst::ElementFactory::make("audiotestsrc")
+            .property("is-live", true)
+            .build()
+            .expect("audiotestsrc");
+        let rate = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("audio/x-raw")
+                    .field("rate", 48_000i32)
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let conv = gst::ElementFactory::make("audioconvert").build().unwrap();
+        let resample = gst::ElementFactory::make("audioresample").build().unwrap();
+        let enc = gst::ElementFactory::make("avenc_aac")
+            .build()
+            .expect("avenc_aac");
+        pipeline
+            .add_many([&src, &rate, &conv, &resample, &enc])
+            .unwrap();
+        gst::Element::link_many([&src, &rate, &conv, &resample, &enc, target]).unwrap();
+    }
+
+    /// Live H.264 with B-frames and AAC for about 4 s in 500 ms segments:
+    /// every registered segment as `(timerange, ts_offset, bytes)`.
+    fn record() -> Vec<(String, Option<String>, axum::body::Bytes)> {
+        let runtime = runtime();
+        let (gateway, segments, offsets) = stub_gateway::start_with_ts_offsets(&runtime);
+        let pipeline = gst::Pipeline::new();
+        let mut out = add_tams_output_props(
+            &pipeline,
+            "tams_ts",
+            &[
+                ("gateway_url", PropertyValue::String(gateway)),
+                ("segment_duration_ms", PropertyValue::UInt(500)),
+                ("container", PropertyValue::String("mpegts".into())),
+                ("num_video_tracks", PropertyValue::UInt(1)),
+                ("num_audio_tracks", PropertyValue::UInt(1)),
+            ],
+        );
+        let src = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .build()
+            .unwrap();
+        let caps = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("width", 160)
+                    .field("height", 90)
+                    .field("framerate", gst::Fraction::new(50, 1))
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let enc = x264_with_bframes();
+        pipeline.add_many([&src, &caps, &enc]).unwrap();
+        gst::Element::link_many([&src, &caps, &enc]).unwrap();
+        enc.link(&out.input("video_input_0")).unwrap();
+        feed_audio_48k(&pipeline, &out.input("audio_input_0"));
+
+        out.run_setups(&runtime);
+        pipeline.set_state(gst::State::Playing).unwrap();
+        std::thread::sleep(Duration::from_millis(4_000));
+        let error = bus_error(&pipeline);
+        for drain in out.ctx.take_stop_drains() {
+            drain();
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        out.release_elements();
+        drop(pipeline);
+        std::thread::sleep(Duration::from_millis(500));
+        let bytes = segments.lock().unwrap().clone();
+        let offsets = offsets.lock().unwrap().clone();
+        runtime.shutdown_background();
+        assert_eq!(error, None, "the pipeline posted an error");
+        let segs: Vec<_> = bytes
+            .into_iter()
+            .map(|(tr, b)| {
+                let off = offsets
+                    .iter()
+                    .find(|(t, _)| *t == tr)
+                    .and_then(|(_, o)| o.clone());
+                (tr, off, b)
+            })
+            .collect();
+        // Diagnostics for #1596, written on every run (stderr handle, so a
+        // passing run shows them too): each segment's PES packets per PID, so
+        // a failure on macOS says which segment lacked which PID.
+        for (i, (tr, _, b)) in segs.iter().enumerate() {
+            common::skip_notice(&format!(
+                "tams ts_timeline: segment {} {}: PES packets per PID (0x41 video, 0x42 audio) {:?}",
+                i,
+                tr,
+                pes_per_pid(b)
+            ));
+        }
+        segs
+    }
+
+    /// In every segment the first video PTS is the start of its timerange
+    /// (within a frame, modulo 2^33), the first audio PTS is within an audio
+    /// frame of it, the video DTS (B-frames) is just before the PTS, and the
+    /// segment is registered with the `ts_offset` that gives the start back.
+    /// Segment 0 may have no audio at all.
+    #[test]
+    fn segment_timestamps_follow_the_timerange_and_come_with_ts_offset() {
+        if !required() {
+            return;
+        }
+        let segs = record();
+        assert!(segs.len() >= 3, "too few segments: {}", segs.len());
+        for (i, (tr, off, ts)) in segs.iter().enumerate() {
+            let what = format!("segment {} {}", i, tr);
+            let start_ns = timerange_start_ns(tr);
+            let start = ticks(start_ns) % WRAP;
+            let (v_pts, v_dts) = first(ts, VIDEO_PID, &what);
+            assert!(
+                apart(v_pts, start) <= VIDEO_FRAME,
+                "{}: first video PTS {} is {} ticks from the timerange start {}",
+                tr,
+                v_pts,
+                apart(v_pts, start),
+                start
+            );
+            // The first segment may open before the audio caps are known: the
+            // exemption of `close_at_boundary` (`audio || i == 0`, line 1844),
+            // seen on macOS in job 157380447030 (#1596).
+            if i > 0 || pes_per_pid(ts).contains_key(&AUDIO_PID) {
+                let (a_pts, _) = first(ts, AUDIO_PID, &what);
+                assert!(
+                    apart(a_pts, start) <= AUDIO_FRAME,
+                    "{}: first audio PTS {} is {} ticks from the timerange start {}",
+                    tr,
+                    a_pts,
+                    apart(a_pts, start),
+                    start
+                );
+            } else {
+                common::skip_notice(&format!(
+                    "tams ts_timeline: {}: no audio, segment 0 audio check not made (#1596)",
+                    what
+                ));
+            }
+            // B-frames: the first frame is decoded before it is shown, and
+            // the DTS does not underflow when it is close to a rollover.
+            let v_dts = v_dts.expect("video PES has a DTS");
+            assert!(
+                v_pts.wrapping_sub(v_dts) % WRAP <= 90_000,
+                "{}: DTS {} is not just before PTS {}",
+                tr,
+                v_dts,
+                v_pts
+            );
+
+            let off = off
+                .as_deref()
+                .unwrap_or_else(|| panic!("{} was registered without ts_offset", tr));
+            let off_ns = strom_types::tams::parse_timestamp_signed(off).unwrap();
+            // The last rollover at or before the start: a whole number of
+            // 2^33 ticks (to the nanosecond rounding), less than one
+            // rollover back.
+            let back = start_ns as i64 - off_ns;
+            assert!(
+                (0..(WRAP as i64) * 100_000 / 9).contains(&back),
+                "{}: ts_offset {} is not the last rollover before the start",
+                tr,
+                off
+            );
+            let rollovers = (off_ns as u128 * 90_000 + 500_000_000) / 1_000_000_000;
+            assert_eq!(rollovers % WRAP as u128, 0, "{}: ts_offset {}", tr, off);
+            // Object time plus ts_offset is where the segment starts.
+            let placed = ticks(off_ns as u64) as i128 + v_pts as i128;
+            let gap = (placed - ticks(start_ns) as i128).abs();
+            assert!(
+                gap <= VIDEO_FRAME as i128,
+                "{}: PTS {} plus ts_offset {} is {} ticks from the start",
+                tr,
+                v_pts,
+                off,
+                gap
+            );
+        }
+    }
+
+    /// A segment that starts just past a rollover has its first DTS below
+    /// zero, which wraps to just under 2^33; one that starts just before a
+    /// rollover wraps inside. Both are real `mpegtsmux` output with B-frames,
+    /// put on the timeline the way a finished fragment is.
+    #[test]
+    fn timestamps_wrap_at_the_rollover_with_b_frames() {
+        if !required() {
+            return;
+        }
+        let segs = record();
+        let (tr, _, ts) = segs.first().expect("a segment");
+        let what = format!("segment 0 {}", tr);
+        let (_, was_dts) = first(ts, VIDEO_PID, &what);
+        assert!(was_dts.is_some());
+
+        // Just past a rollover: the first PTS is 0.
+        let mut past = ts.to_vec();
+        strom::tams::ts_rebase::rebase(&mut past, Some(VIDEO_PID), 0).unwrap();
+        let (pts, dts) = first(&past, VIDEO_PID, &what);
+        assert_eq!(pts, 0);
+        let dts = dts.unwrap();
+        // The DTS is before the PTS, so it is below zero: just under 2^33.
+        assert!(dts > WRAP - 90_000, "DTS {} did not wrap", dts);
+        assert!(pts.wrapping_sub(dts) % WRAP <= 90_000);
+        // Audio is checked on the first segment that has any. Segment 0 may
+        // open before the audio caps are known: the exemption of
+        // `close_at_boundary` (`audio || i == 0`, line 1844), seen on macOS in
+        // job 157380447030 (#1596).
+        let (audio_i, (audio_tr, _, audio_ts)) = segs
+            .iter()
+            .enumerate()
+            .find(|(_, (_, _, ts))| pes_per_pid(ts).contains_key(&AUDIO_PID))
+            .expect("no segment has audio");
+        let audio_what = format!("segment {} {}", audio_i, audio_tr);
+        if audio_i > 0 {
+            common::skip_notice(&format!(
+                "tams ts_timeline: {}: no audio, audio rollover check made on {} (#1596)",
+                what, audio_what
+            ));
+        }
+        let mut audio_past = audio_ts.to_vec();
+        strom::tams::ts_rebase::rebase(&mut audio_past, Some(VIDEO_PID), 0).unwrap();
+        let (a_pts, _) = first(&audio_past, AUDIO_PID, &audio_what);
+        assert!(
+            apart(a_pts, 0) <= AUDIO_FRAME,
+            "{}: audio PTS {}",
+            audio_what,
+            a_pts
+        );
+        for (_, p, d) in pes_timestamps(&past) {
+            assert!(p < WRAP && d.is_none_or(|d| d < WRAP));
+        }
+
+        // Just before a rollover: the segment (0.5 s) crosses it.
+        let mut before = ts.to_vec();
+        strom::tams::ts_rebase::rebase(&mut before, Some(VIDEO_PID), WRAP - 3_600).unwrap();
+        let video: Vec<u64> = pes_timestamps(&before)
+            .into_iter()
+            .filter(|(pid, _, _)| *pid == VIDEO_PID)
+            .map(|(_, pts, _)| pts)
+            .collect();
+        assert_eq!(video[0], WRAP - 3_600);
+        assert!(
+            video.iter().any(|p| *p < 90_000),
+            "no PTS wrapped past the rollover: {:?}",
+            &video[..video.len().min(8)]
+        );
+    }
+}
+
 /// `retention_s` makes the block delete its flow's segments older than the
 /// window through the store's index; without it nothing is deleted.
 mod retention {
@@ -2722,6 +3212,7 @@ fn tams_parking_in_tests_does_not_depend_on_the_host_disk() {
         path: segment.clone(),
         start_ns: 1_000_000_000,
         end_ns: 2_000_000_000,
+        ts_offset_ns: None,
     };
     let parked = park_on_disk(&frag, &ParkTarget::new(UNREACHABLE_GATEWAY, &flow));
     let sidecar_exists = dir.join("seg_r1_00001.ts.meta").exists();

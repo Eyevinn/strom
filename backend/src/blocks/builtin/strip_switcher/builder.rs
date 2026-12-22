@@ -1,6 +1,6 @@
 //! Pipeline construction for the Strip Switcher block. The strip is composed by
-//! the CPU `compositor` or, with `backend` = `gpu`, by the GL mixer (see
-//! `backend`).
+//! the CPU `compositor` or, with `backend` = `gpu` (or `auto` on a host with
+//! hardware GL), by the GL mixer (see `backend`).
 
 use super::backend::{self, Backend};
 use super::definition::{
@@ -8,6 +8,7 @@ use super::definition::{
     DEFAULT_FRAMERATE, DEFAULT_INPUTS, DEFAULT_LATENCY_MS, DEFAULT_PGM_RESOLUTION,
     DEFAULT_TILE_HEIGHT, DEFAULT_TILE_WIDTH, MAX_BUSES, MAX_INPUTS,
 };
+use super::gl_bus;
 use super::input_gate::{self, Change, InputGates};
 use super::layout::{self, StripLayout, StripParams};
 use crate::blocks::builtin::vision_mixer::properties::{parse_framerate, parse_resolution};
@@ -175,8 +176,8 @@ impl Settings {
         }
     }
 
-    /// Refuse settings that cannot be built: a backend that is not `cpu` or
-    /// `gpu`, a bus count outside
+    /// Refuse settings that cannot be built: a backend that is not `auto`,
+    /// `cpu` or `gpu`, a bus count outside
     /// 1 ..= [`MAX_BUSES`], no strip sets, or strip sets that need more inputs
     /// than the block has.
     pub fn validate(&self, raw_num_inputs: u64) -> Result<(), String> {
@@ -387,6 +388,17 @@ impl BlockBuilder for StripSwitcherBuilder {
         &self,
         instance_id: &str,
         properties: &HashMap<String, PropertyValue>,
+        ctx: &BlockBuildContext,
+    ) -> Result<BlockBuildResult, BlockBuildError> {
+        self.build_block(instance_id, properties, ctx)
+    }
+}
+
+impl StripSwitcherBuilder {
+    fn build_block(
+        &self,
+        instance_id: &str,
+        properties: &HashMap<String, PropertyValue>,
         _ctx: &BlockBuildContext,
     ) -> Result<BlockBuildResult, BlockBuildError> {
         let settings = Settings::parse(properties);
@@ -396,10 +408,7 @@ impl BlockBuilder for StripSwitcherBuilder {
         let layout = settings
             .layout()
             .map_err(BlockBuildError::InvalidConfiguration)?;
-        let gpu = settings.backend == Backend::Gpu;
-        if gpu {
-            backend::ensure_gl_elements()?;
-        }
+        let gpu = backend::choose(settings.backend, instance_id)?;
         let (pgm_w, pgm_h) = parse_resolution(properties, "pgm_resolution", DEFAULT_PGM_RESOLUTION);
         let (pgm_n, pgm_d) = parse_framerate(properties, "pgm_framerate", DEFAULT_FRAMERATE);
         let (strip_n, strip_d) = parse_framerate(properties, "strip_framerate", DEFAULT_FRAMERATE);
@@ -475,14 +484,6 @@ impl BlockBuilder for StripSwitcherBuilder {
                 mixer_pad.set_property_from_str("sizing-policy", "keep-aspect-ratio");
             }
             let mixer_pad_ref = ElementPadRef::pad(&strip_mixer_id, mixer_pad.name().as_str());
-            // On the GPU the tile's feed ends at `glupload` and the mixer pad
-            // is behind `glcolorconvert`. The input's gate is further up, in
-            // front of everything.
-            let mixer_pad_ref = if gpu {
-                backend::tile_feed(instance_id, t, mixer_pad_ref, &mut elements, &mut links)?
-            } else {
-                mixer_pad_ref
-            };
             if sets > 1 {
                 // Inactive pads are dropped at once: a deselected set must
                 // never hold back the tee that feeds the tile's other uses.
@@ -521,7 +522,6 @@ impl BlockBuilder for StripSwitcherBuilder {
         for i in 0..settings.num_inputs {
             let queue_id = id(&format!("queue_{}", i));
             let input_id = id(&format!("input_{}", i));
-            let convert_id = id(&format!("videoconvert_{}", i));
 
             // `flush-on-eos`: the CLAUDE.md exception for an input queue, as in
             // the compositor block.
@@ -530,8 +530,6 @@ impl BlockBuilder for StripSwitcherBuilder {
                 .property("flush-on-eos", true)
                 .build()
                 .map_err(|e| BlockBuildError::ElementCreation(format!("queue_{}: {}", i, e)))?;
-            // GPU memory is downloaded in front of the converter: the CPU
-            // compositor and selector path take system memory.
             let input = gst::ElementFactory::make("identity")
                 .name(&input_id)
                 .property("silent", true)
@@ -540,27 +538,38 @@ impl BlockBuilder for StripSwitcherBuilder {
             if let Some(sink) = input.static_pad("sink") {
                 gates.install(&sink, i);
             }
-            let convert = make("videoconvert", &convert_id)?;
-            let convert_sink = convert.static_pad("sink").ok_or_else(|| {
-                BlockBuildError::ElementCreation(format!("videoconvert_{} has no sink pad", i))
-            })?;
-            download_front::install(
-                &input,
-                &convert_sink,
-                &input_id,
-                &format!("Strip Switcher input {}", i),
-            );
             links.push((
                 ElementPadRef::pad(&queue_id, "src"),
                 ElementPadRef::pad(&input_id, "sink"),
             ));
-            links.push((
-                ElementPadRef::pad(&input_id, "src"),
-                ElementPadRef::pad(&convert_id, "sink"),
-            ));
+            // The element of the input's chain that feeds its branches.
+            let feed_id = if gpu {
+                // One upload per input, in front of the tee; GPU memory stays
+                // on the GPU (#1625).
+                gl_bus::input_feed(instance_id, i, &input, &mut elements, &mut links)?
+            } else {
+                // GPU memory is downloaded in front of the converter: the CPU
+                // compositor and selector path take system memory.
+                let convert_id = id(&format!("videoconvert_{}", i));
+                let convert = make("videoconvert", &convert_id)?;
+                let convert_sink = convert.static_pad("sink").ok_or_else(|| {
+                    BlockBuildError::ElementCreation(format!("videoconvert_{} has no sink pad", i))
+                })?;
+                download_front::install(
+                    &input,
+                    &convert_sink,
+                    &input_id,
+                    &format!("Strip Switcher input {}", i),
+                );
+                links.push((
+                    ElementPadRef::pad(&input_id, "src"),
+                    ElementPadRef::pad(&convert_id, "sink"),
+                ));
+                elements.push((convert_id.clone(), convert));
+                convert_id
+            };
             elements.push((queue_id, queue));
             elements.push((input_id, input));
-            elements.push((convert_id.clone(), convert));
 
             // Where this input goes, in this order: its strip tile, the
             // bus branches.
@@ -603,17 +612,16 @@ impl BlockBuilder for StripSwitcherBuilder {
                 let selector_pad = selector.request_pad_simple("sink_%u").ok_or_else(|| {
                     BlockBuildError::ElementCreation(format!("selector sink pad {}", i))
                 })?;
-                links.push((
-                    ElementPadRef::pad(&bus_queue_id, "src"),
-                    ElementPadRef::pad(selector_id.as_str(), selector_pad.name().as_str()),
-                ));
+                let selector_pad_ref =
+                    ElementPadRef::pad(selector_id.as_str(), selector_pad.name().as_str());
+                links.push((ElementPadRef::pad(&bus_queue_id, "src"), selector_pad_ref));
                 pads.push(selector_pad);
                 branches.push(ElementPadRef::pad(&bus_queue_id, "sink"));
                 elements.push((bus_queue_id, bus_queue));
             }
 
             if branches.len() == 1 {
-                links.push((ElementPadRef::pad(&convert_id, "src"), branches.remove(0)));
+                links.push((ElementPadRef::pad(&feed_id, "src"), branches.remove(0)));
             } else {
                 let tee_id = id(&format!("tee_{}", i));
                 let tee = gst::ElementFactory::make("tee")
@@ -622,7 +630,7 @@ impl BlockBuilder for StripSwitcherBuilder {
                     .build()
                     .map_err(|e| BlockBuildError::ElementCreation(format!("tee_{}: {}", i, e)))?;
                 links.push((
-                    ElementPadRef::pad(&convert_id, "src"),
+                    ElementPadRef::pad(&feed_id, "src"),
                     ElementPadRef::pad(&tee_id, "sink"),
                 ));
                 for (k, to) in branches.into_iter().enumerate() {
@@ -665,12 +673,22 @@ impl BlockBuilder for StripSwitcherBuilder {
                 )
                 .build()
                 .map_err(|e| BlockBuildError::ElementCreation(format!("{}_caps: {}", prefix, e)))?;
-            let mut chain = vec![&selector_id, &convert_id, &scale_id, &rate_id, &caps_id];
             let q_id = id(&format!("{}_q", bus_ids[bus]));
+            // On the GPU backend: scale on GL behind the queue, then download
+            // (see `gl_bus`).
+            let gl_ids = if gpu {
+                gl_bus::scale_and_download(instance_id, prefix, (pgm_w, pgm_h), &mut elements)?
+            } else {
+                Vec::new()
+            };
+            let mut chain = vec![&selector_id, &convert_id, &scale_id, &rate_id, &caps_id];
             // A queue behind every selector, whatever the buses and sets (see
             // `decoupling_queue`).
             chain.insert(1, &q_id);
             elements.push((q_id.clone(), decoupling_queue(&q_id)?));
+            for (k, gl_id) in gl_ids.iter().enumerate() {
+                chain.insert(2 + k, gl_id);
+            }
             for w in chain.windows(2) {
                 links.push((
                     ElementPadRef::pad(w[0], "src"),
@@ -912,20 +930,20 @@ pub fn set_program(
             } else {
                 Change::Program(input)
             };
-            let gates = input_gate::of(element);
-            if let Some(gates) = &gates {
-                gates.open_for(change);
-            }
-            element.set_property("active-pad", &pad);
-            remember(element, input);
-            // The audio follows the video cut.
-            if let Some(audio) = audio_selector_of(element) {
-                if let Some(pad) = audio.static_pad(&format!("sink_{}", input)) {
-                    audio.set_property("active-pad", &pad);
+            let apply = || {
+                element.set_property("active-pad", &pad);
+                remember(element, input);
+                // The audio follows the video cut.
+                if let Some(audio) = audio_selector_of(element) {
+                    if let Some(pad) = audio.static_pad(&format!("sink_{}", input)) {
+                        audio.set_property("active-pad", &pad);
+                    }
                 }
-            }
-            if let Some(gates) = &gates {
-                gates.commit(change);
+            };
+            // One cut at a time per block (#1566).
+            match input_gate::of(element) {
+                Some(gates) => gates.cut(change, apply),
+                None => apply(),
             }
             Ok(())
         }
@@ -969,18 +987,18 @@ fn set_strip_set(strip_mixer: &gst::Element, value: &PropertyValue) -> Result<()
             sets - 1
         ));
     }
-    let gates = input_gate::of(strip_mixer);
-    if let Some(gates) = &gates {
-        gates.open_for(Change::StripSet(set));
-    }
-    for selector in &selectors {
-        if let Some(pad) = selector.static_pad(&format!("sink_{}", set)) {
-            selector.set_property("active-pad", &pad);
+    let apply = || {
+        for selector in &selectors {
+            if let Some(pad) = selector.static_pad(&format!("sink_{}", set)) {
+                selector.set_property("active-pad", &pad);
+            }
         }
-    }
-    remember(strip_mixer, set);
-    if let Some(gates) = &gates {
-        gates.commit(Change::StripSet(set));
+        remember(strip_mixer, set);
+    };
+    // One cut at a time per block (#1566).
+    match input_gate::of(strip_mixer) {
+        Some(gates) => gates.cut(Change::StripSet(set), apply),
+        None => apply(),
     }
     Ok(())
 }
@@ -1869,6 +1887,172 @@ mod tests {
             program_of(mixer, STRIP_SET_PROPERTY),
             Some(PropertyValue::UInt(0))
         ));
+    }
+
+    /// Stops a test pipeline when the test ends, also when it panics.
+    struct StopOnDrop(gst::Pipeline);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.set_state(gst::State::Null);
+        }
+    }
+
+    /// Two threads cut the program bus of a built block at once, 200 pairs, to
+    /// two different inputs (#1566). After each pair the input the block
+    /// reports is one of the two, and its gate is open and no other gate of
+    /// the program bus is. With `play` the pipeline runs on live test sources
+    /// and the real `input-selector`'s `active-pad` must also be the reported
+    /// input's pad (polled for up to 5 s, since the selector commits its pad
+    /// when the next buffer reaches it). Without `play` the elements are not
+    /// linked or run, and `active-pad` is not read.
+    fn concurrent_cuts_on(backend: &str, play: bool) {
+        let r = built(&[
+            ("num_inputs", PropertyValue::UInt(6)),
+            ("strip_inputs", PropertyValue::UInt(2)),
+            ("backend", PropertyValue::String(backend.to_string())),
+            (
+                "pgm_resolution",
+                PropertyValue::String("160x90".to_string()),
+            ),
+        ])
+        .unwrap();
+        let pipeline = gst::Pipeline::new();
+        let mut elements = HashMap::new();
+        for (id, e) in &r.elements {
+            pipeline.add(e).unwrap();
+            elements.insert(id.clone(), e.clone());
+        }
+        let _stop = StopOnDrop(pipeline.clone());
+        if play {
+            for (a, b) in &r.internal_links {
+                elements[&a.element_id]
+                    .link_pads(
+                        a.pad_name.as_deref(),
+                        &elements[&b.element_id],
+                        b.pad_name.as_deref(),
+                    )
+                    .unwrap();
+            }
+            // Both outputs are read, so nothing backs up or ends not-linked.
+            for out in ["t:pgm_caps", "t:strip_caps"] {
+                let sink = gst::ElementFactory::make("fakesink")
+                    .property("sync", false)
+                    .build()
+                    .unwrap();
+                pipeline.add(&sink).unwrap();
+                elements[out].link(&sink).unwrap();
+            }
+            for i in 0..6 {
+                let src = gst::parse::bin_from_description(
+                    "videotestsrc is-live=true ! \
+                     video/x-raw,width=160,height=90,framerate=100/1 ! identity",
+                    true,
+                )
+                .unwrap();
+                pipeline.add(&src).unwrap();
+                src.link(&elements[&format!("t:queue_{}", i)]).unwrap();
+            }
+            pipeline.set_state(gst::State::Playing).unwrap();
+        }
+        let pgm = elements["t:selector"].clone();
+        let gates = input_gate::of(&pgm).unwrap();
+        for round in 0..200usize {
+            // Different pairs each round, never the input already on air.
+            let pair = [2 + round % 4, 2 + (round + 1 + round / 4 % 3) % 4];
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                for input in pair {
+                    let (pgm, barrier) = (&pgm, &barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        set_program(
+                            pgm,
+                            ACTIVE_INPUT_PROPERTY,
+                            &PropertyValue::UInt(input as u64),
+                        )
+                        .unwrap()
+                        .unwrap();
+                    });
+                }
+            });
+            // What the block reports is its own record of the cut (`remember`,
+            // written under the cut lock in the same step as the selector's
+            // `set_property`).
+            let reported = program_of(&pgm, ACTIVE_INPUT_PROPERTY);
+            let Some(PropertyValue::UInt(on_pad)) = reported else {
+                panic!(
+                    "round {}: the block reports no input: {:?}",
+                    round, reported
+                );
+            };
+            let on_pad = on_pad as usize;
+            assert!(
+                pair.contains(&on_pad),
+                "round {}: the block reports input {}, neither of the cuts {:?}",
+                round,
+                on_pad,
+                pair
+            );
+            assert!(
+                gates.is_open(on_pad),
+                "round {}: program is on input {} and its gate is shut",
+                round,
+                on_pad
+            );
+            // The strip's inputs 0 and 1, and the one on air, nothing else.
+            let open: Vec<usize> = (0..6).filter(|i| gates.is_open(*i)).collect();
+            let mut want = vec![0, 1, on_pad];
+            want.sort_unstable();
+            assert_eq!(open, want, "round {}", round);
+            if play {
+                // The selector itself ends on the reported input's pad.
+                let want_pad = format!("sink_{}", on_pad);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let active = pgm
+                        .property::<Option<gst::Pad>>("active-pad")
+                        .map(|p| p.name().to_string());
+                    if active.as_deref() == Some(want_pad.as_str()) {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "round {}: reported input {}, selector's active pad {:?}",
+                        round,
+                        on_pad,
+                        active
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_cuts_at_once_on_one_bus_keep_program_open_on_the_cpu_backend() {
+        concurrent_cuts_on("cpu", true);
+    }
+
+    #[test]
+    #[serial_test::serial(gl)]
+    fn two_cuts_at_once_on_one_bus_keep_program_open_on_the_gpu_backend() {
+        gst::init().unwrap();
+        let gl = [
+            "glvideomixerelement",
+            "glupload",
+            "glcolorconvert",
+            "gldownload",
+        ];
+        if gl.iter().any(|f| gst::ElementFactory::find(f).is_none()) {
+            eprintln!("skipped: the GL elements are not installed");
+            return;
+        }
+        // Not run: building the GL strip needs a GL context the unit-test
+        // process may not have. The program selector is the same element on
+        // both backends and the CPU test reads its `active-pad`; this one
+        // checks the gates and the reported input of the GL build.
+        concurrent_cuts_on("gpu", false);
     }
 
     #[test]

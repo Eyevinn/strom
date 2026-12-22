@@ -35,6 +35,7 @@ pub const REPLAY_FEATURES: &[&str] = &[
     "audio_levels",
     "audio_tracks",
     "still",
+    "clip_source",
 ];
 
 /// Largest time offset of a source (or a player), ms: 24 h either way.
@@ -561,6 +562,19 @@ pub struct ReplayAngleState {
     /// The hole of the recording the last tick's time was in.
     pub in_gap: Option<ReplaySpan>,
     pub gaps: Vec<ReplaySpan>,
+    /// Offline export: the segments that gave fewer frames than their
+    /// timerange, where a picture was held (at most 64).
+    #[serde(default)]
+    pub held_frames: Vec<ReplayHeldFrames>,
+}
+
+/// Output frames an export held for one short segment: the group time of the
+/// first of them, and their number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReplayHeldFrames {
+    pub at: ReplayInstant,
+    pub frames: u64,
 }
 
 /// The level of one player's audio, per channel `[left, right]`, in dBFS
@@ -1047,6 +1061,7 @@ mod tests {
         .is_err());
         assert!(REPLAY_FEATURES.contains(&"audio_tracks"));
         assert!(REPLAY_FEATURES.contains(&"still"));
+        assert!(REPLAY_FEATURES.contains(&"clip_source"));
     }
 
     #[test]

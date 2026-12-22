@@ -210,7 +210,7 @@ fn run_once(nv: usize, na: usize) -> Observed {
         "srt_uri".to_string(),
         PropertyValue::String(format!(
             "srt://127.0.0.1:{}?mode=listener",
-            common::free_udp_port()
+            common::listener_port()
         )),
     );
     props.insert(
@@ -412,6 +412,7 @@ fn feeder(name: &str) -> String {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn video_gets_the_lower_pid_and_the_pcr_when_audio_gets_caps_first() {
     gst::init().unwrap();
     if !common::plugins_available(REQUIRED) {
@@ -435,6 +436,7 @@ fn video_gets_the_lower_pid_and_the_pcr_when_audio_gets_caps_first() {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn two_video_and_two_audio_tracks_keep_their_pids() {
     gst::init().unwrap();
     if !common::plugins_available(REQUIRED) {
@@ -469,6 +471,7 @@ fn two_video_and_two_audio_tracks_keep_their_pids() {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn audio_only_puts_the_pcr_on_the_first_audio_pid() {
     gst::init().unwrap();
     if !common::plugins_available(REQUIRED) {

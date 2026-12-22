@@ -10,7 +10,6 @@
 //! discarded undecoded.
 
 pub(crate) mod definition;
-mod reconnect;
 mod slot_plan;
 mod stream;
 mod video;
@@ -30,8 +29,8 @@ use whepsrc::build_whepsrc;
 /// Shortens the reconnect schedule for a test that needs many attempts.
 #[doc(hidden)]
 #[doc(hidden)]
-pub use reconnect::attempts_for_test;
-pub use reconnect::set_timing_for_test;
+pub use crate::blocks::builtin::webrtc_reconnect::attempts_for_test;
+pub use crate::blocks::builtin::webrtc_reconnect::set_timing_for_test;
 
 /// WHEP Input block builder.
 pub struct WHEPInputBuilder;
