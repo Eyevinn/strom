@@ -569,6 +569,7 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
 }
 
 #[test]
+#[serial_test::serial(gl)]
 fn baseline_offer_gets_high_profile_video() {
     if !plugins_available() {
         return;
@@ -587,6 +588,7 @@ fn baseline_offer_gets_high_profile_video() {
 /// 720p at 60 fps is level 3.2, one step above the 3.1 every Chrome H.264
 /// payload type offers.
 #[test]
+#[serial_test::serial(gl)]
 fn level_3_1_offer_gets_720p60_video() {
     if !plugins_available() {
         return;
@@ -613,6 +615,7 @@ fn level_3_1_offer_gets_720p60_video() {
 /// level list: without the strip, x264enc refuses 1080p ("Frame size larger
 /// than level 31 allows") and the viewer gets nothing.
 #[test]
+#[serial_test::serial(gl)]
 fn level_3_1_offer_gets_1080p_video_encoded_by_the_block() {
     if common::skip_known_ci_failure(
         &["windows"],
@@ -644,6 +647,7 @@ fn level_3_1_offer_gets_1080p_video_encoded_by_the_block() {
 /// Fails if the block's VP8 output cannot be payloaded, or if WHEP Output
 /// stops passing encoded VP8 through to a viewer.
 #[test]
+#[serial_test::serial(gl)]
 fn vp8_offer_gets_vp8_from_the_video_encoder_block() {
     if !plugins_available() || !common::plugins_available(&["vp8enc", "rtpvp8pay"]) {
         return;
@@ -664,6 +668,7 @@ fn vp8_offer_gets_vp8_from_the_video_encoder_block() {
 /// WHEP Output stops limiting `video-caps` to encoded VP8 input (it then logs
 /// "Unknown video codec" and keeps every codec in `video-caps`).
 #[test]
+#[serial_test::serial(gl)]
 fn browser_offer_gets_vp8_from_the_video_encoder_block() {
     if !plugins_available() || !common::plugins_available(&["vp8enc", "rtpvp8pay"]) {
         return;

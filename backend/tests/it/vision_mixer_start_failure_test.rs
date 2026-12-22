@@ -39,6 +39,7 @@ fn failing_flow(error_after: i64) -> Flow {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn failed_start_names_the_failing_element_and_its_states() {
     gstreamer::init().unwrap();
     common::init_static_plugins();
@@ -82,6 +83,7 @@ fn failure_text_says_when_no_bus_error_arrived() {
 
 /// Control: a healthy flow still starts through `try_start_with`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn healthy_flow_starts_through_try_start_with() {
     gstreamer::init().unwrap();
     common::init_static_plugins();
