@@ -3,7 +3,7 @@
 
 use crate::common;
 use crate::common::media_player::{
-    build_player_flow, run_glib_main_loop, write_h264_clip, BLOCK_ID,
+    build_player_flow, run_glib_main_loop, write_av_clip, write_h264_clip, BLOCK_ID,
 };
 
 use gstreamer::prelude::*;
@@ -15,7 +15,7 @@ use strom::blocks::builtin::mediaplayer::{
     MediaPlayerKey, MediaPlayerState, MEDIA_PLAYER_REGISTRY,
 };
 use strom_types::events::TamsWriteResult;
-use strom_types::{Flow, FlowId, PropertyValue, StromEvent};
+use strom_types::{Flow, FlowId, Link, PropertyValue, StromEvent};
 use tokio::sync::broadcast::{error::TryRecvError, Receiver};
 
 /// 2 s at 25 fps.
@@ -69,6 +69,22 @@ fn stop_flow(runtime: &tokio::runtime::Runtime, state: &common::state::TestState
     });
 }
 
+/// Count the buffers that reach the sink of the element `name`.
+fn count_buffers(pipeline: &gstreamer::Pipeline, name: &str) -> Arc<AtomicUsize> {
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    pipeline
+        .by_name(name)
+        .unwrap()
+        .static_pad("sink")
+        .unwrap()
+        .add_probe(gstreamer::PadProbeType::BUFFER, move |_, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            gstreamer::PadProbeReturn::Ok
+        });
+    count
+}
+
 /// A running player into a fakesink, its playlist still empty.
 struct Rig {
     runtime: tokio::runtime::Runtime,
@@ -77,6 +93,8 @@ struct Rig {
     player: Arc<MediaPlayerState>,
     events: Receiver<StromEvent>,
     frames: Arc<AtomicUsize>,
+    /// Buffers at the audio sink, when the rig has an audio output.
+    audio_buffers: Option<Arc<AtomicUsize>>,
     /// `PipelineEos` events seen so far.
     eos: usize,
     /// The player reported `Stopped`.
@@ -84,7 +102,8 @@ struct Rig {
 }
 
 impl Rig {
-    fn start(name: &str, loop_playlist: bool, eos_at_end: Option<bool>) -> Self {
+    /// With `audio`, the player has one audio output, into a second fakesink.
+    fn start(name: &str, loop_playlist: bool, eos_at_end: Option<bool>, audio: bool) -> Self {
         let runtime = runtime();
         let mut flow = build_player_flow(name, &[]);
         set(
@@ -99,6 +118,16 @@ impl Rig {
         flow.elements[0]
             .properties
             .insert("async".to_string(), PropertyValue::Bool(false));
+        if audio {
+            set(&mut flow, "num_audio_tracks", PropertyValue::UInt(1));
+            let mut asink = flow.elements[0].clone();
+            asink.id = "asink".to_string();
+            flow.elements.push(asink);
+            flow.links.push(Link {
+                from: format!("{}:audio_out", BLOCK_ID),
+                to: "asink:sink".to_string(),
+            });
+        }
         let flow_id = flow.id;
         let (state, events) = start_flow(&runtime, flow);
         // Until the flow plays, the player has no clock and only prerolls.
@@ -116,17 +145,8 @@ impl Rig {
             .and_then(|src| src.parent())
             .and_downcast::<gstreamer::Pipeline>()
             .expect("the flow's pipeline");
-        let frames = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::clone(&frames);
-        pipeline
-            .by_name("sink")
-            .unwrap()
-            .static_pad("sink")
-            .unwrap()
-            .add_probe(gstreamer::PadProbeType::BUFFER, move |_, _| {
-                seen.fetch_add(1, Ordering::SeqCst);
-                gstreamer::PadProbeReturn::Ok
-            });
+        let frames = count_buffers(&pipeline, "sink");
+        let audio_buffers = audio.then(|| count_buffers(&pipeline, "asink"));
         Self {
             runtime,
             state,
@@ -134,6 +154,7 @@ impl Rig {
             player,
             events,
             frames,
+            audio_buffers,
             eos: 0,
             stopped: false,
         }
@@ -194,34 +215,48 @@ impl Rig {
     }
 }
 
-fn ends_after(files: u32, name: &str) {
+fn ends_after(files: u32, name: &str, audio: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let mut rig = Rig::start(name, false, Some(true));
+    let mut rig = Rig::start(name, false, Some(true), audio);
+    let write = if audio {
+        write_av_clip
+    } else {
+        write_h264_clip
+    };
     let clips: Vec<String> = (0..files)
-        .map(|i| write_h264_clip(dir.path(), &format!("{}.mp4", i), CLIP_FRAMES))
+        .map(|i| write(dir.path(), &format!("{}.mp4", i), CLIP_FRAMES))
         .collect();
     rig.play(clips);
     rig.wait_until("PipelineEos", |r| r.eos > 0);
-    let at_eos = rig.frames();
-    assert!(
-        at_eos >= files as usize * CLIP_FRAMES as usize - 5,
-        "EOS after only {} frames of {} files",
-        at_eos,
+    assert_eq!(
+        rig.frames(),
+        files as usize * CLIP_FRAMES as usize,
+        "frames at EOS of {} files",
         files
     );
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(rig.frames(), at_eos, "frames after EOS");
+    if let Some(audio_buffers) = &rig.audio_buffers {
+        assert!(
+            audio_buffers.load(Ordering::SeqCst) > 0,
+            "no audio reached its sink"
+        );
+    }
     rig.stop();
 }
 
 #[test]
 fn one_file_ends_the_flow_after_its_last_frame() {
-    ends_after(1, "eos_at_end_one");
+    ends_after(1, "eos_at_end_one", false);
 }
 
 #[test]
 fn two_files_end_the_flow_after_the_second() {
-    ends_after(2, "eos_at_end_two");
+    ends_after(2, "eos_at_end_two", false);
+}
+
+/// The flow's EOS needs both sinks to have theirs.
+#[test]
+fn eos_ends_the_audio_output_too() {
+    ends_after(1, "eos_at_end_audio", true);
 }
 
 /// Guards today's behaviour: passes with the change reverted too.
@@ -229,7 +264,7 @@ fn two_files_end_the_flow_after_the_second() {
 fn without_the_property_no_eos_and_a_later_clip_plays() {
     for (eos_at_end, name) in [(None, "eos_unset"), (Some(false), "eos_off")] {
         let dir = tempfile::tempdir().unwrap();
-        let mut rig = Rig::start(name, false, eos_at_end);
+        let mut rig = Rig::start(name, false, eos_at_end, false);
         let clip = write_h264_clip(dir.path(), "clip.mp4", CLIP_FRAMES);
         rig.play(vec![clip.clone()]);
         rig.wait_until("Stopped", |r| r.stopped && r.frames() >= NEARLY_ALL);
@@ -247,7 +282,7 @@ fn without_the_property_no_eos_and_a_later_clip_plays() {
 #[test]
 fn a_looping_playlist_sends_no_eos() {
     let dir = tempfile::tempdir().unwrap();
-    let mut rig = Rig::start("eos_at_end_loop", true, Some(true));
+    let mut rig = Rig::start("eos_at_end_loop", true, Some(true), false);
     let clip = write_h264_clip(dir.path(), "loop.mp4", CLIP_FRAMES);
     rig.play(vec![clip]);
     rig.wait_until("the wrap", |r| r.frames() >= CLIP_FRAMES as usize * 3 / 2);
