@@ -394,10 +394,13 @@ fn flush_slot_appsrc(appsrc: &gst_app::AppSrc, src: &gst::Pad, slot: usize) {
     let contain = src.add_probe(gst::PadProbeType::EVENT_FLUSH, |_, _| {
         gst::PadProbeReturn::Handled
     });
+    let input = appsrc.name();
+    diag_906(format_args!("input={} containment probe added", input));
     appsrc.send_event(gst::event::FlushStart::new());
     appsrc.send_event(gst::event::FlushStop::new(false));
     if let Some(contain) = contain {
         src.remove_probe(contain);
+        diag_906(format_args!("input={} containment probe removed", input));
     }
     debug!(
         "WhipEndpointConfig: Flushed {} for slot {} ({} buffer(s) queued)",
