@@ -39,8 +39,9 @@
 //! line is written.
 //!
 //! Runs with the SRT tests (`serial(srt)`, #1336) and the GL tests (`serial(gl)`,
-//! #1095). Not skipped: the Linux CI job sets `STROM_REQUIRE_GL`, so no GL context
-//! fails the test there. Without GL on another host it returns with a notice.
+//! #1095). Skipped on the macOS CI runner only (#1636, see `run`). The Linux CI job
+//! sets `STROM_REQUIRE_GL`, so no GL context fails the test there. Without GL on
+//! another host it returns with a notice.
 
 use crate::common;
 use crate::recorder;
@@ -678,6 +679,15 @@ struct Case {
 }
 
 fn run(case: Case) {
+    // All four cases still run on the Linux CI job. The Windows runner has no usable
+    // GL, so there they return at `ready` below.
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the Live Recorder writes no file on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), \
+         #1334, #1636",
+    ) {
+        return;
+    }
     gst::init().unwrap();
     common::init_static_plugins();
     common::require_elements(REQUIRED);

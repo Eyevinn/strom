@@ -235,6 +235,7 @@ mod tests {
                 current_index: 0,
             }),
             is_paused: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
             loop_playlist: AtomicBool::new(true),
             block_id: block_id.to_string(),
             flow_id,
@@ -427,6 +428,29 @@ mod tests {
 
         state.is_paused.store(true, Ordering::SeqCst);
         assert_eq!(state.state(), PlayerState::Paused);
+    }
+
+    /// The end of a playlist that does not loop reads as stopped until the
+    /// playlist is replaced (#1348). A `next` refused on the last file does
+    /// not: that file still plays.
+    #[test]
+    fn test_ended_playlist_reads_stopped() {
+        use strom_types::mediaplayer::PlayerState;
+
+        gst::init().unwrap();
+        let state = test_state(Uuid::new_v4(), "t", vec!["a.mp4".into()]);
+        state.loop_playlist.store(false, Ordering::SeqCst);
+        *state.internal_pipeline.write().unwrap() = Some(gst::Pipeline::new());
+
+        assert!(state.next().is_err());
+        assert_eq!(state.state(), PlayerState::Playing);
+
+        let generation = state.eos_generation().unwrap();
+        assert!(state.advance_after_eos(generation).is_err());
+        assert_eq!(state.state(), PlayerState::Stopped);
+
+        state.set_playlist(vec!["b.mp4".into()]);
+        assert_eq!(state.state(), PlayerState::Playing);
     }
 }
 

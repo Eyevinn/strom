@@ -30,6 +30,12 @@
 //!   open until every other essence has passed the split, so a lagging audio
 //!   track still ends up in the right file; a track that lags more than
 //!   [`MAX_LAG_NS`] is not waited for.
+//!
+//! Those bounds are in running time and assume the essences arrive at about
+//! real time. A file written faster than that (offline mode) has no such
+//! pacing, so one essence can be several segments ahead of another: it uses
+//! [`Skew::UNPACED`], with wider bounds, where every split-off fragment stays
+//! open until the others have passed its split.
 
 use crate::tams::uploader::{FragmentReady, PadMediaEnd};
 use gstreamer as gst;
@@ -59,6 +65,40 @@ pub const MAX_HOLD_NS: u64 = 5_000_000_000;
 /// time of the other essences' buffers held for it, before the segmenter
 /// reports it (#937). No timer thread: the span is what the media itself shows.
 pub const REFERENCE_WAIT_NS: u64 = MAX_HOLD_NS;
+
+/// How far apart the essences of an [`Skew::UNPACED`] segmenter may run, in
+/// running time, before a lagging one is no longer waited for. Each segment in
+/// that span keeps a muxing pipeline open.
+const UNPACED_SKEW_NS: u64 = 10_000_000_000;
+
+/// How far apart the essences of one segmenter may run, and what that costs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Skew {
+    /// [`MAX_LAG_NS`] in [`Skew::LIVE`].
+    max_lag_ns: u64,
+    /// [`MAX_HOLD_NS`] in [`Skew::LIVE`].
+    max_hold_ns: u64,
+    /// Keep every split-off fragment open until the other essences have passed
+    /// its split, also one that has not delivered yet. Otherwise at most one
+    /// waits: the next split closes it, and a buffer that comes for it later
+    /// goes into the fragment after it.
+    keep_closing: bool,
+}
+
+impl Skew {
+    /// Essences that arrive at about real time.
+    pub const LIVE: Skew = Skew {
+        max_lag_ns: MAX_LAG_NS,
+        max_hold_ns: MAX_HOLD_NS,
+        keep_closing: false,
+    };
+    /// Essences that arrive as fast as their sources and encoders let them.
+    pub const UNPACED: Skew = Skew {
+        max_lag_ns: UNPACED_SKEW_NS,
+        max_hold_ns: UNPACED_SKEW_NS,
+        keep_closing: true,
+    };
+}
 
 /// Most buffers held per essence.
 const MAX_HELD: usize = 1000;
@@ -151,7 +191,9 @@ struct Inner {
     /// Non-reference buffers waiting for the reference to decide a split.
     held: Vec<VecDeque<(u64, gst::Sample)>>,
     current: Option<Fragment>,
-    closing: Option<Closing>,
+    /// Split-off fragments, oldest first; at most one with [`Skew::LIVE`].
+    closing: VecDeque<Closing>,
+    skew: Skew,
     pending_split: Option<u64>,
     next_fragment_id: u32,
     /// After a stop drain nothing more is written.
@@ -268,7 +310,8 @@ impl Segmenter {
                 eos: vec![false; essences],
                 held: (0..essences).map(|_| VecDeque::new()).collect(),
                 current: None,
-                closing: None,
+                closing: VecDeque::new(),
+                skew: Skew::LIVE,
                 pending_split: None,
                 next_fragment_id: 0,
                 stopped: false,
@@ -289,6 +332,12 @@ impl Segmenter {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How far apart the essences may run ([`Skew::LIVE`] until set). Set it
+    /// before the first buffer.
+    pub fn set_skew(&self, skew: Skew) {
+        self.lock().skew = skew;
     }
 
     /// A buffer of essence `idx` arrived at the `appsink` `element`.
@@ -373,12 +422,15 @@ impl Segmenter {
                 sample: &sample,
                 element,
             });
-            // A fragment still waiting on a lagging track is closed now.
-            if let Some(c) = g.closing.take() {
-                self.finish_fragment(c.fragment, c.ready, None);
+            // A fragment still waiting on a lagging track is closed now,
+            // unless the skew keeps it open.
+            if !g.skew.keep_closing {
+                while let Some(c) = g.closing.pop_front() {
+                    self.finish_fragment(c.fragment, c.ready, None);
+                }
             }
             if let Some(prev) = g.current.take() {
-                g.closing = Some(Closing {
+                g.closing.push_back(Closing {
                     fragment: prev,
                     split_ns: rt,
                     ready: decision.prev_ready,
@@ -425,7 +477,7 @@ impl Segmenter {
                     if next.is_some_and(|n| t >= n) {
                         g.held[idx].push_back((t, s));
                     } else if t >= start {
-                        self.write(g, idx, &s, false);
+                        self.write(g, idx, &s, None);
                     }
                 }
             }
@@ -439,7 +491,7 @@ impl Segmenter {
             }
             None => {
                 self.release_reorder(g, true);
-                self.write(g, r, &sample, false);
+                self.write(g, r, &sample, None);
             }
         }
         g.pos[r] = Some(rt);
@@ -454,13 +506,12 @@ impl Segmenter {
         g.pos[idx] = Some(g.pos[idx].map_or(rt, |p| p.max(rt)));
         let ref_pos = g.pos[g.reference];
         let ref_done = g.eos[g.reference];
-        if let Some(c) = &g.closing {
-            if rt < c.split_ns {
-                self.write(g, idx, &sample, true);
-                let at = ref_pos.unwrap_or(rt);
-                self.check_closing(g, at);
-                return;
-            }
+        // The oldest split-off fragment whose split is past this buffer.
+        if let Some(i) = g.closing.iter().position(|c| rt < c.split_ns) {
+            self.write(g, idx, &sample, Some(i));
+            let at = ref_pos.unwrap_or(rt);
+            self.check_closing(g, at);
+            return;
         }
         let hold = !ref_done
             && match (&g.current, g.pending_split) {
@@ -475,8 +526,9 @@ impl Segmenter {
             // first fragment the reference may not have started yet (its
             // encoder is slower): only the number held is bounded then.
             let started = g.current.is_some();
+            let max_hold_ns = g.skew.max_hold_ns;
             while let Some((t, _)) = g.held[idx].front() {
-                let too_far = started && ref_pos.is_none_or(|r| *t > r.saturating_add(MAX_HOLD_NS));
+                let too_far = started && ref_pos.is_none_or(|r| *t > r.saturating_add(max_hold_ns));
                 if g.held[idx].len() <= MAX_HELD && !too_far {
                     break;
                 }
@@ -490,17 +542,17 @@ impl Segmenter {
                                      than {} s; that track's media past a split goes into \
                                      the segment before it ({} buffers so far)",
                                     self.label,
-                                    MAX_HOLD_NS / 1_000_000_000,
+                                    max_hold_ns / 1_000_000_000,
                                     g.late_flushes
                                 );
                             }
                         }
-                        self.write(g, idx, &s, false);
+                        self.write(g, idx, &s, None);
                     }
                 }
             }
         } else if g.current.is_some() {
-            self.write(g, idx, &sample, false);
+            self.write(g, idx, &sample, None);
         }
         if let Some(r) = ref_pos {
             self.check_closing(g, r);
@@ -530,7 +582,7 @@ impl Segmenter {
         let frames: Vec<_> = g.reorder.drain(..).collect();
         for (_, e, s) in frames {
             g.ref_end = Some(g.ref_end.map_or(e, |x| x.max(e)));
-            self.write(g, r, &s, false);
+            self.write(g, r, &s, None);
         }
     }
 
@@ -543,41 +595,42 @@ impl Segmenter {
                     break;
                 }
                 if let Some((_, s)) = g.held[idx].pop_front() {
-                    self.write(g, idx, &s, false);
+                    self.write(g, idx, &s, None);
                 }
             }
         }
     }
 
-    /// Close the split-off fragment once every other essence has passed the
-    /// split (or ended, or never started), or once the reference at `ref_rt`
-    /// is [`MAX_LAG_NS`] past it.
+    /// Close each split-off fragment, oldest first, once every other essence
+    /// has passed its split (or ended, or, unless [`Skew`] keeps it open for
+    /// one, never started), or once the reference at `ref_rt` is the skew's
+    /// lag past it.
     fn check_closing(&self, g: &mut Inner, ref_rt: u64) {
-        let Some(c) = &g.closing else {
-            return;
-        };
-        let passed = (0..g.pos.len())
-            .filter(|&i| i != g.reference && !g.eos[i])
-            .all(|i| g.pos[i].is_none_or(|p| p >= c.split_ns));
-        if passed || ref_rt >= c.split_ns.saturating_add(MAX_LAG_NS) {
+        while let Some(c) = g.closing.front() {
+            let passed = (0..g.pos.len())
+                .filter(|&i| i != g.reference && !g.eos[i])
+                .all(|i| g.pos[i].map_or(!g.skew.keep_closing, |p| p >= c.split_ns));
             if !passed {
+                if ref_rt < c.split_ns.saturating_add(g.skew.max_lag_ns) {
+                    return;
+                }
                 debug!(
                     "TAMS {}: closing a segment without waiting for a lagging track",
                     self.label
                 );
             }
-            if let Some(c) = g.closing.take() {
+            if let Some(c) = g.closing.pop_front() {
                 self.finish_fragment(c.fragment, c.ready, None);
             }
         }
     }
 
-    /// Push one sample into the open fragment (`to_closing`: the split-off one).
-    fn write(&self, g: &mut Inner, idx: usize, sample: &gst::Sample, to_closing: bool) {
-        let fragment = if to_closing {
-            g.closing.as_ref().map(|c| &c.fragment)
-        } else {
-            g.current.as_ref()
+    /// Push one sample into the open fragment, or into the split-off one at
+    /// index `closing`.
+    fn write(&self, g: &mut Inner, idx: usize, sample: &gst::Sample, closing: Option<usize>) {
+        let fragment = match closing {
+            Some(i) => g.closing.get(i).map(|c| &c.fragment),
+            None => g.current.as_ref(),
         };
         #[cfg(test)]
         if let (Some(f), Some(rt)) = (fragment, running_time_ns(sample)) {
@@ -767,7 +820,7 @@ impl Segmenter {
         // (a stop: the encoder is not drained); the fragment ends before them.
         g.reorder.clear();
         let mut n = 0;
-        if let Some(c) = g.closing.take() {
+        while let Some(c) = g.closing.pop_front() {
             self.finish_fragment(c.fragment, c.ready, done.cloned());
             n += 1;
         }
@@ -1093,6 +1146,72 @@ mod tests {
         let mut got = audio_written(&seg);
         got.sort_by_key(|&(_, rt)| rt);
         assert_eq!(got, want);
+        drop(seg);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Unpaced essences (offline mode): the video is two segments ahead of the
+    /// audio. Each audio buffer still goes into the segment its own running
+    /// time belongs to. With one split-off fragment kept, the second split
+    /// closed the first segment, and the rest of its audio went into the next.
+    #[test]
+    fn unpaced_audio_segments_behind_the_video_goes_to_its_own_segment() {
+        if !available() {
+            return;
+        }
+        let (seg, dir) = segmenter();
+        seg.set_skew(Skew::UNPACED);
+        let el = gst::ElementFactory::make("fakesink").build().unwrap();
+        let video = |seg: &Segmenter, from: u64| {
+            for i in 0..25 {
+                let rt = from + i * 40 * MS;
+                seg.push(0, sample(true, rt, i == 0), &el);
+            }
+        };
+        let audio: Vec<u64> = (0..150).map(|i| i * 20 * MS).collect();
+        for &rt in &audio[..10] {
+            seg.push(1, sample(false, rt, true), &el);
+        }
+        video(&seg, 0);
+        video(&seg, SEG);
+        video(&seg, 2 * SEG);
+        for &rt in &audio[10..] {
+            seg.push(1, sample(false, rt, true), &el);
+        }
+        video(&seg, 3 * SEG);
+        let want: Vec<(u32, u64)> = audio.iter().map(|&rt| ((rt / SEG) as u32, rt)).collect();
+        let mut got = audio_written(&seg);
+        got.sort_by_key(|&(_, rt)| rt);
+        assert_eq!(got, want);
+        drop(seg);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Unpaced essences: audio that has not delivered anything when the video
+    /// passes a split is waited for too, so that its first buffers are not put
+    /// into a later segment.
+    #[test]
+    fn unpaced_audio_that_starts_late_is_not_moved_to_a_later_segment() {
+        if !available() {
+            return;
+        }
+        let (seg, dir) = segmenter();
+        seg.set_skew(Skew::UNPACED);
+        let el = gst::ElementFactory::make("fakesink").build().unwrap();
+        let video = |seg: &Segmenter, from: u64| {
+            for i in 0..25 {
+                let rt = from + i * 40 * MS;
+                seg.push(0, sample(true, rt, i == 0), &el);
+            }
+        };
+        video(&seg, 0);
+        video(&seg, SEG);
+        let audio: Vec<u64> = (0..100).map(|i| i * 20 * MS).collect();
+        for &rt in &audio {
+            seg.push(1, sample(false, rt, true), &el);
+        }
+        let want: Vec<(u32, u64)> = audio.iter().map(|&rt| ((rt / SEG) as u32, rt)).collect();
+        assert_eq!(audio_written(&seg), want);
         drop(seg);
         let _ = std::fs::remove_dir_all(dir);
     }

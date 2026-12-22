@@ -1255,6 +1255,7 @@ mod tests {
                 current_index: 0,
             }),
             is_paused: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
             loop_playlist: AtomicBool::new(false),
             block_id: "test".to_string(),
             flow_id: uuid::Uuid::new_v4(),
