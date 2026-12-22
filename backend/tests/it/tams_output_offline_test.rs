@@ -406,12 +406,14 @@ impl OfflineWrite {
     /// The segments parked for the drainer so far, from the server's parking
     /// index: what the write gave up on, not what waits for its upload.
     fn parked(&self) -> Vec<std::path::PathBuf> {
+        let segments = self.parked_segments();
+        segments.into_iter().map(|p| p.path).collect()
+    }
+
+    /// [`Self::parked`], with each segment's times.
+    fn parked_segments(&self) -> Vec<strom::tams::park::ParkedSegment> {
         let dir = segment_dir(&self.gateway, &self.instance_id, "mux");
-        strom::tams::park::parking()
-            .page(&dir, None, 10_000)
-            .into_iter()
-            .map(|p| p.path)
-            .collect()
+        strom::tams::park::parking().page(&dir, None, 10_000)
     }
 }
 
@@ -731,6 +733,15 @@ fn two_offline_flows_write_two_sources_and_do_not_mix() {
     runtime.shutdown_background();
 }
 
+/// A segment as `(start, length)` in ms, the start counted from
+/// `1700000000:0`.
+fn span_ms(start_ns: u64, end_ns: u64) -> (i64, u64) {
+    let from = 1_700_000_000i64 * 1_000_000_000;
+    let start = (start_ns as i64 - from) / 1_000_000;
+    let length = (end_ns - start_ns) / 1_000_000;
+    (start, length)
+}
+
 /// A gateway that takes 500 ms per upload, against 200 ms segments: the
 /// uploads cannot keep up. In offline mode the producer waits, so the
 /// pipeline's EOS comes late (production was held back by the uploads) and
@@ -770,16 +781,30 @@ fn a_slow_gateway_holds_the_producer_back_and_parks_nothing() {
         .first()
         .map(|f| ranges_of(&registered, f))
         .unwrap_or_default();
-    // #1641: how long the producer is held back depends on how many segments
-    // the file was cut into (the channel takes the first ones without a wait),
-    // so print that before anything is asserted about the hold.
-    let lengths: Vec<u64> = ranges.iter().map(|(s, e)| (e - s) / 1_000_000).collect();
+    // #1641: print what was registered and what was parked by now, before
+    // anything is asserted. The count is of segments registered after the
+    // stop, not of segments cut: a segment can be cut and not registered. The
+    // starts show where one is missing, and the parked list whether the stop
+    // parked it (a diagnostic only; nothing is asserted about that list).
+    let spans: Vec<(i64, u64)> = ranges.iter().map(|&(s, e)| span_ms(s, e)).collect();
     let _ = writeln!(
         std::io::stderr(),
-        "slow gateway: start took {} ms, {} segments registered, lengths in ms {:?}",
+        "slow gateway: start took {} ms, {} segments registered after the stop, \
+         (start, length) in ms {:?}",
         start_call.as_millis(),
-        ranges.len(),
-        lengths
+        spans.len(),
+        spans
+    );
+    let parked_after: Vec<(i64, u64)> = write
+        .parked_segments()
+        .iter()
+        .map(|p| span_ms(p.start_ns, p.end_ns))
+        .collect();
+    let _ = writeln!(
+        std::io::stderr(),
+        "slow gateway: {} parked after the stop, (start, length) in ms {:?}",
+        parked_after.len(),
+        parked_after
     );
     assert!(
         parked.is_empty(),
