@@ -142,14 +142,16 @@ const SRT_WITHOUT_SOCKET: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// `(function, has serial(srt))` for each test function in `text`.
-fn test_functions(text: &str) -> Vec<(String, bool)> {
+/// `(function, has serial(key))` for each test function in `text`. Each key is
+/// on an attribute line of its own.
+fn test_functions(text: &str, key: &str) -> Vec<(String, bool)> {
+    let attribute = format!("#[serial_test::serial({key})]");
     let mut found = Vec::new();
     let (mut is_test, mut serialised) = (false, false);
     for line in text.lines().map(str::trim) {
         if line.starts_with("#[test]") || line.starts_with("#[tokio::test") {
             is_test = true;
-        } else if line.starts_with("#[serial_test::serial(srt)]") {
+        } else if line.starts_with(&attribute) {
             serialised = true;
         } else if line.starts_with("#[") || line.starts_with("//") || line.is_empty() {
             continue;
@@ -188,7 +190,7 @@ fn every_srt_test_is_serialised() {
         {
             continue;
         }
-        for (name, serialised) in test_functions(&text) {
+        for (name, serialised) in test_functions(&text, "srt") {
             let exempt = SRT_WITHOUT_SOCKET
                 .iter()
                 .any(|(f, n, _)| *f == file && (*n == "*" || *n == name));
@@ -202,5 +204,87 @@ fn every_srt_test_is_serialised() {
         "tests that name SRT without `#[serial_test::serial(srt)]` (#1336): {missing:?}. A test \
          that opens an SRT socket takes the key. One that only builds a block goes in \
          SRT_WITHOUT_SOCKET in test_layout_test.rs, with the reason."
+    );
+}
+
+/// Test functions in a GL-probing file of `tests/it/` that do not probe GL
+/// themselves, so they need no `serial(gl)`: `(file, function, why)`.
+const GL_WITHOUT_PROBE: &[(&str, &str, &str)] = &[
+    (
+        "failed_start_teardown_test.rs",
+        "failed_start_unregisters_the_flows_media_players",
+        "Media Player flows, no probe",
+    ),
+    (
+        "failed_start_teardown_test.rs",
+        "teardown_releases_the_media_players_internal_pipeline",
+        "Media Player flows, no probe",
+    ),
+    (
+        "stinger_test.rs",
+        "a_stalled_call_is_reported_with_its_name_and_deadline",
+        "the deadline helper only, no GStreamer",
+    ),
+    (
+        "stinger_test.rs",
+        "a_stalled_bounded_call_panics_with_its_name",
+        "the deadline helper only, no GStreamer",
+    ),
+    (
+        "vision_mixer_source_resize_test.rs",
+        "failed_start_panic_names_the_failing_element",
+        "core elements only, through the file's own `Running`, which does not probe",
+    ),
+    (
+        "vision_mixer_start_failure_test.rs",
+        "failure_text_says_when_no_bus_error_arrived",
+        "formats a string",
+    ),
+];
+
+/// Whether a test file can reach `detect_gpu_capabilities()`: it names it, uses
+/// the stinger rig, or uses a `vision_mixer_input_format` helper that starts a
+/// flow. A new shared helper that probes is added here.
+fn probes_gl(text: &str) -> bool {
+    text.contains("detect_gpu_capabilities")
+        || text.contains("crate::stinger")
+        || (text.contains("vision_mixer_input_format")
+            && ["Running", "assert_input_reaches_pgm"]
+                .iter()
+                .any(|n| text.contains(n)))
+}
+
+/// `detect_gpu_capabilities()` creates an EGL display and context, and Mesa
+/// races when GL tests do that side by side in the one `it` process (#1095,
+/// #1602, #1643, #1646). A test in a file that can reach it carries
+/// `#[serial_test::serial(gl)]`, or is listed in `GL_WITHOUT_PROBE`.
+#[test]
+fn every_gl_probing_test_is_serialised() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it");
+    let mut missing = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("read tests/it") {
+        let path = entry.expect("directory entry").path();
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !path.extension().is_some_and(|e| e == "rs") || file == "test_layout_test.rs" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("read test file");
+        if !probes_gl(&text) {
+            continue;
+        }
+        for (name, serialised) in test_functions(&text, "gl") {
+            let exempt = GL_WITHOUT_PROBE
+                .iter()
+                .any(|(f, n, _)| *f == file && *n == name);
+            if !serialised && !exempt {
+                missing.push(format!("{file}::{name}"));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "tests that can probe GL without `#[serial_test::serial(gl)]` (#1646): {missing:?}. A \
+         test that reaches `detect_gpu_capabilities()` takes the key, on a line of its own. One \
+         that does not goes in GL_WITHOUT_PROBE in test_layout_test.rs, with the reason."
     );
 }

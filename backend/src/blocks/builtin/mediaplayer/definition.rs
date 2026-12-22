@@ -373,7 +373,8 @@ pub fn media_player_definition() -> BlockDefinition {
             ExposedProperty {
                 name: "sync".to_string(),
                 label: "Sync".to_string(),
-                description: "Pace playback at real-time rate. Disable for fastest-possible throughput."
+                description: "Pace playback at real-time rate. Disable to play as fast as the \
+                              outputs take the media, for file import."
                     .to_string(),
                 property_type: PropertyType::Bool,
                 default_value: Some(PropertyValue::Bool(true)),

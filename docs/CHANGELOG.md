@@ -15,6 +15,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 - WHEP Input (`whepclientsrc`) and WHIP Output (`whipclientsink`): a lost session is rebuilt in place, with backoff, for as long as the flow runs, as `whepsrc` and `whipsink` already do. The block exposes a stable bin under the same element id, with the session element inside it, and replaces that element when the session fails, never connects, or (WHIP Output) the server sends no RTCP receiver report for `receiver_report_timeout` seconds, which now applies to both WHIP Output implementations. While a WHIP Output session is down its inputs are dropped, so upstream keeps running. No new property, event or API; the lost session is not an error of the flow (#1358).
 
 ### Fixed
+- Media Player, Playlist mode with `sync` off: media is no longer lost when the outputs take it more slowly than the file is read. A full output queue now makes the player wait, so it plays at the rate of its consumers; before, the newest frames and samples were dropped with no message. A pause, seek, stop or file switch ends the wait. With `sync` on nothing changes (#1660)
 - Strip Switcher: two cuts at nearly the same time could shut the gate of the input the second cut had just opened, so that input showed no frames until the second cut finished. A cut now keeps open what another cut in progress shows (#1333).
 
 ### Changed
