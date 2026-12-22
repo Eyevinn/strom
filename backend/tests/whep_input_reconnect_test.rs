@@ -557,12 +557,13 @@ impl Client {
             }
             assert!(
                 start.elapsed() < bound,
-                "no media after {:?}: audio {} (from {}), video {} (from {})",
+                "no media after {:?}: audio {} (from {}), video {} (from {})\n{}",
                 bound,
                 audio,
                 from.0,
                 video,
-                from.1
+                from.1,
+                self.stage_report()
             );
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -681,6 +682,51 @@ fn first_media_timeout_names_the_stage() {
         .expect_err("nothing listens, so no media can arrive");
     for field in [
         "no first media after",
+        "pipeline state",
+        "pending",
+        "audio: prerolled ",
+        "video: prerolled ",
+        ", rendered ",
+        "session webrtcbin",
+        "elements not PLAYING or still changing",
+        "bus messages",
+    ] {
+        assert!(
+            report.contains(field),
+            "report lacks {:?}:\n{}",
+            field,
+            report
+        );
+    }
+}
+
+/// #1603: a later media timeout names the stage too. `wait_for_media` first
+/// requires PLAYING, which a closed port never reaches, so the client here is an
+/// empty pipeline: PLAYING, and no media can come.
+#[test]
+fn media_timeout_names_the_stage() {
+    gst::init().expect("GStreamer initializes");
+    let pipeline = gst::Pipeline::new();
+    pipeline
+        .set_state(gst::State::Playing)
+        .expect("an empty pipeline plays");
+    let client = Client {
+        pipeline,
+        session_bin: String::new(),
+        audio: Arc::default(),
+        video: Arc::default(),
+        bus_log: Arc::default(),
+    };
+
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.wait_for_media((0, 0), (1, 1), Duration::from_millis(200))
+    }))
+    .expect_err("no media can arrive");
+    let report = payload
+        .downcast_ref::<String>()
+        .expect("a formatted panic message");
+    for field in [
+        "no media after",
         "pipeline state",
         "pending",
         "audio: prerolled ",

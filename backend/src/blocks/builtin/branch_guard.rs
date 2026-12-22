@@ -3,15 +3,23 @@
 //!
 //! A source with several consumers feeds them through a `tee`. The tee hands
 //! each branch's flow return back upstream, and only `NOT_LINKED` is tolerated
-//! there. A recording branch that answers `ERROR` (a muxer refusing a buffer) or
-//! `NOT_NEGOTIATED` therefore stopped the source and every other branch with it
-//! (#759, #1075, #962).
+//! there. A recording branch that answers `ERROR` (a muxer refusing a buffer),
+//! `NOT_NEGOTIATED` or `FLUSHING` therefore stops the source and every other
+//! branch with it (#759, #1075, #962, #1353).
 //!
 //! [`branch_guard_input`] makes a small pass-through element, `StromBranchGuard`,
 //! to stand where the branch's input `identity` stood. It answers upstream `OK`
 //! for anything its own branch refuses. After the first such refusal it drops
 //! its input for the rest of the run, so no more buffers go into a failed
 //! muxer. Restarting a failed recording is not decided and is not done here.
+//!
+//! `FLUSHING` is also the normal answer while a pipeline flushes or stops, and
+//! there upstream has to see it. A recording guard passes it on in two cases:
+//! its own src pad is flushing (a flush from upstream reaches the guard before
+//! anything behind it, and a deactivated guard is flushing too), or its
+//! pipeline is on its way to `READY` or `NULL` (a stop deactivates the sinks
+//! first, while the guard is still active). Any other `FLUSHING` is treated as
+//! a failed branch.
 //!
 //! Why an element, and not a probe: a probe runs before the push and never sees
 //! the return value, so it cannot turn a downstream error into `OK`. The flow
@@ -22,7 +30,8 @@
 //!
 //! The buffer path costs one relaxed atomic load and the push. It takes no lock,
 //! allocates nothing and logs nothing. The one log line is written on the
-//! failing return, once, after which the branch drops.
+//! failing return, once, after which the branch drops. Only a `FLUSHING` return
+//! reads the pipeline's state, which takes its object lock.
 //!
 //! State is per element, so per input: nothing is shared between blocks or
 //! flows. Like `FragmentFileSink`, the type is registered with GLib on first use
@@ -84,15 +93,20 @@ glib::wrapper! {
 ///
 /// Flow returns, from the branch's own push:
 /// - `OK` and the other success values pass as they are.
-/// - `FLUSHING` passes as it is and is not a failure. It is the normal answer
-///   while the branch flushes or changes state, and upstream has to see it to
-///   stop pushing. Containing it would also latch the branch off after any
-///   flush.
+/// - `FLUSHING` passes as it is, and is not a failure, while the guard's src
+///   pad is flushing or its pipeline is on its way to `READY` or `NULL`.
+///   Upstream has to see it to stop pushing.
 /// - Every other return (`ERROR`, `NOT_NEGOTIATED`, `NOT_SUPPORTED`, `EOS`,
-///   `NOT_LINKED`) is a failure of this branch: upstream gets `OK`, and the
-///   branch drops its input from then on.
+///   `NOT_LINKED`, and `FLUSHING` outside those two cases) is a failure of this
+///   branch: upstream gets `OK`, and the branch drops its input from then on.
+///
+/// The vision mixer's guards are made by the functions below and do not all
+/// treat `FLUSHING` this way.
 pub(crate) fn branch_guard_input(name: &str) -> Result<gst::Element, BlockBuildError> {
     let guard: BranchGuard = glib::Object::builder().property("name", name).build();
+    let imp = guard.imp();
+    imp.contain_flushing.store(true, Ordering::Relaxed);
+    imp.pass_flushing_on_stop.store(true, Ordering::Relaxed);
     Ok(guard.upcast())
 }
 
@@ -145,8 +159,9 @@ pub(crate) fn branch_guard_mixer_output(name: &str) -> Result<gst::Element, Bloc
 /// is torn down on its own, answers `FLUSHING` or `EOS` to the push, and either
 /// would reach the channel and silence it. A `FLUSHING` seen while this guard
 /// is not itself flushing can only come from the consumer, so latching on it
-/// does not hide a flush of the whole pipeline. The other guards keep passing
-/// `FLUSHING` upstream.
+/// does not hide a flush of the whole pipeline. The recording guards
+/// ([`branch_guard_input`]) contain it too, except during a stop. The vision
+/// mixer's other guards keep passing `FLUSHING` upstream.
 pub(crate) fn branch_guard_mixer_output_flushing(
     name: &str,
 ) -> Result<gst::Element, BlockBuildError> {
@@ -326,8 +341,12 @@ mod imp {
         /// element in it is reported as a warning. Set once, at build time.
         pub(super) branch: AtomicBool,
         /// A `FLUSHING` from the branch is a failure too, as any other return.
-        /// Set once, at build time, for the audio mixer's output guards.
+        /// Set once, at build time, for the recording guards and the audio
+        /// mixer's output guards.
         pub(super) contain_flushing: AtomicBool,
+        /// With `contain_flushing`: still pass `FLUSHING` on while the pipeline
+        /// is stopping. Set once, at build time, for the recording guards.
+        pub(super) pass_flushing_on_stop: AtomicBool,
         /// The part of the block this guard stands for, for the warning's
         /// details. Set once, at build time, or never.
         pub(super) part: OnceLock<String>,
@@ -377,16 +396,30 @@ mod imp {
             let _ = element.post_message(message);
         }
 
+        /// Whether a `FLUSHING` from the branch goes upstream as it is. Called
+        /// on that return only, never on the OK path.
+        fn flushing_passes(&self) -> bool {
+            !self.contain_flushing.load(Ordering::Relaxed)
+                || self.srcpad.pad_flags().contains(gst::PadFlags::FLUSHING)
+                || (self.pass_flushing_on_stop.load(Ordering::Relaxed) && self.stopping())
+        }
+
+        /// Whether the pipeline this guard is in is on its way below `PAUSED`.
+        fn stopping(&self) -> bool {
+            let mut top: gst::Element = self.obj().clone().upcast();
+            while let Some(parent) = top.parent().and_then(|p| p.downcast::<gst::Element>().ok()) {
+                top = parent;
+            }
+            matches!(top.pending_state(), gst::State::Ready | gst::State::Null)
+        }
+
         fn chain(&self, buffer: gst::Buffer) -> Result<gst::FlowSuccess, gst::FlowError> {
             if self.failed.load(Ordering::Relaxed) {
                 return Ok(gst::FlowSuccess::Ok);
             }
             match self.srcpad.push(buffer) {
                 Ok(success) => Ok(success),
-                Err(gst::FlowError::Flushing)
-                    if !self.contain_flushing.load(Ordering::Relaxed)
-                        || self.srcpad.pad_flags().contains(gst::PadFlags::FLUSHING) =>
-                {
+                Err(gst::FlowError::Flushing) if self.flushing_passes() => {
                     Err(gst::FlowError::Flushing)
                 }
                 Err(err) => {
@@ -440,6 +473,7 @@ mod imp {
                 report: AtomicBool::new(false),
                 branch: AtomicBool::new(false),
                 contain_flushing: AtomicBool::new(false),
+                pass_flushing_on_stop: AtomicBool::new(false),
                 part: OnceLock::new(),
             }
         }
@@ -559,7 +593,25 @@ mod tests {
         fn with_guard(name: &str, guard: gst::Element) -> Self {
             let bus = gst::Bus::new();
             guard.set_bus(Some(&bus));
+            Self::link_and_start(name, guard, bus, None)
+        }
 
+        /// A recording guard inside a `PLAYING` pipeline, next to `sibling`.
+        fn in_pipeline(name: &str, pipeline: &gst::Pipeline, sibling: &gst::Element) -> Self {
+            gst::init().unwrap();
+            let guard = branch_guard_input(name).expect("guard builds");
+            // Before the pads are linked: adding to a bin unlinks them.
+            pipeline.add_many([&guard, sibling]).unwrap();
+            let bus = pipeline.bus().expect("pipeline bus");
+            Self::link_and_start(name, guard, bus, Some(pipeline))
+        }
+
+        fn link_and_start(
+            name: &str,
+            guard: gst::Element,
+            bus: gst::Bus,
+            pipeline: Option<&gst::Pipeline>,
+        ) -> Self {
             let branch_answer = Arc::new(AtomicU8::new(ANSWER_OK));
             let reached_branch = Arc::new(AtomicUsize::new(0));
             let (code, reached) = (Arc::clone(&branch_answer), Arc::clone(&reached_branch));
@@ -581,9 +633,14 @@ mod tests {
                 .expect("upstream links to the guard");
 
             branch.set_active(true).unwrap();
-            guard
-                .set_state(gst::State::Paused)
-                .expect("guard goes to PAUSED");
+            match pipeline {
+                Some(pipeline) => pipeline
+                    .set_state(gst::State::Playing)
+                    .expect("pipeline goes to PLAYING"),
+                None => guard
+                    .set_state(gst::State::Paused)
+                    .expect("guard goes to PAUSED"),
+            };
             upstream.set_active(true).unwrap();
             assert!(upstream.push_event(gst::event::StreamStart::new("branch-guard-test")));
             let segment = gst::FormattedSegment::<gst::ClockTime>::new();
@@ -695,25 +752,144 @@ mod tests {
         assert_eq!(h.reached_branch(), 1);
     }
 
-    /// `FLUSHING` goes upstream as it is and is not a failure: the branch is
-    /// not latched off, and the buffer after the flush reaches it. With the
-    /// containing arm applied to `FLUSHING` the first assertion would see `OK`.
+    /// A recording guard contains a `FLUSHING` that neither a flush nor a stop
+    /// explains. With `FLUSHING` passed upstream the first assertion sees it,
+    /// and the source would pause on it (#1353).
     #[test]
-    fn flushing_is_passed_upstream_and_does_not_latch() {
+    fn flushing_from_a_failed_recording_branch_is_contained_and_latches() {
         let h = Harness::new("guard_flushing");
         h.set_branch_answer(ANSWER_FLUSHING);
-        assert_eq!(h.push(), Err(gst::FlowError::Flushing));
-        assert_eq!(h.push(), Err(gst::FlowError::Flushing));
-        assert_eq!(h.reached_branch(), 2);
-
+        for _ in 0..3 {
+            assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
+        }
         h.set_branch_answer(ANSWER_OK);
         assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
-        assert_eq!(h.reached_branch(), 3);
+        assert_eq!(
+            h.reached_branch(),
+            1,
+            "the input is dropped after the latch"
+        );
+        assert!(is_latched(&h.guard));
+    }
+
+    /// A flush that has reached the guard passes as a flush: nothing latches,
+    /// and data flows again after it.
+    #[test]
+    fn a_flush_through_a_recording_guard_passes_and_does_not_latch() {
+        let h = Harness::new("guard_flush");
+        let srcpad = h.guard.static_pad("src").unwrap();
+        assert!(srcpad.push_event(gst::event::FlushStart::new()));
+        assert_eq!(h.push(), Err(gst::FlowError::Flushing));
+        assert!(!is_latched(&h.guard));
+
+        assert!(srcpad.push_event(gst::event::FlushStop::new(true)));
+        let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+        assert!(h.upstream.push_event(gst::event::Segment::new(&segment)));
+        assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
+        assert_eq!(h.reached_branch(), 1);
+        assert!(!is_latched(&h.guard));
+    }
+
+    /// A stop deactivates the sinks before the guard, so the branch answers
+    /// `FLUSHING` while the guard is still active. That is not a failure.
+    ///
+    /// The stop is held half way: the test keeps the stream lock of another
+    /// sink's pad, which that sink needs to leave `PAUSED`. Sinks go first, so
+    /// the pipeline is on its way to `NULL` and the guard is untouched.
+    #[test]
+    fn a_recording_guard_passes_flushing_while_its_pipeline_stops() {
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let holder = gst::ElementFactory::make("fakesink")
+            .property("async", false)
+            .build()
+            .expect("fakesink");
+        let h = Harness::in_pipeline("guard_stop", &pipeline, &holder);
+        assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
+
+        let holder_pad = holder.static_pad("sink").unwrap();
+        let held = holder_pad.stream_lock();
+        let stopping = pipeline.clone();
+        let stop = std::thread::spawn(move || stopping.set_state(gst::State::Null));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while pipeline.pending_state() != gst::State::Null {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pipeline never started to stop"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        h.set_branch_answer(ANSWER_FLUSHING);
+        assert_eq!(h.push(), Err(gst::FlowError::Flushing));
+        assert_eq!(
+            h.reached_branch(),
+            2,
+            "the FLUSHING came from the branch, through the guard"
+        );
+        assert!(!is_latched(&h.guard));
+
+        drop(held);
+        stop.join().expect("stop thread").expect("pipeline stops");
+    }
+
+    /// Collects what is logged on this thread.
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LogCapture {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// A recording guard logs nothing while its branch answers `OK`, and one
+    /// line that names the input when the branch fails.
+    #[test]
+    fn a_recording_guard_logs_one_warning_that_names_the_input() {
+        let capture = LogCapture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // A second live dispatcher keeps another test's thread from caching the
+        // callsite as disabled (see `header_value_never_reaches_the_log`).
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let h = Harness::new("rec:video_input_0");
+        for _ in 0..5 {
+            assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
+        }
+        assert_eq!(capture.text(), "", "nothing is logged on the OK path");
+
+        h.set_branch_answer(ANSWER_FLUSHING);
+        for _ in 0..5 {
+            assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
+        }
+        let logged = capture.text();
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+        assert!(
+            logged.contains("WARN") && logged.contains("rec:video_input_0"),
+            "{logged}"
+        );
     }
 
     /// An audio mixer output guard contains `FLUSHING` from its consumer: one
-    /// warning, then the input is dropped. The plain guard test above is the
-    /// counterpart: it fails if the flag leaks to the other users.
+    /// warning, then the input is dropped. `a_reporting_guard_posts_nothing_on_flushing`
+    /// is the counterpart: it fails if the flag leaks to the mixer's other guards.
     #[test]
     fn a_mixer_output_flushing_guard_contains_flushing() {
         let h = Harness::mixer_output_flushing("cons:mixer_out_guard_0");
