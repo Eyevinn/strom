@@ -235,6 +235,36 @@ workaround can go once we move past that version.
 - **Found in:** [#1292](https://github.com/Eyevinn/strom/pull/1292), the replay engine (media
   player timeline mode).
 
+### `vtenc_h264`: fails at random on 16-bit input (-12905)
+- **Seen on:** Homebrew GStreamer 1.28.8, macOS 27.2.1, M4 Max. Other versions not checked.
+- **Symptom:** `Failed to encode frame N: -12905` (`kVTPixelTransferNotSupportedErr`) from
+  `gst_vtenc_session_output_callback`, and the encoder stops for good. Mostly in the first
+  second or just after the picture changes. In flows with a GPU vision mixer, three encoders,
+  WHEP and SRT outputs and an HTML graphic, 18 of 29 short runs lost an encoder with
+  `ARGB64_BE` input and 0 of 29 with NV12, run side by side (720p30 and 1080p30).
+- **Repro:** not reproduced outside Strom. Three encoders fed `ARGB64_BE` by `videotestsrc` in
+  one `gst-launch-1.0` did not fail, and neither did a Strom flow with only the mixer and the
+  encoders.
+- **Hint:** `vtenc` lists no 8-bit RGB, so `videoconvert` picks a 16-bit format for RGBA:
+  `ARGB64_BE` in the failing flows, `AYUV64` from a plain RGBA source. The macOS
+  log has `signalled err=-12902` in the Strom process 3 to 11 ms before each failure checked,
+  which points at VideoToolbox's own conversion to 4:2:0, before the encoder. Why it fails is
+  not known. `vtenc` restarts its session on -12912 and -12915 only.
+- **Tests:** `vtenc_h264_encodes_from_nv12` checks that the Video Encoder block gives NV12. No
+  test shows the failure itself.
+- **Upstream:** not searched.
+
+### `vtenc` before 1.28.10: no NV12 on macOS 27.3
+- **Seen on:** Homebrew GStreamer 1.28.9, macOS 27.3, M5 Max. Not on 1.28.8 with macOS 27.2.1.
+- **Symptom:** `CVPixelBufferCreateWithPlanarBytes failed: -6661` on the first frame of every
+  encoder, with NV12 or P010 input. Formats with one plane (UYVY, AYUV64, ARGB64_BE) work.
+- **Repro:** `gst-launch-1.0 videotestsrc num-buffers=60 ! video/x-raw,format=NV12 !
+  vtenc_h264_hw ! fakesink`
+- **Hint:** `vtenc` passes an unrelated pointer with the frame's size, and macOS 27.3 checks them.
+- **Workaround:** `vtenc_h264_input_caps` leaves the 16-bit input there and logs a warning.
+- **Tests:** `nv12_is_refused_only_by_old_vtenc_on_new_macos`.
+- **Upstream:** fixed in 1.28.10, which passes size 0. Remove the check when that is the minimum.
+
 ### `vtenc`: ABR rate control ignores the bitrate target
 - **Seen on:** GStreamer 1.28 on Apple Silicon (720p30, 5 Mbit/s target).
 - **Symptom:** in ABR mode the encoder ran at about 95 Mbit/s against a 5 Mbit/s target.

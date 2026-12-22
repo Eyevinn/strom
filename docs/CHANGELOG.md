@@ -17,6 +17,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 
 ### Fixed
 - Media Player, Playlist mode with `sync` off: media is no longer lost when the outputs take it more slowly than the file is read. A full output queue now makes the player wait, so it plays at the rate of its consumers; before, the newest frames and samples were dropped with no message. A pause, seek, stop or file switch ends the wait. With `sync` on nothing changes (#1660)
+- Video Encoder on macOS: `vtenc_h264` and `vtenc_h264_hw` now always get NV12. Behind a GPU vision mixer they got a 16-bit format, on which VideoToolbox fails at random (`Failed to encode frame N: -12905`), and the encoded output stopped until the flow was restarted. GStreamer before 1.28.10 on macOS 27.3 cannot encode NV12 and keeps the old input, with a warning.
 - Strip Switcher: two cuts at nearly the same time could shut the gate of the input the second cut had just opened, so that input showed no frames until the second cut finished. A cut now keeps open what another cut in progress shows (#1333).
 
 ### Changed

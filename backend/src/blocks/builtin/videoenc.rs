@@ -22,8 +22,9 @@
 //! - videoconvert: Ensures compatible pixel format for the encoder. Plain
 //!   `videoconvert`, never `autovideoconvert`: it passes GPU memory the encoder
 //!   takes straight through, and converts system memory on the CPU
-//! - rawcaps (VP9/AV1 unless profile is "none"): limits system-memory input to
-//!   8-bit 4:2:0, so the encoder produces its base profile
+//! - rawcaps: limits system-memory input to 8-bit 4:2:0 for VP9/AV1, unless
+//!   profile is "none", so the encoder produces its base profile; and to NV12
+//!   for `vtenc_h264`/`vtenc_h264_hw`, which fail at random on 16-bit input
 //! - encoder: Selected hardware or software encoder
 //! - parser: Codec-specific parser (h264parse, h265parse, etc.) for proper stream
 //!   formatting. VP8 has none: GStreamer ships no `vp8parse`, and the encoder
@@ -184,7 +185,10 @@ impl BlockBuilder for VideoEncBuilder {
 
         // VP9 and AV1 encoders do not pick their input format from a profile
         // pinned downstream, so the 4:2:0 constraint goes in front of them.
-        let rawcaps = match base_profile_input_caps(codec, profile, &encoder) {
+        // VideoToolbox H.264 needs NV12 whatever the profile.
+        let input_caps = base_profile_input_caps(codec, profile, &encoder)
+            .or_else(|| vtenc_h264_input_caps(&encoder_name, &encoder));
+        let rawcaps = match input_caps {
             Some(caps) => {
                 info!("Constraining {} input to {}", encoder_name, caps);
                 Some(
@@ -1337,7 +1341,7 @@ fn base_profile_input_caps(
         return None;
     }
     let template = encoder.pad_template("sink")?.caps().clone();
-    let caps = constrain_to_base_profile(&template);
+    let caps = constrain_system_memory_formats(&template, &BASE_PROFILE_FORMATS);
     if caps.is_none() {
         warn!(
             "{} takes no 8-bit 4:2:0 format in system memory; its output profile follows the input",
@@ -1350,10 +1354,60 @@ fn base_profile_input_caps(
     caps
 }
 
-/// `template` with its system-memory raw video limited to
-/// [`BASE_PROFILE_FORMATS`] and everything else kept, or `None` when no
-/// system-memory structure takes one of them.
-fn constrain_to_base_profile(template: &gst::CapsRef) -> Option<gst::Caps> {
+/// Input caps that keep the VideoToolbox H.264 encoders on NV12, or `None` for
+/// any other encoder.
+///
+/// `vtenc` takes no 8-bit RGB, so `videoconvert` turns the RGBA of a GL mixer
+/// into a 16-bit format (`ARGB64_BE` in the flows that failed). VideoToolbox
+/// converts that to 4:2:0 itself, and the conversion fails at random with
+/// -12905, which ends the encoder (see `docs/UPSTREAM_NOTES.md`). The encoders
+/// write 8-bit 4:2:0 from every input format, so NV12 loses nothing.
+///
+/// `None` as well where `vtenc` cannot take NV12 at all, which leaves the
+/// 16-bit input: an encoder that may fail beats one that always does.
+fn vtenc_h264_input_caps(encoder_name: &str, encoder: &gst::Element) -> Option<gst::Caps> {
+    if !matches!(encoder_name, "vtenc_h264" | "vtenc_h264_hw") {
+        return None;
+    }
+    let macos = sysinfo::System::os_version().unwrap_or_default();
+    let plugin = encoder
+        .factory()
+        .and_then(|factory| factory.plugin())
+        .map(|plugin| plugin.version().to_string())
+        .unwrap_or_default();
+    if vtenc_refuses_nv12(&macos, &plugin) {
+        warn!(
+            "{} in GStreamer {} cannot encode NV12 on macOS {}, and may stop at random on other \
+             input. Upgrade GStreamer to 1.28.10 or later",
+            encoder_name, plugin, macos
+        );
+        return None;
+    }
+    let template = encoder.pad_template("sink")?.caps().clone();
+    constrain_system_memory_formats(&template, &["NV12"])
+}
+
+/// Whether `vtenc` fails on its first NV12 frame with
+/// `CVPixelBufferCreateWithPlanarBytes failed: -6661`: on macOS 27.3 and later,
+/// with an `applemedia` plugin before 1.28.10. A version that cannot be read
+/// counts as one that works.
+fn vtenc_refuses_nv12(macos: &str, plugin: &str) -> bool {
+    let parse = |version: &str| -> Option<Vec<u32>> {
+        version.split('.').map(|part| part.parse().ok()).collect()
+    };
+    match (parse(macos), parse(plugin)) {
+        (Some(macos), Some(plugin)) => macos >= vec![27, 3] && plugin < vec![1, 28, 10],
+        _ => false,
+    }
+}
+
+/// `template` with its system-memory raw video limited to `formats` and
+/// everything else kept, or `None` when no system-memory structure takes one
+/// of them.
+fn constrain_system_memory_formats(
+    template: &gst::CapsRef,
+    formats: &[&'static str],
+) -> Option<gst::Caps> {
     let mut caps = gst::Caps::new_empty();
     let mut constrained = false;
     for (structure, features) in template.iter_with_features() {
@@ -1365,8 +1419,9 @@ fn constrain_to_base_profile(template: &gst::CapsRef) -> Option<gst::Caps> {
                 .append_structure_full(structure.to_owned(), Some(features.to_owned()));
             continue;
         }
-        let accepted: Vec<&str> = BASE_PROFILE_FORMATS
-            .into_iter()
+        let accepted: Vec<&str> = formats
+            .iter()
+            .copied()
             .filter(|format| match structure.value("format") {
                 Ok(value) => format.to_value().intersect(value).is_some(),
                 Err(_) => true,

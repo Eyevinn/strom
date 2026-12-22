@@ -1643,13 +1643,26 @@ fn media_foundation_max_bitrate_follows_pcvbr_only() {
 /// caps on the block's output. `videotestsrc` negotiates `Y444` when the
 /// encoder accepts it, which is the 4:4:4 input of #1176.
 fn encode_test_pattern(codec: &str, profile: &str) -> gst::Caps {
+    run_block(codec, profile, "software", None).1
+}
+
+/// Encode three frames through the block, from `format` or whatever the test
+/// source picks. Returns the caps on the encoder's sink pad and the caps that
+/// leave the block.
+fn run_block(
+    codec: &str,
+    profile: &str,
+    preference: &str,
+    format: Option<&str>,
+) -> (gst::Caps, gst::Caps) {
     let mut properties = HashMap::new();
-    properties.insert("codec".to_string(), PropertyValue::String(codec.into()));
-    properties.insert(
-        "encoder_preference".to_string(),
-        PropertyValue::String("software".into()),
-    );
-    properties.insert("profile".to_string(), PropertyValue::String(profile.into()));
+    for (name, value) in [
+        ("codec", codec),
+        ("profile", profile),
+        ("encoder_preference", preference),
+    ] {
+        properties.insert(name.to_string(), PropertyValue::String(value.into()));
+    }
     let ctx = BlockBuildContext::new(Vec::new(), "all".to_string());
     let result = VideoEncBuilder
         .build("enc", &properties, &ctx)
@@ -1683,6 +1696,7 @@ fn encode_test_pattern(codec: &str, profile: &str) -> gst::Caps {
             gst::Caps::builder("video/x-raw")
                 .field("width", 320)
                 .field("height", 240)
+                .field_if_some("format", format)
                 .build(),
         )
         .build()
@@ -1714,8 +1728,13 @@ fn encode_test_pattern(codec: &str, profile: &str) -> gst::Caps {
         .unwrap()
         .current_caps()
         .expect("output caps");
+    let input = by_id["enc:encoder"]
+        .static_pad("sink")
+        .unwrap()
+        .current_caps()
+        .expect("encoder input caps");
     pipeline.set_state(gst::State::Null).unwrap();
-    caps
+    (input, caps)
 }
 
 /// #1176: with the default profile, a 4:4:4 input into VP9 comes out as
@@ -1756,7 +1775,8 @@ fn base_profile_constraint_keeps_gpu_memory() {
          video/x-raw, format=(string){ NV12, P010_10LE, Y444 }"
             .parse()
             .unwrap();
-    let caps = constrain_to_base_profile(&template).expect("NV12 is 4:2:0");
+    let caps =
+        constrain_system_memory_formats(&template, &BASE_PROFILE_FORMATS).expect("NV12 is 4:2:0");
     assert_eq!(caps.size(), 2, "{caps}");
     assert!(
         caps.features(0).unwrap().contains("memory:CUDAMemory"),
@@ -1782,7 +1802,7 @@ fn base_profile_constraint_skips_encoders_without_420() {
     let template: gst::Caps = "video/x-raw, format=(string){ Y444, P010_10LE }"
         .parse()
         .unwrap();
-    assert!(constrain_to_base_profile(&template).is_none());
+    assert!(constrain_system_memory_formats(&template, &BASE_PROFILE_FORMATS).is_none());
 }
 
 /// libaom's `av1enc` takes `Y444` as well, so AV1 needs the same constraint;
@@ -1799,6 +1819,71 @@ fn av1enc_input_is_limited_to_420() {
         base_profile_input_caps(Codec::AV1, Profile::Auto, &encoder).expect("av1enc takes I420");
     assert!(!caps.to_string().contains("Y444"), "{caps}");
     assert!(base_profile_input_caps(Codec::AV1, Profile::None, &encoder).is_none());
+}
+
+/// The block hands the VideoToolbox H.264 encoder NV12 even from the RGBA of a
+/// GL mixer, with every profile policy. Without the limit `videoconvert` picks
+/// a 16-bit format, whose conversion in VideoToolbox fails at random (-12905).
+#[test]
+fn vtenc_h264_encodes_from_nv12() {
+    init_gst();
+    if !is_encoder_available("vtenc_h264_hw") {
+        println!("vtenc_h264_hw not available, skipping test");
+        return;
+    }
+    let encoder = gst::ElementFactory::make("vtenc_h264_hw").build().unwrap();
+    if vtenc_h264_input_caps("vtenc_h264_hw", &encoder).is_none() {
+        println!("vtenc_h264_hw cannot take NV12 here, skipping test");
+        return;
+    }
+    for profile in ["auto", "none", "main"] {
+        for format in ["RGBA", "UYVY", "NV12"] {
+            let (input, _) = run_block("h264", profile, "hardware", Some(format));
+            let negotiated = input.structure(0).unwrap().get::<String>("format");
+            assert_eq!(
+                negotiated.as_deref(),
+                Ok("NV12"),
+                "profile {profile}, source {format}: {input}"
+            );
+        }
+    }
+}
+
+/// macOS 27.3 rejects the way `vtenc` before 1.28.10 hands over NV12, so the
+/// limit must not apply there.
+#[test]
+fn nv12_is_refused_only_by_old_vtenc_on_new_macos() {
+    for (macos, plugin, refused) in [
+        ("27.3", "1.28.9", true),
+        ("27.3.1", "1.26.0", true),
+        ("28.0", "1.28.9", true),
+        ("27.3", "1.28.10", false),
+        ("27.3", "1.30.0", false),
+        ("27.2.1", "1.28.8", false),
+        ("15.7", "1.24.0", false),
+        ("", "1.28.9", false),
+        ("27.3", "", false),
+    ] {
+        assert_eq!(
+            vtenc_refuses_nv12(macos, plugin),
+            refused,
+            "macOS {macos}, plugin {plugin}"
+        );
+    }
+}
+
+/// The NV12 limit is for VideoToolbox H.264 only.
+#[test]
+fn nv12_input_limit_leaves_other_encoders_alone() {
+    init_gst();
+    for name in ["x264enc", "vtenc_h265_hw", "vtenc_h265"] {
+        if !is_encoder_available(name) {
+            println!("{name} not available, skipping test");
+            continue;
+        }
+        let encoder = gst::ElementFactory::make(name).build().unwrap();
+        assert!(vtenc_h264_input_caps(name, &encoder).is_none(), "{name}");
+    }
 }
 
 /// The profile list offers each named profile only for its own codec, and
