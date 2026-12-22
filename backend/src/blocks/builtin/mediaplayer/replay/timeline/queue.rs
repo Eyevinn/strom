@@ -16,7 +16,7 @@
 //! point, shown from the tick on which the queue started that clip.
 
 use super::super::grid::FrameGrid;
-use super::switch::OpenedSource;
+use super::switch::{OpenedSource, Switch};
 use super::{
     lock, ramp_view, travel, Anchor, Applied, Bounds, Command, CommandError, EndAction, Region,
     ReplayTimeline, MAX_SPEED,
@@ -129,18 +129,20 @@ impl ReplayTimeline {
     /// line reaches the cue's out by `rt` and a clip is queued, redraw the
     /// line at that clip from the running time the out was reached. Sends
     /// `ended` (the clip that ended, its ref) and `item_started` (the new
-    /// clip, its ref) for each.
-    pub(super) fn run_queue(&self, a: &mut Anchor, rt: i64, b: &Bounds, growing: bool) {
+    /// clip, its ref) for each. Returns the group's range afterwards: a
+    /// clip with another source brings that source's media with it.
+    pub(super) fn run_queue(&self, a: &mut Anchor, rt: i64, b: &Bounds, growing: bool) -> Bounds {
+        let mut b = *b;
         loop {
             let Some(r) = a.region else {
-                return;
+                return b;
             };
             if rt < a.rt {
-                return;
+                return b;
             }
             let mut q = lock(&self.queue);
             let Some(next) = q.items.front().cloned() else {
-                return;
+                return b;
             };
             // Where the cue's play ends, as `eval` has it: an out past media
             // that no longer grows ends where the media does.
@@ -148,7 +150,7 @@ impl ReplayTimeline {
             let end = if grows { r.end } else { r.end.min(b.end) };
             let from = a.tai.unwrap_or(b.start);
             let Some(at) = crossing(a, rt, from, end.max(r.start.max(b.start) + 1)) else {
-                return;
+                return b;
             };
             q.items.pop_front();
             let previous = q.current_seq();
@@ -156,6 +158,7 @@ impl ReplayTimeline {
             q.current = Some(Arc::clone(&next));
             let waiting = q.items.len();
             drop(q);
+            b = self.enter_clip(&next).unwrap_or(b);
             let start = next.start.clamp(b.start, b.end - 1);
             *a = Anchor {
                 rt: at,
@@ -189,6 +192,15 @@ impl ReplayTimeline {
                 },
             );
         }
+    }
+
+    /// `clip` starts: the group's range from here on, with the media of the
+    /// source it brings.
+    pub(super) fn enter_clip(&self, clip: &QueueItem) -> Option<Bounds> {
+        if let Some((block, source)) = &clip.source {
+            self.expect_source(block, source);
+        }
+        self.extent_bounds()
     }
 
     /// For a running time before the line of `a` starts: the line before
@@ -249,9 +261,9 @@ impl ReplayTimeline {
     }
 
     /// Apply `cue_next` or `clear_queue` at running time `now`. The motion
-    /// does not change. A `cue_next` with a source is checked as a switch
-    /// is (`prepare_switch`) and its source opened here; the angle switches
-    /// when the clip starts.
+    /// does not change. `switch` is the source of a `cue_next` with one,
+    /// checked and opened (`prepare_switch`): the range is checked against
+    /// its media, and the angle switches when the clip starts.
     pub(super) fn apply_queue(
         &self,
         cmd: Command,
@@ -259,6 +271,7 @@ impl ReplayTimeline {
         now: i64,
         b: &Bounds,
         output: Option<FrameGrid>,
+        switch: Option<&Switch>,
     ) -> Result<Applied, CommandError> {
         let item = match cmd {
             Command::CueNext {
@@ -266,9 +279,8 @@ impl ReplayTimeline {
                 out,
                 speed,
                 end_action,
-                source,
-                block,
                 replace,
+                ..
             } => {
                 let speed = speed.unwrap_or(1.0);
                 if !speed.is_finite() || speed <= 0.0 || speed > MAX_SPEED {
@@ -289,18 +301,16 @@ impl ReplayTimeline {
                         "cue_next: out must be after in".into(),
                     ));
                 }
-                if start >= b.end || end <= b.start {
+                let Some(cb) = self.range_bounds(switch, start, end, *b) else {
                     return Err(CommandError::OutOfRange(
                         "cue_next: the range is outside the media".into(),
                     ));
-                }
-                let source = self
-                    .prepare_switch(source.as_deref(), block.as_deref())?
-                    .map(|s| s.into_parts());
+                };
+                let source = switch.map(Switch::parts);
                 Some((
                     QueueItem {
                         seq: 0,
-                        start: start.max(b.start),
+                        start: start.max(cb.start),
                         end,
                         speed,
                         end_action: end_action.unwrap_or_default(),

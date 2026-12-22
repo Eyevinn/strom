@@ -208,6 +208,10 @@ pub struct PlayerStats {
     offset_ns: AtomicI64,
     /// The source being switched to, without credentials.
     pending_source: Mutex<Option<String>>,
+    /// The source a `cue {source}` or a queued clip is moving the angle to,
+    /// and its media (source time): counted in the group's range until the
+    /// player shows that source or gives it up.
+    incoming: Mutex<Option<(SourceIdent, (i64, i64))>>,
     /// The player, for a source switch; `None` for a player that cannot
     /// switch (an export, a test).
     control: Mutex<Option<Weak<dyn SourceControl>>>,
@@ -251,6 +255,7 @@ impl PlayerStats {
             ident: Mutex::new(ident),
             offset_ns: AtomicI64::new(offset_ns),
             pending_source: Mutex::new(None),
+            incoming: Mutex::new(None),
             control: Mutex::new(None),
             config,
             start_tai: AtomicI64::new(UNKNOWN),
@@ -322,6 +327,37 @@ impl PlayerStats {
         *lock(&self.pending_source) = source;
     }
 
+    /// A source time range of the source `ident` on the group's axis, with
+    /// that source's trim.
+    pub fn group_extent_of(&self, ident: &SourceIdent, (s, e): (i64, i64)) -> (i64, i64) {
+        let o = source_offsets::lookup(self.config.flow_id, ident).unwrap_or(self.config.offset_ns);
+        (s.saturating_add(o), e.saturating_add(o))
+    }
+
+    /// Set (or forget) the source the angle is moving to, and its media.
+    pub fn set_incoming(&self, incoming: Option<(SourceIdent, (i64, i64))>) {
+        *lock(&self.incoming) = incoming;
+    }
+
+    /// Forget the source the angle is moving to (only if it is `only`, when
+    /// given). Returns the media it had, on the group's axis.
+    pub fn take_incoming(&self, only: Option<&SourceIdent>) -> Option<(i64, i64)> {
+        let (ident, media) = lock(&self.incoming).take_if(|(i, _)| only.is_none_or(|o| o == i))?;
+        Some(self.group_extent_of(&ident, media))
+    }
+
+    /// What the angle adds to the group's range: its extent, and while it
+    /// moves to another source, that source's too.
+    pub fn bounds_extent(&self) -> Option<(i64, i64)> {
+        let own = self.extent();
+        let incoming = lock(&self.incoming).clone();
+        let Some((ident, media)) = incoming else {
+            return own;
+        };
+        let (s, e) = self.group_extent_of(&ident, media);
+        Some(own.map_or((s, e), |(os, oe)| (os.min(s), oe.max(e))))
+    }
+
     /// Who switches this player's source.
     pub fn set_control(&self, control: Weak<dyn SourceControl>) {
         *lock(&self.control) = Some(control);
@@ -335,7 +371,7 @@ impl PlayerStats {
     /// about its source: identity, extent, grid, time domain and index; the
     /// trim is the new source's. The counters stay: they are the player's.
     pub fn adopt_source(&self, from: &PlayerStats, ident: SourceIdent) {
-        *lock(&self.ident) = ident;
+        *lock(&self.ident) = ident.clone();
         self.refresh_offset();
         self.start_tai
             .store(from.start_tai.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -353,6 +389,11 @@ impl PlayerStats {
         );
         *lock(&self.gap_now) = None;
         *lock(&self.pending_source) = None;
+        // The extent is the new source's own from here on. Until it is known,
+        // what was read for the command stands in for it.
+        if from.source_extent().is_some() {
+            self.take_incoming(Some(&ident));
+        }
     }
 
     pub fn set_time_domain(&self, d: TimeDomain) {

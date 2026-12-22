@@ -311,6 +311,7 @@ fn source_opener(
             index,
             uri: uri.to_string(),
             ident: source_ident(&spec, uri),
+            media: timeline::SourceMedia::Unread,
         })
     })
 }

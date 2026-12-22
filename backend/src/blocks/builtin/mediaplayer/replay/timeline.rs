@@ -49,7 +49,7 @@ pub use stats::{
 };
 #[cfg(test)]
 pub(crate) use switch::tests as switch_tests;
-pub use switch::{OpenedSource, SourceControl, Switch};
+pub use switch::{OpenedSource, SourceControl, SourceMedia, Switch};
 
 use super::grid::FrameGrid;
 use gstreamer as gst;
@@ -1063,7 +1063,7 @@ impl ReplayTimeline {
 
     fn bounds_at(&self, now: Instant) -> Option<Bounds> {
         let players = self.players();
-        let extents: Vec<(i64, i64)> = players.iter().filter_map(|p| p.extent()).collect();
+        let extents: Vec<(i64, i64)> = players.iter().filter_map(|p| p.bounds_extent()).collect();
         let b = group_bounds(&extents);
         if let Some(b) = &b {
             let mono = mono_ns();
@@ -1095,6 +1095,17 @@ impl ReplayTimeline {
             }
         }
         Some(b)
+    }
+
+    /// [`Self::bounds`] without its events and bookkeeping, for use under
+    /// the anchor's lock.
+    fn extent_bounds(&self) -> Option<Bounds> {
+        let extents: Vec<(i64, i64)> = self
+            .players()
+            .iter()
+            .filter_map(|p| p.bounds_extent())
+            .collect();
+        group_bounds(&extents)
     }
 
     /// The group's start once every angle had reported its extent, or
@@ -1205,6 +1216,9 @@ impl ReplayTimeline {
     /// tick, the state) moves the group on. The new line starts where the
     /// old one ended, so callers at nearby running times still agree.
     fn advance(&self, a: &mut Anchor, rt: i64, b: &Bounds) -> (i64, f64) {
+        // Read again under the anchor's lock: a command may have moved the
+        // line to another source's media since the caller read the range.
+        let b = &self.extent_bounds().unwrap_or(*b);
         let l = self.live_params(b, rt);
         if rt >= a.rt && self.resume_live.swap(false, Ordering::Relaxed) && a.live {
             // The flow played again after a pause while following live.
@@ -1309,7 +1323,7 @@ impl ReplayTimeline {
             }
         }
         // The cue's out reached with a clip queued: the clip starts.
-        self.run_queue(a, rt, b, l.growing);
+        let b = &self.run_queue(a, rt, b, l.growing);
         let growing = a.region.is_some_and(|r| r.end > b.end) && l.growing;
         let e = eval(a, rt, b, Live { growing, ..l });
         let Some(hit) = e.hit else {

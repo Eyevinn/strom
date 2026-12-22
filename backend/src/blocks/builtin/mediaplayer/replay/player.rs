@@ -2434,6 +2434,7 @@ mod tests {
                 source: Some(uri.to_string()),
                 ..Default::default()
             },
+            media: Default::default(),
         })
     }
 
@@ -2489,6 +2490,67 @@ mod tests {
         lock(&player.lanes).pending.take().unwrap().halt();
         player.prepare_queued();
         assert_eq!(pending_item(), Some((1, Some("cam2".into()))));
+        player.shutdown();
+    }
+
+    /// A switch the player gives up takes the other source's media out of
+    /// the group's range again, and the cue that lay in it (#1692).
+    #[tokio::test]
+    async fn a_given_up_switch_returns_the_range_to_the_source_shown() {
+        use super::super::timeline::switch_tests::Media;
+        use super::super::timeline::{get_or_create, parse_command, TimeDomain};
+        const BASE: i64 = 1_800_000_000_000_000_000;
+        const FAR: i64 = BASE + 3600 * S;
+        gst::init().unwrap();
+        let appsrc = gst::ElementFactory::make("appsrc")
+            .build()
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let tl = get_or_create(uuid::Uuid::new_v4(), "g");
+        let open: Arc<OpenSource> = Arc::new(|uri: &str| {
+            opened(uri).map(|o| OpenedSource {
+                index: Arc::new(Media(Some((FAR, FAR + 10 * S)))),
+                ..o
+            })
+        });
+        let player = ReplayPlayer::new(
+            "a",
+            Arc::new(NoIndex),
+            Arc::clone(&tl),
+            &appsrc,
+            2,
+            4,
+            Output {
+                switching: Some(("cam1".into(), open)),
+                ..Default::default()
+            },
+            super::super::decode::PipelineThreads::Outside,
+        );
+        player.stats.start_tai.store(BASE, Ordering::Relaxed);
+        player.stats.end_tai.store(BASE + 60 * S, Ordering::Relaxed);
+        player.stats.init_grid(50, 1, BASE);
+        player.stats.set_time_domain(TimeDomain::Tai);
+        // As built: registered, with the player as its own switch control.
+        player.started.store(true, Ordering::SeqCst);
+        tl.apply_reading(
+            parse_command(serde_json::json!({"cmd": "cue",
+                "in": {"t": (FAR + 2 * S).to_string()},
+                "out": {"t": (FAR + 4 * S).to_string()},
+                "source": "clip"}))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tl.bounds().unwrap().end, FAR + 10 * S);
+        let lane = player.lanes().1.expect("a switch is pending");
+        *lock(&lane.error) = Some("cannot be decoded".into());
+        assert_eq!(
+            player.settle_switch(Some(FAR + 2 * S), 0),
+            lane::Settle::None
+        );
+        assert_eq!(tl.bounds().unwrap().end, BASE + 60 * S);
+        assert!(tl.cue().is_none());
         player.shutdown();
     }
 
@@ -2654,6 +2716,7 @@ mod tests {
                         source: Some(uri.to_string()),
                         ..Default::default()
                     },
+                    media: Default::default(),
                 })
             })
         };
