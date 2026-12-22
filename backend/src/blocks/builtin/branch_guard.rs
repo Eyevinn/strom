@@ -613,7 +613,6 @@ mod tests {
             bus: gst::Bus,
             pipeline: Option<&gst::Pipeline>,
         ) -> Self {
-
             let branch_answer = Arc::new(AtomicU8::new(ANSWER_OK));
             let reached_branch = Arc::new(AtomicUsize::new(0));
             let (code, reached) = (Arc::clone(&branch_answer), Arc::clone(&reached_branch));
@@ -767,7 +766,11 @@ mod tests {
         }
         h.set_branch_answer(ANSWER_OK);
         assert_eq!(h.push(), Ok(gst::FlowSuccess::Ok));
-        assert_eq!(h.reached_branch(), 1, "the input is dropped after the latch");
+        assert_eq!(
+            h.reached_branch(),
+            1,
+            "the input is dropped after the latch"
+        );
         assert!(is_latched(&h.guard));
     }
 
