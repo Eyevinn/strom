@@ -115,8 +115,10 @@ fn stuck_sinks(pipeline: &gst::Pipeline) -> Vec<gst::Element> {
 /// The sink tries to start again, fails, and the pipeline stops there with the
 /// other elements still running. So when the first attempt fails, those sinks
 /// are locked, set to NULL by themselves, and the pipeline is set to NULL
-/// again. A sink that does not reach NULL, or any other element that fails the
-/// second attempt, is still an error.
+/// again. A sink that does not reach NULL by itself is unlocked at once, so the
+/// second attempt asks it again and reports the failure; so does any other
+/// element that fails then. Every sink is unlocked before this returns, so no
+/// element stays locked because of this function.
 ///
 /// Blocks the calling thread. Never call it from a streaming thread.
 pub fn set_pipeline_null(pipeline: &gst::Pipeline) -> Result<(), gst::StateChangeError> {
@@ -133,9 +135,17 @@ pub fn set_pipeline_null(pipeline: &gst::Pipeline) -> Result<(), gst::StateChang
             sink.name()
         );
         sink.set_locked_state(true);
-        sink.set_state(gst::State::Null)?;
+        if sink.set_state(gst::State::Null).is_err() {
+            // Go on to the other sinks. The retry below reports this one.
+            warn!("Sink {} did not reach NULL by itself", sink.name());
+            sink.set_locked_state(false);
+        }
     }
-    pipeline.set_state(gst::State::Null).map(|_| ())
+    let retried = pipeline.set_state(gst::State::Null).map(|_| ());
+    for sink in &stuck {
+        sink.set_locked_state(false);
+    }
+    retried
 }
 
 /// The message for a stop whose `set_state(Null)` missed its deadline.
