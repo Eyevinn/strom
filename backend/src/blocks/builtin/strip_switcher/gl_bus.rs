@@ -86,7 +86,6 @@ pub(super) fn input_feed(
             &format!("Strip Switcher input {}", input_index),
         );
     }
-    state_square_pixels(&upload);
     for (from, to) in [(&input_id, &up_id), (&up_id, &cc_id), (&cc_id, &caps_id)] {
         links.push((
             ElementPadRef::pad(from, "src"),
