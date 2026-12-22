@@ -209,9 +209,10 @@ pub struct PlayerStats {
     /// The source being switched to, without credentials.
     pending_source: Mutex<Option<String>>,
     /// The source a `cue {source}` or a queued clip is moving the angle to,
-    /// and its media (source time): counted in the group's range until the
-    /// player shows that source or gives it up.
-    incoming: Mutex<Option<(SourceIdent, (i64, i64))>>,
+    /// its media (source time), and whether a queued clip brought it: counted
+    /// in the group's range until the player shows that source or gives it
+    /// up, and for a queued clip no longer than the clip plays.
+    incoming: Mutex<Option<(SourceIdent, (i64, i64), bool)>>,
     /// The player, for a source switch; `None` for a player that cannot
     /// switch (an export, a test).
     control: Mutex<Option<Weak<dyn SourceControl>>>,
@@ -334,15 +335,31 @@ impl PlayerStats {
         (s.saturating_add(o), e.saturating_add(o))
     }
 
-    /// Set (or forget) the source the angle is moving to, and its media.
+    /// Set (or forget) the source a switch is moving the angle to, and its
+    /// media.
     pub fn set_incoming(&self, incoming: Option<(SourceIdent, (i64, i64))>) {
-        *lock(&self.incoming) = incoming;
+        *lock(&self.incoming) = incoming.map(|(ident, media)| (ident, media, false));
+    }
+
+    /// The queued clip starting now brings this source and its media.
+    pub fn set_clip_incoming(&self, ident: SourceIdent, media: (i64, i64)) {
+        *lock(&self.incoming) = Some((ident, media, true));
+    }
+
+    /// Forget the media a queued clip brought, unless it is of the source
+    /// shown. `true` when there was some to forget.
+    pub fn drop_unshown_clip(&self) -> bool {
+        let shown = self.source_ident();
+        lock(&self.incoming)
+            .take_if(|(ident, _, clip)| *clip && *ident != shown)
+            .is_some()
     }
 
     /// Forget the source the angle is moving to (only if it is `only`, when
     /// given). Returns the media it had, on the group's axis.
     pub fn take_incoming(&self, only: Option<&SourceIdent>) -> Option<(i64, i64)> {
-        let (ident, media) = lock(&self.incoming).take_if(|(i, _)| only.is_none_or(|o| o == i))?;
+        let (ident, media, _) =
+            lock(&self.incoming).take_if(|(i, ..)| only.is_none_or(|o| o == i))?;
         Some(self.group_extent_of(&ident, media))
     }
 
@@ -351,11 +368,25 @@ impl PlayerStats {
     pub fn bounds_extent(&self) -> Option<(i64, i64)> {
         let own = self.extent();
         let incoming = lock(&self.incoming).clone();
-        let Some((ident, media)) = incoming else {
+        let Some((ident, media, _)) = incoming else {
             return own;
         };
         let (s, e) = self.group_extent_of(&ident, media);
         Some(own.map_or((s, e), |(os, oe)| (os.min(s), oe.max(e))))
+    }
+
+    /// [`Self::bounds_extent`] without the media a queued clip brought of a
+    /// source the angle does not show.
+    pub fn shown_extent(&self) -> Option<(i64, i64)> {
+        let shown = self.source_ident();
+        let unshown = lock(&self.incoming)
+            .as_ref()
+            .is_some_and(|(ident, _, clip)| *clip && *ident != shown);
+        if unshown {
+            self.extent()
+        } else {
+            self.bounds_extent()
+        }
     }
 
     /// Who switches this player's source.

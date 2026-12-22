@@ -955,6 +955,18 @@ mod tests {
         bframes: u32,
     ) {
         const BASE: i64 = 1_800_000_000_000_000_000;
+        write_segments_at(root, dir, pattern, absolute, bframes, BASE);
+    }
+
+    /// The same with the first segment at `base`.
+    fn write_segments_at(
+        root: &std::path::Path,
+        dir: &str,
+        pattern: &str,
+        absolute: bool,
+        bframes: u32,
+        base: i64,
+    ) {
         let p = gst::parse::launch(&format!(
             "videotestsrc num-buffers=25 pattern={} ! \
              video/x-raw,width=320,height=240,framerate=25/1 ! \
@@ -984,8 +996,8 @@ mod tests {
             std::fs::write(dir.join(&name), &ts).unwrap();
             segs.push(serde_json::json!({
                 "object": name,
-                "start_ns": BASE + i * 1_000_000_000,
-                "end_ns": BASE + (i + 1) * 1_000_000_000,
+                "start_ns": base + i * 1_000_000_000,
+                "end_ns": base + (i + 1) * 1_000_000_000,
             }));
         }
         let index = serde_json::json!({
@@ -2678,6 +2690,122 @@ mod tests {
         pipeline.set_state(gst::State::Null).unwrap();
         bus.disconnect(handler);
         source_offsets::remove_flow(flow_id);
+    }
+
+    /// A running player on one source is cued to a source that does not
+    /// overlap it in time (`cue {source}`, checked against that source's
+    /// media), switches, and plays the new source's pictures (#1692).
+    #[test]
+    fn a_running_player_cues_and_plays_a_source_elsewhere_on_the_axis() {
+        use strom_types::replay::ReplayEventKind;
+        const BASE: i64 = 1_800_000_000_000_000_000;
+        // An hour later: no instant in common with `black`.
+        const FAR: i64 = BASE + 3600 * 1_000_000_000;
+        const S: i64 = 1_000_000_000;
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_segments_as(root.path(), "black", "black", true);
+        // With B-frames, as `write_segments_as` writes.
+        write_segments_at(root.path(), "white", "white", true, 2, FAR);
+        let flow_id = Uuid::new_v4();
+        let props = props(&[
+            ("_media_path", st(root.path().to_str().unwrap())),
+            ("_flow_id", st(&flow_id.to_string())),
+            (SOURCE_PROPERTY, st("black")),
+            (GROUP_PROPERTY, st("g")),
+        ]);
+        let built = build("far_test", &props, SessionThreadConfig::new()).unwrap();
+        let pipeline = gst::Pipeline::new();
+        let elements = install_block(&pipeline, &built);
+        let sink = gst_app::AppSink::builder()
+            .caps(&gst::Caps::builder("video/x-raw").build())
+            .sync(false)
+            .build();
+        pipeline.add(&sink).unwrap();
+        elements["far_test:video_out"].link(&sink).unwrap();
+        let bus = pipeline.bus().unwrap();
+        let handler = (built.bus_message_handler.unwrap())(
+            &bus,
+            flow_id,
+            crate::events::EventBroadcaster::default(),
+        );
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let tl = timeline::get(flow_id, "g").unwrap();
+        let mut events = tl.subscribe();
+        let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
+        // (TAI of the frame shown, luma)
+        let pull = || {
+            sink.try_pull_sample(gst::ClockTime::from_seconds(10))
+                .map(|s| {
+                    let tai = s
+                        .buffer()
+                        .unwrap()
+                        .iter_meta::<gst::ReferenceTimestampMeta>()
+                        .find(|m| m.reference().can_intersect(&tai_caps))
+                        .map(|m| m.timestamp().nseconds() as i64)
+                        .unwrap();
+                    (tai, luma(&s))
+                })
+        };
+        let t0 = std::time::Instant::now();
+        while pull().is_none_or(|(_, y)| y > 40) {
+            assert!(t0.elapsed().as_secs() < 20, "no black picture");
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cue = serde_json::json!({"cmd": "cue",
+            "in": {"t": (FAR + S).to_string()},
+            "out": {"t": (FAR + 3 * S).to_string()},
+            "source": "white", "client_ref": "far"});
+        let cue = timeline::parse_command(cue).unwrap();
+        runtime
+            .block_on(tl.apply_reading(cue))
+            .expect("the cue is accepted");
+        let changed = wait_event(
+            &mut events,
+            std::time::Duration::from_secs(15),
+            |ev| match &ev.kind {
+                ReplayEventKind::SourceChanged { source, .. } => {
+                    Some((source.clone(), ev.client_ref.clone()))
+                }
+                ReplayEventKind::SourceFailed { error, .. } => panic!("switch failed: {}", error),
+                _ => None,
+            },
+        )
+        .expect("no source_changed");
+        assert_eq!(
+            changed,
+            (Some("white".to_string()), Some("far".to_string()))
+        );
+
+        tl.apply(timeline::parse_command(serde_json::json!({"cmd": "play"})).unwrap())
+            .unwrap();
+        // The new source's picture, at the cue's in and then moving on.
+        let t0 = std::time::Instant::now();
+        loop {
+            if let Some((tai, y)) = pull() {
+                if y > 200 {
+                    assert!(
+                        (FAR + S..FAR + 3 * S).contains(&tai),
+                        "a frame outside the cue: {}",
+                        tai - FAR
+                    );
+                    if tai >= FAR + 2 * S {
+                        break;
+                    }
+                }
+            }
+            assert!(
+                t0.elapsed().as_secs() < 15,
+                "the new source did not play from the cue"
+            );
+        }
+        assert_eq!(tl.state().angles[0].source.as_deref(), Some("white"));
+        pipeline.set_state(gst::State::Null).unwrap();
+        bus.disconnect(handler);
     }
 
     /// A running player plays a queue of clips: the first from a `cue`, the

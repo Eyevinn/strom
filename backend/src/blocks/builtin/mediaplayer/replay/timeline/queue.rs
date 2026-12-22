@@ -81,7 +81,7 @@ pub(super) struct Queue {
 
 impl Queue {
     /// The clip playing from the queue, 0 when none.
-    fn current_seq(&self) -> u64 {
+    pub(super) fn current_seq(&self) -> u64 {
         self.current.as_ref().map_or(0, |i| i.seq)
     }
 
@@ -195,10 +195,12 @@ impl ReplayTimeline {
     }
 
     /// `clip` starts: the group's range from here on, with the media of the
-    /// source it brings.
+    /// source it brings. What the clip before brought and no angle came to
+    /// show leaves the range.
     pub(super) fn enter_clip(&self, clip: &QueueItem) -> Option<Bounds> {
+        self.drop_unshown_clips();
         if let Some((block, source)) = &clip.source {
-            self.expect_source(block, source);
+            self.expect_source(block, source, true);
         }
         self.extent_bounds()
     }
@@ -301,7 +303,10 @@ impl ReplayTimeline {
                         "cue_next: out must be after in".into(),
                     ));
                 }
-                let Some(cb) = self.range_bounds(switch, start, end, *b) else {
+                // Without a source, the media of a clip no angle shows does
+                // not count.
+                let shown = self.shown_bounds().unwrap_or(*b);
+                let Some(cb) = self.range_bounds(switch, start, end, shown) else {
                     return Err(CommandError::OutOfRange(
                         "cue_next: the range is outside the media".into(),
                     ));

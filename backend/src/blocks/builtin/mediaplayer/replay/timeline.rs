@@ -1108,6 +1108,17 @@ impl ReplayTimeline {
         group_bounds(&extents)
     }
 
+    /// [`Self::extent_bounds`] without the media a queued clip brought of a
+    /// source its angle does not show.
+    fn shown_bounds(&self) -> Option<Bounds> {
+        let extents: Vec<(i64, i64)> = self
+            .players()
+            .iter()
+            .filter_map(|p| p.shown_extent())
+            .collect();
+        group_bounds(&extents)
+    }
+
     /// The group's start once every angle had reported its extent, or
     /// [`UNKNOWN`].
     pub fn origin_tai(&self) -> i64 {
@@ -1411,14 +1422,20 @@ impl ReplayTimeline {
             catch_up: false,
         };
         lock(&self.queue).commanded(region.is_some());
-        let at = self.view().instant(to);
+        // A queued clip on a source its angle never showed is over: its
+        // media leaves the range, and the cursor with it.
+        if matches!(hit, Hit::Freeze { .. } | Hit::Live { .. }) && self.drop_unshown_clips() {
+            self.hold_in_media(a, rt);
+        }
+        let held = a.tai.unwrap_or(to);
+        let at = self.view().instant(if kind_live { held } else { to });
         let kind = if kind_live {
             ReplayEventKind::Live { at }
         } else {
             ReplayEventKind::Ended { at }
         };
         self.emit(cause, client_ref, kind);
-        (to, speed)
+        (held, speed)
     }
 
     /// How far behind the live point a group that follows live may fall

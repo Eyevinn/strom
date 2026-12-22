@@ -203,7 +203,7 @@ impl ReplayTimeline {
                 }
                 extents.push((from, to));
             } else {
-                extents.extend(p.bounds_extent());
+                extents.extend(p.shown_extent());
             }
         }
         group_bounds(&extents)
@@ -211,19 +211,24 @@ impl ReplayTimeline {
 
     /// Angle `block` is about to move to `source`: count its media in the
     /// group's range from now on, so the cursor can be put there before the
-    /// player shows it.
-    pub(super) fn expect_source(&self, block: &str, source: &OpenedSource) {
+    /// player shows it. `clip`: a queued clip brings it, so it counts no
+    /// longer than that clip plays.
+    pub(super) fn expect_source(&self, block: &str, source: &OpenedSource, clip: bool) {
         let SourceMedia::Range(from, to) = source.media else {
             return;
         };
         if let Some(p) = self.players().into_iter().find(|p| p.block_id == block) {
-            p.set_incoming(Some((source.ident.clone(), (from, to))));
+            if clip {
+                p.set_clip_incoming(source.ident.clone(), (from, to));
+            } else {
+                p.set_incoming(Some((source.ident.clone(), (from, to))));
+            }
         }
     }
 
     /// Switch `switch` passed its command, which is being applied.
     pub(super) fn expect_switch(&self, switch: &Switch) {
-        self.expect_source(&switch.block, &switch.source);
+        self.expect_source(&switch.block, &switch.source, false);
     }
 
     /// The angle of `stats` will not move to the source it was expected to
@@ -252,6 +257,37 @@ impl ReplayTimeline {
             *lock(&self.cue_ref) = None;
             lock(&self.queue).clear();
         });
+    }
+
+    /// The queued clip that brought another source's media is over, or
+    /// another takes its place: forget that media where the angle never came
+    /// to show it (its lane failed, or was not prepared in time). `true` when
+    /// the group's range got narrower for it.
+    pub(super) fn drop_unshown_clips(&self) -> bool {
+        self.players()
+            .iter()
+            .fold(false, |any, p| p.drop_unshown_clip() | any)
+    }
+
+    /// The range got narrower under the line of `a`: a cue wholly outside it
+    /// is dropped, the queue with it, and the cursor holds, paused. Else only
+    /// the cursor is held inside.
+    pub(super) fn hold_in_media(&self, a: &mut Anchor, now: i64) {
+        let Some(b) = self.extent_bounds() else {
+            return;
+        };
+        let tai = a.tai.unwrap_or(b.start).clamp(b.start, b.end - 1);
+        if a.region.is_some_and(|r| r.start >= b.end || r.end <= b.start) {
+            *a = Anchor {
+                rt: now,
+                tai: Some(tai),
+                ..START_ANCHOR
+            };
+            *lock(&self.cue_ref) = None;
+            lock(&self.queue).clear();
+        } else {
+            a.tai = Some(tai);
+        }
     }
 
     /// The angle `block`, or the group's only angle.
@@ -747,6 +783,82 @@ pub(crate) mod tests {
         shows(&p, "cam", BASE, BASE + 10 * S);
         assert_eq!(at(16 * S), (EARLIER + S, 2));
         assert_eq!(at(17 * S), (EARLIER + 2 * S, 2));
+    }
+
+    /// A queued clip on a source the angle never comes to show widens the
+    /// range only while it plays: a command that leaves it, its end going
+    /// live, or the next clip takes the media out again.
+    #[tokio::test]
+    async fn an_unshown_clips_media_leaves_the_range_with_the_clip() {
+        for leave in ["cue", "end", "live_at_out", "next_clip"] {
+            let tl = get_or_create(uuid::Uuid::new_v4(), "g");
+            let (_p, rec) = angle(&tl, "p1", TimeDomain::Tai);
+            has_media(&rec, "clip", LATER);
+            apply(
+                &tl,
+                serde_json::json!({"cmd": "cue", "in": {"t": (BASE + 10 * S).to_string()},
+                    "out": {"t": (BASE + 11 * S).to_string()}}),
+            )
+            .unwrap();
+            let mut queued = command("cue_next", LATER + 2 * S, LATER + 4 * S, "clip");
+            if leave == "live_at_out" {
+                queued["end_action"] = "live".into();
+            }
+            send(&tl, queued).await.unwrap();
+            if leave == "next_clip" {
+                send(
+                    &tl,
+                    serde_json::json!({"cmd": "cue_next",
+                        "in": {"t": (BASE + 20 * S).to_string()},
+                        "out": {"t": (BASE + 22 * S).to_string()}}),
+                )
+                .await
+                .unwrap();
+            }
+            let at = |cmd: serde_json::Value, rt: i64| {
+                tl.apply_req_at(parse_command(cmd).unwrap(), rt)
+                    .map(|a| a.tai)
+            };
+            at(serde_json::json!({"cmd": "play"}), 10 * S).unwrap();
+            assert_eq!(tl.cursor_item(12 * S), Some((LATER + 3 * S, 1)));
+            assert_eq!(range(&tl), (BASE, LATER + 10 * S), "{}", leave);
+            let into_clip = serde_json::json!({"cmd": "cue",
+                "in": {"t": (LATER + 5 * S).to_string()},
+                "out": {"t": (LATER + 6 * S).to_string()}});
+            match leave {
+                "cue" => {
+                    // Refused, and the clip goes on.
+                    assert!(matches!(
+                        at(into_clip.clone(), 12 * S),
+                        Err(CommandError::OutOfRange(_))
+                    ));
+                    assert_eq!(range(&tl), (BASE, LATER + 10 * S));
+                    at(
+                        serde_json::json!({"cmd": "cue",
+                            "in": {"t": (BASE + 30 * S).to_string()},
+                            "out": {"t": (BASE + 31 * S).to_string()}}),
+                        12 * S,
+                    )
+                    .unwrap();
+                }
+                "end" => assert_eq!(
+                    at(serde_json::json!({"cmd": "end"}), 12 * S),
+                    Ok(BASE + 60 * S - 1)
+                ),
+                "live_at_out" => {
+                    let t = tl.cursor_item(14 * S).unwrap().0;
+                    assert!(t < BASE + 60 * S, "live at {}", t);
+                    assert!(tl.cue().is_none());
+                }
+                _ => assert_eq!(tl.cursor_item(14 * S), Some((BASE + 21 * S, 2))),
+            }
+            assert_eq!(range(&tl), (BASE, BASE + 60 * S), "{}", leave);
+            assert!(
+                matches!(at(into_clip, 20 * S), Err(CommandError::OutOfRange(_))),
+                "{}",
+                leave
+            );
+        }
     }
 
     /// A switch given up takes the cue that lay in that source's media with

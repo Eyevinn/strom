@@ -376,9 +376,25 @@ impl ReplayTimeline {
         }
         let mut a = lock(&self.anchor);
         let (cur, cur_speed) = self.advance(&mut a, now, &b);
+        // The range without the media of a queued clip that no angle shows.
+        // A command that leaves the clip playing is held to it.
+        let shown = self.shown_bounds().unwrap_or(b);
+        let leaves = matches!(
+            cmd,
+            Command::Cue { .. }
+                | Command::Live { .. }
+                | Command::End {}
+                | Command::Uncue {}
+                | Command::Play { until: Some(_), .. }
+        );
+        let b = if leaves { shown } else { b };
         // The range the outcome is held to: the group's, or the one a source
         // the command moves to brings.
-        let mut clamp = self.extent_bounds().unwrap_or(b);
+        let mut clamp = if leaves {
+            shown
+        } else {
+            self.extent_bounds().unwrap_or(b)
+        };
         let mut ramp = None;
         // A cue held, at the moment the command arrives.
         let held = a.region;
@@ -603,6 +619,11 @@ impl ReplayTimeline {
             Cue::Drop => None,
         }
         .filter(|r| r.contains(tai));
+        // Without a cue there is no clip: the cursor is in the media shown.
+        let tai = match region {
+            None if !matches!(cmd, Command::Cue { .. }) => tai.clamp(shown.start, shown.end - 1),
+            _ => tai,
+        };
         // Before the line is drawn, under the anchor's lock: nothing sees the
         // new line with the old range.
         if let (Command::Cue { .. }, Some(s)) = (&cmd, switch) {
@@ -647,6 +668,10 @@ impl ReplayTimeline {
                 Command::Cue { .. } | Command::Play { until: Some(_), .. } => q.commanded(false),
                 _ => q.commanded(region.is_some()),
             }
+        }
+        // The command left the clip playing: what it brought goes with it.
+        if lock(&self.queue).current_seq() == 0 {
+            self.drop_unshown_clips();
         }
         // `follow_live` does not change the motion: the line's ref stays.
         if !matches!(cmd, Command::FollowLive { .. }) {
