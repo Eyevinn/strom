@@ -123,6 +123,10 @@ pub struct DecodeRecord {
     pub error: Option<String>,
 }
 
+/// An incoming source: its identity, its media (source time), and whether a
+/// queued clip brought it.
+type Incoming = (SourceIdent, (i64, i64), bool);
+
 /// State and telemetry of one player in the group.
 pub struct PlayerStats {
     pub block_id: String,
@@ -212,7 +216,7 @@ pub struct PlayerStats {
     /// its media (source time), and whether a queued clip brought it: counted
     /// in the group's range until the player shows that source or gives it
     /// up, and for a queued clip no longer than the clip plays.
-    incoming: Mutex<Option<(SourceIdent, (i64, i64), bool)>>,
+    incoming: Mutex<Option<Incoming>>,
     /// The player, for a source switch; `None` for a player that cannot
     /// switch (an export, a test).
     control: Mutex<Option<Weak<dyn SourceControl>>>,
