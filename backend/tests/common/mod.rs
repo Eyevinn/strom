@@ -4,6 +4,7 @@
 //! test binary does not call from being reported as dead code.
 
 pub mod block;
+pub mod bounded;
 pub mod bus;
 pub mod download;
 pub mod latency;

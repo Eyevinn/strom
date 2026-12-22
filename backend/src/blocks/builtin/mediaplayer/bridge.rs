@@ -904,6 +904,7 @@ fn link_pad_through_clocksync(
     let appsrc_weak = appsrc.downgrade();
     let media_type_owned = media_type.to_string();
     let timing = Arc::clone(&state.timing);
+    let is_paused = Arc::clone(&state.is_paused);
     let main_pipeline_weak = state.main_pipeline.clone();
     let internal_pipeline_weak = pipeline.downgrade();
     let instance = clocksync_name
@@ -923,6 +924,13 @@ fn link_pad_through_clocksync(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                // A paused player sends nothing, whatever state its elements
+                // report: a stream that starts late has reached this callback
+                // after a pause (#1469). Before the timing below, so a dropped
+                // buffer sets no baseline.
+                if is_paused.load(Ordering::SeqCst) {
+                    return Ok(gst::FlowSuccess::Ok);
+                }
                 let appsrc = match appsrc_weak.upgrade() {
                     Some(a) => a,
                     None => {
@@ -1254,7 +1262,7 @@ mod tests {
                 files: Vec::new(),
                 current_index: 0,
             }),
-            is_paused: AtomicBool::new(false),
+            is_paused: Arc::new(AtomicBool::new(false)),
             ended: AtomicBool::new(false),
             loop_playlist: AtomicBool::new(false),
             block_id: "test".to_string(),
@@ -2335,6 +2343,39 @@ mod tests {
         assert_eq!(base_time, main.base_time());
         state.shutdown();
         main.set_state(gst::State::Null).unwrap();
+    }
+
+    /// An appsink that gets no further buffer must not stay PLAYING, pending
+    /// PAUSED (#1469).
+    #[test]
+    fn a_pause_completes_when_no_further_buffer_arrives() {
+        let _ = gst::init();
+        let state = test_state();
+        let pipeline = gst::Pipeline::new();
+        let src = gst_app::AppSrc::builder().format(gst::Format::Time).build();
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        pipeline
+            .add_many([src.upcast_ref::<gst::Element>(), sink.upcast_ref()])
+            .unwrap();
+        src.link(&sink).unwrap();
+        *state.internal_pipeline.write().unwrap() = Some(pipeline.clone());
+
+        pipeline.set_state(gst::State::Paused).unwrap();
+        let mut buffer = gst::Buffer::with_size(4).unwrap();
+        buffer.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+        src.push_buffer(buffer).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        pipeline.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+        assert_eq!(sink.current_state(), gst::State::Playing);
+
+        state.pause().unwrap();
+        assert_eq!(sink.current_state(), gst::State::Paused);
+        assert_eq!(sink.pending_state(), gst::State::VoidPending);
+        assert!(
+            sink.property::<bool>("async"),
+            "only the pause is synchronous"
+        );
+        state.shutdown();
     }
 
     /// A pipeline that gains a sink while playing loses its state, and a pause

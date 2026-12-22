@@ -13,16 +13,17 @@ use strom_types::{Flow, Link, PropertyValue};
 
 const BLOCK_ID: &str = "player";
 
-/// A 30 s clip with H.264 video and AAC audio in MP4.
-fn write_av_clip(dir: &std::path::Path) -> String {
+/// A 30 s clip with H.264 video and AAC audio in MP4, the audio starting
+/// `audio_delay_ns` after the video.
+pub(crate) fn write_av_clip(dir: &std::path::Path, audio_delay_ns: u64) -> String {
     let path = dir.join("av.mp4");
-    let writer = gstreamer::parse::launch(
+    let writer = gstreamer::parse::launch(&format!(
         "videotestsrc num-buffers=750 ! video/x-raw,width=160,height=90,framerate=25/1 \
          ! x264enc key-int-max=25 ! h264parse ! mux. \
-         audiotestsrc num-buffers=1406 samplesperbuffer=1024 ! audio/x-raw,rate=48000,channels=2 \
-         ! avenc_aac ! aacparse ! mux. \
+         audiotestsrc num-buffers=1406 samplesperbuffer=1024 timestamp-offset={audio_delay_ns} \
+         ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! mux. \
          mp4mux name=mux ! filesink name=out",
-    )
+    ))
     .expect("x264enc, avenc_aac and mp4mux are installed in CI");
     writer
         .downcast_ref::<gstreamer::Bin>()
@@ -51,7 +52,7 @@ fn write_av_clip(dir: &std::path::Path) -> String {
 }
 
 /// A Media Player with an empty playlist, both outputs into fakesinks.
-fn build_player_flow(name: &str) -> Flow {
+pub(crate) fn build_player_flow(name: &str) -> Flow {
     let mut flow = Flow::new(name);
     for (id, y) in [("vsink", 100.0), ("asink", 300.0)] {
         flow.elements.push(strom_types::Element {
@@ -89,7 +90,7 @@ fn build_player_flow(name: &str) -> Flow {
 async fn stop_right_after_a_load_stops_both_streams() {
     gstreamer::init().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let clip = write_av_clip(dir.path());
+    let clip = write_av_clip(dir.path(), 0);
 
     let state = common::state::new();
     let flow = build_player_flow("media_player_stop_after_load");
