@@ -462,7 +462,7 @@ mod ts_passthrough_idle {
 ///
 /// These tests assert on the streams inside the file, not its size: a dropped
 /// track still leaves a large, valid, single-stream recording.
-mod unfed_track {
+pub(crate) mod unfed_track {
     use super::*;
 
     /// The muxers and demuxers are per-container, so they are checked where
@@ -547,7 +547,7 @@ mod unfed_track {
 
     /// Demux a recording and report which media kinds it contains, as
     /// `(has_video, has_audio)`.
-    pub(super) fn stream_kinds(path: &Path, container: &str) -> (bool, bool) {
+    pub(crate) fn stream_kinds(path: &Path, container: &str) -> (bool, bool) {
         let demux_factory = match container {
             "mkv" => "matroskademux",
             "mpegts" => "tsdemux",

@@ -6,7 +6,7 @@ pub(crate) mod effects;
 mod health;
 mod lifecycle;
 pub(crate) use lifecycle::STOP_DRAIN_TIMEOUT;
-pub use lifecycle::{StopDrainOutcome, StopDrains};
+pub use lifecycle::{set_pipeline_null, StopDrainOutcome, StopDrains};
 mod linking;
 pub(crate) mod properties;
 mod srt;
@@ -327,7 +327,7 @@ impl Drop for PipelineManager {
         crate::gst::underlay::quiesce_underlay_restarts(self.pipeline.upcast_ref());
         let pipeline = self.pipeline.clone();
         if let Err(lifecycle::DeadlineError::TimedOut) = lifecycle::run_with_deadline(
-            move || pipeline.set_state(gst::State::Null),
+            move || lifecycle::set_pipeline_null(&pipeline),
             lifecycle::NULL_STATE_TIMEOUT,
         ) {
             error!(
