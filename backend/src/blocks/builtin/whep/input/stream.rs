@@ -959,8 +959,7 @@ mod tests {
             "the audio decoder to play or the flow to pause",
             || {
                 drain();
-                went_paused.get()
-                    || decoder().is_some_and(|d| d.current_state() == gst::State::Playing)
+                false
             },
             || {
                 let decodebin = match decoder() {
