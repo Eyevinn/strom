@@ -454,8 +454,9 @@ mod tests {
             .iter()
             .flat_map(|(_, s)| s.iter().skip(channel).step_by(CHANNELS).copied())
             .collect();
-        let blocks: Vec<f64> = x
-            .chunks_exact(4_800)
+        let (whole, _) = x.as_chunks::<4_800>();
+        let blocks: Vec<f64> = whole
+            .iter()
             .map(|block| {
                 let (mut re, mut im) = (0.0f64, 0.0f64);
                 for (n, v) in block.iter().enumerate() {
