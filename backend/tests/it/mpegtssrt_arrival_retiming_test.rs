@@ -58,22 +58,6 @@ const TARGET_MS: i64 = MARGIN_MS - BUDGET_MS;
 /// How long the caller runs before the listener exists.
 const EARLY_START: Duration = Duration::from_secs(2);
 
-/// A free UDP port for the SRT listener, below the ephemeral range (macOS
-/// from 49152, Linux from 32768). The early-caller test leaves the port
-/// unbound for `EARLY_START` while the parallel suite's SRT callers bind
-/// ephemeral ports, and a port the OS handed out as ephemeral could be taken
-/// in that window: once in 8 runs the receiver then failed to start.
-fn srt_port() -> u16 {
-    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
-    let spread = (std::process::id() % 500) as u16 * 20;
-    (0..1000)
-        .map(|_| {
-            20_000 + (spread + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) % 10_000
-        })
-        .find(|&port| std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok())
-        .expect("no free UDP port for the SRT listener")
-}
-
 /// Start the receiver, or fail with what its bus says.
 fn play(r: &Receiver, progress: &Progress) {
     progress.at("receiver to PLAYING");
@@ -338,7 +322,7 @@ fn early_caller_is_retimed(decode: bool, progress: &Progress) {
     if !common::plugins_available(REQUIRED) {
         return;
     }
-    let port = srt_port();
+    let port = common::listener_port();
     let caller = start_caller(port, "caller", progress);
     progress.at("waiting while the caller runs with no listener");
     std::thread::sleep(EARLY_START);
@@ -427,7 +411,7 @@ fn a_clean_caller_stays_within_the_margin_scenario(progress: &Progress) {
     if !common::plugins_available(REQUIRED) {
         return;
     }
-    let port = srt_port();
+    let port = common::listener_port();
     let r = build_receiver(port, false, true, progress);
     play(&r, progress);
     progress.at("waiting for the listener to come up");
@@ -484,7 +468,7 @@ fn a_clean_caller_after_a_corrected_one_is_not_late_scenario(progress: &Progress
     if !common::plugins_available(REQUIRED) {
         return;
     }
-    let port = srt_port();
+    let port = common::listener_port();
     let first = start_caller(port, "first caller", progress);
     progress.at("waiting while the first caller runs with no listener");
     std::thread::sleep(EARLY_START);
@@ -541,7 +525,7 @@ fn b_frames_get_the_offset_of_every_other_stream_scenario(progress: &Progress) {
     if !common::plugins_available(REQUIRED) {
         return;
     }
-    let port = srt_port();
+    let port = common::listener_port();
     let r = build_receiver(port, false, true, progress);
     play(&r, progress);
     progress.at("waiting for the listener to come up");
@@ -686,7 +670,7 @@ fn offset_changes_do_not_restart_the_stream(decode: bool, x264: &str, progress: 
     if !common::plugins_available(REQUIRED) {
         return;
     }
-    let port = srt_port();
+    let port = common::listener_port();
     let r = build_receiver(port, decode, true, progress);
     play(&r, progress);
     progress.at("waiting for the listener to come up");
@@ -766,7 +750,7 @@ fn a_new_caller_with_another_resolution_gets_through_scenario(progress: &Progres
     if !common::plugins_available(REQUIRED) {
         return;
     }
-    let port = srt_port();
+    let port = common::listener_port();
     let r = build_receiver(port, true, true, progress);
     play(&r, progress);
     progress.at("waiting for the listener to come up");
@@ -828,7 +812,7 @@ fn pad_linked_after_offset_change_scenario(progress: &Progress) {
     if !common::plugins_available(REQUIRED) {
         return;
     }
-    let port = srt_port();
+    let port = common::listener_port();
     let mut props: HashMap<String, PropertyValue> = HashMap::new();
     props.insert(
         "srt_uri".to_string(),

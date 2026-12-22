@@ -117,16 +117,6 @@ fn report(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
-/// A free UDP port on 127.0.0.1, different from `not`.
-fn srt_port(not: Option<u16>) -> u16 {
-    loop {
-        let port = common::free_udp_port();
-        if Some(port) != not {
-            return port;
-        }
-    }
-}
-
 fn block(id: &str, definition: &str, props: Vec<(&str, PV)>) -> strom_types::BlockInstance {
     strom_types::BlockInstance {
         id: id.to_string(),
@@ -729,8 +719,8 @@ fn run_flow(case: Case, phase: &Arc<Mutex<String>>) -> Vec<String> {
         assert_no_gap,
     } = case;
     strom::gpu::detect_gpu_capabilities();
-    let port0 = srt_port(None);
-    let port1 = srt_port(Some(port0));
+    let port0 = common::listener_port();
+    let port1 = common::listener_port();
     let media = tempfile::tempdir().expect("temp media dir");
 
     // The mixer's geometry refresh and the bus watch need a main loop. The real app

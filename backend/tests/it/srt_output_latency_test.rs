@@ -166,7 +166,7 @@ fn run(definition_id: &str, latency: gst::ClockTime) -> Option<Outcome> {
     }
     let (caps, frames) = encode_frames();
 
-    let port = common::free_udp_port();
+    let port = common::listener_port();
     let (listener, received) = start_listener(port);
 
     let mut props: HashMap<String, PropertyValue> = HashMap::new();
