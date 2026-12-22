@@ -566,6 +566,7 @@ mod tests {
                 "num_video_tracks",
                 "num_audio_tracks",
                 "loop_playlist",
+                "eos_at_end",
                 "position_update_interval",
             ])
         );

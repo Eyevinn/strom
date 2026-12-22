@@ -277,10 +277,7 @@ fn an_offline_tams_write_from_the_player_completes_once() {
         ("num_video_tracks".to_string(), PropertyValue::UInt(1)),
         ("num_audio_tracks".to_string(), PropertyValue::UInt(0)),
         ("offline".to_string(), PropertyValue::Bool(true)),
-        (
-            "segment_duration_ms".to_string(),
-            PropertyValue::UInt(500),
-        ),
+        ("segment_duration_ms".to_string(), PropertyValue::UInt(500)),
     ]);
     flow.blocks.push(tams);
     flow.links[0].to = "tams:video_in_0".to_string();
