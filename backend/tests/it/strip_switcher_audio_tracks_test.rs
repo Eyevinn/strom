@@ -77,7 +77,9 @@ fn object() -> Vec<u8> {
         .by_name("sink")
         .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
         .expect("appsink");
-    pipeline.set_state(gst::State::Playing).expect("source runs");
+    pipeline
+        .set_state(gst::State::Playing)
+        .expect("source runs");
     let mut out = Vec::new();
     while let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_seconds(10)) {
         let buffer = sample.buffer().expect("buffer");

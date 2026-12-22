@@ -222,8 +222,7 @@ async fn test_strip_switcher_with_audio_tracks_is_released() {
         flow.elements.push(element(id, "fakesink", false));
     }
 
-    let mut manager = common::manager::build(&flow)
-        .expect("Failed to create PipelineManager");
+    let mut manager = common::manager::build(&flow).expect("Failed to create PipelineManager");
     manager.start().expect("Failed to start pipeline");
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
     {
