@@ -21,7 +21,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use strom::blocks::builtin::whip::WHIPInputBuilder;
 use strom::blocks::{BlockBuildContext, BlockBuilder};
-use strom::whip_session_manager::{WhipEndpointConfig, INPUT_RESTART_BOUND};
+use strom::whip_session_manager::{diag_906, WhipEndpointConfig, INPUT_RESTART_BOUND};
 use strom_types::element::ElementPadRef;
 use strom_types::PropertyValue;
 
@@ -484,6 +484,17 @@ impl Drop for FlushClearedStall {
     }
 }
 
+/// Diagnostic only (#906): print each flush event that reaches `pad`.
+fn watch_flush_906(name: &str, at: &'static str, pad: &gst::Pad) {
+    let name = name.to_string();
+    pad.add_probe(gst::PadProbeType::EVENT_FLUSH, move |_, info| {
+        if let Some(gst::PadProbeData::Event(event)) = &info.data {
+            diag_906(format_args!("test={} {:?} {}", name, event.type_(), at));
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
 /// #906: the slot's video chain is stalled when the next session claims the
 /// slot, so its appsrc pad never goes idle and the queued decoder restart never
 /// runs. The claim must still end with decoded video, through a flush that is
@@ -491,20 +502,27 @@ impl Drop for FlushClearedStall {
 ///
 /// Fails without the fix: nothing flushes the stalled chain, the restart stays
 /// queued, and the second session decodes no frame.
-#[test]
-fn stalled_video_chain_is_unstuck_for_a_new_session() {
-    gst::init().expect("gstreamer init");
-    if !plugins_available() {
-        eprintln!("skipping: required GStreamer elements missing");
-        return;
-    }
-    let slot = start_slot("whip_stalled");
+fn stalled_video_chain_cycle(name: &str) {
+    let slot = start_slot(name);
     let index = slot.config.allocate_slot("first").expect("a free slot");
     let publisher = start_publisher(slot.config.slot_video_appsrcs[index].clone(), H264);
     let first_frames = wait_for_frames(&slot.frames, 0, 10);
 
     // A consumer of the slot's tee, to see whether a flush reaches it.
-    let consumer_flushes = watch_consumer_flushes(&slot, "whip_stalled");
+    let consumer_flushes = watch_consumer_flushes(&slot, name);
+    // Diagnostics, added before the stall's probes so they see each event first.
+    watch_flush_906(
+        name,
+        "decodebin sink",
+        &slot.decodebin.static_pad("sink").unwrap(),
+    );
+    let decoder = video_decoder(&slot.decodebin).expect("the first session plugged a decoder");
+    watch_flush_906(name, "decoder sink", &decoder.static_pad("sink").unwrap());
+    let tee = slot
+        .pipeline
+        .by_name(&format!("{}:video_out_tee_0", name))
+        .expect("slot 0 has a video output tee");
+    watch_flush_906(name, "tee sink", &tee.static_pad("sink").unwrap());
     let stall = FlushClearedStall::install(slot.decodebin.static_pad("sink").unwrap());
     std::thread::sleep(Duration::from_millis(500));
     let stalled_at = slot.frames.load(Ordering::Relaxed);
@@ -515,6 +533,7 @@ fn stalled_video_chain_is_unstuck_for_a_new_session() {
         .expect("publisher stops");
     assert!(slot.config.release_slot(index, "first"));
     slot.config.video_decoding[index].store(false, Ordering::Relaxed);
+    diag_906(format_args!("test={} claim", name));
     let started = Instant::now();
     let again = slot.config.allocate_slot("second").expect("a free slot");
     assert!(
@@ -535,6 +554,10 @@ fn stalled_video_chain_is_unstuck_for_a_new_session() {
         .expect("publisher stops");
     let expired = slot.config.slot_input_work[again].video.expired_restarts();
     drop(stall);
+    diag_906(format_args!(
+        "test={} counted: frames after the claim {}, overdue restarts {}",
+        name, second_frames, expired
+    ));
 
     assert!(
         first_frames >= 10,
@@ -555,6 +578,60 @@ fn stalled_video_chain_is_unstuck_for_a_new_session() {
         "the second session decoded {} frames behind a stalled chain",
         second_frames
     );
+}
+
+/// Diagnostic only (#906): the cycle above `ITERATIONS` times, each on a fresh
+/// pipeline and under its own deadline. A failed iteration is printed and the
+/// loop goes on; one that hangs ends the loop.
+#[test]
+fn stalled_video_chain_is_unstuck_for_a_new_session() {
+    gst::init().expect("gstreamer init");
+    if !plugins_available() {
+        diag_906(format_args!("skipping: elements missing"));
+        return;
+    }
+    const ITERATIONS: usize = 40;
+    const DEADLINE: Duration = Duration::from_secs(60);
+    let mut failed = Vec::new();
+    for iteration in 1..=ITERATIONS {
+        let name = format!("whip_stalled_{}", iteration);
+        diag_906(format_args!("test={} begin", name));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let cycle_name = name.clone();
+        let cycle = std::thread::spawn(move || {
+            stalled_video_chain_cycle(&cycle_name);
+            let _ = done_tx.send(());
+        });
+        let outcome = match done_rx.recv_timeout(DEADLINE) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                diag_906(format_args!("test={} HUNG after {:?}", name, DEADLINE));
+                panic!(
+                    "iteration {} of {} hung; failed before it: {:?}",
+                    iteration, ITERATIONS, failed
+                );
+            }
+            _ => cycle.join(),
+        };
+        match outcome {
+            Ok(()) => diag_906(format_args!("test={} PASS", name)),
+            Err(panic) => {
+                let why = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("panic without a message");
+                diag_906(format_args!("test={} FAIL: {}", name, why));
+                failed.push(iteration);
+            }
+        }
+    }
+    diag_906(format_args!(
+        "summary: {} of {} iterations failed: {:?}",
+        failed.len(),
+        ITERATIONS,
+        failed
+    ));
+    assert!(failed.is_empty(), "failed iterations: {:?}", failed);
 }
 
 /// #906, a stall past the tee: a consumer of the slot's tee holds the decoder's
