@@ -304,9 +304,10 @@ fn build_media_player(
             } else {
                 gst_app::AppLeakyType::None
             };
+            let _ = leaky;
             let appsrc = live_bridge_appsrc(max_bytes)
                 .name(&appsrc_id)
-                .leaky_type(leaky)
+                .leaky_type(gst_app::AppLeakyType::Upstream)
                 .build();
             let queue = gst::ElementFactory::make("queue")
                 .name(&queue_id)

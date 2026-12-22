@@ -906,7 +906,9 @@ fn link_pad_through_clocksync(
     let timing = Arc::clone(&state.timing);
     let is_paused = Arc::clone(&state.is_paused);
     // Sync off: nothing paces the player, so the consumer does.
-    let backpressure = (!sync).then(|| Arc::clone(&state.backpressure));
+    let backpressure = (!sync)
+        .then(|| Arc::clone(&state.backpressure))
+        .filter(|_| sync);
     let main_pipeline_weak = state.main_pipeline.clone();
     let internal_pipeline_weak = pipeline.downgrade();
     let instance = clocksync_name
