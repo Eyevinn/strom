@@ -407,6 +407,44 @@ fn flush_slot_appsrc(appsrc: &gst_app::AppSrc, src: &gst::Pad, slot: usize) {
     );
 }
 
+/// Diagnostic only (#906): `element:pad`.
+fn pad_name_906(pad: &gst::Pad) -> String {
+    let element = pad.parent().map(|p| p.name().to_string());
+    format!("{}:{}", element.as_deref().unwrap_or("?"), pad.name())
+}
+
+/// Diagnostic only (#906): the flushing and active state of the appsrc's source
+/// pad, each decodebin's sink pad and the sink pads inside it (the decoder's
+/// among them), and the pads past it (the tee's sink). All are read before the
+/// caller prints them.
+fn flush_pad_states_906(
+    appsrc: &gst_app::AppSrc,
+    decodebins: &[gst::glib::WeakRef<gst::Element>],
+    past: &[(gst::Pad, gst::PadProbeId)],
+) -> String {
+    let mut pads: Vec<gst::Pad> = appsrc.static_pad("src").into_iter().collect();
+    for decodebin in decodebins.iter().filter_map(|d| d.upgrade()) {
+        pads.extend(decodebin.static_pad("sink"));
+        if let Some(bin) = decodebin.downcast_ref::<gst::Bin>() {
+            for element in bin.iterate_recurse().into_iter().map_while(Result::ok) {
+                pads.extend(element.sink_pads());
+            }
+        }
+    }
+    pads.extend(past.iter().map(|(pad, _)| pad.clone()));
+    pads.iter()
+        .map(|pad| {
+            format!(
+                "[{} flushing={} active={}]",
+                pad_name_906(pad),
+                pad.pad_flags().contains(gst::PadFlags::FLUSHING),
+                pad.is_active()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Unstick a slot's decoder chain that keeps the appsrc's pad from going idle.
 ///
 /// The flush goes in through the appsrc, as in `flush_slot_appsrc`, but is let
@@ -441,10 +479,36 @@ fn flush_slot_decoder(
     }
     let input = appsrc.name();
     diag_906(format_args!("input={} flush begin", input));
-    appsrc.send_event(gst::event::FlushStart::new());
-    diag_906(format_args!("input={} flush-start returned", input));
-    appsrc.send_event(gst::event::FlushStop::new(false));
+    diag_906(format_args!(
+        "input={} flush events sent with send_event on element {} ({}), src pad peer {}",
+        input,
+        input,
+        appsrc
+            .factory()
+            .map(|f| f.name().to_string())
+            .unwrap_or_else(|| "?".to_string()),
+        appsrc
+            .static_pad("src")
+            .and_then(|p| p.peer())
+            .map(|p| pad_name_906(&p))
+            .unwrap_or_else(|| "none".to_string())
+    ));
+    let started = appsrc.send_event(gst::event::FlushStart::new());
+    diag_906(format_args!(
+        "input={} flush-start returned {}",
+        input, started
+    ));
+    let stopped = appsrc.send_event(gst::event::FlushStop::new(false));
     diag_906(format_args!("input={} flush end", input));
+    diag_906(format_args!(
+        "input={} flush-stop returned {}",
+        input, stopped
+    ));
+    let pads = flush_pad_states_906(appsrc, decodebins, &contained);
+    diag_906(format_args!(
+        "input={} pads after flush end: {}",
+        input, pads
+    ));
     for (peer, id) in contained {
         peer.remove_probe(id);
     }

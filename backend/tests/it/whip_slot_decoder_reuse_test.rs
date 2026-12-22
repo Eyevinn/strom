@@ -495,6 +495,30 @@ fn watch_flush_906(name: &str, at: &'static str, pad: &gst::Pad) {
     });
 }
 
+/// Diagnostic only (#906): watch the appsrc's source pad and the decodebin,
+/// decoder and tee sink pads of slot `index`.
+fn watch_slot_906(slot: &Slot, name: &str, index: usize) {
+    watch_flush_906(
+        name,
+        "appsrc src",
+        &slot.config.slot_video_appsrcs[index]
+            .static_pad("src")
+            .unwrap(),
+    );
+    watch_flush_906(
+        name,
+        "decodebin sink",
+        &slot.decodebin.static_pad("sink").unwrap(),
+    );
+    let decoder = video_decoder(&slot.decodebin).expect("the first session plugged a decoder");
+    watch_flush_906(name, "decoder sink", &decoder.static_pad("sink").unwrap());
+    let tee = slot
+        .pipeline
+        .by_name(&format!("{}:video_out_tee_0", name))
+        .expect("slot 0 has a video output tee");
+    watch_flush_906(name, "tee sink", &tee.static_pad("sink").unwrap());
+}
+
 /// #906: the slot's video chain is stalled when the next session claims the
 /// slot, so its appsrc pad never goes idle and the queued decoder restart never
 /// runs. The claim must still end with decoded video, through a flush that is
@@ -511,18 +535,7 @@ fn stalled_video_chain_cycle(name: &str) {
     // A consumer of the slot's tee, to see whether a flush reaches it.
     let consumer_flushes = watch_consumer_flushes(&slot, name);
     // Diagnostics, added before the stall's probes so they see each event first.
-    watch_flush_906(
-        name,
-        "decodebin sink",
-        &slot.decodebin.static_pad("sink").unwrap(),
-    );
-    let decoder = video_decoder(&slot.decodebin).expect("the first session plugged a decoder");
-    watch_flush_906(name, "decoder sink", &decoder.static_pad("sink").unwrap());
-    let tee = slot
-        .pipeline
-        .by_name(&format!("{}:video_out_tee_0", name))
-        .expect("slot 0 has a video output tee");
-    watch_flush_906(name, "tee sink", &tee.static_pad("sink").unwrap());
+    watch_slot_906(&slot, name, index);
     let stall = FlushClearedStall::install(slot.decodebin.static_pad("sink").unwrap());
     std::thread::sleep(Duration::from_millis(500));
     let stalled_at = slot.frames.load(Ordering::Relaxed);
@@ -580,26 +593,20 @@ fn stalled_video_chain_cycle(name: &str) {
     );
 }
 
-/// Diagnostic only (#906): the cycle above `ITERATIONS` times, each on a fresh
+/// Diagnostic only (#906): `cycle` `ITERATIONS` times, each on a fresh
 /// pipeline and under its own deadline. A failed iteration is printed and the
 /// loop goes on; one that hangs ends the loop.
-#[test]
-fn stalled_video_chain_is_unstuck_for_a_new_session() {
-    gst::init().expect("gstreamer init");
-    if !plugins_available() {
-        diag_906(format_args!("skipping: elements missing"));
-        return;
-    }
+fn loop_906(prefix: &str, cycle_fn: fn(&str)) {
     const ITERATIONS: usize = 40;
     const DEADLINE: Duration = Duration::from_secs(60);
     let mut failed = Vec::new();
     for iteration in 1..=ITERATIONS {
-        let name = format!("whip_stalled_{}", iteration);
+        let name = format!("{}_{}", prefix, iteration);
         diag_906(format_args!("test={} begin", name));
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let cycle_name = name.clone();
         let cycle = std::thread::spawn(move || {
-            stalled_video_chain_cycle(&cycle_name);
+            cycle_fn(&cycle_name);
             let _ = done_tx.send(());
         });
         let outcome = match done_rx.recv_timeout(DEADLINE) {
@@ -626,12 +633,24 @@ fn stalled_video_chain_is_unstuck_for_a_new_session() {
         }
     }
     diag_906(format_args!(
-        "summary: {} of {} iterations failed: {:?}",
+        "summary {}: {} of {} iterations failed: {:?}",
+        prefix,
         failed.len(),
         ITERATIONS,
         failed
     ));
     assert!(failed.is_empty(), "failed iterations: {:?}", failed);
+}
+
+/// Diagnostic only (#906): the stalled video chain cycle, looped.
+#[test]
+fn stalled_video_chain_is_unstuck_for_a_new_session() {
+    gst::init().expect("gstreamer init");
+    if !plugins_available() {
+        diag_906(format_args!("skipping: elements missing"));
+        return;
+    }
+    loop_906("whip_stalled", stalled_video_chain_cycle);
 }
 
 /// #906, a stall past the tee: a consumer of the slot's tee holds the decoder's
@@ -720,6 +739,7 @@ fn stalled_decoder_cycle(name: &str, bound: Option<Duration>) -> Result<(), Stri
     // A consumer of the slot's tee, to see whether a flush reaches it.
     let consumer_flushes = watch_consumer_flushes(&slot, name);
     let decoder = video_decoder(&slot.decodebin).expect("the first session plugged a decoder");
+    watch_slot_906(&slot, name, index);
     let stall = FlushClearedStall::install_block(
         decoder
             .static_pad("src")
@@ -742,6 +762,7 @@ fn stalled_decoder_cycle(name: &str, bound: Option<Duration>) -> Result<(), Stri
         }
         None => INPUT_RESTART_BOUND,
     };
+    diag_906(format_args!("test={} claim", name));
     let started = Instant::now();
     let again = slot.config.allocate_slot("second").expect("a free slot");
     assert!(
@@ -764,6 +785,10 @@ fn stalled_decoder_cycle(name: &str, bound: Option<Duration>) -> Result<(), Stri
     let flush_reached_stall = stall.released();
     let leaked = consumer_flushes.load(Ordering::SeqCst);
     drop(stall);
+    diag_906(format_args!(
+        "test={} counted: frames after the claim {}, overdue restarts {}",
+        name, second_frames, expired
+    ));
 
     let report = format!(
         "frames before the stall {}, at the stall {}, after the claim {} (wanted 10); \
@@ -789,9 +814,12 @@ fn stalled_decoder_output_is_unstuck_for_a_new_session() {
         eprintln!("skipping: required GStreamer elements missing");
         return;
     }
-    if let Err(report) = stalled_decoder_cycle("whip_stalled_dec", None) {
-        panic!("a stalled decoder output was not unstuck: {}", report);
-    }
+    // Diagnostic only (#906): looped.
+    loop_906("whip_stalled_dec", |name| {
+        if let Err(report) = stalled_decoder_cycle(name, None) {
+            panic!("a stalled decoder output was not unstuck: {}", report);
+        }
+    });
 }
 
 /// #906, repeated: the stall-and-claim cycle on a fresh pipeline each time. The
