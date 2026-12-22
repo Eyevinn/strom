@@ -18,9 +18,9 @@
 
 pub mod common;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -216,6 +216,69 @@ fn counting_sink(counter: &Arc<Counter>) -> gst_app::AppSink {
         .build()
 }
 
+/// The most GStreamer debug lines a timeout report carries (the last ones).
+const DEBUG_LINES: usize = 200;
+
+/// The debug categories captured, and how far each is raised.
+const DEBUG_CATEGORIES: [(&str, gst::DebugLevel); 4] = [
+    ("GST_STATES", gst::DebugLevel::Info),
+    ("GST_PADS", gst::DebugLevel::Info),
+    ("GST_ELEMENT_PADS", gst::DebugLevel::Debug),
+    ("decodebin", gst::DebugLevel::Info),
+];
+
+/// The last state and pad messages about decoders, from every test of this
+/// binary, interleaved.
+static DEBUG_LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+/// Keep what GStreamer logs about a decodebin's state changes and pad
+/// activation, and every warning and error of those categories, so a decoder that fails
+/// to start says why (#1603): the bus shows only that it did not get to PAUSED.
+///
+/// The thresholds and log functions are process-wide, which this file's own
+/// test target allows. The default log function is removed so the raised
+/// thresholds do not fill the CI log; with `GST_DEBUG` set, nothing is changed.
+fn capture_gstreamer_debug() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("GST_DEBUG").is_some() {
+            return;
+        }
+        gst::log::remove_default_log_function();
+        // Never removed: it lasts as long as the test process.
+        let _ = gst::log::add_log_function(
+            |category, level, _file, function, _line, object, message| {
+                if !DEBUG_CATEGORIES.iter().any(|c| c.0 == category.name()) {
+                    return;
+                }
+                let object = object.map(|o| o.to_string()).unwrap_or_default();
+                let about_a_decoder = object.contains("decodebin") || object.contains("typefind");
+                let severe = matches!(level, gst::DebugLevel::Error | gst::DebugLevel::Warning);
+                if !about_a_decoder && !severe {
+                    return;
+                }
+                let text = message.get().map(|m| m.to_string()).unwrap_or_default();
+                if let Ok(mut lines) = DEBUG_LOG.lock() {
+                    if lines.len() >= DEBUG_LINES {
+                        lines.pop_front();
+                    }
+                    lines.push_back(format!(
+                        "{:?} {} {} {}: {}",
+                        level,
+                        category.name(),
+                        function,
+                        object,
+                        text
+                    ));
+                }
+            },
+        );
+        for (name, level) in DEBUG_CATEGORIES {
+            gst::log::set_threshold_for_name(name, level);
+        }
+    });
+}
+
 /// The WHEP Input pipeline under test.
 struct Client {
     pipeline: gst::Pipeline,
@@ -223,8 +286,8 @@ struct Client {
     session_bin: String,
     audio: Arc<Counter>,
     video: Arc<Counter>,
-    /// State-change messages the pipeline's bus saw, newest last, kept so a
-    /// failed PLAYING check can name the element that posted the change.
+    /// State-change, error and warning messages the pipeline's bus saw, newest
+    /// last, kept so a failed check can name the element that posted them.
     bus_log: Arc<Mutex<Vec<String>>>,
 }
 
@@ -265,6 +328,7 @@ fn build_client(url: &str, implementation: &str) -> Client {
         .find(|p| p.name == "audio_out")
         .expect("audio_out is exposed");
 
+    capture_gstreamer_debug();
     let ctx = common::block::context();
     let built = builder
         .build("cli", &props, &ctx)
@@ -296,6 +360,10 @@ fn build_client(url: &str, implementation: &str) -> Client {
                 MessageView::AsyncStart(_) => "async-start".to_string(),
                 MessageView::AsyncDone(_) => "async-done".to_string(),
                 MessageView::Latency(_) => "latency".to_string(),
+                // An error from a child also marks every bin above it as
+                // failed, which the element states alone do not explain.
+                MessageView::Error(e) => format!("error: {} ({:?})", e.error(), e.debug()),
+                MessageView::Warning(w) => format!("warning: {} ({:?})", w.error(), w.debug()),
                 MessageView::Eos(_) => "eos".to_string(),
                 MessageView::RequestState(r) => {
                     format!("request-state {:?}", r.requested_state())
@@ -495,8 +563,11 @@ impl Client {
     /// but whose pipeline never reached PLAYING (case b): prerolled counts and
     /// the states tell them apart (#1603).
     fn stage_report(&self) -> String {
-        let (_, current, pending) = self.pipeline.state(gst::ClockTime::ZERO);
-        let mut out = format!("pipeline state {:?}, pending {:?}\n", current, pending);
+        let (result, current, pending) = self.pipeline.state(gst::ClockTime::ZERO);
+        let mut out = format!(
+            "pipeline state {:?}, pending {:?}, {:?}\n",
+            current, pending, result
+        );
         for (name, counter) in [("audio", &self.audio), ("video", &self.video)] {
             out.push_str(&format!(
                 "{}: prerolled {}, rendered {}\n",
@@ -540,6 +611,13 @@ impl Client {
                 .map(|l| l.join("\n"))
                 .unwrap_or_default()
         ));
+        out.push_str("\nGStreamer state and pad log (all tests in this binary):\n");
+        if let Ok(lines) = DEBUG_LOG.lock() {
+            for line in lines.iter() {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
         out
     }
 
@@ -690,6 +768,7 @@ fn first_media_timeout_names_the_stage() {
         "session webrtcbin",
         "elements not PLAYING or still changing",
         "bus messages",
+        "GStreamer state and pad log",
     ] {
         assert!(
             report.contains(field),
@@ -735,6 +814,7 @@ fn media_timeout_names_the_stage() {
         "session webrtcbin",
         "elements not PLAYING or still changing",
         "bus messages",
+        "GStreamer state and pad log",
     ] {
         assert!(
             report.contains(field),
