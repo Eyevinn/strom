@@ -48,6 +48,7 @@
 use crate::recorder::{self, *};
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -79,12 +80,75 @@ fn plugins_ready() -> bool {
     crate::common::plugins_available(&required)
 }
 
-/// Sets the pipeline to NULL when the test ends, also when an assertion fails.
+/// How long teardown waits for the pipeline to reach NULL.
+const TEARDOWN: Duration = Duration::from_secs(10);
+
+/// Whether the pipeline and every element in it are in NULL.
+fn all_null(pipeline: &gst::Pipeline) -> bool {
+    pipeline.current_state() == gst::State::Null
+        && pipeline
+            .iterate_recurse()
+            .into_iter()
+            .flatten()
+            .all(|element| element.current_state() == gst::State::Null)
+}
+
+/// Take `pipeline` to NULL within `TEARDOWN`. It is never disposed above NULL,
+/// which crashes the test binary and every test still to run in it.
+///
+/// A failed branch can make the pipeline's own state change fail part way, so
+/// each element is then set to NULL by itself. If that does not get there
+/// either, a reference is leaked.
+fn tear_down(pipeline: &gst::Pipeline) {
+    let (done, result) = std::sync::mpsc::channel();
+    let stopping = pipeline.clone();
+    std::thread::spawn(move || {
+        let changed = stopping.set_state(gst::State::Null).is_ok();
+        if !(changed && all_null(&stopping)) {
+            let elements: Vec<gst::Element> = stopping
+                .iterate_recurse()
+                .into_iter()
+                .flatten()
+                .collect();
+            for element in elements {
+                let _ = element.set_state(gst::State::Null);
+            }
+            let _ = stopping.set_state(gst::State::Null);
+        }
+        let _ = done.send(all_null(&stopping));
+    });
+    if !matches!(result.recv_timeout(TEARDOWN), Ok(true)) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "teardown: {} did not reach NULL, leaking it",
+            pipeline.name()
+        );
+        std::mem::forget(pipeline.clone());
+    }
+}
+
+/// Tears the pipeline down when the test ends, also when an assertion fails.
 struct Running(gst::Pipeline);
+
+impl Running {
+    /// Set the pipeline to NULL, as a flow stop does, under a deadline: a
+    /// failed recording branch must not be able to hang the test.
+    fn stop(&self) -> Result<(), String> {
+        let (done, result) = std::sync::mpsc::channel();
+        let pipeline = self.0.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(pipeline.set_state(gst::State::Null).map(|_| ()));
+        });
+        match result.recv_timeout(DEADLINE) {
+            Ok(changed) => changed.map_err(|e| format!("stopping the flow failed: {e}")),
+            Err(_) => Err(format!("set_state(NULL) did not return within {DEADLINE:?}")),
+        }
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.0.set_state(gst::State::Null);
+        tear_down(&self.0);
     }
 }
 
@@ -131,12 +195,20 @@ fn counting_leg(
     (tee, counter)
 }
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+/// Wait up to `DEADLINE` for `done`. `false` on timeout.
+fn poll(mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + DEADLINE;
     while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        if Instant::now() >= deadline {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
+    true
+}
+
+fn wait_until(what: &str, done: impl FnMut() -> bool) {
+    assert!(poll(done), "timed out waiting for {what}");
 }
 
 /// Make the recorder's `multifilesink` refuse every buffer with `refusal`.
@@ -431,37 +503,6 @@ fn flushing_in_the_audio_branch_does_not_stop_the_source() {
     run_mp4_track_refusing("rec_guard_aflush", Track::Audio, gst::FlowError::Flushing);
 }
 
-/// A running pipeline that is stopped under a deadline, also when an assertion
-/// fails: a failed recording branch must not be able to hang the test.
-struct Stoppable(Option<gst::Pipeline>);
-
-impl Stoppable {
-    /// Set the pipeline to NULL, as a flow stop does. `None` on timeout.
-    fn set_null(pipeline: gst::Pipeline) -> Option<Result<(), gst::StateChangeError>> {
-        let (done, result) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = done.send(pipeline.set_state(gst::State::Null).map(|_| ()));
-        });
-        result.recv_timeout(DEADLINE).ok()
-    }
-
-    fn stop(mut self) {
-        let pipeline = self.0.take().expect("not stopped yet");
-        match Self::set_null(pipeline) {
-            Some(result) => result.expect("stopping the flow after the failure"),
-            None => panic!("set_state(NULL) did not return within {DEADLINE:?}"),
-        }
-    }
-}
-
-impl Drop for Stoppable {
-    fn drop(&mut self) {
-        if let Some(pipeline) = self.0.take() {
-            let _ = Self::set_null(pipeline);
-        }
-    }
-}
-
 /// Whether `object` is `ancestor` or inside it.
 fn is_within(object: &gst::Object, ancestor: &gst::Element) -> bool {
     let ancestor: &gst::Object = ancestor.upcast_ref();
@@ -476,9 +517,8 @@ fn is_within(object: &gst::Object, ancestor: &gst::Element) -> bool {
 }
 
 /// Fail on an error from anywhere but the failing recorder.
-fn assert_only_errors_from(pipeline: &gst::Pipeline, instance_id: &str, sink: &gst::Element) {
-    let bus = pipeline.bus().expect("pipeline bus");
-    while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
+fn assert_only_errors_from(messages: &[gst::Message], instance_id: &str, sink: &gst::Element) {
+    for msg in messages {
         if let gst::MessageView::Error(err) = msg.view() {
             let ours = msg.src().is_some_and(|src| {
                 src.name().starts_with(&format!("{instance_id}:")) || is_within(src, sink)
@@ -521,89 +561,119 @@ fn describe_element(element: &gst::Element, report: &mut String) {
     report.push('\n');
 }
 
-/// DIAGNOSTIC (#1353): what happened instead of the branch refusing a buffer
-/// at its input. It reads the buffer counts, the pipeline and every element
-/// directly in it, the chain from the input on, the sink's children, the bus
-/// with its state changes in order, and the folder that should not exist.
-/// Remove it once a CI run has named the cause.
+/// DIAGNOSTIC (#1353): what the two-Recorder tests saw. It reads the buffer
+/// counts, the pipeline and every element directly in it, the chain from the
+/// failing input on, the sink's children, the bus with its state changes in
+/// order, and the folders. Remove it once a CI run has named the cause.
 ///
 /// A pad that was never activated reports `Flushing` as its last flow, so that
 /// value on a pad with the `FLUSHING` flag is not a return anything gave.
-fn describe_unrefused_branch(
-    pipeline: &gst::Pipeline,
-    input: &gst::Element,
-    sink: &gst::Element,
-    counts: &dyn Fn() -> [u64; 4],
-    media_root: &std::path::Path,
-) -> String {
-    let first = counts();
-    std::thread::sleep(WINDOW);
-    let second = counts();
-    let mut report = format!(
-        "buffers (at the input, pushed by it into the branch, into the sink, at the counting \
-         leg): {first:?}, {WINDOW:?} later {second:?}\n"
-    );
-    report.push_str(&format!(
-        "pipeline (result, current, pending): {:?}\n",
-        pipeline.state(gst::ClockTime::ZERO)
-    ));
-    report.push_str("elements directly in the pipeline:\n");
-    for element in pipeline.iterate_elements().into_iter().flatten() {
-        describe_element(&element, &mut report);
-    }
+struct Diagnostics<'a> {
+    pipeline: &'a gst::Pipeline,
+    input: &'a gst::Element,
+    sink: &'a gst::Element,
+    media_root: &'a std::path::Path,
+    good_id: &'a str,
+    /// Every bus message seen so far, in order.
+    bus: Vec<gst::Message>,
+}
 
-    report.push_str("branch, from the input on:\n");
-    let mut next = Some(input.clone());
-    for _ in 0..8 {
-        let Some(element) = next.take() else {
-            break;
-        };
-        describe_element(&element, &mut report);
-        if &element == sink {
-            break;
+impl Diagnostics<'_> {
+    /// Write the report to stderr itself, past the test harness's capture, so
+    /// it is in the log even if the process dies before the harness prints.
+    /// `first` and `second` are the counts at the start and end of a window.
+    fn write(&mut self, stage: &str, first: [u64; 4], second: [u64; 4]) {
+        let _ = writeln!(std::io::stderr(), "=== #1353 diagnostic: {stage}");
+        let bus = self.pipeline.bus().expect("pipeline bus");
+        while let Some(msg) = bus.pop() {
+            self.bus.push(msg);
         }
-        next = element
-            .static_pad("src")
-            .and_then(|pad| pad.peer())
-            .and_then(|peer| peer.parent_element());
+        let report = self.describe(first, second);
+        let _ = writeln!(std::io::stderr(), "{report}=== end of diagnostic: {stage}");
     }
-    report.push_str("failing recorder's sink, and its children:\n");
-    describe_element(sink, &mut report);
-    if let Some(bin) = sink.downcast_ref::<gst::Bin>() {
-        for child in bin.iterate_recurse().into_iter().flatten() {
-            describe_element(&child, &mut report);
+
+    fn describe(&self, first: [u64; 4], second: [u64; 4]) -> String {
+        let Self {
+            pipeline,
+            input,
+            sink,
+            media_root,
+            good_id,
+            ..
+        } = *self;
+        let mut report = format!(
+            "buffers (at the input, pushed by it into the branch, into the sink, at the \
+             counting leg): {first:?}, later {second:?}\n"
+        );
+        report.push_str(&format!(
+            "pipeline (result, current, pending): {:?}\n",
+            pipeline.state(gst::ClockTime::ZERO)
+        ));
+        report.push_str("elements directly in the pipeline:\n");
+        for element in pipeline.iterate_elements().into_iter().flatten() {
+            describe_element(&element, &mut report);
         }
-    }
 
-    report.push_str("bus, in order:\n");
-    let bus = pipeline.bus().expect("pipeline bus");
-    while let Some(msg) = bus.pop() {
-        let src = msg.src().map(|s| s.name().to_string()).unwrap_or_default();
-        let what = match msg.view() {
-            gst::MessageView::Error(e) => format!("error: {} ({:?})", e.error(), e.debug()),
-            gst::MessageView::Warning(w) => format!("warning: {} ({:?})", w.error(), w.debug()),
-            gst::MessageView::StateChanged(c) => format!(
-                "state {:?} -> {:?}, pending {:?}",
-                c.old(),
-                c.current(),
-                c.pending()
-            ),
-            gst::MessageView::AsyncStart(_) => "async-start".to_string(),
-            gst::MessageView::AsyncDone(_) => "async-done".to_string(),
-            _ => continue,
-        };
-        report.push_str(&format!("  {src}: {what}\n"));
-    }
+        report.push_str("branch, from the input on:\n");
+        let mut next = Some((*input).clone());
+        for _ in 0..8 {
+            let Some(element) = next.take() else {
+                break;
+            };
+            describe_element(&element, &mut report);
+            if element == *sink {
+                break;
+            }
+            next = element
+                .static_pad("src")
+                .and_then(|pad| pad.peer())
+                .and_then(|peer| peer.parent_element());
+        }
+        report.push_str("failing recorder's sink, and its children:\n");
+        describe_element(sink, &mut report);
+        if let Some(bin) = sink.downcast_ref::<gst::Bin>() {
+            for child in bin.iterate_recurse().into_iter().flatten() {
+                describe_element(&child, &mut report);
+            }
+        }
 
-    let folder = media_root.join("recordings").join("no_such_folder");
-    let files: Vec<PathBuf> = std::fs::read_dir(&folder)
-        .map(|dir| dir.filter_map(|e| e.ok()).map(|e| e.path()).collect())
-        .unwrap_or_default();
-    report.push_str(&format!(
-        "the missing folder exists now: {}, files in it: {files:?}\n",
-        folder.exists()
-    ));
-    report
+        report.push_str("bus, in order:\n");
+        for msg in &self.bus {
+            let src = msg.src().map(|s| s.name().to_string()).unwrap_or_default();
+            let what = match msg.view() {
+                gst::MessageView::Error(e) => format!("error: {} ({:?})", e.error(), e.debug()),
+                gst::MessageView::Warning(w) => {
+                    format!("warning: {} ({:?})", w.error(), w.debug())
+                }
+                gst::MessageView::StateChanged(c) => format!(
+                    "state {:?} -> {:?}, pending {:?}",
+                    c.old(),
+                    c.current(),
+                    c.pending()
+                ),
+                gst::MessageView::AsyncStart(_) => "async-start".to_string(),
+                gst::MessageView::AsyncDone(_) => "async-done".to_string(),
+                _ => continue,
+            };
+            report.push_str(&format!("  {src}: {what}\n"));
+        }
+
+        let folder = media_root.join("recordings").join("no_such_folder");
+        let files: Vec<PathBuf> = std::fs::read_dir(&folder)
+            .map(|dir| dir.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+            .unwrap_or_default();
+        report.push_str(&format!(
+            "the missing folder exists now: {}, files in it: {files:?}\n",
+            folder.exists()
+        ));
+        let good = recordings(media_root, good_id);
+        report.push_str(&format!(
+            "the other recorder: {} files, {} bytes\n",
+            good.len(),
+            total_bytes(&good)
+        ));
+        report
+    }
 }
 
 /// One live H.264 source into two real Recorders, and the counting leg. The
@@ -696,27 +766,40 @@ fn run_two_recorders_one_unwritable(
         .expect("counting leg")
         .set_property("async", false);
 
-    let running = Stoppable(Some(pipeline.clone()));
-    pipeline
-        .set_state(gst::State::Playing)
-        .expect("pipeline accepts PLAYING");
-    // As `wait_until`, but a timeout says what the branch did instead.
-    let deadline = Instant::now() + DEADLINE;
-    while !(pushed.load(Ordering::SeqCst) >= 1 && input_src.last_flow_result().is_err()) {
-        if Instant::now() >= deadline {
-            let counts = || {
-                [
-                    arrived.load(Ordering::SeqCst),
-                    pushed.load(Ordering::SeqCst),
-                    into_sink.load(Ordering::SeqCst),
-                    counter.load(Ordering::Relaxed),
-                ]
-            };
-            let report = describe_unrefused_branch(&pipeline, &input, &sink, &counts, tmp.path());
-            panic!("timed out waiting for the unwritable branch to refuse a buffer\n{report}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let counts = || {
+        [
+            arrived.load(Ordering::SeqCst),
+            pushed.load(Ordering::SeqCst),
+            into_sink.load(Ordering::SeqCst),
+            counter.load(Ordering::Relaxed),
+        ]
+    };
+    let mut diagnostics = Diagnostics {
+        pipeline: &pipeline,
+        input: &input,
+        sink: &sink,
+        media_root: tmp.path(),
+        good_id,
+        bus: Vec::new(),
+    };
+    // Every assertion below comes after a report, see `Diagnostics::write`.
+    let running = Running(pipeline.clone());
+    let started = pipeline.set_state(gst::State::Playing);
+    if started.is_err() {
+        diagnostics.write(&format!("PLAYING: {started:?}"), counts(), counts());
     }
+    started.expect("pipeline accepts PLAYING");
+    let refused =
+        poll(|| pushed.load(Ordering::SeqCst) >= 1 && input_src.last_flow_result().is_err());
+    if !refused {
+        let first = counts();
+        std::thread::sleep(WINDOW);
+        diagnostics.write("no refusal at the failing input", first, counts());
+    }
+    assert!(
+        refused,
+        "timed out waiting for the unwritable branch to refuse a buffer"
+    );
     let refusal = input_src.last_flow_result();
     crate::common::skip_notice(&format!(
         "{bad_id}: the recording branch returned {refusal:?}"
@@ -725,10 +808,19 @@ fn run_two_recorders_one_unwritable(
     // (a) The source keeps pushing.
     std::thread::sleep(Duration::from_millis(300));
     let settled = pushed.load(Ordering::SeqCst);
-    let before = counter.load(Ordering::Relaxed);
+    let first = counts();
     let files_before = recordings(tmp.path(), good_id).len();
     std::thread::sleep(WINDOW);
-    let received = counter.load(Ordering::Relaxed) - before;
+    let second = counts();
+    let received = second[3] - first[3];
+    diagnostics.write(
+        &format!(
+            "refusal {refusal:?}, {received} buffers at the counting leg in {WINDOW:?}, \
+             the other recorder had {files_before} files before"
+        ),
+        first,
+        second,
+    );
     assert!(
         received >= MIN_IN_WINDOW,
         "the counting leg received {received} buffers in {WINDOW:?} after the file error \
@@ -736,9 +828,16 @@ fn run_two_recorders_one_unwritable(
     );
 
     // (b) The other recorder goes on to new fragments, with data in them.
-    wait_until("the other recorder to open two more files", || {
-        recordings(tmp.path(), good_id).len() >= files_before + 2
-    });
+    let rotated = poll(|| recordings(tmp.path(), good_id).len() >= files_before + 2);
+    diagnostics.write(
+        &format!("the other recorder opened two more files: {rotated}"),
+        second,
+        counts(),
+    );
+    assert!(
+        rotated,
+        "timed out waiting for the other recorder to open two more files"
+    );
     assert!(total_bytes(&recordings(tmp.path(), good_id)) > 0);
 
     // (c) The failed input is latched: nothing more goes into its branch.
@@ -747,9 +846,13 @@ fn run_two_recorders_one_unwritable(
         settled,
         "the failed input kept pushing into its branch"
     );
-    assert_only_errors_from(&pipeline, bad_id, &sink);
+    assert_only_errors_from(&diagnostics.bus, bad_id, &sink);
 
-    running.stop();
+    let stopped = running.stop();
+    if let Err(error) = &stopped {
+        diagnostics.write(error, counts(), counts());
+    }
+    stopped.expect("stopping the flow after the failure");
     Some(refusal)
 }
 
@@ -801,7 +904,7 @@ fn a_healthy_two_recorder_flow_stops_cleanly() {
         recorder.run_setups();
     }
 
-    let running = Stoppable(Some(pipeline.clone()));
+    let running = Running(pipeline.clone());
     pipeline
         .set_state(gst::State::Playing)
         .expect("pipeline accepts PLAYING");
@@ -814,7 +917,7 @@ fn a_healthy_two_recorder_flow_stops_cleanly() {
         let src = recorder.input("video_input_0").static_pad("src").unwrap();
         assert_eq!(src.last_flow_result(), Ok(gst::FlowSuccess::Ok));
     }
-    running.stop();
+    running.stop().expect("stopping a healthy flow");
 }
 
 /// Nothing listens here. The test never runs the block's setup hooks, so no
