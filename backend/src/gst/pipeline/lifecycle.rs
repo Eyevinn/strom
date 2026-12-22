@@ -53,6 +53,55 @@ where
     }
 }
 
+/// The elements of `pipeline`, at any depth, that are above NULL, each as
+/// `name (factory) current->pending`. Names what a `set_state(Null)` that
+/// missed its deadline had not yet brought down (#1647).
+///
+/// Never waits for a state change: `current_state` and `pending_state` read
+/// with a zero timeout.
+pub(super) fn elements_above_null(pipeline: &gst::Pipeline) -> String {
+    let mut above = Vec::new();
+    for item in pipeline.iterate_recurse() {
+        let element = match item {
+            Ok(element) => element,
+            // The walk starts over after this, so drop what it has seen.
+            Err(gst::IteratorError::Resync) => {
+                above.clear();
+                continue;
+            }
+            Err(gst::IteratorError::Error) => {
+                above.push("(walk stopped: iterator error)".to_string());
+                break;
+            }
+        };
+        let current = element.current_state();
+        if current > gst::State::Null {
+            let factory = element.factory().map(|f| f.name());
+            above.push(format!(
+                "{} ({}) {:?}->{:?}",
+                element.name(),
+                factory.as_deref().unwrap_or("no factory"),
+                current,
+                element.pending_state()
+            ));
+        }
+    }
+    if above.is_empty() {
+        "none".to_string()
+    } else {
+        above.join(", ")
+    }
+}
+
+/// The message for a stop whose `set_state(Null)` missed its deadline.
+fn stop_timeout_message(pipeline: &gst::Pipeline) -> String {
+    format!(
+        "Failed to stop: {}; elements still above NULL: {}",
+        DeadlineError::TimedOut,
+        elements_above_null(pipeline)
+    )
+}
+
 /// How long stopping a flow waits for its stop drains, all together. Each
 /// drain is meant to bound its own wait well below this. A graceful shutdown
 /// waits this long for the drains of every flow together.
@@ -405,6 +454,15 @@ impl PipelineManager {
 
     /// Stop the pipeline (set to NULL state).
     pub fn stop(&mut self) -> Result<PipelineState, PipelineError> {
+        self.stop_with_deadline(NULL_STATE_TIMEOUT)
+    }
+
+    /// [`Self::stop`], with the time it gives `set_state(Null)`, so that a test
+    /// can reach the timeout without waiting [`NULL_STATE_TIMEOUT`].
+    pub(super) fn stop_with_deadline(
+        &mut self,
+        null_deadline: Duration,
+    ) -> Result<PipelineState, PipelineError> {
         info!("Stopping pipeline: {}", self.flow_name);
 
         // Let blocks finish their output (EOS through a muxer) first, while
@@ -450,10 +508,7 @@ impl PipelineManager {
         // sinks go to PAUSED (see quiesce_underlay_restarts).
         crate::gst::underlay::quiesce_underlay_restarts(self.pipeline.upcast_ref());
         let pipeline = self.pipeline.clone();
-        match run_with_deadline(
-            move || pipeline.set_state(gst::State::Null),
-            NULL_STATE_TIMEOUT,
-        ) {
+        match run_with_deadline(move || pipeline.set_state(gst::State::Null), null_deadline) {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 return Err(PipelineError::StateChange(format!("Failed to stop: {}", e)));
@@ -461,11 +516,14 @@ impl PipelineManager {
             Err(e) => {
                 if matches!(e, DeadlineError::TimedOut) {
                     self.null_state_wedged = true;
+                    let message = stop_timeout_message(&self.pipeline);
                     error!(
-                        "Pipeline '{}': set_state(NULL) did not complete within {}s — abandoning it, its resources will leak",
+                        "Pipeline '{}': set_state(NULL) did not complete within {}s — abandoning it, its resources will leak. {}",
                         self.flow_name,
-                        NULL_STATE_TIMEOUT.as_secs()
+                        null_deadline.as_secs(),
+                        message
                     );
+                    return Err(PipelineError::StateChange(message));
                 }
                 return Err(PipelineError::StateChange(format!("Failed to stop: {}", e)));
             }
@@ -516,6 +574,35 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "returned after {:?}, should not wait for the closure",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn stop_timeout_message_names_the_elements_above_null() {
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let bin = gst::Bin::with_name("block");
+        let up = gst::ElementFactory::make("identity")
+            .name("still-up")
+            .build()
+            .unwrap();
+        let down = gst::ElementFactory::make("identity")
+            .name("already-down")
+            .build()
+            .unwrap();
+        bin.add(&up).unwrap();
+        pipeline.add(&bin).unwrap();
+        pipeline.add(&down).unwrap();
+        // Only the nested element leaves NULL; its bin and pipeline stay there.
+        up.set_state(gst::State::Ready).unwrap();
+
+        let message = stop_timeout_message(&pipeline);
+        up.set_state(gst::State::Null).unwrap();
+
+        assert_eq!(
+            message,
+            "Failed to stop: state change did not complete in time; \
+             elements still above NULL: still-up (identity) Ready->VoidPending"
         );
     }
 
