@@ -234,7 +234,7 @@ mod tests {
                 files: playlist,
                 current_index: 0,
             }),
-            is_paused: AtomicBool::new(false),
+            is_paused: Arc::new(AtomicBool::new(false)),
             ended: AtomicBool::new(false),
             loop_playlist: AtomicBool::new(true),
             block_id: block_id.to_string(),

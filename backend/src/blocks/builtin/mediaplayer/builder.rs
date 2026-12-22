@@ -343,7 +343,7 @@ fn build_media_player(
             current_index: 0,
         }),
         // A stinger source starts parked: it plays only when a take says so.
-        is_paused: AtomicBool::new(stinger_mode),
+        is_paused: Arc::new(AtomicBool::new(stinger_mode)),
         ended: AtomicBool::new(false),
         loop_playlist: AtomicBool::new(loop_playlist),
         block_id: block_id.to_string(),
