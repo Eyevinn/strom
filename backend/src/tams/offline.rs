@@ -11,9 +11,9 @@
 //!   of one flow stay aligned as they do in the live mapping (#966).
 //! - **Back-pressure.** A finished fragment that finds the upload channel full
 //!   is not parked on disk. The producer waits for room instead
-//!   ([`OfflineGate::wait_for_room`] on the streaming thread before a sample
-//!   enters the segmenter, [`OfflineGate::send_waiting`] on the segmenter's
-//!   finisher thread), so a file goes as fast as the encoders and the upload
+//!   ([`OfflineGate::wait_for_segment_room`] on the streaming thread before a
+//!   sample enters the segmenter, [`OfflineGate::send_waiting`] on the
+//!   segmenter's finisher thread), so a file goes as fast as the encoders and the upload
 //!   take it. The offline channel is short ([`OFFLINE_CHANNEL_CAPACITY`]), and
 //!   the fragments queued on the finisher count against its room, so that this
 //!   also bounds the segment files waiting on disk.
@@ -30,6 +30,7 @@
 //! sample go on; the fragment then takes the live path (parked on disk when
 //! the channel is full or closed), so nothing is lost on the way out.
 
+use crate::tams::segmenter::Segmenter;
 use crate::tams::uploader::FragmentReady;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -145,10 +146,9 @@ pub enum Room {
 
 /// The room in the channel behind `tx`, which is held weakly so that a wait
 /// never keeps the channel open. `queued` is the number of fragments on their
-/// way to the channel ([`crate::tams::segmenter::Segmenter::finishing`]):
-/// each takes a slot of the room. Without them the producer runs ahead while
-/// the finisher works, and a stop parks what has queued up (#1641).
-pub fn room_in(tx: &WeakSender<FragmentReady>, queued: usize) -> Room {
+/// way to the channel ([`Segmenter::finishing`]): each takes a slot of the
+/// room. Without them the producer runs ahead while the finisher works, and a stop parks what has queued up (#1641).
+fn room_in(tx: &WeakSender<FragmentReady>, queued: usize) -> Room {
     match tx.upgrade() {
         None => Room::Closed,
         Some(tx) if tx.is_closed() => Room::Closed,
@@ -211,10 +211,22 @@ impl OfflineGate {
         self.flushing.store(flushing, Ordering::Release);
     }
 
-    /// Wait on the streaming thread until `room` says the channel has room,
-    /// or one of the other ends (see the module docs). `up` says whether the
-    /// appsink the thread runs in can still carry data ([`element_is_up`]).
-    pub fn wait_for_room(&self, room: impl Fn() -> Room, up: impl Fn() -> bool) -> WaitEnd {
+    /// The producer's wait: on the streaming thread, until the channel behind
+    /// `tx` has room beyond what `segmenter` has queued on its finisher, or one
+    /// of the other ends (see the module docs). `up` says whether the appsink
+    /// the thread runs in can still carry data ([`element_is_up`]).
+    pub fn wait_for_segment_room(
+        &self,
+        tx: &WeakSender<FragmentReady>,
+        segmenter: &Segmenter,
+        up: impl Fn() -> bool,
+    ) -> WaitEnd {
+        self.wait_for_room(|| room_in(tx, segmenter.finishing()), up)
+    }
+
+    /// Wait until `room` says there is room, or one of the other ends. Private,
+    /// so that the producer cannot wait without counting the finisher (#1641).
+    fn wait_for_room(&self, room: impl Fn() -> Room, up: impl Fn() -> bool) -> WaitEnd {
         let mut waited_since: Option<Instant> = None;
         let end = loop {
             if self.stopping.load(Ordering::Acquire) {
@@ -275,6 +287,7 @@ impl OfflineGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tams::segmenter::{MuxStream, OpenDecision, OpenRequest};
     use std::cell::Cell;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -422,6 +435,54 @@ mod tests {
         assert_eq!(room_in(&weak, 1), Room::Full);
         rx.try_recv().unwrap();
         assert_eq!(room_in(&weak, 1), Room::Free);
+    }
+
+    /// A segmenter that is never fed: only its finisher count is used.
+    fn idle_segmenter() -> Arc<Segmenter> {
+        Segmenter::new(
+            "test".into(),
+            "mpegtsmux",
+            true,
+            vec![MuxStream::default()],
+            0,
+            vec![Arc::default()],
+            Box::new(|_: OpenRequest<'_>| OpenDecision {
+                location: PathBuf::new(),
+                prev_ready: None,
+                next_split_ns: None,
+                rebase_to_ns: None,
+            }),
+            Box::new(|_| {}),
+        )
+    }
+
+    #[test]
+    fn the_producer_waits_while_the_finisher_holds_the_room() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<FragmentReady>(2);
+        let weak = tx.downgrade();
+        let segmenter = idle_segmenter();
+        // `up` is asked once per turn of the wait; on the third, `then` runs.
+        let wait = |gate: &OfflineGate, then: &dyn Fn()| {
+            let turns = Cell::new(0u32);
+            let end = gate.wait_for_segment_room(&weak, &segmenter, || {
+                turns.set(turns.get() + 1);
+                if turns.get() == 3 {
+                    then();
+                }
+                true
+            });
+            (end, turns.get())
+        };
+        // The channel is empty, but what is queued will fill it.
+        let gate = OfflineGate::default();
+        segmenter.set_finishing(2);
+        assert_eq!(wait(&gate, &|| gate.stop()), (WaitEnd::Stopped, 3));
+        // The count is read on every turn: the wait ends when it drops.
+        let gate = OfflineGate::default();
+        assert_eq!(
+            wait(&gate, &|| segmenter.set_finishing(1)),
+            (WaitEnd::Room, 3)
+        );
     }
 
     #[test]

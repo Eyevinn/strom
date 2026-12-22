@@ -26,8 +26,7 @@ use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockB
 use crate::tams::auth::TamsAuth;
 use crate::tams::client::{CollectedFlow, CollectionItem, FlowSpec, TamsClient};
 use crate::tams::offline::{
-    element_is_up, offline_tai_ns, parse_start_tai, room_in, Offline, OfflineGate,
-    OFFLINE_CHANNEL_CAPACITY,
+    element_is_up, offline_tai_ns, parse_start_tai, Offline, OfflineGate, OFFLINE_CHANNEL_CAPACITY,
 };
 use crate::tams::retention::Retention;
 use crate::tams::segmenter::{MuxStream, OpenDecision, OpenRequest, Segmenter, Skew};
@@ -1679,10 +1678,9 @@ fn build_flow_chain(
                             return Ok(gst::FlowSuccess::Ok);
                         }
                         if let Some((gate, room_tx)) = &room {
-                            gate.wait_for_room(
-                                || room_in(room_tx, on_sample.finishing()),
-                                || element_is_up(sink.upcast_ref()),
-                            );
+                            gate.wait_for_segment_room(room_tx, &on_sample, || {
+                                element_is_up(sink.upcast_ref())
+                            });
                         }
                         on_sample.push(idx, sample, sink.upcast_ref());
                         Ok(gst::FlowSuccess::Ok)

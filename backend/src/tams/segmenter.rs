@@ -352,6 +352,12 @@ impl Segmenter {
         self.finishing.load(Ordering::Acquire)
     }
 
+    /// Stand in for `queued` fragments on the finisher.
+    #[cfg(test)]
+    pub(crate) fn set_finishing(&self, queued: usize) {
+        self.finishing.store(queued, Ordering::Release);
+    }
+
     /// A buffer of essence `idx` arrived at the `appsink` `element`.
     pub fn push(&self, idx: usize, sample: gst::Sample, element: &gst::Element) {
         let mut g = self.lock();
