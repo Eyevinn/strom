@@ -34,6 +34,12 @@ workaround can go once we move past that version.
   its state because a sink was added while it played, returns without error and leaves sinks
   PLAYING: data keeps flowing with the pipeline reporting its target as PAUSED. The player
   pauses its appsinks itself.
+- **Also seen:** GStreamer 1.28.2 (Linux, CI), audio starting 1 s after video, player paused
+  within 10 ms of a load: with the player pausing its appsinks too, audio buffers (1, 29 or 70
+  per run) still reached the output, in 77 of 100 runs, and no appsink reported PLAYING as its
+  current or pending state 2 s later. The cause inside GStreamer is not identified. The bridge drops
+  samples while the player is paused (#1469); test
+  `media_player_pause_late_audio_test::pause_right_after_a_load_keeps_late_audio_silent`.
 - **Repro:** not possible with `gst-launch-1.0`; the two tests below.
 - **Hint:** read in `gstelement.c` at 1.28.8, not traced: while a change is under way,
   `gst_element_set_state_func` returns after updating the target and pending state (`was_busy`)

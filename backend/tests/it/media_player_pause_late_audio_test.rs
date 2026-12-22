@@ -8,7 +8,9 @@ use gstreamer::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use strom::blocks::builtin::mediaplayer::{MediaPlayerKey, MediaPlayerState, MEDIA_PLAYER_REGISTRY};
+use strom::blocks::builtin::mediaplayer::{
+    MediaPlayerKey, MediaPlayerState, MEDIA_PLAYER_REGISTRY,
+};
 
 /// The block id `build_player_flow` gives its player.
 const BLOCK_ID: &str = "player";

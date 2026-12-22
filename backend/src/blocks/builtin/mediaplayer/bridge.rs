@@ -904,6 +904,7 @@ fn link_pad_through_clocksync(
     let appsrc_weak = appsrc.downgrade();
     let media_type_owned = media_type.to_string();
     let timing = Arc::clone(&state.timing);
+    let is_paused = Arc::clone(&state.is_paused);
     let main_pipeline_weak = state.main_pipeline.clone();
     let internal_pipeline_weak = pipeline.downgrade();
     let instance = clocksync_name
@@ -923,6 +924,13 @@ fn link_pad_through_clocksync(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                // A paused player sends nothing, whatever state its elements
+                // report: a stream that starts late has reached this callback
+                // after a pause (#1469). Before the timing below, so a dropped
+                // buffer sets no baseline.
+                if is_paused.load(Ordering::SeqCst) {
+                    return Ok(gst::FlowSuccess::Ok);
+                }
                 let appsrc = match appsrc_weak.upgrade() {
                     Some(a) => a,
                     None => {
@@ -1254,7 +1262,7 @@ mod tests {
                 files: Vec::new(),
                 current_index: 0,
             }),
-            is_paused: AtomicBool::new(false),
+            is_paused: Arc::new(AtomicBool::new(false)),
             ended: AtomicBool::new(false),
             loop_playlist: AtomicBool::new(false),
             block_id: "test".to_string(),

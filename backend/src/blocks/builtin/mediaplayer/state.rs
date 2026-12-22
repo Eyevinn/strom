@@ -50,8 +50,9 @@ pub struct MediaPlayerState {
     pub audio_appsrcs: Vec<gst_app::AppSrc>,
     /// Playlist and current index (single lock for atomicity)
     pub playlist: RwLock<Playlist>,
-    /// Whether playback is paused
-    pub is_paused: AtomicBool,
+    /// Whether playback is paused. Shared with each bridge chain, which
+    /// passes nothing on to the flow while it is set.
+    pub is_paused: Arc<AtomicBool>,
     /// Set when a playlist that does not loop has played to its end, so
     /// nothing plays although the playlist is not empty. Cleared by whatever
     /// loads, seeks, resumes or replaces the playlist.
@@ -825,9 +826,10 @@ impl MediaPlayerState {
             // A pause that reaches the pipeline while it changes state, on
             // its way up or after a sink added while it plays made it lose
             // its state, only changes its target: a chain already PLAYING
-            // plays on (gstelement.c `gst_element_set_state_func`). The
-            // appsinks are paused themselves, so no data leaves for the flow
-            // either way.
+            // plays on (gstelement.c `gst_element_set_state_func`). So the
+            // appsinks are paused themselves. That alone has not held back a
+            // stream that starts late (#1469): the bridge also drops what an
+            // appsink hands it while `is_paused` is set.
             pipeline.set_state(gst::State::Paused).inspect(|_| {
                 for sink in pipeline
                     .iterate_elements()
