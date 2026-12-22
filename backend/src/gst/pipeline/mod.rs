@@ -331,9 +331,10 @@ impl Drop for PipelineManager {
             lifecycle::NULL_STATE_TIMEOUT,
         ) {
             error!(
-                "Pipeline '{}': set_state(NULL) on drop did not complete within {}s — abandoning it, its resources will leak",
+                "Pipeline '{}': set_state(NULL) on drop did not complete within {}s — abandoning it, its resources will leak. Elements still above NULL: {}",
                 self.flow_name,
-                lifecycle::NULL_STATE_TIMEOUT.as_secs()
+                lifecycle::NULL_STATE_TIMEOUT.as_secs(),
+                lifecycle::elements_above_null(&self.pipeline)
             );
         }
     }
