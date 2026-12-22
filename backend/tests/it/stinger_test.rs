@@ -441,6 +441,7 @@ async fn stopping_mid_take_releases_the_pipeline() {
 /// away) still finishes and frees the mixer: it completes, and the next take
 /// runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_dropped_take_request_still_frees_the_mixer() {
     if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {

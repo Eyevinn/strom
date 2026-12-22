@@ -443,6 +443,7 @@ async fn cuts_on_the_frame_its_cut_point_names(backend: &str, page_fps: u64) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial]
 async fn cpu_page_stinger_cuts_on_the_frame_its_cut_point_names() {
     if !cefsrc_available() {
@@ -457,6 +458,7 @@ async fn cpu_page_stinger_cuts_on_the_frame_its_cut_point_names() {
 /// take planned from the nearest output frame would cut a frame late on
 /// those.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial]
 async fn cpu_page_stinger_faster_than_the_mixer_cuts_on_the_frame_its_cut_point_names() {
     if !cefsrc_available() {
@@ -466,6 +468,7 @@ async fn cpu_page_stinger_faster_than_the_mixer_cuts_on_the_frame_its_cut_point_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial]
 async fn gpu_page_stinger_cuts_on_the_frame_its_cut_point_names() {
     if !cefsrc_available() || !common::gl_available(rig::GL_ELEMENTS) {
@@ -478,6 +481,7 @@ async fn gpu_page_stinger_cuts_on_the_frame_its_cut_point_names() {
 /// went away) still finishes and frees the mixer: the next take runs, and so
 /// does an ordinary cut.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial]
 async fn a_dropped_take_request_still_frees_the_mixer() {
     if !cefsrc_available() {
@@ -514,6 +518,7 @@ async fn a_dropped_take_request_still_frees_the_mixer() {
 /// alone: it fails, the new run's program stays on input 0, and the next
 /// take on the new run plays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial]
 async fn a_take_outlived_by_a_restart_leaves_the_new_run_alone() {
     if !cefsrc_available() {
@@ -602,6 +607,7 @@ async fn a_take_outlived_by_a_restart_leaves_the_new_run_alone() {
 /// elapsed time, so the frame the program changes on says where by the
 /// page's clock the cut landed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial]
 async fn a_late_painting_page_is_timed_from_the_take() {
     if !cefsrc_available() {
