@@ -1607,7 +1607,8 @@ mod tests {
         let error = message
             .as_ref()
             .and_then(|m| match m.view() {
-                gst::MessageView::Error(e) => Some(e.error().to_string()),
+                // The player's text is the debug part of the message.
+                gst::MessageView::Error(e) => e.debug().map(|d| d.to_string()),
                 _ => None,
             })
             .expect("the export did not fail within 20 s");
