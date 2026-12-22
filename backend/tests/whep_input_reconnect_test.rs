@@ -732,6 +732,13 @@ fn reconnects_after_the_server_restarts_twice(implementation: &str) {
     drop(server);
 }
 
+/// An endpoint on a port that was free a moment ago and has no listener now.
+fn closed_port_url() -> String {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a free port");
+    let port = listener.local_addr().expect("local address").port();
+    format!("http://127.0.0.1:{}/whep/endpoint", port)
+}
+
 /// #1603: a first-media timeout names the stage. Nothing listens on the
 /// endpoint, so no media comes; the report must carry the pipeline state, the
 /// prerolled and rendered counts per output and the session's states. Bound of
@@ -741,13 +748,7 @@ fn first_media_timeout_names_the_stage() {
     if !available() || !common::plugins_available(&["whepsrc"]) {
         return;
     }
-    // A port that was free a moment ago and has no listener now.
-    let port = {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a free port");
-        listener.local_addr().expect("local address").port()
-    };
-    let url = format!("http://127.0.0.1:{}/whep/endpoint", port);
-    let client = build_client(&url, "whepsrc");
+    let client = build_client(&closed_port_url(), "whepsrc");
 
     let report = client
         .try_wait_for_first_media((1, 1), Duration::from_secs(4))
@@ -809,6 +810,101 @@ fn media_timeout_names_the_stage() {
         "elements not PLAYING or still changing",
         "bus messages",
         "GStreamer state and pad log",
+    ] {
+        assert!(
+            report.contains(field),
+            "report lacks {:?}:\n{}",
+            field,
+            report
+        );
+    }
+}
+
+/// #1603: the report carries what GStreamer logs about a decodebin. Fails if
+/// `capture_gstreamer_debug` captures nothing or the report does not print it.
+#[test]
+fn the_report_carries_decodebin_state_changes() {
+    common::init_static_plugins();
+    common::require_elements(&["decodebin"]);
+    if std::env::var_os("GST_DEBUG").is_some() {
+        common::skip_notice(
+            "SKIP the_report_carries_decodebin_state_changes: GST_DEBUG is set, so the capture is off",
+        );
+        return;
+    }
+    capture_gstreamer_debug();
+    // A name no other test uses: the log is shared by the whole binary.
+    let name = "capture_guard_decodebin";
+    let decodebin = gst::ElementFactory::make("decodebin")
+        .name(name)
+        .build()
+        .expect("decodebin");
+    let client = Client {
+        pipeline: gst::Pipeline::new(),
+        session_bin: String::new(),
+        audio: Arc::default(),
+        video: Arc::default(),
+        bus_log: Arc::default(),
+    };
+
+    // Repeated, because the tests beside this one can push these lines out of
+    // the log before the report is read.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        decodebin
+            .set_state(gst::State::Ready)
+            .expect("decodebin goes to READY");
+        decodebin
+            .set_state(gst::State::Null)
+            .expect("decodebin goes to NULL");
+        let report = client.stage_report();
+        if report
+            .lines()
+            .any(|line| line.contains(" GST_STATES ") && line.contains(name))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "report has no GST_STATES line about {}:\n{}",
+            name,
+            report
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// #1603: the report carries the errors and warnings the client's bus saw, with
+/// their debug text. Fails if the bus handler of `build_client` drops them.
+#[test]
+fn the_report_carries_bus_errors_and_warnings() {
+    if !available() || !common::plugins_available(&["whepsrc"]) {
+        return;
+    }
+    let client = build_client(&closed_port_url(), "whepsrc");
+    let bus = client.pipeline.bus().expect("a pipeline has a bus");
+    // The sync handler runs inside `post`, so the log is complete on return.
+    bus.post(
+        gst::message::Error::builder(gst::CoreError::Failed, "bus guard error text")
+            .debug("bus guard error debug")
+            .src(&client.pipeline)
+            .build(),
+    )
+    .expect("post the error");
+    bus.post(
+        gst::message::Warning::builder(gst::CoreError::Failed, "bus guard warning text")
+            .debug("bus guard warning debug")
+            .src(&client.pipeline)
+            .build(),
+    )
+    .expect("post the warning");
+
+    let report = client.stage_report();
+    for field in [
+        "error: bus guard error text",
+        "bus guard error debug",
+        "warning: bus guard warning text",
+        "bus guard warning debug",
     ] {
         assert!(
             report.contains(field),
