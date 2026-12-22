@@ -23,8 +23,9 @@
 //! The warning is read from the `StromEvent` stream of the flow's own bus
 //! handler, so it also shows the repeat gate in the handler lets it through.
 //!
-//! The GL test runs with the other GL tests (`serial(gl)`, #1095). It skips
-//! when the host cannot create a GL context, unless `STROM_REQUIRE_GL` is set.
+//! Both tests run with the other GL tests (`serial(gl)`, #1095), since both
+//! probe GL. The GL one skips when the host cannot create a GL context, unless
+//! `STROM_REQUIRE_GL` is set.
 
 use crate::common;
 use crate::vision_mixer_input_format::{elem, link, mixer_block, ready, Backend};
@@ -274,6 +275,7 @@ fn run(block_id: &str, backend: Backend) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn a_failing_cpu_mixer_does_not_stop_its_inputs_or_their_recording() {
     run("vm_contain_cpu", Backend::Cpu);
 }
