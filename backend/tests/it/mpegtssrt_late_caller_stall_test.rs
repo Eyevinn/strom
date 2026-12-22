@@ -73,14 +73,6 @@ fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
-fn srt_port() -> u16 {
-    let spread = (std::process::id() % 500) as u16 * 20;
-    (0..1000u16)
-        .map(|i| 30_000 + (spread + i) % 10_000)
-        .find(|&port| std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok())
-        .expect("no free UDP port")
-}
-
 struct Receiver {
     pipeline: gst::Pipeline,
     srtsrc: gst::Element,
@@ -268,7 +260,7 @@ fn scenario(progress: &Progress, case: Case) {
         gst::version_string()
     );
 
-    let port = srt_port();
+    let port = common::listener_port();
     progress.at("building the receiver");
     let r = build_receiver(port, sync, decode);
     let caller = if receiver_first {

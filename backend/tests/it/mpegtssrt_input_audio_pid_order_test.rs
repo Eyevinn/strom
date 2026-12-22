@@ -105,7 +105,7 @@ type AudioMap = (Vec<i32>, Vec<bool>);
 /// the first error the block's pipeline posted.
 fn run(decode: bool, a: &[u32], b: &[u32]) -> (Seen, Seen, Option<String>) {
     let instance_id = "tsin";
-    let port = common::free_udp_port();
+    let port = common::listener_port();
 
     let mut props: HashMap<String, PropertyValue> = HashMap::new();
     props.insert("decode".to_string(), PropertyValue::Bool(decode));

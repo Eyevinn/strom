@@ -55,6 +55,7 @@ pub mod internal_pipeline_thread_priority_test;
 pub mod k8s_service_link_env_test;
 pub mod latency_diagnosis_test;
 pub mod latency_redistribute_test;
+pub mod listener_port_test;
 pub mod live_recorder_test;
 pub mod liveaudiorouter_test;
 pub mod local_input_audio_latency_test;

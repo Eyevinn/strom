@@ -39,15 +39,6 @@ const REQUIRED: &[&str] = &[
     "fakesink",
 ];
 
-/// A free UDP port for the SRT listener. Binding one and dropping it races with
-/// anything else on the host.
-fn srt_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|s| s.local_addr())
-        .map(|a| a.port())
-        .expect("no free UDP port for the SRT listener")
-}
-
 fn counting_sink(name: &str, is_async: bool) -> (gst::Element, Arc<AtomicUsize>) {
     let sink = gst::ElementFactory::make("fakesink")
         .name(name)
@@ -178,7 +169,7 @@ fn absent_srt_caller_scenario(progress: &Progress) {
     }
 
     progress.at("building the receiver");
-    let receiver = build_receiver(srt_port());
+    let receiver = build_receiver(common::listener_port());
     progress.at("receiver to PLAYING");
     receiver
         .pipeline
@@ -227,7 +218,7 @@ fn late_srt_caller_scenario(progress: &Progress) {
         return;
     }
 
-    let port = srt_port();
+    let port = common::listener_port();
     progress.at("building the receiver");
     let receiver = build_receiver(port);
     progress.at("receiver to PLAYING");
