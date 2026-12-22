@@ -1,0 +1,316 @@
+//! The Media Player's `eos_at_end` property (#1651): a playlist that does not
+//! loop ends the player's outputs after its last file, and only then.
+
+use crate::common;
+use crate::common::media_player::{
+    build_player_flow, run_glib_main_loop, write_h264_clip, BLOCK_ID,
+};
+
+use gstreamer::prelude::*;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use strom::blocks::builtin::mediaplayer::{
+    MediaPlayerKey, MediaPlayerState, MEDIA_PLAYER_REGISTRY,
+};
+use strom_types::events::TamsWriteResult;
+use strom_types::{Flow, FlowId, PropertyValue, StromEvent};
+use tokio::sync::broadcast::{error::TryRecvError, Receiver};
+
+/// 2 s at 25 fps.
+const CLIP_FRAMES: u32 = 50;
+/// A clip has all but played out once this many frames reached the sink.
+const NEARLY_ALL: usize = CLIP_FRAMES as usize - 5;
+const DEADLINE: Duration = Duration::from_secs(30);
+
+fn runtime() -> tokio::runtime::Runtime {
+    gstreamer::init().unwrap();
+    common::init_static_plugins();
+    run_glib_main_loop();
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+}
+
+fn set(flow: &mut Flow, name: &str, value: PropertyValue) {
+    flow.blocks[0].properties.insert(name.to_string(), value);
+}
+
+fn start_flow(
+    runtime: &tokio::runtime::Runtime,
+    flow: Flow,
+) -> (common::state::TestState, Receiver<StromEvent>) {
+    let state = common::state::new();
+    let events = state.events().subscribe();
+    let flow_id = flow.id;
+    runtime.block_on(async {
+        tokio::time::timeout(DEADLINE, state.upsert_flow(flow))
+            .await
+            .expect("upsert_flow did not answer")
+            .expect("upsert_flow failed");
+        tokio::time::timeout(DEADLINE, state.start_flow(&flow_id))
+            .await
+            .expect("start_flow did not answer")
+            .expect("start_flow failed");
+    });
+    (state, events)
+}
+
+fn stop_flow(runtime: &tokio::runtime::Runtime, state: &common::state::TestState, id: FlowId) {
+    runtime.block_on(async {
+        tokio::time::timeout(DEADLINE, state.stop_flow(&id))
+            .await
+            .expect("stop_flow did not answer")
+            .expect("stop_flow failed");
+    });
+}
+
+/// A running player into a fakesink, its playlist still empty.
+struct Rig {
+    runtime: tokio::runtime::Runtime,
+    state: common::state::TestState,
+    flow_id: FlowId,
+    player: Arc<MediaPlayerState>,
+    events: Receiver<StromEvent>,
+    frames: Arc<AtomicUsize>,
+    /// `PipelineEos` events seen so far.
+    eos: usize,
+    /// The player reported `Stopped`.
+    stopped: bool,
+}
+
+impl Rig {
+    fn start(name: &str, loop_playlist: bool, eos_at_end: Option<bool>) -> Self {
+        let runtime = runtime();
+        let mut flow = build_player_flow(name, &[]);
+        set(
+            &mut flow,
+            "loop_playlist",
+            PropertyValue::Bool(loop_playlist),
+        );
+        if let Some(on) = eos_at_end {
+            set(&mut flow, "eos_at_end", PropertyValue::Bool(on));
+        }
+        // With nothing to play yet, the sink must not wait for a preroll.
+        flow.elements[0]
+            .properties
+            .insert("async".to_string(), PropertyValue::Bool(false));
+        let flow_id = flow.id;
+        let (state, events) = start_flow(&runtime, flow);
+        // Until the flow plays, the player has no clock and only prerolls.
+        std::thread::sleep(Duration::from_secs(1));
+
+        let player = MEDIA_PLAYER_REGISTRY
+            .get(&MediaPlayerKey {
+                flow_id,
+                block_id: BLOCK_ID.to_string(),
+            })
+            .expect("the Media Player registered");
+        let pipeline = player
+            .video_appsrcs
+            .first()
+            .and_then(|src| src.parent())
+            .and_downcast::<gstreamer::Pipeline>()
+            .expect("the flow's pipeline");
+        let frames = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&frames);
+        pipeline
+            .by_name("sink")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gstreamer::PadProbeType::BUFFER, move |_, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                gstreamer::PadProbeReturn::Ok
+            });
+        Self {
+            runtime,
+            state,
+            flow_id,
+            player,
+            events,
+            frames,
+            eos: 0,
+            stopped: false,
+        }
+    }
+
+    fn frames(&self) -> usize {
+        self.frames.load(Ordering::SeqCst)
+    }
+
+    /// Load and play the first of `files`.
+    fn play(&self, files: Vec<String>) {
+        self.player.set_playlist(files);
+        let player = Arc::clone(&self.player);
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(player.goto(0)));
+        answer
+            .recv_timeout(DEADLINE)
+            .expect("goto did not return")
+            .expect("goto failed");
+    }
+
+    fn drain_events(&mut self) {
+        loop {
+            match self.events.try_recv() {
+                Ok(StromEvent::PipelineEos { flow_id }) if flow_id == self.flow_id => {
+                    self.eos += 1;
+                }
+                Ok(StromEvent::MediaPlayerStateChanged { flow_id, state, .. })
+                    if flow_id == self.flow_id =>
+                {
+                    self.stopped |= state == strom_types::mediaplayer::PlayerState::Stopped;
+                }
+                Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                Err(TryRecvError::Empty | TryRecvError::Closed) => return,
+            }
+        }
+    }
+
+    fn wait_until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            self.drain_events();
+            if done(self) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}: timed out after {} frames",
+                what,
+                self.frames()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn stop(self) {
+        stop_flow(&self.runtime, &self.state, self.flow_id);
+    }
+}
+
+fn ends_after(files: u32, name: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::start(name, false, Some(true));
+    let clips: Vec<String> = (0..files)
+        .map(|i| write_h264_clip(dir.path(), &format!("{}.mp4", i), CLIP_FRAMES))
+        .collect();
+    rig.play(clips);
+    rig.wait_until("PipelineEos", |r| r.eos > 0);
+    let at_eos = rig.frames();
+    assert!(
+        at_eos >= files as usize * CLIP_FRAMES as usize - 5,
+        "EOS after only {} frames of {} files",
+        at_eos,
+        files
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(rig.frames(), at_eos, "frames after EOS");
+    rig.stop();
+}
+
+#[test]
+fn one_file_ends_the_flow_after_its_last_frame() {
+    ends_after(1, "eos_at_end_one");
+}
+
+#[test]
+fn two_files_end_the_flow_after_the_second() {
+    ends_after(2, "eos_at_end_two");
+}
+
+/// Guards today's behaviour: passes with the change reverted too.
+#[test]
+fn without_the_property_no_eos_and_a_later_clip_plays() {
+    for (eos_at_end, name) in [(None, "eos_unset"), (Some(false), "eos_off")] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::start(name, false, eos_at_end);
+        let clip = write_h264_clip(dir.path(), "clip.mp4", CLIP_FRAMES);
+        rig.play(vec![clip.clone()]);
+        rig.wait_until("Stopped", |r| r.stopped && r.frames() >= NEARLY_ALL);
+        std::thread::sleep(Duration::from_secs(2));
+        rig.drain_events();
+        assert_eq!(rig.eos, 0, "{}", name);
+        let before = rig.frames();
+        rig.play(vec![clip]);
+        rig.wait_until("the later clip", |r| r.frames() >= before + NEARLY_ALL);
+        rig.stop();
+    }
+}
+
+/// Guards against EOS at a wrap: passes with the change reverted too.
+#[test]
+fn a_looping_playlist_sends_no_eos() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::start("eos_at_end_loop", true, Some(true));
+    let clip = write_h264_clip(dir.path(), "loop.mp4", CLIP_FRAMES);
+    rig.play(vec![clip]);
+    rig.wait_until("the wrap", |r| r.frames() >= CLIP_FRAMES as usize * 3 / 2);
+    assert_eq!(rig.eos, 0);
+    rig.stop();
+}
+
+#[test]
+fn an_offline_tams_write_from_the_player_completes_once() {
+    let runtime = runtime();
+    let (gateway, registered, _segments, _recorded) =
+        crate::tams_output_offline_test::start_gateway(&runtime, Duration::ZERO);
+    let dir = tempfile::tempdir().unwrap();
+    let clip = write_h264_clip(dir.path(), "import.mp4", CLIP_FRAMES);
+
+    let mut flow = build_player_flow("eos_at_end_tams", &[clip]);
+    set(&mut flow, "loop_playlist", PropertyValue::Bool(false));
+    set(&mut flow, "eos_at_end", PropertyValue::Bool(true));
+    // TAMS Output takes encoded video.
+    set(&mut flow, "decode", PropertyValue::Bool(false));
+    flow.elements.clear();
+    let mut tams = flow.blocks[0].clone();
+    tams.id = "tams".to_string();
+    tams.block_definition_id = "builtin.tams_output".to_string();
+    tams.properties = HashMap::from([
+        ("gateway_url".to_string(), PropertyValue::String(gateway)),
+        ("num_video_tracks".to_string(), PropertyValue::UInt(1)),
+        ("num_audio_tracks".to_string(), PropertyValue::UInt(0)),
+        ("offline".to_string(), PropertyValue::Bool(true)),
+        (
+            "segment_duration_ms".to_string(),
+            PropertyValue::UInt(500),
+        ),
+    ]);
+    flow.blocks.push(tams);
+    flow.links[0].to = "tams:video_in_0".to_string();
+    let flow_id = flow.id;
+    let (state, mut events) = start_flow(&runtime, flow);
+
+    let mut results = Vec::new();
+    let deadline = Instant::now() + DEADLINE;
+    // Until 2 s after the first report, so a second one would show.
+    let mut until = deadline;
+    while Instant::now() < until {
+        match events.try_recv() {
+            Ok(StromEvent::TamsWriteFinished {
+                flow_id: id,
+                result,
+                reason,
+                ..
+            }) if id == flow_id => {
+                results.push((result, reason));
+                until = until.min(Instant::now() + Duration::from_secs(2));
+            }
+            Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    assert_eq!(results.len(), 1, "{:?}", results);
+    assert!(
+        matches!(results[0].0, TamsWriteResult::Complete),
+        "{:?}",
+        results
+    );
+    assert!(!registered.lock().unwrap().is_empty());
+    stop_flow(&runtime, &state, flow_id);
+}
