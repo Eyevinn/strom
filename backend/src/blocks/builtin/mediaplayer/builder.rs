@@ -60,7 +60,8 @@ impl BlockBuilder for MediaPlayerBuilder {
         properties: &HashMap<String, PropertyValue>,
     ) -> Option<ExternalPads> {
         // A timeline player has one video output, and an audio output when
-        // its `audio` property is on. An invalid mode fails the build; until
+        // its `audio` property is on, with `audio_out_tracks` more pads for
+        // the single tracks. An invalid mode fails the build; until
         // then show the playlist pads. Every mode ends its outputs in a tee.
         let (num_video, num_audio) = match PlayerMode::from_properties(properties) {
             Ok(PlayerMode::Timeline) => (1, usize::from(super::replay::audio_wanted(properties))),
@@ -78,6 +79,22 @@ impl BlockBuilder for MediaPlayerBuilder {
                     label: (count > 1).then(|| format!("{}{}", tag, slot)),
                     name: name.clone(),
                     media_type,
+                    internal_element_id: name,
+                    internal_pad_name: out_pad.to_string(),
+                });
+            }
+        }
+        let timeline = matches!(
+            PlayerMode::from_properties(properties),
+            Ok(PlayerMode::Timeline)
+        );
+        if timeline && num_audio > 0 {
+            for k in 0..super::replay::audio_tracks::pads_wanted(properties) {
+                let name = super::replay::audio_tracks::pad_name(k);
+                outputs.push(ExternalPad {
+                    label: Some(format!("A{}", k)),
+                    name: name.clone(),
+                    media_type: MediaType::Audio,
                     internal_element_id: name,
                     internal_pad_name: out_pad.to_string(),
                 });
@@ -662,6 +679,39 @@ mod tests {
             pad_names(&[("num_audio_tracks", 99)]).len(),
             1 + 8,
             "capped at 8"
+        );
+    }
+
+    #[test]
+    fn a_timeline_player_gets_a_pad_per_track_beside_audio_out() {
+        let names = |tracks: u64| -> Vec<String> {
+            let props: HashMap<String, PropertyValue> = [
+                (
+                    "mode".to_string(),
+                    PropertyValue::String("timeline".to_string()),
+                ),
+                ("audio".to_string(), PropertyValue::Bool(true)),
+                ("audio_out_tracks".to_string(), PropertyValue::UInt(tracks)),
+            ]
+            .into();
+            MediaPlayerBuilder
+                .get_external_pads(&props)
+                .unwrap()
+                .outputs
+                .into_iter()
+                .map(|p| p.name)
+                .collect()
+        };
+        assert_eq!(names(0), ["video_out", "audio_out"]);
+        assert_eq!(
+            names(3),
+            [
+                "video_out",
+                "audio_out",
+                "audio_out_0",
+                "audio_out_1",
+                "audio_out_2"
+            ]
         );
     }
 

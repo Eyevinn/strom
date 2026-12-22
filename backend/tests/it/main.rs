@@ -116,6 +116,7 @@ pub mod stinger_page_api_test;
 pub mod stinger_prores_test;
 pub mod stinger_test;
 pub mod stinger_web_test;
+pub mod strip_switcher_audio_tracks_test;
 pub mod strip_switcher_gl_selector_test;
 pub mod strip_switcher_gpu_test;
 pub mod strip_switcher_hidden_inputs_test;

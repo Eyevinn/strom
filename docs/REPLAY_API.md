@@ -35,7 +35,7 @@ The schema is in the OpenAPI spec under the `replay` tag. Every WebSocket messag
 ```json
 {
   "api_version": 2,
-  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels", "audio_tracks", "still"],
+  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels", "audio_tracks", "audio_out_tracks", "still"],
   "groups": [
     {
       "flow_id": "...", "group": "r1", "time_domain": "tai", "ready": "ready",
@@ -297,7 +297,29 @@ Set in the flow, on each player. The group takes its value from its players as b
 | `follow_live` | `true` | `false` if any is `false` | See the table above. |
 | `jog_grid` | `source` | `source` if any is `source` | The grid `jog` steps on. |
 | `start_mode` | `paused` | the first player's | `paused` (and `first`): paused at `range.start`. `live`: live as soon as the group is ready, unless a command came first. |
+| `audio_out_tracks` | `0` | per player | 0–8. `0`: the one summed `audio_out`. `N > 0`: also the pads `audio_out_0` … `audio_out_<N-1>` (see [Track pads](#track-pads)). Needs `audio` on; not with `pacing=offline`. Feature `audio_out_tracks`. |
 | `offset_ms` | `0` | per angle | Trim, within ±86400000 (a day): the angle's media moves this far on the group's axis, positive later. For cameras without a common time, or to adjust one. The times in the store do not change. Deprecated in favour of the flow's [source offsets](#source-offsets), which win for a listed source; this is the fallback for any other. |
+
+### Track pads
+
+With `audio` on and `audio_out_tracks = N`, the player has `audio_out` and `N` more audio pads. `audio_out` stays the sum of the selected tracks. Pad `audio_out_<k>` carries the source's audio track `k` alone, at unity and without the sum's limiter, as 48 kHz stereo F32: a mono track is the same signal on both channels, a track with more channels is downmixed. The caps of a pad never change.
+
+A track never moves to another pad:
+
+- a track left out of the `audio` command's `audio_tracks` is silence on its pad;
+- a source with fewer than `N` tracks gives silence on the pads it has no track for, also after a source switch;
+- tracks from `N` up have no pad (logged once per source); they are still in `audio_out` when selected.
+
+Each pad is heard as `audio_out` is: only with the audio switch on and the group playing forward at exactly 1x, with the same short fades.
+
+#### Track pads on the Strip Switcher
+
+The Strip Switcher block (`builtin.strip_switcher`), with `audio` on, has the same property `audio_out_tracks` (0–8, default 0). `0`: the pads `audio_in_<i>` per input, `audio_pgm_out` and, with `buses = 2`, `audio_prv_out`. `N > 0`: also, for `k` from 0 to `N-1`, the pads `audio_in_<i>_<k>` per input and `audio_pgm_out_<k>` and `audio_prv_out_<k>` (two buses) per bus. It needs `audio` on.
+
+- Wire a player's `audio_out` to `audio_in_<i>` and its `audio_out_<k>` to `audio_in_<i>_<k>`. The switcher does not mix, so `audio_pgm_out` is the sum of the tracks because the player's `audio_out` is.
+- A cut (`program`, `preview`) moves the summed pad and every track pad of that bus together with the picture. The switcher adds no fade.
+- The track pads are stereo F32 at the block's `audio_rate` (48 kHz by default), and their caps do not change on a cut.
+- An unlinked `audio_in_<i>_<k>` is like an unlinked `audio_in_<i>`: while input `i` is on a bus, that output has a gap.
 
 ## Examples
 
