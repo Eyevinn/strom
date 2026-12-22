@@ -2745,7 +2745,7 @@ mod parked_drain {
 /// segment is registered with the `ts_offset` that puts it back on the
 /// timeline. Before, the PTS was the flow's running time plus the muxer's own
 /// base, and no `ts_offset` was sent.
-mod ts_timeline {
+pub(crate) mod ts_timeline {
     use super::*;
 
     /// 2^33: the 33-bit PTS counter.
@@ -2796,7 +2796,7 @@ mod ts_timeline {
     }
 
     /// How many PES packets each PID carries in `ts`, by PID.
-    fn pes_per_pid(ts: &[u8]) -> std::collections::BTreeMap<u16, usize> {
+    pub(crate) fn pes_per_pid(ts: &[u8]) -> std::collections::BTreeMap<u16, usize> {
         let mut counts = std::collections::BTreeMap::new();
         for (pid, _, _) in pes_timestamps(ts) {
             *counts.entry(pid).or_insert(0) += 1;

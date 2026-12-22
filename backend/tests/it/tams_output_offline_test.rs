@@ -27,13 +27,14 @@
 //! The gateway is a stub on a local port, as in `tams_output_test`.
 
 use crate::common;
+use crate::tams_output_test::ts_timeline::pes_per_pid;
 
 use axum::extract::{Path, Query, State};
 use axum::routing::{post, put};
 use axum::{Json, Router};
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::tams_output::{segment_dir, TamsOutputBuilder};
 use strom::blocks::{BlockBuildContext, BlockBuilder};
@@ -599,11 +600,43 @@ fn offline_file_is_one_continuous_timerange_from_start_tai() {
     let start_tai_ns = 1_700_000_000u64 * 1_000_000_000;
     let write = OfflineWrite::new(&gateway, 500, 75, "1700000000:0");
     let wall = Instant::now();
+    // Diagnostics for #1639: when the first encoded audio buffer leaves the
+    // encoder for the block. A test-only probe that removes itself after it.
+    let audio_arrival: Arc<OnceLock<Duration>> = Arc::default();
+    let aac = write
+        .pipeline
+        .iterate_elements()
+        .into_iter()
+        .flatten()
+        .find(|e| e.factory().is_some_and(|f| f.name() == "avenc_aac"))
+        .expect("the AAC encoder");
+    let arrived = audio_arrival.clone();
+    aac.static_pad("src")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            let _ = arrived.set(wall.elapsed());
+            gst::PadProbeReturn::Remove
+        });
     write.start(&runtime);
     let eos = write.wait_for_eos(Duration::from_secs(60));
     let eos = eos.expect("the pipeline reached EOS");
     write.stop();
     wait_for_registrations(&registered, Duration::from_secs(30));
+    // Diagnostics for #1639, before any assert so that a passing and a failing
+    // run both show them: the first audio buffer, and each segment's PES
+    // packets per PID, in the order they were registered.
+    common::skip_notice(&format!(
+        "tams offline: first audio buffer {:?} after the start",
+        audio_arrival.get()
+    ));
+    for (i, (tr, bytes)) in segments.lock().unwrap().iter().enumerate() {
+        common::skip_notice(&format!(
+            "tams offline: segment {} {}: PES packets per PID (0x41 video, 0x42 audio) {:?}",
+            i,
+            tr,
+            pes_per_pid(bytes)
+        ));
+    }
     // AC6: whether the outer flow ran faster than real time.
     let _ = writeln!(
         std::io::stderr(),
