@@ -131,7 +131,6 @@ fn ages(flow: &Flow, block_id: &str) -> Vec<Option<u64>> {
 /// null. Fails if the builder stops installing them, which the unit test on
 /// the probe helper cannot see.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(gl)]
 async fn media_age_separates_live_stalled_and_unlinked_inputs() {
     let block_id = "vmsig_age";
     let flow = build_flow(block_id, 3, 2, &[]);
