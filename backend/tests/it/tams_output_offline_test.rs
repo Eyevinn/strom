@@ -311,14 +311,7 @@ impl OfflineWrite {
     /// `start_tai` (a TAMS timestamp; empty = host TAI at the first buffer).
     fn new(gateway: &str, segment_ms: u64, frames: i32, start_tai: &str) -> Self {
         Self::build(
-            gateway,
-            segment_ms,
-            frames,
-            start_tai,
-            true,
-            "mpegts",
-            true,
-            0,
+            gateway, segment_ms, frames, start_tai, true, "mpegts", true, 0,
         )
     }
 
@@ -346,14 +339,7 @@ impl OfflineWrite {
     /// `audio` the block has the video track only.
     fn new_mp4(gateway: &str, segment_ms: u64, frames: i32, start_tai: &str, audio: bool) -> Self {
         Self::build(
-            gateway,
-            segment_ms,
-            frames,
-            start_tai,
-            true,
-            "mp4",
-            audio,
-            0,
+            gateway, segment_ms, frames, start_tai, true, "mp4", audio, 0,
         )
     }
 
