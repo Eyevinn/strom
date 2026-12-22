@@ -38,6 +38,7 @@ const REQUIRED: &[&str] = &[
     "queue",
     "filesrc",
     "fakesink",
+    "multifilesink",
 ];
 
 fn init() {
@@ -1119,6 +1120,40 @@ fn ts_passthrough_takes_one_ts_input() {
     );
     assert!(rec.elements.contains_key("rec:ts_input"));
     assert!(rec.elements.contains_key("rec:multifilesink"));
+}
+
+/// Record `num_buffers` frames of MPEG-TS through a `ts_passthrough` Live
+/// Recorder with one split limit set.
+fn record_ts_passthrough(num_buffers: i32, pattern: &str, limit: (&str, u64), root: &Path) {
+    init();
+    let pipeline = gst::Pipeline::new();
+    let rec = add_live_recorder(
+        &pipeline,
+        "rec",
+        root,
+        &[
+            ("container", PropertyValue::String("ts_passthrough".into())),
+            (limit.0, PropertyValue::UInt(limit.1)),
+        ],
+    );
+    recorder::b_frame_ts_source(&pipeline, num_buffers, pattern)
+        .link(&rec.input("ts_input"))
+        .expect("link muxer into live recorder");
+    recorder::play_to_eos(&pipeline);
+}
+
+#[test]
+fn ts_passthrough_live_recorder_splits_by_time() {
+    let dir = tempfile::tempdir().unwrap();
+    record_ts_passthrough(390, "smpte", ("max_size_time_secs", 4), dir.path());
+    recorder::assert_split_every_four_seconds(&recorder::recordings(dir.path(), "rec"));
+}
+
+#[test]
+fn ts_passthrough_live_recorder_splits_by_size() {
+    let dir = tempfile::tempdir().unwrap();
+    record_ts_passthrough(150, "snow", ("max_size_mb", 1), dir.path());
+    recorder::assert_split_by_size(&recorder::recordings(dir.path(), "rec"), 1024 * 1024);
 }
 
 /// 320x240@30 H.264 with a keyframe only every 10 s, unless asked for one.
