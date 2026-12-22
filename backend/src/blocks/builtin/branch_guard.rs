@@ -104,9 +104,6 @@ glib::wrapper! {
 /// treat `FLUSHING` this way.
 pub(crate) fn branch_guard_input(name: &str) -> Result<gst::Element, BlockBuildError> {
     let guard: BranchGuard = glib::Object::builder().property("name", name).build();
-    let imp = guard.imp();
-    imp.contain_flushing.store(true, Ordering::Relaxed);
-    imp.pass_flushing_on_stop.store(true, Ordering::Relaxed);
     Ok(guard.upcast())
 }
 
