@@ -380,6 +380,7 @@ fn linked_video_out_receives_decoded_frames(implementation: &str, endpoint: &str
 }
 
 #[test]
+#[serial_test::serial(gl)]
 fn whepsrc_linked_video_out_receives_decoded_frames() {
     if !available() {
         return;
@@ -388,6 +389,7 @@ fn whepsrc_linked_video_out_receives_decoded_frames() {
 }
 
 #[test]
+#[serial_test::serial(gl)]
 fn whepclientsrc_linked_video_out_receives_decoded_frames() {
     if !available() {
         return;
@@ -400,6 +402,7 @@ fn whepclientsrc_linked_video_out_receives_decoded_frames() {
 /// the stream identity. The flake itself does not happen in CI, so this proves
 /// the path, not the cause.
 #[test]
+#[serial_test::serial(gl)]
 fn video_out_diagnostic_reports_caps_and_peer() {
     if !available() {
         return;
@@ -452,6 +455,7 @@ fn video_out_diagnostic_reports_caps_and_peer() {
 /// A declared but unlinked `video_out` keeps today's behaviour: the video
 /// track reaches a fakesink and nothing decodes it.
 #[test]
+#[serial_test::serial(gl)]
 fn unlinked_video_out_is_discarded_undecoded() {
     if !available() {
         return;
@@ -523,6 +527,7 @@ fn unlinked_video_out_is_discarded_undecoded() {
 /// it. The whole test runs under a watchdog: it fails with a message, and never
 /// hangs the `it` binary.
 #[test]
+#[serial_test::serial(gl)]
 fn whepclientsrc_bin_drives_a_removed_session_to_null() {
     if !available() || !common::plugins_available(&["webrtcbin"]) {
         return;

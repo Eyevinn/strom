@@ -383,6 +383,7 @@ async fn borders_keep_up_with_a_mixer_behind_the_clock_gpu() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn static_underlays_are_not_repushed_cpu() {
     common::require_elements(&["compositor", "videotestsrc"]);
     // The CPU mixer's converters ask for the detected GPU mode, which
