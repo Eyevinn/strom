@@ -84,12 +84,15 @@
 //!   (not a software renderer such as llvmpipe), otherwise `cpu`. It never fails
 //!   the build for missing GL, and logs its choice at info. A block with no
 //!   `backend` value is `auto`.
-//! - `cpu`: the strip is composed by the CPU `compositor`. GPU frames are
-//!   downloaded in front of each input's `videoconvert`.
+//! - `cpu`: the strip is composed by the CPU `compositor`, and the selectors and
+//!   the scaling stay in system memory. GPU frames are downloaded in front of
+//!   each input's `videoconvert`.
 //! - `gpu`: the strip is composed by `glvideomixerelement`: each tile has a
 //!   `glupload` and a `glcolorconvert` in front of its mixer pad, and the strip
-//!   is downloaded with `gldownload` behind the mixer. The inputs, the bus
-//!   selectors and the cut stay in system memory, exactly as with `cpu`, so the
+//!   is downloaded with `gldownload` behind the mixer. The program and preview
+//!   buses run on GL memory: an upload per input and bus after its leaky queue,
+//!   the selector and the cut on GL memory, and behind the selector's queue a GL
+//!   scaler that keeps the aspect ratio, then `gldownload` (see `gl_bus`). The
 //!   outputs (`pgm_out`, `prv_out`, `strip_out`) are in system memory on both
 //!   backends, as with the `compositor` block's GPU backend. `gpu` on a host
 //!   without the GL elements fails the build; it does not fall back to `cpu`
@@ -101,10 +104,9 @@
 mod backend;
 mod builder;
 mod definition;
+mod gl_bus;
 mod input_gate;
 pub mod layout;
-#[doc(hidden)]
-pub mod spike;
 
 pub use backend::{missing_on_this_host, resolve, Backend, Resolved};
 pub use builder::{

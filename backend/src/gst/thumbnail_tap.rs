@@ -601,7 +601,7 @@ fn thumbnail_size(tee_caps: &gst::Caps, config: &ThumbnailTapConfig) -> (u32, u3
 /// size is rounded to the nearest even number and never goes past `bounds`
 /// (an odd bound is rounded down) nor below 2, except for a bound of 1. A zero
 /// in the source or the PAR gives `bounds`, as before the shape was kept.
-fn fit_size(source: (u32, u32), par: (u32, u32), bounds: (u32, u32)) -> (u32, u32) {
+pub(crate) fn fit_size(source: (u32, u32), par: (u32, u32), bounds: (u32, u32)) -> (u32, u32) {
     let (max_w, max_h) = (u128::from(bounds.0), u128::from(bounds.1));
     // The shape the frame is shown in: display width : display height.
     let display_w = u128::from(source.0) * u128::from(par.0);

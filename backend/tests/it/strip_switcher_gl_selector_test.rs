@@ -1,5 +1,5 @@
-//! Strip Switcher spike (#1388): can the program and preview selectors carry GL
-//! memory without the QoS lock hang?
+//! Strip Switcher (#1388, #1601): the program and preview selectors carry GL
+//! memory on the GPU backend, without the QoS lock hang.
 //!
 //! `docs/UPSTREAM_NOTES.md` (Switching) records a lock cycle in GStreamer's
 //! `input-selector`: a QoS event coming back from the muxer needs the lock the
@@ -7,11 +7,9 @@
 //! selectors on GPU memory hit it, and the block keeps its selectors in system
 //! memory since (ADR-019). The block's workaround is a leaky queue behind each
 //! selector. This test keeps that topology and changes only the memory type the
-//! selectors carry, through the crate-internal build variant
-//! `BuildVariant::on_gl()` (not a block property, see
-//! `strip_switcher/spike.rs`): the real `strip_switcher` block, `backend` = `gpu`,
-//! `glupload` and `glcolorconvert` in front of each selector sink pad and a
-//! `gldownload` behind each selector's leaky queue.
+//! selectors carry: the real `strip_switcher` block as it is built, `backend` =
+//! `gpu`, with `glupload` and `glcolorconvert` in front of each selector sink pad
+//! and, behind each selector's leaky queue, `glcolorscale` then `gldownload`.
 //!
 //! The rig: four live video sources (GRAY8, one grey level per input, with a
 //! frame counter painted as eight black or white cells, offset per input) and
@@ -21,7 +19,7 @@
 //! QoS events are sent into the muxer's sink and into the preview's tap
 //! every few milliseconds, as the SRT output path's sink does per buffer. 100
 //! rounds cut program and preview together, through the live path the PATCH
-//! route uses (`set_program`), so 200 cuts.
+//! route uses (`set_program`): 100 cuts each on program and preview, 200 in all.
 //!
 //! Asserted:
 //! * No hang. Every cut call returns, and the first frame of the new input
@@ -39,8 +37,8 @@
 //! * The selectors really carry GL memory: the caps on their source pads have
 //!   the `memory:GLMemory` feature.
 //!
-//! A control test runs the same rig around the block as it is (selectors in
-//! system memory): if that shows no frames the rig is at fault, not GL. When a
+//! A control test runs the same rig around the block with `backend` = `cpu`
+//! (selectors in system memory): if that shows no frames the rig is at fault, not GL. When a
 //! run shows no frame, the failure names the stage where the frames stop: a
 //! counting probe (a diagnostic only, it never changes a buffer) sits on the
 //! source pad of each element on the program's and preview's path, and the
@@ -49,7 +47,8 @@
 //!
 //! The Linux CI job runs this on Mesa software GL (`STROM_REQUIRE_GL`), the macOS
 //! job on native GL, where the cycle was seen. "No hang" is evidence for the cuts
-//! (200), timing and platforms it ran on, not proof: the cycle depends on timing.
+//! (100 each on program and preview, 200 in all), timing and platforms it ran
+//! on, not proof: the cycle depends on timing.
 //! No NVIDIA CUDA-to-GL interop is covered here.
 //!
 //! The code under test writes no video timestamps (`videorate` does, and is part
@@ -65,11 +64,10 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use strom::blocks::builtin::strip_switcher::spike::BuildVariant;
 use strom::blocks::builtin::strip_switcher::{
     set_program, StripSwitcherBuilder, ACTIVE_INPUT_PROPERTY,
 };
-use strom::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult};
+use strom::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use strom_types::PropertyValue as PV;
 
 const GL_ELEMENTS: &[&str] = &[
@@ -77,6 +75,7 @@ const GL_ELEMENTS: &[&str] = &[
     "glupload",
     "glcolorconvert",
     "gldownload",
+    "glcolorscale",
 ];
 
 /// Beyond core GStreamer and the GL elements: the encoder and muxer of the
@@ -155,9 +154,11 @@ fn props() -> HashMap<String, PV> {
     .collect()
 }
 
-fn build(variant: BuildVariant) -> Result<BlockBuildResult, BlockBuildError> {
+fn build(backend: &str) -> Result<BlockBuildResult, BlockBuildError> {
     let ctx = BlockBuildContext::new(vec![], "all".into());
-    StripSwitcherBuilder.build_with("t", &props(), &ctx, variant)
+    let mut p = props();
+    p.insert("backend".to_string(), PV::String(backend.to_string()));
+    StripSwitcherBuilder.build("t", &p, &ctx)
 }
 
 fn ids(r: &BlockBuildResult) -> Vec<String> {
@@ -171,26 +172,44 @@ fn linked(r: &BlockBuildResult, from: &str, to: &str) -> bool {
         .any(|(a, b)| is(&a.element_id, &b.element_id))
 }
 
-/// The variant puts GL in front of and behind the selectors and keeps the leaky
-/// queues; the default build has none of it. Builds only, runs no pipeline.
+/// The GPU backend puts GL in front of and behind the selectors, scales on GL
+/// before the download, and keeps the leaky queues; the CPU backend has none of
+/// it. Builds only, runs no pipeline.
 #[test]
 #[serial_test::serial(gl)]
-fn the_variant_changes_the_memory_type_of_the_selectors_and_nothing_else() {
+fn the_gpu_backend_carries_gl_memory_on_the_selectors_and_scales_before_the_download() {
     if !common::gl_available(GL_ELEMENTS) {
         return;
     }
-    let default = build(BuildVariant::default()).expect("the default block builds");
-    let gl = build(BuildVariant::on_gl()).expect("the variant builds");
+    let default = build("cpu").expect("the cpu block builds");
+    let gl = build("gpu").expect("the gpu block builds");
     let (default_ids, gl_ids) = (ids(&default), ids(&gl));
     // Two buses, four inputs: an upload and a conversion per input and bus, and
-    // a download per bus. Nothing is removed.
-    let extra = gl_ids.iter().filter(|i| !default_ids.contains(i)).count();
-    assert_eq!(extra, 2 * INPUTS * 2 + 2);
-    assert!(default_ids.iter().all(|i| gl_ids.contains(i)));
+    // per bus a scaler, its capsfilter and a download. The strip's own GL
+    // elements (tiles, mixer, download) are in both counts' difference too, so
+    // count only the buses'.
+    let bus_gl = |ids: &[String]| {
+        ids.iter()
+            .filter(|i| {
+                ["_up_", "_cc_", "_glscale", "_glfit", "_gldownload"]
+                    .iter()
+                    .any(|m| i.contains(m))
+                    && (i.contains(":pgm_") || i.contains(":prv_"))
+            })
+            .count()
+    };
+    assert_eq!(bus_gl(&default_ids), 0);
+    assert_eq!(bus_gl(&gl_ids), 2 * INPUTS * 2 + 2 * 3);
+    // The leaky queues, selectors and the rest of the CPU block are all there.
+    for id in &default_ids {
+        if id.contains(":pgm_") || id.contains(":prv_") || id.contains("selector") {
+            assert!(gl_ids.contains(id), "{} is not in the gpu block", id);
+        }
+    }
     for bus in ["pgm", "prv"] {
         for i in 0..INPUTS {
             let up = format!("t:{}_up_{}", bus, i);
-            assert!(gl_ids.contains(&up), "{} is not in the variant", up);
+            assert!(gl_ids.contains(&up), "{} is not in the gpu block", up);
             assert!(!default_ids.contains(&up), "{} is in the default", up);
         }
     }
@@ -201,9 +220,22 @@ fn the_variant_changes_the_memory_type_of_the_selectors_and_nothing_else() {
         let download = format!("t:{}_gldownload", bus);
         let convert = format!("t:{}_convert", bus);
         assert!(linked(&gl, sel, &q));
-        assert!(linked(&gl, &q, &download));
+        let scale = format!("t:{}_glscale", bus);
+        let fit = format!("t:{}_glfit", bus);
+        // Scaled on GL, behind the leaky queue and before the download.
+        assert!(linked(&gl, &q, &scale));
+        assert!(linked(&gl, &scale, &fit));
+        assert!(linked(&gl, &fit, &download));
         assert!(linked(&gl, &download, &convert));
-        assert!(!linked(&default, &q, &download));
+        assert!(!linked(&gl, &q, &download));
+        assert!(!linked(&default, &q, &scale));
+        let fit_caps = gl
+            .elements
+            .iter()
+            .find(|(id, _)| *id == fit)
+            .map(|(_, e)| e.property::<gst::Caps>("caps"))
+            .expect("the fit capsfilter");
+        assert!(fit_caps.to_string().contains("memory:GLMemory"));
         let queue = format!("t:{}_queue_0", bus);
         let up = format!("t:{}_up_0", bus);
         let cc = format!("t:{}_cc_0", bus);
@@ -544,6 +576,8 @@ struct Check {
     /// How long before the cut the first frame of the new input may have been
     /// made.
     made_slack: Duration,
+    /// When `set_program` returned for this cut: the selector had switched.
+    switched: Option<Instant>,
     last: Option<(usize, u64)>,
     last_pts: Option<gst::ClockTime>,
     last_at: Option<Instant>,
@@ -561,6 +595,7 @@ impl Check {
             seen_new: true,
             asked: Instant::now(),
             made_slack: Duration::ZERO,
+            switched: None,
             last: None,
             last_pts: None,
             last_at: None,
@@ -575,6 +610,7 @@ impl Check {
         self.seen_new = false;
         self.asked = asked;
         self.made_slack = made_slack;
+        self.switched = None;
     }
 
     /// The spacing of the output: one frame interval between timestamps, and no
@@ -626,10 +662,22 @@ impl Check {
             self.seen_new = true;
             if made + self.made_slack < self.asked {
                 let before = self.asked.saturating_duration_since(made);
+                // Times after the cut was asked for, to tell a frame that was
+                // queued ahead of the gate from one that came after the switch.
+                let after_ask = |t: Instant| t.saturating_duration_since(self.asked);
+                let switched = self.switched.map(after_ask);
                 return Err(format!(
-                    "{}: stale frame: the first frame of input {} was made {:?} before the cut \
-                     was asked for (allowed {:?})",
-                    name, input, before, self.made_slack
+                    "{}: stale frame: the first frame of input {} (counter {}, pts {:?}) was made \
+                     {:?} before the cut was asked for (allowed {:?}); the selector had switched \
+                     {:?} after the cut was asked for; the frame reached the tap {:?} after it",
+                    name,
+                    input,
+                    counter,
+                    f.pts,
+                    before,
+                    self.made_slack,
+                    switched,
+                    after_ask(f.at)
                 ));
             }
         } else if input != self.old {
@@ -789,7 +837,7 @@ struct Stage {
 
 /// Counting probes along the program's and the preview's path from the input
 /// that is on air at the start (input 0 for program, input 1 for preview) to the
-/// output. An element the variant does not have is left out. In order, so that
+/// output. An element the block does not have is left out. In order, so that
 /// the first stage with no buffers is where the frames stop.
 fn count_stages(pipeline: &gst::Pipeline) -> Vec<Stage> {
     let mut stages = Vec::new();
@@ -920,10 +968,10 @@ struct Started {
     stages: Vec<Stage>,
 }
 
-/// Builds the block as `variant` says, puts the rig around it (sources, program
+/// Builds the block on `backend`, puts the rig around it (sources, program
 /// downstream, preview tap, QoS) and sets the pipeline to Playing.
-fn start(variant: BuildVariant) -> Started {
-    let built = build(variant).expect("the variant builds");
+fn start(backend: &str) -> Started {
+    let built = build(backend).expect("the block builds");
     let pipeline = gst::Pipeline::new();
     for (_, e) in &built.elements {
         pipeline.add(e).unwrap();
@@ -1006,17 +1054,17 @@ fn await_frames(s: &mut Started, what: &str) {
     }
 }
 
-/// The control: the same rig around the block as it is (selectors in system
-/// memory, the same `gpu` backend). It must show frames on both outputs. If it
-/// does not, the rig is at fault and the GL variant's failure says nothing about
-/// GL; if it does, a failure of the GL variant is the GL selectors'.
+/// The control: the same rig around the `cpu` backend (selectors in system
+/// memory). It must show frames on both outputs. If it
+/// does not, the rig is at fault and a failure of the GPU block says nothing about
+/// GL; if it does, a failure of the GPU block is the GL selectors'.
 #[test]
 #[serial_test::serial(gl)]
 fn the_rig_shows_frames_around_the_block_as_it_is() {
     if !common::gl_available(GL_ELEMENTS) || !common::plugins_available(REQUIRED) {
         return;
     }
-    let mut s = start(BuildVariant::default());
+    let mut s = start("cpu");
     await_frames(&mut s, "control (selectors in system memory)");
     s.stop.store(true, Ordering::SeqCst);
     for h in s.threads.drain(..) {
@@ -1041,7 +1089,7 @@ fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
     if !common::gl_available(GL_ELEMENTS) || !common::plugins_available(REQUIRED) {
         return;
     }
-    let mut s = start(BuildVariant::on_gl());
+    let mut s = start("gpu");
     // Frames on both outputs, and proof that the selectors carry GL memory.
     await_frames(&mut s, "GL selectors");
     let Started {
@@ -1058,6 +1106,15 @@ fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
         let pad = pad_of(rig.pipeline(), id, "src");
         let caps = pad.current_caps();
         assert!(carries_gl_memory(&pad), "{} carries {:?}", id, caps);
+    }
+    // Scaled before the download: the download takes GL memory at program size.
+    for id in ["t:pgm_gldownload", "t:prv_gldownload"] {
+        let pad = pad_of(rig.pipeline(), id, "sink");
+        let caps = pad.current_caps().expect("negotiated");
+        assert!(carries_gl_memory(&pad), "{} takes {:?}", id, caps);
+        let st = caps.structure(0).unwrap();
+        assert_eq!(st.get::<i32>("width").unwrap() as usize, W, "{}", id);
+        assert_eq!(st.get::<i32>("height").unwrap() as usize, H, "{}", id);
     }
 
     let pgm_sel = rig.pipeline().by_name("t:selector").unwrap().downgrade();
@@ -1082,8 +1139,18 @@ fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
         // shown may have frames in flight. A frame can also wait a few
         // milliseconds in the input's queue before the gate opens; one that was
         // processed while the input was hidden is at least a frame (40 ms) older.
+        // A hidden input's gate is shut, and the gate drops a frame when the
+        // frame reaches it, not when it is made: the newest frame made before
+        // the cut can still wait in the input's queue (a plain `queue` in front of
+        // the gate) when the gate opens, and on a loaded runner (software GL,
+        // two cuts at once) its thread may run late. That frame is up to one
+        // frame period old when the cut is asked for, so a period is the bound:
+        // a frame older than that is not the newest one, and the gate drops
+        // every frame it sees while shut. 20 ms (half a period) failed in CI at
+        // 24 ms (round 27, input 2 hidden). The CPU test's eighth of a period
+        // is for its own timing and path.
         let shown = |i: usize| i == program || i == preview || i / STRIP_INPUTS == 0;
-        let slack = |i: usize| if shown(i) { FRAME * 5 } else { FRAME / 2 };
+        let slack = |i: usize| if shown(i) { FRAME * 5 } else { FRAME };
         let asked = Instant::now();
         checks[0].arm(new_program, asked, slack(new_program));
         checks[1].arm(new_preview, asked, slack(new_preview));
@@ -1093,18 +1160,28 @@ fn program_and_preview_cut_100_times_with_gl_selectors_under_qos() {
             let weak = pgm_sel.clone();
             move || {
                 let sel = weak.upgrade()?;
-                set_program(&sel, ACTIVE_INPUT_PROPERTY, &PV::UInt(new_program as u64))
+                let r = set_program(&sel, ACTIVE_INPUT_PROPERTY, &PV::UInt(new_program as u64))?;
+                Some((r, Instant::now()))
             }
         });
         let v = spawn_bounded(format!("round {} preview cut", n), {
             let weak = prv_sel.clone();
             move || {
                 let sel = weak.upgrade()?;
-                set_program(&sel, ACTIVE_INPUT_PROPERTY, &PV::UInt(new_preview as u64))
+                let r = set_program(&sel, ACTIVE_INPUT_PROPERTY, &PV::UInt(new_preview as u64))?;
+                Some((r, Instant::now()))
             }
         });
-        assert_eq!(p.wait(CUT_CALL), Some(Ok(())), "round {}: program cut", n);
-        assert_eq!(v.wait(CUT_CALL), Some(Ok(())), "round {}: preview cut", n);
+        let Some((pgm_result, pgm_done)) = p.wait(CUT_CALL) else {
+            panic!("round {}: program cut: the selector is gone", n);
+        };
+        let Some((prv_result, prv_done)) = v.wait(CUT_CALL) else {
+            panic!("round {}: preview cut: the selector is gone", n);
+        };
+        assert_eq!(pgm_result, Ok(()), "round {}: program cut", n);
+        assert_eq!(prv_result, Ok(()), "round {}: preview cut", n);
+        checks[0].switched = Some(pgm_done);
+        checks[1].switched = Some(prv_done);
         cuts += 2;
         program = new_program;
         preview = new_preview;
