@@ -68,7 +68,8 @@ impl Recorder {
 }
 
 /// Build a recorder named `instance_id` that writes to `<media_root>/recordings`
-/// with its instance id as filename prefix, add it to `pipeline`, and make the
+/// with its instance id as filename prefix (unless `props` names one), add it
+/// to `pipeline`, and make the
 /// links it declares, as the pipeline manager would. `props` is the rest of
 /// its configuration.
 pub fn add_recorder(
@@ -85,10 +86,9 @@ pub fn add_recorder(
         "output_dir".to_string(),
         PropertyValue::String("recordings".into()),
     );
-    properties.insert(
-        "filename_prefix".to_string(),
-        PropertyValue::String(instance_id.to_string()),
-    );
+    properties
+        .entry("filename_prefix".to_string())
+        .or_insert_with(|| PropertyValue::String(instance_id.to_string()));
     properties.insert(
         "_media_path".to_string(),
         PropertyValue::String(media_root.to_string_lossy().to_string()),

@@ -850,6 +850,22 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** strom#932. Workaround: the Recorder (`backend/src/blocks/builtin/recorder/reservation.rs`) sets the muxer's reservation to `max-size-time` plus one hour and puts it back from a `notify` handler whenever `splitmuxsink` lowers it. Audio-only stretches past that hour are not handled.
 
+### `splitmuxsink`: a file sink that cannot open its file likely answers the next pushes with `FLUSHING`
+- **Seen on:** GStreamer 1.28.2 (Strom beta build at `aeaa62dc`).
+- **Symptom:** an `mp4` recording into a folder that does not exist logs "Could not open file" and
+  "Could not start new output sink", and a source feeding the branch through a `tee` pauses a few
+  seconds later without an error of its own.
+- **Repro:** untested as `gst-launch`: `videotestsrc is-live=true ! x264enc ! h264parse !
+  splitmuxsink location=/no/such/folder/f%05d.mp4`.
+- **Hint:** guess. The log shows the file error and the paused source, not the flow return. A file
+  sink whose state change failed keeps its pad flushing, so pushes into it would return
+  `FLUSHING` rather than `ERROR`.
+- **Tests:** `recorder_branch_failure_test::an_mp4_recorder_that_cannot_open_its_file_does_not_stop_the_others`
+  asserts the return the recorder's input gets.
+- **Upstream:** not searched.
+- **Found in:** strom#1353. Workaround: the recording branch guard
+  (`backend/src/blocks/builtin/branch_guard.rs`) contains `FLUSHING` outside a flush or a stop.
+
 ## Switching
 
 ### `input-selector`: a cut deadlocks when an upstream event meets a push held under the reader lock

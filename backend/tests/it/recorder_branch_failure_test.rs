@@ -18,9 +18,15 @@
 //! a plain `identity` instead of `branch_guard_input`): the counting leg then
 //! stops within a buffer or two of the refusal, and the source posts "Internal data stream error".
 //! The EOS and NOT_LINKED tests fail through the branch-dropped check instead.
-//! The unit tests in `branch_guard.rs` pin the return mapping, including that
-//! `FLUSHING` is passed upstream (an end-to-end `FLUSHING` cannot be made to
-//! happen on demand).
+//! The unit tests in `branch_guard.rs` pin the return mapping, including when
+//! `FLUSHING` is passed upstream.
+//!
+//! `FLUSHING` (#1353) is covered twice: injected like the other returns, and
+//! with a real failure, two Recorders on one source of which one writes into a
+//! folder that does not exist. Both fail with `FLUSHING` passed upstream: the
+//! source pauses and the counting leg stops. The `ts_passthrough` variant of
+//! the real failure is a demonstration only: `multifilesink` answers `ERROR`
+//! there, which was contained before.
 //!
 //! TAMS Output is guarded the same way (#1354):
 //! `an_error_from_the_tams_branch_does_not_stop_the_source` builds it through the
@@ -255,6 +261,13 @@ fn not_negotiated_from_the_recording_branch_does_not_stop_the_source() {
     run_ts_passthrough_refusing("rec_guard_nonneg", gst::FlowError::NotNegotiated);
 }
 
+/// The branch answers `FLUSHING` with nothing flushing or stopping, as a sink
+/// that failed to start does. This is also Live Recorder's TS mode.
+#[test]
+fn flushing_from_the_recording_branch_does_not_stop_the_source() {
+    run_ts_passthrough_refusing("rec_guard_flushing", gst::FlowError::Flushing);
+}
+
 /// A buffer with no PTS into an mp4 recording, the trigger of #759.
 ///
 /// The recorder's muxer-intake probe drops such a buffer before `mp4mux` sees
@@ -399,6 +412,249 @@ fn an_error_in_the_video_branch_does_not_stop_the_source() {
 #[test]
 fn an_error_in_the_audio_branch_does_not_stop_the_source() {
     run_mp4_track_refusing("rec_guard_audio", Track::Audio, gst::FlowError::Error);
+}
+
+/// The video input: the branch behind `video_input_0` answers `FLUSHING`.
+#[test]
+fn flushing_in_the_video_branch_does_not_stop_the_source() {
+    run_mp4_track_refusing("rec_guard_vflush", Track::Video, gst::FlowError::Flushing);
+}
+
+/// The audio input: the branch behind `audio_input_0` answers `FLUSHING`.
+#[test]
+fn flushing_in_the_audio_branch_does_not_stop_the_source() {
+    run_mp4_track_refusing("rec_guard_aflush", Track::Audio, gst::FlowError::Flushing);
+}
+
+/// A running pipeline that is stopped under a deadline, also when an assertion
+/// fails: a failed recording branch must not be able to hang the test.
+struct Stoppable(Option<gst::Pipeline>);
+
+impl Stoppable {
+    /// Set the pipeline to NULL, as a flow stop does. `None` on timeout.
+    fn set_null(pipeline: gst::Pipeline) -> Option<Result<(), gst::StateChangeError>> {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(pipeline.set_state(gst::State::Null).map(|_| ()));
+        });
+        result.recv_timeout(DEADLINE).ok()
+    }
+
+    fn stop(mut self) {
+        let pipeline = self.0.take().expect("not stopped yet");
+        match Self::set_null(pipeline) {
+            Some(result) => result.expect("stopping the flow after the failure"),
+            None => panic!("set_state(NULL) did not return within {DEADLINE:?}"),
+        }
+    }
+}
+
+impl Drop for Stoppable {
+    fn drop(&mut self) {
+        if let Some(pipeline) = self.0.take() {
+            let _ = Self::set_null(pipeline);
+        }
+    }
+}
+
+/// Whether `object` is `ancestor` or inside it.
+fn is_within(object: &gst::Object, ancestor: &gst::Element) -> bool {
+    let ancestor: &gst::Object = ancestor.upcast_ref();
+    let mut next = Some(object.clone());
+    while let Some(current) = next {
+        if &current == ancestor {
+            return true;
+        }
+        next = current.parent();
+    }
+    false
+}
+
+/// Fail on an error from anywhere but the failing recorder.
+fn assert_only_errors_from(pipeline: &gst::Pipeline, instance_id: &str, sink: &gst::Element) {
+    let bus = pipeline.bus().expect("pipeline bus");
+    while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
+        if let gst::MessageView::Error(err) = msg.view() {
+            let ours = msg.src().is_some_and(|src| {
+                src.name().starts_with(&format!("{instance_id}:")) || is_within(src, sink)
+            });
+            assert!(
+                ours,
+                "an element outside the failing recorder posted an error: {} ({:?})",
+                err.error(),
+                err.debug()
+            );
+        }
+    }
+}
+
+/// One live H.264 source into two real Recorders, and the counting leg. The
+/// first writes mp4 files of one second. The second, in `bad_container`, has a
+/// filename prefix in a folder that does not exist, so its file sink cannot
+/// open. Returns the flow return the second recorder's input got from its
+/// branch.
+fn run_two_recorders_one_unwritable(
+    good_id: &str,
+    bad_id: &str,
+    bad_container: &str,
+    bad_input: &str,
+    bad_sink: &str,
+) -> Option<Result<gst::FlowSuccess, gst::FlowError>> {
+    if !plugins_ready() {
+        return None;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pipeline = gst::Pipeline::new();
+    let good = add_recorder(
+        &pipeline,
+        good_id,
+        tmp.path(),
+        &[
+            ("container", PropertyValue::String("mp4".into())),
+            ("num_video_tracks", PropertyValue::UInt(1)),
+            ("num_audio_tracks", PropertyValue::UInt(0)),
+            ("max_size_time_secs", PropertyValue::UInt(1)),
+        ],
+    );
+    let bad = add_recorder(
+        &pipeline,
+        bad_id,
+        tmp.path(),
+        &[
+            ("container", PropertyValue::String(bad_container.into())),
+            ("num_video_tracks", PropertyValue::UInt(1)),
+            ("num_audio_tracks", PropertyValue::UInt(0)),
+            (
+                "filename_prefix",
+                PropertyValue::String("no_such_folder/rec".into()),
+            ),
+        ],
+    );
+    let (tee, counter) = source_with_counting_leg(&pipeline);
+    tee.link(&good.input("video_input_0"))
+        .expect("link tee to the good recorder");
+    let input = bad.input(bad_input);
+    tee.link(&input).expect("link tee to the failing recorder");
+    good.run_setups();
+    bad.run_setups();
+
+    // What the input pushes into its branch. Test-only, so SeqCst.
+    let input_src = input.static_pad("src").expect("input src pad");
+    let pushed = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&pushed);
+    input_src.add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        gst::PadProbeReturn::Ok
+    });
+    let sink = pipeline
+        .by_name(&format!("{bad_id}:{bad_sink}"))
+        .expect("failing recorder has its sink");
+
+    let running = Stoppable(Some(pipeline.clone()));
+    pipeline
+        .set_state(gst::State::Playing)
+        .expect("pipeline accepts PLAYING");
+    wait_until("the unwritable branch to refuse a buffer", || {
+        pushed.load(Ordering::SeqCst) >= 1 && input_src.last_flow_result().is_err()
+    });
+    let refusal = input_src.last_flow_result();
+    crate::common::skip_notice(&format!(
+        "{bad_id}: the recording branch returned {refusal:?}"
+    ));
+
+    // (a) The source keeps pushing.
+    std::thread::sleep(Duration::from_millis(300));
+    let settled = pushed.load(Ordering::SeqCst);
+    let before = counter.load(Ordering::Relaxed);
+    let files_before = recordings(tmp.path(), good_id).len();
+    std::thread::sleep(WINDOW);
+    let received = counter.load(Ordering::Relaxed) - before;
+    assert!(
+        received >= MIN_IN_WINDOW,
+        "the counting leg received {received} buffers in {WINDOW:?} after the file error \
+         (the branch returned {refusal:?}); at least {MIN_IN_WINDOW} expected"
+    );
+
+    // (b) The other recorder goes on to new fragments, with data in them.
+    wait_until("the other recorder to open two more files", || {
+        recordings(tmp.path(), good_id).len() >= files_before + 2
+    });
+    assert!(total_bytes(&recordings(tmp.path(), good_id)) > 0);
+
+    // (c) The failed input is latched: nothing more goes into its branch.
+    assert_eq!(
+        pushed.load(Ordering::SeqCst),
+        settled,
+        "the failed input kept pushing into its branch"
+    );
+    assert_only_errors_from(&pipeline, bad_id, &sink);
+
+    running.stop();
+    Some(refusal)
+}
+
+/// The beta failure of #1353: an mp4 Recorder that cannot open its file.
+#[test]
+fn an_mp4_recorder_that_cannot_open_its_file_does_not_stop_the_others() {
+    if let Some(refusal) = run_two_recorders_one_unwritable(
+        "rec_two_good",
+        "rec_two_bad",
+        "mp4",
+        "video_input_0",
+        "splitmuxsink",
+    ) {
+        assert_eq!(refusal, Err(gst::FlowError::Flushing));
+    }
+}
+
+/// The same with `ts_passthrough`, Live Recorder's TS mode, as the failing
+/// branch. A demonstration, not a guard for #1353: `multifilesink` does not
+/// answer `FLUSHING`. The injected `FLUSHING` test above guards this input.
+#[test]
+fn a_ts_recorder_that_cannot_open_its_file_does_not_stop_the_others() {
+    run_two_recorders_one_unwritable(
+        "rec_twots_good",
+        "rec_twots_bad",
+        "ts_passthrough",
+        "ts_input",
+        "multifilesink",
+    );
+}
+
+/// Stopping a healthy flow with two Recorders: both have written, neither input
+/// has had a refusal when the stop begins, and the stop succeeds. That the
+/// guard does not latch on the `FLUSHING` a stop can cause is pinned by
+/// `a_recording_guard_passes_flushing_while_its_pipeline_stops`.
+#[test]
+fn a_healthy_two_recorder_flow_stops_cleanly() {
+    if !plugins_ready() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pipeline = gst::Pipeline::new();
+    let first = add_mp4_recorder(&pipeline, "rec_stop_a", tmp.path(), 1, 0);
+    let second = add_mp4_recorder(&pipeline, "rec_stop_b", tmp.path(), 1, 0);
+    let (tee, counter) = source_with_counting_leg(&pipeline);
+    for recorder in [&first, &second] {
+        tee.link(&recorder.input("video_input_0"))
+            .expect("link tee to recorder");
+        recorder.run_setups();
+    }
+
+    let running = Stoppable(Some(pipeline.clone()));
+    pipeline
+        .set_state(gst::State::Playing)
+        .expect("pipeline accepts PLAYING");
+    wait_until("both recorders to write", || {
+        counter.load(Ordering::Relaxed) > 60
+            && total_bytes(&recordings(tmp.path(), "rec_stop_a")) > 0
+            && total_bytes(&recordings(tmp.path(), "rec_stop_b")) > 0
+    });
+    for recorder in [&first, &second] {
+        let src = recorder.input("video_input_0").static_pad("src").unwrap();
+        assert_eq!(src.last_flow_result(), Ok(gst::FlowSuccess::Ok));
+    }
+    running.stop();
 }
 
 /// Nothing listens here. The test never runs the block's setup hooks, so no
@@ -635,6 +891,16 @@ fn run_live_recorder_track_refusing(instance_id: &str, track: Track, refusal: gs
         "the Live Recorder {instance_id} branch kept receiving buffers after it had failed"
     );
     drop(running);
+}
+
+/// The video track's branch answers `FLUSHING`, outside a flush or a stop.
+#[test]
+fn a_live_recorder_track_failure_does_not_stop_the_source_flushing() {
+    run_live_recorder_track_refusing(
+        "lrec_guard_flushing",
+        Track::Video,
+        gst::FlowError::Flushing,
+    );
 }
 
 /// The video track's branch answers `ERROR`, as a muxer refusing a buffer does.
