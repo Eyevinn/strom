@@ -67,6 +67,7 @@ pub mod media_download_test;
 pub mod media_player_ended_test;
 pub mod media_player_error_event_test;
 pub mod media_player_hls_test;
+pub mod media_player_offline_test;
 pub mod media_player_pause_late_audio_test;
 pub mod media_player_stop_test;
 pub mod media_player_unwired_output_test;
