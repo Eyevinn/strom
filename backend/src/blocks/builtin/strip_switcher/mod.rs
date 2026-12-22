@@ -12,6 +12,10 @@
 //! same `program` change. The strip stays video only. Off (the default) the
 //! block has no audio pads and is as it was.
 //!
+//! With `audio_out_tracks` = N (0..=8, default 0; needs `audio`) each input also
+//! has `audio_in_<i>_<k>` and each bus `audio_pgm_out_<k>` (and
+//! `audio_prv_out_<k>`), one per track `k`, cut in the same cut. See `audio`.
+//!
 //! # Buses and strip sets
 //!
 //! - `buses` (1 or 2, default 1). With 2 the block has a second, independent
@@ -73,6 +77,8 @@
 //! audio_queue_i -> convert -> resample -> audio_rate stereo F32 -> audio_selector
 //!   (buses = 2: -> audio_tee_i -> audio_{pgm,prv}_queue_i -> audio_selector[_prv])
 //! audio_selector => audio_pgm_out, audio_selector_prv => audio_prv_out [audio=true]
+//! the same again per track k: audio_in_<i>_<k> -> ... -> audio_selector[_prv]_<k>
+//!   => audio_pgm_out_<k>, audio_prv_out_<k>              [audio_out_tracks > k]
 //! strip compositor -> strip_caps                                 => strip_out
 //! ```
 //!
@@ -102,6 +108,7 @@
 //! The gate in front of each input is the same on both: a hidden input is
 //! dropped before any upload, download or conversion. See `backend`.
 
+mod audio;
 mod backend;
 mod builder;
 mod definition;

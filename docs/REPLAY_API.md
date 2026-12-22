@@ -312,6 +312,15 @@ A track never moves to another pad:
 
 Each pad is heard as `audio_out` is: only with the audio switch on and the group playing forward at exactly 1x, with the same short fades.
 
+#### Track pads on the Strip Switcher
+
+The Strip Switcher block (`builtin.strip_switcher`), with `audio` on, has the same property `audio_out_tracks` (0–8, default 0). `0`: the pads `audio_in_<i>` per input, `audio_pgm_out` and, with `buses = 2`, `audio_prv_out`. `N > 0`: also, for `k` from 0 to `N-1`, the pads `audio_in_<i>_<k>` per input and `audio_pgm_out_<k>` and `audio_prv_out_<k>` (two buses) per bus. It needs `audio` on.
+
+- Wire a player's `audio_out` to `audio_in_<i>` and its `audio_out_<k>` to `audio_in_<i>_<k>`. The switcher does not mix, so `audio_pgm_out` is the sum of the tracks because the player's `audio_out` is.
+- A cut (`program`, `preview`) moves the summed pad and every track pad of that bus together with the picture. The switcher adds no fade.
+- The track pads are stereo F32 at the block's `audio_rate` (48 kHz by default), and their caps do not change on a cut.
+- An unlinked `audio_in_<i>_<k>` is like an unlinked `audio_in_<i>`: while input `i` is on a bus, that output has a gap.
+
 ## Examples
 
 ```sh
