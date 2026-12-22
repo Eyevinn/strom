@@ -8,8 +8,8 @@
 //! memory since (ADR-019). The block's workaround is a leaky queue behind each
 //! selector. This test keeps that topology and changes only the memory type the
 //! selectors carry: the real `strip_switcher` block as it is built, `backend` =
-//! `gpu`, with `glupload` and `glcolorconvert` in front of each selector sink pad
-//! and, behind each selector's leaky queue, `glcolorscale` then `gldownload`.
+//! `gpu`, with each input uploaded in front of its tee (GL memory in the bus
+//! queues too, #1625) and, behind each selector's leaky queue, `glcolorscale` then `gldownload`.
 //!
 //! The rig: four live video sources (GRAY8, one grey level per input, with a
 //! frame counter painted as eight black or white cells, offset per input) and
@@ -184,10 +184,8 @@ fn the_gpu_backend_carries_gl_memory_on_the_selectors_and_scales_before_the_down
     let default = build("cpu").expect("the cpu block builds");
     let gl = build("gpu").expect("the gpu block builds");
     let (default_ids, gl_ids) = (ids(&default), ids(&gl));
-    // Two buses, four inputs: an upload and a conversion per input and bus, and
-    // per bus a scaler, its capsfilter and a download. The strip's own GL
-    // elements (tiles, mixer, download) are in both counts' difference too, so
-    // count only the buses'.
+    // Two buses: per bus a scaler, its capsfilter and a download. The uploads
+    // are per input, not per bus (#1625).
     let bus_gl = |ids: &[String]| {
         ids.iter()
             .filter(|i| {
@@ -199,22 +197,20 @@ fn the_gpu_backend_carries_gl_memory_on_the_selectors_and_scales_before_the_down
             .count()
     };
     assert_eq!(bus_gl(&default_ids), 0);
-    assert_eq!(bus_gl(&gl_ids), 2 * INPUTS * 2 + 2 * 3);
+    assert_eq!(bus_gl(&gl_ids), 2 * 3);
     // The leaky queues, selectors and the rest of the CPU block are all there.
     for id in &default_ids {
         if id.contains(":pgm_") || id.contains(":prv_") || id.contains("selector") {
             assert!(gl_ids.contains(id), "{} is not in the gpu block", id);
         }
     }
-    for bus in ["pgm", "prv"] {
-        for i in 0..INPUTS {
-            let up = format!("t:{}_up_{}", bus, i);
-            assert!(gl_ids.contains(&up), "{} is not in the gpu block", up);
-            assert!(!default_ids.contains(&up), "{} is in the default", up);
-        }
+    for i in 0..INPUTS {
+        let up = format!("t:upload_{}", i);
+        assert!(gl_ids.contains(&up), "{} is not in the gpu block", up);
+        assert!(!default_ids.contains(&up), "{} is in the default", up);
     }
-    // Per bus: input queue -> upload -> conversion -> selector, and the leaky
-    // queue behind the selector, then the download.
+    // Per bus: input queue -> selector, and the leaky queue behind the
+    // selector, then the download.
     for (bus, sel) in [("pgm", "t:selector"), ("prv", "t:selector_prv")] {
         let q = format!("{}_q", sel);
         let download = format!("t:{}_gldownload", bus);
@@ -237,12 +233,7 @@ fn the_gpu_backend_carries_gl_memory_on_the_selectors_and_scales_before_the_down
             .expect("the fit capsfilter");
         assert!(fit_caps.to_string().contains("memory:GLMemory"));
         let queue = format!("t:{}_queue_0", bus);
-        let up = format!("t:{}_up_0", bus);
-        let cc = format!("t:{}_cc_0", bus);
-        assert!(linked(&gl, &queue, &up));
-        assert!(linked(&gl, &up, &cc));
-        assert!(linked(&gl, &cc, sel));
-        assert!(!linked(&gl, &queue, sel));
+        assert!(linked(&gl, &queue, sel));
         assert!(linked(&default, &queue, sel));
     }
 }
@@ -850,9 +841,10 @@ fn count_stages(pipeline: &gst::Pipeline) -> Vec<Stage> {
             format!("t:queue_{}", input),
             format!("t:input_{}", input),
             format!("t:videoconvert_{}", input),
+            format!("t:upload_{}", input),
+            format!("t:glconvert_{}", input),
+            format!("t:glcaps_{}", input),
             format!("t:{}_queue_{}", bus, input),
-            format!("t:{}_up_{}", bus, input),
-            format!("t:{}_cc_{}", bus, input),
             format!("t:{}", selector),
             format!("t:{}_q", selector),
             format!("t:{}_gldownload", prefix),
