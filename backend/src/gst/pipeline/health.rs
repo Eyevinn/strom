@@ -130,7 +130,7 @@ fn stalled_pad_on(element: &gst::Element) -> Option<StalledPad> {
 /// Block elements are namespaced `block_id:internal_id` by `BlockBuildResult`.
 /// A standalone element has no prefix and is reported under its own ID so that
 /// a stall outside a block is not silently dropped.
-fn owning_block(element_id: &str) -> &str {
+pub(super) fn owning_block(element_id: &str) -> &str {
     element_id.split(':').next().unwrap_or(element_id)
 }
 
@@ -153,7 +153,23 @@ fn owning_block(element_id: &str) -> &str {
 #[derive(Clone, Default)]
 pub(crate) struct UnformedLinks(Arc<Mutex<Vec<LinkAttempts>>>);
 
+/// A link that never formed, and the block it fails.
+pub(crate) struct UnformedLink {
+    /// The link as the flow declares it.
+    pub(crate) link: Link,
+    pub(crate) block: String,
+}
+
+impl From<Link> for UnformedLink {
+    /// The block owning the link's source fails.
+    fn from(link: Link) -> Self {
+        let block = owning_block(&link.to_pad_refs().0.element_id).to_string();
+        Self { link, block }
+    }
+}
+
 struct LinkAttempts {
+    block: String,
     link: Link,
     /// The latest outcome for each source pad tried: `true` if it linked.
     pads: Vec<(String, bool)>,
@@ -162,6 +178,12 @@ struct LinkAttempts {
 impl UnformedLinks {
     /// Record the outcome of linking `link` from the source pad `pad`.
     pub(crate) fn record(&self, link: &Link, pad: &str, formed: bool) {
+        let block = UnformedLink::from(link.clone()).block;
+        self.record_for_block(&block, link, pad, formed);
+    }
+
+    /// [`Self::record`] for a link whose failure belongs to `block`.
+    pub(crate) fn record_for_block(&self, block: &str, link: &Link, pad: &str, formed: bool) {
         let mut attempts = self.0.lock().unwrap();
         let index = match attempts
             .iter()
@@ -170,6 +192,7 @@ impl UnformedLinks {
             Some(index) => index,
             None => {
                 attempts.push(LinkAttempts {
+                    block: block.to_string(),
                     link: link.clone(),
                     pads: Vec::new(),
                 });
@@ -187,13 +210,16 @@ impl UnformedLinks {
     ///
     /// One pad linking is enough: a link asking for `src` is tried against
     /// every `src_N` a demuxer adds, and only the matching stream links.
-    pub(crate) fn unformed(&self) -> Vec<Link> {
+    pub(crate) fn unformed(&self) -> Vec<UnformedLink> {
         self.0
             .lock()
             .unwrap()
             .iter()
             .filter(|a| a.pads.iter().all(|(_, formed)| !formed))
-            .map(|a| a.link.clone())
+            .map(|a| UnformedLink {
+                link: a.link.clone(),
+                block: a.block.clone(),
+            })
             .collect()
     }
 }
@@ -207,7 +233,7 @@ impl UnformedLinks {
 /// other pipeline state.
 pub(crate) fn scan_block_health(
     elements: &HashMap<String, gst::Element>,
-    unformed_links: &[Link],
+    unformed_links: &[UnformedLink],
 ) -> Vec<BlockHealth> {
     let mut by_block: BTreeMap<&str, BlockHealth> = BTreeMap::new();
 
@@ -239,9 +265,8 @@ pub(crate) fn scan_block_health(
     // behind a link that never formed is the symptom, and the link is the cause.
     // Where a block has several, the first names it, as in the scan above.
     let mut named_by_link: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for link in unformed_links {
-        let (from_ref, _) = link.to_pad_refs();
-        let block_id = owning_block(&from_ref.element_id);
+    for UnformedLink { link, block } in unformed_links {
+        let block_id = block.as_str();
         if !named_by_link.insert(block_id.to_string()) {
             continue;
         }
@@ -397,7 +422,7 @@ fn next_transition(
 #[allow(clippy::too_many_arguments)]
 fn poll_block_health(
     elements: &HashMap<String, gst::Element>,
-    unformed_links: &[Link],
+    unformed_links: &[UnformedLink],
     strikes: &mut HashMap<String, u32>,
     failed: &mut HashMap<String, Vec<BlockHealthCause>>,
     whip_blocks: &[(String, String)],
@@ -661,7 +686,7 @@ mod tests {
             "nothing is stalled, so the pad-task scan must find nothing"
         );
 
-        let detail = failure_detail(&scan_block_health(&elements, &[link]), "vconv")
+        let detail = failure_detail(&scan_block_health(&elements, &[link.into()]), "vconv")
             .expect("the unformed link must fail the block owning its source");
         assert!(
             detail.contains("vconv:src -> aconv:sink"),
@@ -685,8 +710,8 @@ mod tests {
             })
             .collect();
         let unformed = [
-            link("mix:dist:src", "out:sink"),
-            link("mix:mv:src", "mv_out:sink"),
+            link("mix:dist:src", "out:sink").into(),
+            link("mix:mv:src", "mv_out:sink").into(),
         ];
 
         let detail = failure_detail(&scan_block_health(&elements, &unformed), "mix")
@@ -1999,6 +2024,51 @@ mod tests {
     async fn a_refused_fan_out_branch_naming_no_sink_pad_is_reported() {
         let health = health_after_playing(&fan_out_flow("aconv"), |_| {});
         assert_eq!(failed_blocks(&health), ["vconv"], "{:?}", health);
+    }
+
+    /// An audio mixer whose main output goes to a `videoconvert`, which cannot
+    /// take audio, and to whatever else `more` names. Construction puts a
+    /// guard on each of those links.
+    fn mixer_consumer_flow(more: &[&str]) -> Flow {
+        let mut flow = Flow::new("mixer consumer unformed link health test");
+        flow.blocks = vec![strom_types::BlockInstance {
+            id: "mix".to_string(),
+            block_definition_id: "builtin.mixer".to_string(),
+            name: None,
+            properties: HashMap::new(),
+            position: strom_types::block::Position { x: 0.0, y: 0.0 },
+            runtime_data: None,
+            computed_external_pads: None,
+        }];
+        flow.elements = vec![element("vconv", "videoconvert", &[])];
+        flow.links = vec![link("mix:main_out", "vconv:sink")];
+        for id in more {
+            flow.elements.push(element(
+                id,
+                "fakesink",
+                &[
+                    ("sync", PropertyValue::Bool(false)),
+                    ("async", PropertyValue::Bool(false)),
+                ],
+            ));
+            flow.links.push(link("mix:main_out", &format!("{id}:sink")));
+        }
+        flow
+    }
+
+    /// The guard is Strom's own element: the failure stays on the consumer,
+    /// and names the mixer's own output, not the guard.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_mixer_consumer_is_reported_with_the_declared_link() {
+        for more in [&[][..], &["asink"][..]] {
+            let health = health_after_playing(&mixer_consumer_flow(more), |_| {});
+            assert_eq!(failed_blocks(&health), ["vconv"], "{more:?}: {health:?}");
+            let detail = failure_detail(&health, "vconv").unwrap();
+            assert!(
+                detail.contains("link mix:main_out_tee:src_%u -> vconv:sink never formed"),
+                "{more:?}: {detail}"
+            );
+        }
     }
 
     /// `decodebin` passes raw video through on a pad it adds once it has

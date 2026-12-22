@@ -269,7 +269,7 @@ impl PipelineManager {
             let contain_flushing = guarded.contain_flushing.contains(guard_id);
             manager.add_mixer_output_guard(guard_id, contain_flushing)?;
         }
-        let all_links = guarded.links;
+        let all_links = guarded.links.clone();
         debug!("Analyzing links and inserting tee elements if needed...");
         let processed_links = Self::insert_tees_if_needed(&all_links);
         info!(
@@ -315,8 +315,15 @@ impl PipelineManager {
                     .get(&from_ref.element_id)
                     .is_some_and(|src| Self::source_pad_is_available(src, pad_name))
                 {
-                    manager.unformed_links.record(
-                        &Self::declared_link(link, &processed_links.tees),
+                    let declared = Self::declared_link(link, &processed_links.tees);
+                    // The failure lands on the block this end belongs to (a
+                    // guard is named for the consumer); the message names the
+                    // link the flow declares.
+                    let block = super::health::owning_block(&declared.to_pad_refs().0.element_id)
+                        .to_string();
+                    manager.unformed_links.record_for_block(
+                        &block,
+                        &Self::unguarded_link(declared, &guarded.guards, &all_links),
                         pad_name,
                         false,
                     );

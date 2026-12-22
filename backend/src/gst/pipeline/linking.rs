@@ -850,6 +850,30 @@ impl PipelineManager {
         }
     }
 
+    /// `link` with a mixer output guard taken out of it: the end that is a
+    /// guard is replaced by what `guarded`, the links before tee insertion,
+    /// joins on the guard's other side.
+    pub(super) fn unguarded_link(link: Link, guards: &[String], guarded: &[Link]) -> Link {
+        let guard_of = |spec: &str| {
+            let element = ElementPadRef::from_string(spec).element_id;
+            guards.contains(&element).then_some(element)
+        };
+        let Link { mut from, mut to } = link;
+        if let Some(guard) = guard_of(&from) {
+            let sink = format!("{}:sink", guard);
+            if let Some(into) = guarded.iter().find(|l| l.to == sink) {
+                from = into.from.clone();
+            }
+        }
+        if let Some(guard) = guard_of(&to) {
+            let src = format!("{}:src", guard);
+            if let Some(out) = guarded.iter().find(|l| l.from == src) {
+                to = out.to.clone();
+            }
+        }
+        Link { from, to }
+    }
+
     /// Whether `src` has, or can be asked for, a source pad named `pad_name`.
     ///
     /// A refused link to such a pad is never retried: the `pad-added` handler
