@@ -331,6 +331,7 @@ fn run_ts_passthrough_refusing(instance_id: &str, refusal: gst::FlowError) {
 /// after the first refusal fails without it: a plain `identity` forwards every
 /// buffer to the refusing sink.
 #[test]
+#[serial_test::serial(gl)]
 fn eos_from_the_recording_branch_does_not_stop_the_source() {
     run_ts_passthrough_refusing("rec_guard_eos", gst::FlowError::Eos);
 }
@@ -339,18 +340,21 @@ fn eos_from_the_recording_branch_does_not_stop_the_source() {
 /// the source would run either way; the branch-dropped check is what fails
 /// without the boundary.
 #[test]
+#[serial_test::serial(gl)]
 fn not_linked_from_the_recording_branch_does_not_stop_the_source() {
     run_ts_passthrough_refusing("rec_guard_notlinked", gst::FlowError::NotLinked);
 }
 
 /// The branch answers `ERROR`, as a file sink or a muxer does.
 #[test]
+#[serial_test::serial(gl)]
 fn an_error_from_the_recording_branch_does_not_stop_the_source() {
     run_ts_passthrough_refusing("rec_guard_error", gst::FlowError::Error);
 }
 
 /// The branch answers `NOT_NEGOTIATED`.
 #[test]
+#[serial_test::serial(gl)]
 fn not_negotiated_from_the_recording_branch_does_not_stop_the_source() {
     run_ts_passthrough_refusing("rec_guard_nonneg", gst::FlowError::NotNegotiated);
 }
@@ -358,6 +362,7 @@ fn not_negotiated_from_the_recording_branch_does_not_stop_the_source() {
 /// The branch answers `FLUSHING` with nothing flushing or stopping, as a sink
 /// that failed to start does. This is also Live Recorder's TS mode.
 #[test]
+#[serial_test::serial(gl)]
 fn flushing_from_the_recording_branch_does_not_stop_the_source() {
     run_ts_passthrough_refusing("rec_guard_flushing", gst::FlowError::Flushing);
 }
@@ -368,6 +373,7 @@ fn flushing_from_the_recording_branch_does_not_stop_the_source() {
 /// it, so this passes with or without the boundary. It pins the end-to-end
 /// claim: whatever the cause, the source goes on.
 #[test]
+#[serial_test::serial(gl)]
 fn a_buffer_without_pts_into_mp4_does_not_stop_the_source() {
     if !plugins_ready() {
         return;
@@ -498,24 +504,28 @@ fn run_mp4_track_refusing(instance_id: &str, track: Track, refusal: gst::FlowErr
 
 /// The video input: the branch behind `video_input_0` answers `ERROR`.
 #[test]
+#[serial_test::serial(gl)]
 fn an_error_in_the_video_branch_does_not_stop_the_source() {
     run_mp4_track_refusing("rec_guard_video", Track::Video, gst::FlowError::Error);
 }
 
 /// The audio input: the branch behind `audio_input_0` answers `ERROR`.
 #[test]
+#[serial_test::serial(gl)]
 fn an_error_in_the_audio_branch_does_not_stop_the_source() {
     run_mp4_track_refusing("rec_guard_audio", Track::Audio, gst::FlowError::Error);
 }
 
 /// The video input: the branch behind `video_input_0` answers `FLUSHING`.
 #[test]
+#[serial_test::serial(gl)]
 fn flushing_in_the_video_branch_does_not_stop_the_source() {
     run_mp4_track_refusing("rec_guard_vflush", Track::Video, gst::FlowError::Flushing);
 }
 
 /// The audio input: the branch behind `audio_input_0` answers `FLUSHING`.
 #[test]
+#[serial_test::serial(gl)]
 fn flushing_in_the_audio_branch_does_not_stop_the_source() {
     run_mp4_track_refusing("rec_guard_aflush", Track::Audio, gst::FlowError::Flushing);
 }
@@ -669,6 +679,7 @@ fn run_two_recorders_one_unwritable(
 
 /// The beta failure of #1353: an mp4 Recorder that cannot open its file.
 #[test]
+#[serial_test::serial(gl)]
 fn an_mp4_recorder_that_cannot_open_its_file_does_not_stop_the_others() {
     if let Some(refusal) = run_two_recorders_one_unwritable(
         "rec_two_good",
@@ -685,6 +696,7 @@ fn an_mp4_recorder_that_cannot_open_its_file_does_not_stop_the_others() {
 /// branch. It asserts no particular return. The injected `FLUSHING` test guards
 /// this input against passing `FLUSHING` upstream.
 #[test]
+#[serial_test::serial(gl)]
 fn a_ts_recorder_that_cannot_open_its_file_does_not_stop_the_others() {
     run_two_recorders_one_unwritable(
         "rec_twots_good",
@@ -838,6 +850,7 @@ fn run_healthy_two_recorders(finalise: bool, progress: &Progress) {
 /// Both Recorders of a healthy flow get EOS and finalise their files, and the
 /// stop that follows latches neither input.
 #[test]
+#[serial_test::serial(gl)]
 fn a_healthy_two_recorder_flow_stops_cleanly() {
     gst::init().unwrap();
     crate::common::init_static_plugins();
@@ -851,6 +864,7 @@ fn a_healthy_two_recorder_flow_stops_cleanly() {
 /// input. That the guard passes on the `FLUSHING` a stop can cause is pinned by
 /// `a_recording_guard_passes_flushing_while_its_pipeline_stops`.
 #[test]
+#[serial_test::serial(gl)]
 fn a_stop_while_two_recorders_write_latches_neither_input() {
     gst::init().unwrap();
     crate::common::init_static_plugins();
@@ -894,6 +908,7 @@ fn recorder_block(id: &str, filename_prefix: &str) -> BlockInstance {
 /// A `valve` holds the source back until the flow has started, so that the
 /// start cannot race the file error.
 #[test]
+#[serial_test::serial(gl)]
 fn a_flow_with_an_unwritable_recorder_stops() {
     gst::init().unwrap();
     crate::common::init_static_plugins();
@@ -1017,6 +1032,7 @@ impl Drop for SegmentDirCleanup {
 /// failed branch: the counting leg falls short, or the branch-dropped count
 /// keeps growing.
 #[test]
+#[serial_test::serial(gl)]
 fn an_error_from_the_tams_branch_does_not_stop_the_source() {
     if !crate::common::plugins_available(&[
         "tee",
@@ -1225,6 +1241,7 @@ fn run_live_recorder_track_refusing(instance_id: &str, track: Track, refusal: gs
 
 /// The video track's branch answers `FLUSHING`, outside a flush or a stop.
 #[test]
+#[serial_test::serial(gl)]
 fn a_live_recorder_track_failure_does_not_stop_the_source_flushing() {
     run_live_recorder_track_refusing(
         "lrec_guard_flushing",
@@ -1235,12 +1252,14 @@ fn a_live_recorder_track_failure_does_not_stop_the_source_flushing() {
 
 /// The video track's branch answers `ERROR`, as a muxer refusing a buffer does.
 #[test]
+#[serial_test::serial(gl)]
 fn a_live_recorder_track_failure_does_not_stop_the_source_error() {
     run_live_recorder_track_refusing("lrec_guard_error", Track::Video, gst::FlowError::Error);
 }
 
 /// The video track's branch answers `NOT_NEGOTIATED`.
 #[test]
+#[serial_test::serial(gl)]
 fn a_live_recorder_track_failure_does_not_stop_the_source_not_negotiated() {
     run_live_recorder_track_refusing(
         "lrec_guard_nonneg",
@@ -1253,6 +1272,7 @@ fn a_live_recorder_track_failure_does_not_stop_the_source_not_negotiated() {
 /// can keep the source alive without the boundary, so the branch-dropped check
 /// is what pins the call site here.
 #[test]
+#[serial_test::serial(gl)]
 fn a_live_recorder_audio_track_failure_does_not_stop_the_source() {
     run_live_recorder_track_refusing("lrec_guard_audio", Track::Audio, gst::FlowError::Error);
 }
