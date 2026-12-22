@@ -86,8 +86,14 @@ impl Rig {
             .properties
             .insert("async".to_string(), PropertyValue::Bool(false));
         let flow_id = flow.id;
-        state.upsert_flow(flow).await.expect("upsert_flow failed");
-        state.start_flow(&flow_id).await.expect("start_flow failed");
+        tokio::time::timeout(Duration::from_secs(30), state.upsert_flow(flow))
+            .await
+            .expect("upsert_flow did not answer")
+            .expect("upsert_flow failed");
+        tokio::time::timeout(Duration::from_secs(30), state.start_flow(&flow_id))
+            .await
+            .expect("start_flow did not answer")
+            .expect("start_flow failed");
         // Until the flow plays, the player has no clock and only prerolls.
         tokio::time::sleep(Duration::from_secs(1)).await;
 
@@ -175,9 +181,10 @@ impl Rig {
     }
 
     async fn stop_flow(self) {
-        self.state
-            .stop_flow(&self.flow_id)
+        let stop = self.state.stop_flow(&self.flow_id);
+        tokio::time::timeout(Duration::from_secs(30), stop)
             .await
+            .expect("stop_flow did not answer")
             .expect("stop_flow failed");
     }
 }
