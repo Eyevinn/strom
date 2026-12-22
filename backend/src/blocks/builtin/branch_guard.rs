@@ -4,9 +4,8 @@
 //! A source with several consumers feeds them through a `tee`. The tee hands
 //! each branch's flow return back upstream, and only `NOT_LINKED` is tolerated
 //! there. A recording branch that answers `ERROR` (a muxer refusing a buffer),
-//! `NOT_NEGOTIATED`, or `FLUSHING` (a file sink that could not open its file)
-//! therefore stopped the source and every other branch with it (#759, #1075,
-//! #962, #1353).
+//! `NOT_NEGOTIATED` or `FLUSHING` therefore stops the source and every other
+//! branch with it (#759, #1075, #962, #1353).
 //!
 //! [`branch_guard_input`] makes a small pass-through element, `StromBranchGuard`,
 //! to stand where the branch's input `identity` stood. It answers upstream `OK`
@@ -754,9 +753,8 @@ mod tests {
     }
 
     /// A recording guard contains a `FLUSHING` that neither a flush nor a stop
-    /// explains, which is what a file sink that could not open its file
-    /// answers (#1353). With `FLUSHING` passed upstream the first assertion
-    /// sees it, and the source would pause on it.
+    /// explains. With `FLUSHING` passed upstream the first assertion sees it,
+    /// and the source would pause on it (#1353).
     #[test]
     fn flushing_from_a_failed_recording_branch_is_contained_and_latches() {
         let h = Harness::new("guard_flushing");

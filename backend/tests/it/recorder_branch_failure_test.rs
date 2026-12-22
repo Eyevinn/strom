@@ -21,12 +21,11 @@
 //! The unit tests in `branch_guard.rs` pin the return mapping, including when
 //! `FLUSHING` is passed upstream.
 //!
-//! `FLUSHING` (#1353) is covered twice: injected like the other returns, and
-//! with a real failure, two Recorders on one source of which one writes into a
-//! folder that does not exist. Both fail with `FLUSHING` passed upstream: the
-//! source pauses and the counting leg stops. The `ts_passthrough` variant of
-//! the real failure is a demonstration only: `multifilesink` answers `ERROR`
-//! there, which was contained before.
+//! `FLUSHING` (#1353) is injected like the other returns. Two more tests make a
+//! real failure, two Recorders on one source of which one writes into a folder
+//! that does not exist. What flow return that gives the failing input is not
+//! known: in the first CI run neither saw a refusal at all. A timeout there
+//! now reports what the branch did.
 //!
 //! TAMS Output is guarded the same way (#1354):
 //! `an_error_from_the_tams_branch_does_not_stop_the_source` builds it through the
@@ -488,6 +487,108 @@ fn assert_only_errors_from(pipeline: &gst::Pipeline, instance_id: &str, sink: &g
     }
 }
 
+/// DIAGNOSTIC (#1353): one element of the failing branch, as it is now.
+fn describe_element(element: &gst::Element, report: &mut String) {
+    let factory = element.factory().map(|f| f.name().to_string());
+    report.push_str(&format!(
+        "  {} ({}) state {:?} pending {:?} locked {}",
+        element.name(),
+        factory.unwrap_or_default(),
+        element.current_state(),
+        element.pending_state(),
+        element.is_locked_state(),
+    ));
+    if element.find_property("current-level-buffers").is_some() {
+        let level = element.property::<u32>("current-level-buffers");
+        report.push_str(&format!(" queued buffers {level}"));
+    }
+    for pad in element.pads() {
+        report.push_str(&format!(
+            " | pad {} linked {} last flow {:?} task {:?} flags {:?}",
+            pad.name(),
+            pad.is_linked(),
+            pad.last_flow_result(),
+            pad.task_state(),
+            pad.pad_flags(),
+        ));
+    }
+    report.push('\n');
+}
+
+/// DIAGNOSTIC (#1353): what the failing branch did instead of refusing a
+/// buffer at its input. It reads the chain from the input on, the sink's
+/// children, the bus, the buffer counts and the folder that should not exist.
+/// Remove it once a CI run has named the cause.
+fn describe_unrefused_branch(
+    pipeline: &gst::Pipeline,
+    input: &gst::Element,
+    sink: &gst::Element,
+    arrived: &AtomicU64,
+    pushed: &AtomicU64,
+    counter: &AtomicU64,
+    media_root: &std::path::Path,
+) -> String {
+    let counts = || {
+        (
+            arrived.load(Ordering::SeqCst),
+            pushed.load(Ordering::SeqCst),
+            counter.load(Ordering::Relaxed),
+        )
+    };
+    let first = counts();
+    std::thread::sleep(WINDOW);
+    let second = counts();
+    let mut report = format!(
+        "buffers (at the input, pushed by it into the branch, at the counting leg): \
+         {first:?}, {WINDOW:?} later {second:?}\n"
+    );
+
+    report.push_str("branch, from the input on:\n");
+    let mut next = Some(input.clone());
+    for _ in 0..8 {
+        let Some(element) = next.take() else {
+            break;
+        };
+        describe_element(&element, &mut report);
+        if &element == sink {
+            break;
+        }
+        next = element
+            .static_pad("src")
+            .and_then(|pad| pad.peer())
+            .and_then(|peer| peer.parent_element());
+    }
+    report.push_str("failing recorder's sink, and its children:\n");
+    describe_element(sink, &mut report);
+    if let Some(bin) = sink.downcast_ref::<gst::Bin>() {
+        for child in bin.iterate_recurse().into_iter().flatten() {
+            describe_element(&child, &mut report);
+        }
+    }
+
+    report.push_str("bus errors and warnings:\n");
+    let bus = pipeline.bus().expect("pipeline bus");
+    while let Some(msg) = bus.pop() {
+        let src = msg.src().map(|s| s.name().to_string()).unwrap_or_default();
+        let (kind, error, debug) = match msg.view() {
+            gst::MessageView::Error(e) => ("error", e.error(), e.debug()),
+            gst::MessageView::Warning(w) => ("warning", w.error(), w.debug()),
+            _ => continue,
+        };
+        report.push_str(&format!("  {kind} from {src}: {error} ({debug:?})\n"));
+    }
+
+    let folder = media_root.join("recordings").join("no_such_folder");
+    let files: Vec<PathBuf> = std::fs::read_dir(&folder)
+        .map(|dir| dir.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+        .unwrap_or_default();
+    report.push_str(&format!(
+        "the missing folder exists now: {}, files in it: {files:?}\n",
+        folder.exists()
+    ));
+    report
+}
+
 /// One live H.264 source into two real Recorders, and the counting leg. The
 /// first writes mp4 files of one second. The second, in `bad_container`, has a
 /// filename prefix in a folder that does not exist, so its file sink cannot
@@ -549,14 +650,38 @@ fn run_two_recorders_one_unwritable(
     let sink = pipeline
         .by_name(&format!("{bad_id}:{bad_sink}"))
         .expect("failing recorder has its sink");
+    // DIAGNOSTIC (#1353): what reaches the input. Test-only, so SeqCst.
+    let arrived = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&arrived);
+    input
+        .static_pad("sink")
+        .expect("input sink pad")
+        .add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            gst::PadProbeReturn::Ok
+        });
 
     let running = Stoppable(Some(pipeline.clone()));
     pipeline
         .set_state(gst::State::Playing)
         .expect("pipeline accepts PLAYING");
-    wait_until("the unwritable branch to refuse a buffer", || {
-        pushed.load(Ordering::SeqCst) >= 1 && input_src.last_flow_result().is_err()
-    });
+    // As `wait_until`, but a timeout says what the branch did instead.
+    let deadline = Instant::now() + DEADLINE;
+    while !(pushed.load(Ordering::SeqCst) >= 1 && input_src.last_flow_result().is_err()) {
+        if Instant::now() >= deadline {
+            let report = describe_unrefused_branch(
+                &pipeline,
+                &input,
+                &sink,
+                &arrived,
+                &pushed,
+                &counter,
+                tmp.path(),
+            );
+            panic!("timed out waiting for the unwritable branch to refuse a buffer\n{report}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let refusal = input_src.last_flow_result();
     crate::common::skip_notice(&format!(
         "{bad_id}: the recording branch returned {refusal:?}"
@@ -608,8 +733,8 @@ fn an_mp4_recorder_that_cannot_open_its_file_does_not_stop_the_others() {
 }
 
 /// The same with `ts_passthrough`, Live Recorder's TS mode, as the failing
-/// branch. A demonstration, not a guard for #1353: `multifilesink` does not
-/// answer `FLUSHING`. The injected `FLUSHING` test above guards this input.
+/// branch. It asserts no particular return. The injected `FLUSHING` test guards
+/// this input against passing `FLUSHING` upstream.
 #[test]
 fn a_ts_recorder_that_cannot_open_its_file_does_not_stop_the_others() {
     run_two_recorders_one_unwritable(
