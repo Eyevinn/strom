@@ -757,7 +757,7 @@ fn run_once(
         collect_into(&sink, &out, false);
         let first_pts = probe_first_pts(&pipeline);
         let streams = record_streams(&pipeline);
-        threads.install(&pipeline);
+        let _ = &threads; // revert check for #1597: demux threads not filed
         feed_appsrc(&pipeline, bytes)?;
         let deadline = Instant::now() + timeout;
         pipeline
