@@ -1329,28 +1329,27 @@ mod tests {
         export_av_missing(id, dirs, extra, &[]).0
     }
 
-    /// The same over sources that lack the pictures `missing`, also giving
-    /// the `held_frames` the group's state reports: (TAI, frames).
-    fn export_av_missing(
+    /// An offline player with audio, both outputs into appsinks, not started.
+    struct OfflineRig {
+        pipeline: gst::Pipeline,
+        video_sink: gst_app::AppSink,
+        audio_sink: gst_app::AppSink,
+        bus: gst::Bus,
+        handler: gst::glib::SignalHandlerId,
+    }
+
+    fn offline_rig(
         id: &str,
-        dirs: &[(&str, u32)],
+        flow_uuid: Uuid,
+        root: &std::path::Path,
+        source: &str,
         extra: &[(&str, PropertyValue)],
-        missing: &[(usize, std::ops::Range<u64>)],
-    ) -> (AvOut, Vec<(String, u64)>) {
-        gst::init().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        for (dir, hz) in dirs {
-            if write_av_segments_missing(root.path(), dir, *hz, 320, 240, missing).is_none() {
-                skip_for_missing_elements("the AAC elements");
-                return Default::default();
-            }
-        }
-        let flow_uuid = Uuid::new_v4();
+    ) -> OfflineRig {
         let flow_id = flow_uuid.to_string();
         let mut list = vec![
             ("_flow_id", st(&flow_id)),
-            ("_media_path", st(root.path().to_str().unwrap())),
-            (SOURCE_PROPERTY, st(dirs[0].0)),
+            ("_media_path", st(root.to_str().unwrap())),
+            (SOURCE_PROPERTY, st(source)),
             (PACING_PROPERTY, st("offline")),
             (AUDIO_PROPERTY, PropertyValue::Bool(true)),
         ];
@@ -1387,6 +1386,39 @@ mod tests {
             Uuid::nil(),
             crate::events::EventBroadcaster::default(),
         );
+        OfflineRig {
+            pipeline,
+            video_sink,
+            audio_sink,
+            bus,
+            handler,
+        }
+    }
+
+    /// The same over sources that lack the pictures `missing`, also giving
+    /// the `held_frames` the group's state reports: (TAI, frames).
+    fn export_av_missing(
+        id: &str,
+        dirs: &[(&str, u32)],
+        extra: &[(&str, PropertyValue)],
+        missing: &[(usize, std::ops::Range<u64>)],
+    ) -> (AvOut, Vec<(String, u64)>) {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        for (dir, hz) in dirs {
+            if write_av_segments_missing(root.path(), dir, *hz, 320, 240, missing).is_none() {
+                skip_for_missing_elements("the AAC elements");
+                return Default::default();
+            }
+        }
+        let flow_uuid = Uuid::new_v4();
+        let OfflineRig {
+            pipeline,
+            video_sink,
+            audio_sink,
+            bus,
+            handler,
+        } = offline_rig(id, flow_uuid, root.path(), dirs[0].0, extra);
         pipeline.set_state(gst::State::Playing).unwrap();
         // Both outputs are drained at once: each blocks when its queue is full.
         let audio_reader = std::thread::spawn(move || {
@@ -1540,6 +1572,55 @@ mod tests {
                 ("1800000001440000000".to_string(), 4),
                 ("1800000002720000000".to_string(), 7)
             ]
+        );
+    }
+
+    /// A clip that starts in the missing tail of the last segment has no
+    /// picture to show: the export fails at once and says why, and does not
+    /// wait 30 s for a segment that is already decoded.
+    #[test]
+    fn an_offline_clip_with_no_picture_to_show_fails_at_once() {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let missing = [(3, 15..25)];
+        if write_av_segments_missing(root.path(), "av", 440, 320, 240, &missing).is_none() {
+            skip_for_missing_elements("the AAC elements");
+            return;
+        }
+        let clip = [(
+            CLIPS_PROPERTY,
+            st(r#"[{"in": "1800000003:720000000", "out": "1800000003:920000000"}]"#),
+        )];
+        let OfflineRig {
+            pipeline,
+            bus,
+            handler,
+            ..
+        } = offline_rig("no_picture", Uuid::new_v4(), root.path(), "av", &clip);
+        let started = std::time::Instant::now();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let timeout = gst::ClockTime::from_seconds(20);
+        let message = bus.timed_pop_filtered(timeout, &[gst::MessageType::Error]);
+        let waited = started.elapsed();
+        pipeline.set_state(gst::State::Null).unwrap();
+        bus.disconnect(handler);
+        let error = message
+            .as_ref()
+            .and_then(|m| match m.view() {
+                gst::MessageView::Error(e) => Some(e.error().to_string()),
+                _ => None,
+            })
+            .expect("the export did not fail within 20 s");
+        assert!(
+            error.contains("gave fewer frames than its timerange")
+                && error.contains("there is no picture to show"),
+            "{}",
+            error
+        );
+        assert!(
+            waited < std::time::Duration::from_secs(15),
+            "failed only after {:?}",
+            waited
         );
     }
 
