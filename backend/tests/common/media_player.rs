@@ -19,14 +19,40 @@ pub fn run_glib_main_loop() {
 /// `x264enc` is in gstreamer1.0-plugins-ugly, `mp4mux` in -good, both
 /// installed in CI.
 pub fn write_h264_clip(dir: &std::path::Path, name: &str, frames: u32) -> String {
+    write_clip(
+        dir,
+        name,
+        &format!(
+            "videotestsrc num-buffers={} ! video/x-raw,width=160,height=90,framerate=25/1 \
+             ! x264enc tune=zerolatency key-int-max=10 ! h264parse ! mp4mux ! filesink name=out",
+            frames
+        ),
+    )
+}
+
+/// [`write_h264_clip`] with an AAC audio track of the same length.
+/// `avenc_aac` is in gstreamer1.0-libav, installed in CI.
+pub fn write_av_clip(dir: &std::path::Path, name: &str, frames: u32) -> String {
+    write_clip(
+        dir,
+        name,
+        &format!(
+            "videotestsrc num-buffers={frames} \
+             ! video/x-raw,width=160,height=90,framerate=25/1 \
+             ! x264enc tune=zerolatency key-int-max=10 ! h264parse ! mux. \
+             audiotestsrc num-buffers={frames} samplesperbuffer=1920 \
+             ! audio/x-raw,rate=48000,channels=2 ! audioconvert ! avenc_aac ! aacparse ! mux. \
+             mp4mux name=mux ! filesink name=out"
+        ),
+    )
+}
+
+/// Run `description`, which writes to a `filesink name=out`, to its end.
+fn write_clip(dir: &std::path::Path, name: &str, description: &str) -> String {
     use gstreamer::prelude::*;
     let path = dir.join(name);
-    let writer = gstreamer::parse::launch(&format!(
-        "videotestsrc num-buffers={} ! video/x-raw,width=160,height=90,framerate=25/1 \
-         ! x264enc tune=zerolatency key-int-max=10 ! h264parse ! mp4mux ! filesink name=out",
-        frames
-    ))
-    .expect("x264enc and mp4mux are installed in CI");
+    let writer = gstreamer::parse::launch(description)
+        .expect("x264enc, avenc_aac and mp4mux are installed in CI");
     writer
         .downcast_ref::<gstreamer::Bin>()
         .unwrap()

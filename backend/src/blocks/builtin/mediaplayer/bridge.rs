@@ -1278,6 +1278,7 @@ mod tests {
             is_paused: Arc::new(AtomicBool::new(false)),
             ended: AtomicBool::new(false),
             loop_playlist: AtomicBool::new(false),
+            eos_at_end: false,
             block_id: "test".to_string(),
             flow_id: uuid::Uuid::new_v4(),
             control: Mutex::new(()),

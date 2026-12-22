@@ -2947,6 +2947,7 @@ pub(crate) mod ts_timeline {
     /// (within a frame, modulo 2^33), the first audio PTS is within an audio
     /// frame of it, the video DTS (B-frames) is just before the PTS, and the
     /// segment is registered with the `ts_offset` that gives the start back.
+    /// Segment 0 may have no audio at all.
     #[test]
     fn segment_timestamps_follow_the_timerange_and_come_with_ts_offset() {
         if !required() {
@@ -2967,15 +2968,25 @@ pub(crate) mod ts_timeline {
                 apart(v_pts, start),
                 start
             );
-            let (a_pts, _) = first(ts, AUDIO_PID, &what);
-            assert!(
-                apart(a_pts, start) <= AUDIO_FRAME,
-                "{}: first audio PTS {} is {} ticks from the timerange start {}",
-                tr,
-                a_pts,
-                apart(a_pts, start),
-                start
-            );
+            // The first segment may open before the audio caps are known: the
+            // exemption of `close_at_boundary` (`audio || i == 0`, line 1844),
+            // seen on macOS in job 157380447030 (#1596).
+            if i > 0 || pes_per_pid(ts).contains_key(&AUDIO_PID) {
+                let (a_pts, _) = first(ts, AUDIO_PID, &what);
+                assert!(
+                    apart(a_pts, start) <= AUDIO_FRAME,
+                    "{}: first audio PTS {} is {} ticks from the timerange start {}",
+                    tr,
+                    a_pts,
+                    apart(a_pts, start),
+                    start
+                );
+            } else {
+                common::skip_notice(&format!(
+                    "tams ts_timeline: {}: no audio, segment 0 audio check not made (#1596)",
+                    what
+                ));
+            }
             // B-frames: the first frame is decoded before it is shown, and
             // the DTS does not underflow when it is close to a rollover.
             let v_dts = v_dts.expect("video PES has a DTS");
@@ -3041,8 +3052,31 @@ pub(crate) mod ts_timeline {
         // The DTS is before the PTS, so it is below zero: just under 2^33.
         assert!(dts > WRAP - 90_000, "DTS {} did not wrap", dts);
         assert!(pts.wrapping_sub(dts) % WRAP <= 90_000);
-        let (a_pts, _) = first(&past, AUDIO_PID, &what);
-        assert!(apart(a_pts, 0) <= AUDIO_FRAME, "audio PTS {}", a_pts);
+        // Audio is checked on the first segment that has any. Segment 0 may
+        // open before the audio caps are known: the exemption of
+        // `close_at_boundary` (`audio || i == 0`, line 1844), seen on macOS in
+        // job 157380447030 (#1596).
+        let (audio_i, (audio_tr, _, audio_ts)) = segs
+            .iter()
+            .enumerate()
+            .find(|(_, (_, _, ts))| pes_per_pid(ts).contains_key(&AUDIO_PID))
+            .expect("no segment has audio");
+        let audio_what = format!("segment {} {}", audio_i, audio_tr);
+        if audio_i > 0 {
+            common::skip_notice(&format!(
+                "tams ts_timeline: {}: no audio, audio rollover check made on {} (#1596)",
+                what, audio_what
+            ));
+        }
+        let mut audio_past = audio_ts.to_vec();
+        strom::tams::ts_rebase::rebase(&mut audio_past, Some(VIDEO_PID), 0).unwrap();
+        let (a_pts, _) = first(&audio_past, AUDIO_PID, &audio_what);
+        assert!(
+            apart(a_pts, 0) <= AUDIO_FRAME,
+            "{}: audio PTS {}",
+            audio_what,
+            a_pts
+        );
         for (_, p, d) in pes_timestamps(&past) {
             assert!(p < WRAP && d.is_none_or(|d| d < WRAP));
         }

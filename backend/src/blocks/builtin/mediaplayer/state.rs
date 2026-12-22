@@ -60,6 +60,9 @@ pub struct MediaPlayerState {
     pub ended: AtomicBool,
     /// Whether to loop the playlist
     pub loop_playlist: AtomicBool,
+    /// Whether the outputs get EOS once a playlist that does not loop has
+    /// played to its end. Always false for a stinger clip source.
+    pub eos_at_end: bool,
     /// Block ID for event broadcasting
     pub block_id: String,
     /// Flow ID for event broadcasting
@@ -571,19 +574,39 @@ impl MediaPlayerState {
         }
         // Marked here, not in `next_locked`: a `next` on the last file fails
         // the same way while that file still plays.
-        {
+        let at_end = {
             let pl = self
                 .playlist
                 .read()
                 .map_err(|e| format!("Lock error: {}", e))?;
-            if !self.loop_playlist.load(Ordering::SeqCst)
+            let at_end = !self.loop_playlist.load(Ordering::SeqCst)
                 && !pl.files.is_empty()
-                && pl.current_index + 1 >= pl.files.len()
-            {
+                && pl.current_index + 1 >= pl.files.len();
+            if at_end {
                 self.ended.store(true, Ordering::SeqCst);
             }
+            at_end
+        };
+        if at_end && self.eos_at_end {
+            self.end_outputs();
+            return Err("End of playlist".to_string());
         }
         self.next_locked().map(|()| true)
+    }
+
+    /// Send EOS on every output. Each `appsrc` sends it after what it still
+    /// holds, so the last frames go out first.
+    fn end_outputs(&self) {
+        for appsrc in self.video_appsrcs.iter().chain(&self.audio_appsrcs) {
+            if let Err(e) = appsrc.end_of_stream() {
+                warn!(
+                    "Media Player {}: could not end {}: {:?}",
+                    self.block_id,
+                    appsrc.name(),
+                    e
+                );
+            }
+        }
     }
 
     /// Go to the previous file.
@@ -1041,10 +1064,11 @@ impl MediaPlayerState {
     /// cue of the next clip flushes it instead, which clears the EOS and
     /// starts it again; that clip then negotiates afresh. The flush is local
     /// to this output's branches: a mixer takes a flush on one sink pad
-    /// without passing it on. A healthy output is left alone; this player
-    /// never ends its outputs itself, so one at EOS has stopped. An output
-    /// that is not linked is left alone too: a flush cannot link it. Returns
-    /// whether it restarted any.
+    /// without passing it on. A healthy output is left alone. This player
+    /// ends its outputs itself only with `eos_at_end`, which a stinger clip
+    /// source never has, so one at EOS here has stopped. An output that is
+    /// not linked is left alone too: a flush cannot link it. Returns whether
+    /// it restarted any.
     fn restart_stopped_outputs(&self) -> bool {
         let mut restarted = false;
         for appsrc in self.video_appsrcs.iter().chain(&self.audio_appsrcs) {
