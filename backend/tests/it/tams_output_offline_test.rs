@@ -748,7 +748,10 @@ fn a_slow_gateway_holds_the_producer_back_and_parks_nothing() {
     let (gateway, registered, _segments, _recorded) =
         start_gateway(&runtime, Duration::from_millis(500));
     let write = OfflineWrite::new(&gateway, 200, 100, "1700000000:0");
+    let starting = Instant::now();
     write.start(&runtime);
+    // Not part of `eos`, though the producer already runs during it.
+    let start_call = starting.elapsed();
     let eos = write
         .wait_for_eos(Duration::from_secs(120))
         .expect("the pipeline reached EOS");
@@ -758,6 +761,24 @@ fn a_slow_gateway_holds_the_producer_back_and_parks_nothing() {
         "slow gateway: EOS after {} ms, {} parked before the stop",
         eos.as_millis(),
         parked.len()
+    );
+    write.stop();
+    wait_for_registrations(&registered, Duration::from_secs(60));
+    let flows = tams_flows(&registered);
+    let ranges = flows
+        .first()
+        .map(|f| ranges_of(&registered, f))
+        .unwrap_or_default();
+    // #1641: how long the producer is held back depends on how many segments
+    // the file was cut into (the channel takes the first ones without a wait),
+    // so print that before anything is asserted about the hold.
+    let lengths: Vec<u64> = ranges.iter().map(|(s, e)| (e - s) / 1_000_000).collect();
+    let _ = writeln!(
+        std::io::stderr(),
+        "slow gateway: start took {} ms, {} segments registered, lengths in ms {:?}",
+        start_call.as_millis(),
+        ranges.len(),
+        lengths
     );
     assert!(
         parked.is_empty(),
@@ -769,11 +790,7 @@ fn a_slow_gateway_holds_the_producer_back_and_parks_nothing() {
         "EOS after {:?}: the producer was not held back by the uploads",
         eos
     );
-    write.stop();
-    wait_for_registrations(&registered, Duration::from_secs(60));
-    let flows = tams_flows(&registered);
     assert_eq!(flows.len(), 1);
-    let ranges = ranges_of(&registered, &flows[0]);
     assert!(ranges.len() >= 15, "segments: {}", ranges.len());
     for pair in ranges.windows(2) {
         assert_eq!(pair[0].1, pair[1].0, "gap or overlap: {:?}", ranges);
