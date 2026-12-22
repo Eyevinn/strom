@@ -21,13 +21,14 @@
 //! complete after the last segment is registered, without a stop; failed, with
 //! nothing parked, when the gateway refuses the registrations; never in live
 //! mode, and not for a flow stopped before its end of stream. In MP4 it comes
-//! after the last segment of every essence flow.
+//! after the last segment of every essence flow. With `retention_s`, retention
+//! stops when the input ends.
 //!
 //! The gateway is a stub on a local port, as in `tams_output_test`.
 
 use crate::common;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::routing::{post, put};
 use axum::{Json, Router};
 use std::collections::HashMap;
@@ -37,6 +38,7 @@ use std::time::{Duration, Instant};
 use strom::blocks::builtin::tams_output::{segment_dir, TamsOutputBuilder};
 use strom::blocks::{BlockBuildContext, BlockBuilder};
 use strom::events::EventBroadcaster;
+use strom::tams::retention;
 use strom::tams::tai_mapping::HostTai;
 use strom_types::events::TamsWriteResult;
 use strom_types::{PropertyValue, StromEvent};
@@ -87,6 +89,17 @@ struct Recorded {
     /// Each flow registration body (`PUT /flows/{id}`), in order.
     flows: Arc<Mutex<Vec<serde_json::Value>>>,
     ts_offsets: TsOffsets,
+    /// Each `DELETE /flows/{id}/segments` (retention), in order.
+    deletes: Arc<Mutex<Vec<Delete>>>,
+}
+
+/// One segment deletion the stub was asked for.
+#[derive(Clone, Debug)]
+struct Delete {
+    flow_id: String,
+    timerange: String,
+    /// How many segments were registered when it arrived.
+    registered_before: usize,
 }
 
 #[derive(Clone)]
@@ -184,6 +197,19 @@ fn start_gateway_with(
                     s.recorded.ts_offsets.lock().unwrap().push((tr.clone(), off));
                     s.registered.lock().unwrap().push((id, tr));
                     axum::http::StatusCode::CREATED
+                },
+            )
+            .delete(
+                |State(s): State<Stub>,
+                 Path(id): Path<String>,
+                 Query(q): Query<HashMap<String, String>>| async move {
+                    let registered_before = s.registered.lock().unwrap().len();
+                    s.recorded.deletes.lock().unwrap().push(Delete {
+                        flow_id: id,
+                        timerange: q.get("timerange").cloned().unwrap_or_default(),
+                        registered_before,
+                    });
+                    axum::http::StatusCode::ACCEPTED
                 },
             ),
         )
@@ -284,20 +310,59 @@ impl OfflineWrite {
     /// into a TAMS Output with `segment_ms` segments, in offline mode with
     /// `start_tai` (a TAMS timestamp; empty = host TAI at the first buffer).
     fn new(gateway: &str, segment_ms: u64, frames: i32, start_tai: &str) -> Self {
-        Self::build(gateway, segment_ms, frames, start_tai, true, "mpegts", true)
+        Self::build(
+            gateway,
+            segment_ms,
+            frames,
+            start_tai,
+            true,
+            "mpegts",
+            true,
+            0,
+        )
+    }
+
+    /// [`OfflineWrite::new`] with a rolling buffer of `retention_s` seconds.
+    fn new_with_retention(
+        gateway: &str,
+        segment_ms: u64,
+        frames: i32,
+        start_tai: &str,
+        retention_s: u64,
+    ) -> Self {
+        Self::build(
+            gateway,
+            segment_ms,
+            frames,
+            start_tai,
+            true,
+            "mpegts",
+            true,
+            retention_s,
+        )
     }
 
     /// [`OfflineWrite::new`] in MP4: one TAMS flow per essence. Without
     /// `audio` the block has the video track only.
     fn new_mp4(gateway: &str, segment_ms: u64, frames: i32, start_tai: &str, audio: bool) -> Self {
-        Self::build(gateway, segment_ms, frames, start_tai, true, "mp4", audio)
+        Self::build(
+            gateway,
+            segment_ms,
+            frames,
+            start_tai,
+            true,
+            "mp4",
+            audio,
+            0,
+        )
     }
 
     /// The same pipeline with offline mode off and live sources.
     fn new_live(gateway: &str, segment_ms: u64, frames: i32) -> Self {
-        Self::build(gateway, segment_ms, frames, "", false, "mpegts", true)
+        Self::build(gateway, segment_ms, frames, "", false, "mpegts", true, 0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         gateway: &str,
         segment_ms: u64,
@@ -306,6 +371,7 @@ impl OfflineWrite {
         offline: bool,
         container: &str,
         with_audio: bool,
+        retention_s: u64,
     ) -> Self {
         let pipeline = gst::Pipeline::new();
         let instance_id = format!("tams_offline_{}", uuid::Uuid::new_v4().simple());
@@ -320,6 +386,7 @@ impl OfflineWrite {
             ),
             ("offline", PropertyValue::Bool(offline)),
             ("offline_start_tai", PropertyValue::String(start_tai.into())),
+            ("retention_s", PropertyValue::UInt(retention_s)),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
@@ -1038,6 +1105,94 @@ fn an_offline_write_reports_complete_after_its_last_segment() {
             .count(),
         0
     );
+    runtime.shutdown_background();
+}
+
+/// With `retention_s`, an offline write is trimmed while it runs and no longer
+/// once its input has ended, although the pipeline stays PLAYING (#1619). The
+/// media is from 2023, far outside the window, so a retention task that lived
+/// as long as the pipeline would go on deleting it after `complete`.
+#[test]
+fn an_offline_write_with_retention_stops_deleting_when_its_input_ends() {
+    if !ready() {
+        return;
+    }
+    const RETENTION_S: u64 = 30;
+    // The wait between two deletion rounds: 5 s for this window.
+    let round = retention::interval(Duration::from_secs(RETENTION_S));
+    let runtime = runtime();
+    // Slow uploads keep the write going well past the first round, which is
+    // sent as soon as the pipeline starts.
+    let (gateway, registered, _segments, recorded) =
+        start_gateway(&runtime, Duration::from_millis(200));
+    let write = OfflineWrite::new_with_retention(&gateway, 500, 75, "1700000000:0", RETENTION_S);
+    let mut rx = write.events.subscribe();
+
+    // Stage 1: the write runs to its end.
+    write.start(&runtime);
+    assert!(
+        write.wait_for_eos(Duration::from_secs(60)).is_some(),
+        "stage 1: no EOS within 60 s"
+    );
+    let events = events_until_finished(&mut rx, 1, Duration::from_secs(30));
+    assert!(
+        matches!(
+            events.last(),
+            Some(StromEvent::TamsWriteFinished {
+                result: TamsWriteResult::Complete,
+                ..
+            })
+        ),
+        "stage 1: the write did not complete: {:?}",
+        events.last()
+    );
+
+    // Stage 2: retention was active during the write, on this flow, and what
+    // it asked to delete covers everything that was written.
+    let mux = derived_id(&write.instance_id, "mux");
+    let ranges = ranges_of(&registered, &mux);
+    let during = recorded.deletes.lock().unwrap().clone();
+    let first = during
+        .first()
+        .expect("stage 2: retention sent no DELETE before complete");
+    assert_eq!(first.flow_id, mux, "stage 2: {:?}", first);
+    assert!(
+        first.registered_before < ranges.len(),
+        "stage 2: the first DELETE came after the last segment: {:?}",
+        first
+    );
+    let cutoff = first
+        .timerange
+        .strip_prefix('_')
+        .and_then(|t| t.strip_suffix(')'))
+        .map(ts_ns)
+        .expect("stage 2: an open-start timerange");
+    let written_end = ranges.last().expect("stage 2: no segments").1;
+    assert!(
+        cutoff > written_end,
+        "stage 2: the written media is inside the window: {:?}",
+        first
+    );
+
+    // Stage 3: PLAYING for two more rounds, with no DELETE. A round that began
+    // just before the input ended gets 1 s to arrive first.
+    std::thread::sleep(Duration::from_secs(1));
+    let at_complete = recorded.deletes.lock().unwrap().len();
+    std::thread::sleep(round * 2 + Duration::from_secs(1));
+    assert_eq!(
+        write.pipeline.current_state(),
+        gst::State::Playing,
+        "stage 3: the pipeline is not PLAYING"
+    );
+    let all = recorded.deletes.lock().unwrap().clone();
+    assert_eq!(
+        all.len(),
+        at_complete,
+        "stage 3: retention went on after the input ended: {:?}",
+        &all[at_complete..]
+    );
+
+    write.stop();
     runtime.shutdown_background();
 }
 
