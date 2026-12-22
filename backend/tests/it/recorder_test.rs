@@ -451,8 +451,8 @@ mod ts_passthrough_idle {
     }
 }
 
-/// The size and time limits of a `ts_passthrough` recorder, which set the
-/// `next-file` mode of its `multifilesink` (#1684).
+/// The size and time limits of a `ts_passthrough` recorder, and their absence,
+/// which set the `next-file` mode of its `multifilesink` (#1684, #1685).
 mod ts_passthrough_split {
     use super::*;
 
@@ -471,6 +471,32 @@ mod ts_passthrough_split {
             .link(&rec.input("ts_input"))
             .expect("link muxer into recorder");
         play_to_eos(&pipeline);
+    }
+
+    #[test]
+    fn ts_passthrough_without_a_limit_writes_one_file() {
+        if !plugins_available() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pipeline = gst::Pipeline::new();
+        let rec = add_recorder(
+            &pipeline,
+            "ts_one",
+            tmp.path(),
+            &[
+                ("container", PropertyValue::String("ts_passthrough".into())),
+                ("max_size_time_secs", PropertyValue::UInt(0)),
+                ("max_size_mb", PropertyValue::UInt(0)),
+            ],
+        );
+        let mux = b_frame_ts_source(&pipeline, BROKEN_TS_FRAMES, "snow");
+        let (ts, fed) = break_ts_midway(&pipeline, &mux);
+        ts.link(&rec.input("ts_input"))
+            .expect("link TS into recorder");
+        play_to_eos(&pipeline);
+        assert_one_whole_ts_file(&recordings(tmp.path(), "ts_one"), &fed);
     }
 
     #[test]
