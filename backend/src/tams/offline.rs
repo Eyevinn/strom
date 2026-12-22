@@ -14,8 +14,9 @@
 //!   ([`OfflineGate::wait_for_room`] on the streaming thread before a sample
 //!   enters the segmenter, [`OfflineGate::send_waiting`] on the segmenter's
 //!   finisher thread), so a file goes as fast as the encoders and the upload
-//!   take it. The offline channel is short ([`OFFLINE_CHANNEL_CAPACITY`]), so
-//!   that this also bounds the segment files waiting on disk.
+//!   take it. The offline channel is short ([`OFFLINE_CHANNEL_CAPACITY`]), and
+//!   the fragments queued on the finisher count against its room, so that this
+//!   also bounds the segment files waiting on disk.
 //! - **Essence skew.** Nothing paces video against audio, so the segmenter
 //!   waits for a lagging essence over several segments
 //!   ([`crate::tams::segmenter::Skew::UNPACED`]).
@@ -143,12 +144,15 @@ pub enum Room {
 }
 
 /// The room in the channel behind `tx`, which is held weakly so that a wait
-/// never keeps the channel open.
-pub fn room_in(tx: &WeakSender<FragmentReady>) -> Room {
+/// never keeps the channel open. `queued` is the number of fragments on their
+/// way to the channel ([`crate::tams::segmenter::Segmenter::finishing`]):
+/// each takes a slot of the room. Without them the producer runs ahead while
+/// the finisher works, and a stop parks what has queued up (#1641).
+pub fn room_in(tx: &WeakSender<FragmentReady>, queued: usize) -> Room {
     match tx.upgrade() {
         None => Room::Closed,
         Some(tx) if tx.is_closed() => Room::Closed,
-        Some(tx) if tx.capacity() == 0 => Room::Full,
+        Some(tx) if tx.capacity() <= queued => Room::Full,
         Some(_) => Room::Free,
     }
 }
@@ -396,13 +400,28 @@ mod tests {
     fn room_follows_the_channel() {
         let (tx, rx) = tokio::sync::mpsc::channel::<FragmentReady>(1);
         let weak = tx.downgrade();
-        assert_eq!(room_in(&weak), Room::Free);
+        assert_eq!(room_in(&weak, 0), Room::Free);
         tx.try_send(fragment(0)).unwrap();
-        assert_eq!(room_in(&weak), Room::Full);
+        assert_eq!(room_in(&weak, 0), Room::Full);
         drop(rx);
-        assert_eq!(room_in(&weak), Room::Closed);
+        assert_eq!(room_in(&weak, 0), Room::Closed);
         drop(tx);
-        assert_eq!(room_in(&weak), Room::Closed);
+        assert_eq!(room_in(&weak, 0), Room::Closed);
+    }
+
+    #[test]
+    fn fragments_queued_on_the_finisher_take_room() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<FragmentReady>(2);
+        let weak = tx.downgrade();
+        assert_eq!(room_in(&weak, 1), Room::Free);
+        // The channel is empty, but what is queued will fill it.
+        assert_eq!(room_in(&weak, 2), Room::Full);
+        assert_eq!(room_in(&weak, 3), Room::Full);
+        tx.try_send(fragment(0)).unwrap();
+        assert_eq!(room_in(&weak, 0), Room::Free);
+        assert_eq!(room_in(&weak, 1), Room::Full);
+        rx.try_recv().unwrap();
+        assert_eq!(room_in(&weak, 1), Room::Free);
     }
 
     #[test]

@@ -1680,7 +1680,7 @@ fn build_flow_chain(
                         }
                         if let Some((gate, room_tx)) = &room {
                             gate.wait_for_room(
-                                || room_in(room_tx),
+                                || room_in(room_tx, on_sample.finishing()),
                                 || element_is_up(sink.upcast_ref()),
                             );
                         }

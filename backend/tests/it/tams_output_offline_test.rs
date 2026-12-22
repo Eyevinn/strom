@@ -8,7 +8,8 @@
 //! - with no start given, the timerange starts at host TAI;
 //! - two flows at once write two sources and do not mix them;
 //! - a gateway that answers slowly makes the producer wait: the pipeline's EOS
-//!   comes late and nothing is parked on disk while the flow runs;
+//!   comes late and nothing is parked on disk, while the flow runs or at a stop
+//!   after the write has finished;
 //! - a stop while the producer waits ends in time, with the stop drains and
 //!   without them (a pipeline set to NULL or dropped, which takes no drain).
 //!
@@ -513,6 +514,18 @@ impl OfflineWrite {
         }
     }
 
+    /// The segment files on disk now: waiting for the upload, being written
+    /// or parked.
+    fn segment_files(&self) -> usize {
+        let dir = segment_dir(&self.gateway, &self.instance_id, "mux");
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "ts"))
+            .count()
+    }
+
     /// The segments parked for the drainer so far, from the server's parking
     /// index: what the write gave up on, not what waits for its upload.
     fn parked(&self) -> Vec<std::path::PathBuf> {
@@ -890,12 +903,14 @@ fn span_ms(start_ns: u64, end_ns: u64) -> (i64, u64) {
 /// A gateway that takes 500 ms per upload, against 200 ms segments: the
 /// uploads cannot keep up. In offline mode the producer waits, so the
 /// pipeline's EOS comes late (production was held back by the uploads) and
-/// nothing is parked while the flow runs. Without the wait the 4 s file would
-/// be produced in about a second and, with the 8-fragment offline channel
-/// full, the finished fragments would be parked on disk.
+/// nothing is parked. Without the wait the 4 s file would be produced in about
+/// a second and, with the 8-fragment offline channel full, the finished
+/// fragments would be parked on disk.
 ///
-/// "Parks nothing" is read before the stop: a fragment handed back by the
-/// stop is parked by design, so the files on disk after it say nothing.
+/// The stop comes after `TamsWriteFinished`: a fragment still on its way to
+/// the uploader at a stop is parked by design. The producer's wait counts the
+/// fragments queued on the segmenter's finisher too, so that EOS does not come
+/// while many of them are still queued (#1641).
 #[test]
 fn a_slow_gateway_holds_the_producer_back_and_parks_nothing() {
     if !ready() {
@@ -905,6 +920,7 @@ fn a_slow_gateway_holds_the_producer_back_and_parks_nothing() {
     let (gateway, registered, _segments, _recorded) =
         start_gateway(&runtime, Duration::from_millis(500));
     let write = OfflineWrite::new(&gateway, 200, 100, "1700000000:0");
+    let mut rx = write.events.subscribe();
     let starting = Instant::now();
     write.start(&runtime);
     // Not part of `eos`, though the producer already runs during it.
@@ -912,11 +928,22 @@ fn a_slow_gateway_holds_the_producer_back_and_parks_nothing() {
     let eos = write
         .wait_for_eos(Duration::from_secs(120))
         .expect("the pipeline reached EOS");
+    // How far the producer is ahead of the uploads (#1641).
+    let files_at_eos = write.segment_files();
+    let registered_at_eos = registered.lock().unwrap().len();
+    let _ = writeln!(
+        std::io::stderr(),
+        "slow gateway: EOS after {} ms, {} segments registered and {} segment files \
+         on disk at EOS",
+        eos.as_millis(),
+        registered_at_eos,
+        files_at_eos
+    );
+    let events = events_until_finished(&mut rx, 1, Duration::from_secs(60));
     let parked = write.parked();
     let _ = writeln!(
         std::io::stderr(),
-        "slow gateway: EOS after {} ms, {} parked before the stop",
-        eos.as_millis(),
+        "slow gateway: {} parked before the stop",
         parked.len()
     );
     write.stop();
@@ -930,7 +957,7 @@ fn a_slow_gateway_holds_the_producer_back_and_parks_nothing() {
     // anything is asserted. The count is of segments registered after the
     // stop, not of segments cut: a segment can be cut and not registered. The
     // starts show where one is missing, and the parked list whether the stop
-    // parked it (a diagnostic only; nothing is asserted about that list).
+    // parked it.
     let spans: Vec<(i64, u64)> = ranges.iter().map(|&(s, e)| span_ms(s, e)).collect();
     let _ = writeln!(
         std::io::stderr(),
@@ -952,9 +979,25 @@ fn a_slow_gateway_holds_the_producer_back_and_parks_nothing() {
         parked_after
     );
     assert!(
+        matches!(
+            events.last(),
+            Some(StromEvent::TamsWriteFinished {
+                result: TamsWriteResult::Complete,
+                ..
+            })
+        ),
+        "the write did not end complete: {:?}",
+        events.last()
+    );
+    assert!(
         parked.is_empty(),
         "segments parked while the flow ran: {:?}",
         parked
+    );
+    assert!(
+        parked_after.is_empty(),
+        "segments parked by the stop after the write finished: {:?}",
+        parked_after
     );
     assert!(
         eos >= Duration::from_secs(3),
