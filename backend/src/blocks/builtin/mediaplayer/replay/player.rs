@@ -2102,7 +2102,10 @@ mod tests {
         // The clip began before the hole: hold its picture, stored or pushed.
         assert_eq!(pick(&store, t, 0, None), Some((S, Some(960 * MS))));
         let last = (920 * MS, gst::Buffer::new());
-        assert_eq!(pick(&store, t, 1040 * MS, Some(&last)), Some((S, Some(920 * MS))));
+        assert_eq!(
+            pick(&store, t, 1040 * MS, Some(&last)),
+            Some((S, Some(920 * MS)))
+        );
         // The clip begins on the missing frames: the first one there is.
         assert_eq!(pick(&store, t, 1040 * MS, None), Some((S, Some(1200 * MS))));
         // Past the last frame of the segment, with nothing of the clip to
