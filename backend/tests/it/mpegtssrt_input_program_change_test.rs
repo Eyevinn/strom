@@ -12,11 +12,10 @@
 //! are driven here.
 
 use crate::common;
+use crate::common::bounded::{run_bounded, Progress};
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::mpegtssrt_input::MpegTsSrtInputBuilder;
 use strom::blocks::BlockBuilder;
@@ -54,31 +53,6 @@ fn caller(port: u16, mux_pad: &str) -> gst::Pipeline {
         .expect("caller pipeline should parse")
         .downcast::<gst::Pipeline>()
         .expect("parse::launch returns a pipeline")
-}
-
-/// How long the whole scenario may take. Every wait in it is bounded to a few seconds, so a run
-/// that passes this is stuck in a call that has no bound of its own (a `set_state`, or the block
-/// build). Well under the 25 minute job limit, so a hang costs one test and not the job (#1523).
-const SCENARIO_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// What the scenario is doing, readable from the test thread while the scenario thread is stuck.
-/// Written only between steps, never from a pad probe: the probe keeps to its atomic counter.
-struct Progress {
-    stage: Mutex<&'static str>,
-    buffers: Arc<AtomicU64>,
-}
-
-impl Progress {
-    fn new() -> Self {
-        Self {
-            stage: Mutex::new("not started"),
-            buffers: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    fn at(&self, stage: &'static str) {
-        *self.stage.lock().unwrap() = stage;
-    }
 }
 
 /// Run caller A on audio PID 0x41, stop it, then run caller B on 0x42. Returns
@@ -122,7 +96,7 @@ fn buffers_across_pid_change(decode: bool, progress: &Progress) -> (u64, u64, Op
         .link(&sink)
         .expect("link audio output to fakesink");
 
-    let buffers = progress.buffers.clone();
+    let buffers = progress.count_buffers();
     let counter = buffers.clone();
     audio_output
         .static_pad("src")
@@ -193,37 +167,6 @@ fn buffers_across_pid_change(decode: bool, progress: &Progress) -> (u64, u64, Op
     (from_a, from_b, error)
 }
 
-/// Run the scenario on its own thread and wait for it with a bound. On timeout, panic naming the
-/// stage it is stuck in. The stuck thread is left behind: it cannot be cancelled, and the test
-/// binary exits when the run ends.
-fn buffers_across_pid_change_bounded(decode: bool) -> (u64, u64, Option<String>) {
-    let mode = if decode { "decode" } else { "passthrough" };
-    let progress = Arc::new(Progress::new());
-    let (tx, rx) = std::sync::mpsc::channel();
-    let worker = {
-        let progress = progress.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(buffers_across_pid_change(decode, &progress));
-        })
-    };
-
-    match rx.recv_timeout(SCENARIO_TIMEOUT) {
-        Ok(result) => result,
-        Err(RecvTimeoutError::Timeout) => panic!(
-            "{mode}: still in stage \"{}\" after {}s ({} buffer(s) reached the block output); \
-             a call with no timeout of its own is stuck (#1523)",
-            progress.stage.lock().unwrap(),
-            SCENARIO_TIMEOUT.as_secs(),
-            progress.buffers.load(Ordering::Relaxed)
-        ),
-        // The scenario thread panicked before it sent: surface its own message.
-        Err(RecvTimeoutError::Disconnected) => match worker.join() {
-            Err(panic) => std::panic::resume_unwind(panic),
-            Ok(()) => panic!("{mode}: scenario thread ended without a result"),
-        },
-    }
-}
-
 /// At ~47 AAC frames a second, a working caller B reaches this well inside
 /// the three seconds it is given, and the test stops watching once it has.
 /// The regression delivers one buffer, then nothing.
@@ -237,7 +180,8 @@ fn assert_survives_pid_change(decode: bool) {
     }
 
     let mode = if decode { "decode" } else { "passthrough" };
-    let (from_a, from_b, error) = buffers_across_pid_change_bounded(decode);
+    let (from_a, from_b, error) =
+        run_bounded(move |progress| buffers_across_pid_change(decode, progress));
 
     assert!(
         from_a > 0,

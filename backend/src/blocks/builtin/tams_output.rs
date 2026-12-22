@@ -41,6 +41,7 @@ use crate::tams::uploader::{
     new_run, new_tail_slot, park_on_disk, segment_file_name, spawn_uploader, FragmentReady,
     MediaEnd, PadMediaEnd, ParkTarget, SharedDetected, TailFragment, TrackEssence,
 };
+use crate::tams::write_report::{ChainWrite, WriteReport};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -607,6 +608,31 @@ impl BlockBuilder for TamsOutputBuilder {
             &written_flow_ids(&key, container, num_video, num_audio),
         )?;
 
+        // Offline mode reports the end of the write, once for the block: on its
+        // multi flow, or on the only essence flow (an MP4 block with one track).
+        let write_report = offline.map(|_| {
+            let (tams_flow, tams_source) =
+                if container == Container::Mp4 && num_video + num_audio == 1 {
+                    let tag = if num_video == 1 {
+                        Essence::Video.tag()
+                    } else {
+                        Essence::Audio(0).tag()
+                    };
+                    (
+                        derive_id(&key, &tag),
+                        derive_id(&key, &format!("{}-source", tag)),
+                    )
+                } else {
+                    (derive_id(&key, "mux"), source_id.clone())
+                };
+            let chains = match container {
+                Container::Mp4 => num_video + num_audio,
+                Container::MpegTs => 1,
+            };
+            WriteReport::new(instance_id.to_string(), tams_source, tams_flow, chains)
+        });
+        let chain_write = || write_report.clone().map(ChainWrite::new);
+
         let mut elements: Vec<(String, gst::Element)> = Vec::new();
 
         match container {
@@ -660,6 +686,7 @@ impl BlockBuilder for TamsOutputBuilder {
                         vec![MuxStream::default()],
                         retention,
                         offline,
+                        chain_write(),
                         &mut elements,
                     )?;
                 }
@@ -700,6 +727,7 @@ impl BlockBuilder for TamsOutputBuilder {
                         }],
                         retention,
                         offline,
+                        chain_write(),
                         &mut elements,
                     )?;
                 }
@@ -830,6 +858,7 @@ impl BlockBuilder for TamsOutputBuilder {
                     streams,
                     retention,
                     offline,
+                    chain_write(),
                     &mut elements,
                 )?;
             }
@@ -908,6 +937,7 @@ fn build_flow_chain(
     mux_streams: Vec<MuxStream>,
     retention: Option<std::time::Duration>,
     offline: Option<Offline>,
+    write: Option<Arc<ChainWrite>>,
     elements: &mut Vec<(String, gst::Element)>,
 ) -> Result<(), BlockBuildError> {
     if inputs.is_empty() {
@@ -1245,6 +1275,10 @@ fn build_flow_chain(
             Ok(c) => c,
             Err(e) => {
                 error!("TAMS {}: failed to build gateway client: {:#}", block_id, e);
+                if let Some(write) = &write {
+                    let reason = "the gateway client could not be built";
+                    write.report.fail(&events, flow_id, reason);
+                }
                 return;
             }
         };
@@ -1263,7 +1297,8 @@ fn build_flow_chain(
         // What a segment parked from the streaming side is meant for.
         let park_target = ParkTarget::new(client.base_url(), &spec.flow_id);
         // Rolling buffer: delete this flow's segments older than the window,
-        // for as long as the chain runs (its sender lives with the segmenter).
+        // for as long as the chain runs (its sender lives with the segmenter,
+        // which in offline mode lets it go at end of stream).
         if let Some(window) = retention {
             let alive = tx.downgrade();
             let tai = HostTai::new();
@@ -1295,6 +1330,7 @@ fn build_flow_chain(
             segment_ns,
             run,
             retention.map_or(0, |w| w.as_secs()),
+            write.clone(),
         );
 
         // Per-block timeline: TAI = running time + offset. A fragment whose first
@@ -1315,7 +1351,11 @@ fn build_flow_chain(
         // An MPEG-TS segment's timestamps are the flow time at 90 kHz modulo
         // 2^33, and it is registered with the `ts_offset` for them.
         let mpegts = container == Container::MpegTs;
+        let open_write = write.clone();
         let on_open = move |req: OpenRequest<'_>| -> OpenDecision {
+            if let Some(write) = &open_write {
+                write.segment_opened();
+            }
             let element = Some(req.element.clone());
             let fragment_id = req.fragment_id;
             let buffer = req.sample.buffer_owned();
@@ -1528,7 +1568,15 @@ fn build_flow_chain(
         // Weak, for the finisher thread's wait: an appsink of this chain says
         // whether the pipeline is still up (see `element_is_up`).
         let deliver_sink = sinks.first().map(|s| s.downgrade());
+        let deliver_write = write.clone();
         let deliver = move |ready: FragmentReady| {
+            // A failed offline write takes no more segments and parks none.
+            if let Some(write) = &deliver_write {
+                if write.report.failed() {
+                    let _ = std::fs::remove_file(&ready.path);
+                    return;
+                }
+            }
             // Offline mode waits for room instead of parking (this is the
             // finisher thread, not a streaming thread). The fragment comes back
             // only when the channel is closed or the flow is stopping, and then
@@ -1551,6 +1599,14 @@ fn build_flow_chain(
             };
             let full = matches!(e, tokio::sync::mpsc::error::TrySendError::Full(_));
             let ready = e.into_inner();
+            if let Some(write) = &deliver_write {
+                if write.report.failed() {
+                    let _ = std::fs::remove_file(&ready.path);
+                    return;
+                }
+                // Parked for the drainer: this run cannot report it complete.
+                write.report.abandon();
+            }
             let (label, overflowed, target) = (
                 deliver_label.clone(),
                 overflowed.clone(),
@@ -1598,6 +1654,10 @@ fn build_flow_chain(
             // No real-time pacing: one essence can be segments ahead.
             segmenter.set_skew(Skew::UNPACED);
         }
+        if let Some(write) = &write {
+            let ended = write.clone();
+            segmenter.set_on_end(Box::new(move || ended.end_of_stream()));
+        }
         if let Ok(mut slot) = segmenter_slot.lock() {
             *slot = Some(Arc::downgrade(&segmenter));
         }
@@ -1608,10 +1668,16 @@ fn build_flow_chain(
             // channel, holding no lock. Weak, so that it keeps the channel
             // open for nobody.
             let room = offline_gate.clone().map(|gate| (gate, room_tx.clone()));
+            let sample_write = write.clone();
             sink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |sink| {
                         let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                        // A failed offline write: the rest of the input is
+                        // dropped here.
+                        if sample_write.as_ref().is_some_and(|w| w.report.failed()) {
+                            return Ok(gst::FlowSuccess::Ok);
+                        }
                         if let Some((gate, room_tx)) = &room {
                             gate.wait_for_room(
                                 || room_in(room_tx),
@@ -2098,14 +2164,14 @@ fn tams_output_definition() -> BlockDefinition {
             simple_prop(
                 RETENTION_S,
                 "Retention (s)",
-                "Rolling buffer in seconds: delete this block's TAMS segments older than this (min 30; 0 = keep all). Runs while the flow runs.",
+                "Rolling buffer in seconds: delete this block's TAMS segments older than this (min 30; 0 = keep all). Runs while the flow runs; in offline mode it stops when the input ends, and what is in the store then stays there.",
                 PropertyType::Int,
                 PropertyValue::Int(0),
             ),
             simple_prop(
                 OFFLINE,
                 "Offline",
-                "Write a file into the store faster than real time (a Media Player in Playlist mode with sync off). Segment times are the start TAI plus the media's running time, with no re-anchoring against the host clock, and a full upload queue makes the producer wait instead of parking segments on disk. Leave off for live input.",
+                "Write a file into the store faster than real time (a Media Player in Playlist mode with sync off). Segment times are the start TAI plus the media's running time, with no re-anchoring against the host clock, and a full upload queue makes the producer wait instead of parking segments on disk. A segment that still fails after its retries ends the write instead of being parked. The end of the write, complete or failed, is sent as a TamsWriteFinished event. Leave off for live input.",
                 PropertyType::Bool,
                 PropertyValue::Bool(false),
             ),

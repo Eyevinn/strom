@@ -16542,6 +16542,68 @@
           },
           {
             "type": "object",
+            "description": "TAMS Output block in offline mode finished its write, complete or failed",
+            "required": [
+              "data",
+              "type"
+            ],
+            "properties": {
+              "data": {
+                "type": "object",
+                "description": "TAMS Output block in offline mode finished its write, complete or failed",
+                "required": [
+                  "flow_id",
+                  "block_id",
+                  "tams_source_id",
+                  "tams_flow_id",
+                  "result"
+                ],
+                "properties": {
+                  "block_id": {
+                    "type": "string"
+                  },
+                  "flow_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Why the write failed"
+                  },
+                  "result": {
+                    "$ref": "#/components/schemas/TamsWriteResult",
+                    "description": "Whether the whole write is in the store"
+                  },
+                  "tams_flow_id": {
+                    "type": "string",
+                    "description": "TAMS flow id of the block: its multi flow, or its only essence flow"
+                  },
+                  "tams_source_id": {
+                    "type": "string",
+                    "description": "TAMS source id of what the block wrote"
+                  },
+                  "timerange": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "TAMS timerange covering the registered segments; absent when none was registered"
+                  }
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "TamsWriteFinished"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Buffer age warning (buffer is older than threshold)",
             "required": [
               "data",
@@ -17496,6 +17558,14 @@
             "minimum": 0
           }
         }
+      },
+      "TamsWriteResult": {
+        "type": "string",
+        "description": "How the write reported by [`StromEvent::TamsWriteFinished`] ended.",
+        "enum": [
+          "complete",
+          "failed"
+        ]
       },
       "ThreadCpuStats": {
         "type": "object",
