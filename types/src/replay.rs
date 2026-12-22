@@ -34,6 +34,7 @@ pub const REPLAY_FEATURES: &[&str] = &[
     "audio",
     "audio_levels",
     "audio_tracks",
+    "audio_out_tracks",
     "still",
     "clip_source",
 ];
@@ -1060,6 +1061,7 @@ mod tests {
         )
         .is_err());
         assert!(REPLAY_FEATURES.contains(&"audio_tracks"));
+        assert!(REPLAY_FEATURES.contains(&"audio_out_tracks"));
         assert!(REPLAY_FEATURES.contains(&"still"));
         assert!(REPLAY_FEATURES.contains(&"clip_source"));
     }

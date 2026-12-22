@@ -53,6 +53,9 @@ pub(super) struct Lane {
     /// Whether the audio tracks beyond the limit were logged for this
     /// source (once per source, not per segment).
     pub(super) audio_discard_logged: AtomicBool,
+    /// Whether the tracks without a track pad were logged for this source
+    /// (once per source).
+    pub(super) extra_tracks_logged: AtomicBool,
     /// Whether the fall back to pad order for the audio tracks was logged for
     /// this source (once per source).
     pub(super) audio_ids_logged: AtomicBool,
@@ -86,6 +89,7 @@ impl Lane {
             item,
             announce,
             audio_discard_logged: AtomicBool::new(false),
+            extra_tracks_logged: AtomicBool::new(false),
             audio_ids_logged: AtomicBool::new(false),
         })
     }

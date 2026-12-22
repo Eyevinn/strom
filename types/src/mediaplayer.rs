@@ -142,6 +142,9 @@ pub const START_MODE_PROPERTY: &str = "start_mode";
 /// Timeline mode, real-time: the player also decodes the source's audio and
 /// has an `audio_out` pad (default off: video only).
 pub const AUDIO_PROPERTY: &str = "audio";
+/// Timeline mode, real-time, with `audio`: besides `audio_out`, this many pads
+/// `audio_out_<k>`, track `k` alone on pad `k` (0..=8, default 0: none).
+pub const AUDIO_OUT_TRACKS_PROPERTY: &str = "audio_out_tracks";
 /// Timeline mode: a source may change picture size over time (default off:
 /// a segment decoded in another layout than the output's is refused, as in
 /// a Media Player that has no such property). On: the output follows the
