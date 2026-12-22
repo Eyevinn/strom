@@ -614,9 +614,10 @@ pub struct BlockHealth {
 pub enum BlockHealthCause {
     /// One medium of a WHIP Input slot has stopped producing usable media.
     ///
-    /// Sent only for a session that has carried audio, and never for a
-    /// medium the publisher stopped sending on purpose. It goes away when the
-    /// medium produces again or the session ends.
+    /// Sent only for a session that has carried audio. Video the publisher
+    /// stopped sending is not reported, since a camera turned off looks like
+    /// that. Audio that stops arriving is, even while video still arrives. It
+    /// goes away when the medium produces again or the session ends.
     WhipMedium {
         /// Slot index within the WHIP Input block, counted from 0.
         slot: u32,
