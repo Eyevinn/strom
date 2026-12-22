@@ -2596,9 +2596,8 @@ mod tests {
             player.stats.init_grid(50, 1, BASE);
             player.stats.set_time_domain(TimeDomain::Tai);
             player.started.store(true, Ordering::SeqCst);
-            let at = |cmd: serde_json::Value, rt: i64| {
-                tl.apply_req_at(parse_command(cmd).unwrap(), rt)
-            };
+            let at =
+                |cmd: serde_json::Value, rt: i64| tl.apply_req_at(parse_command(cmd).unwrap(), rt);
             let cue = |from: i64| {
                 serde_json::json!({"cmd": "cue", "in": {"t": from.to_string()},
                     "out": {"t": (from + S).to_string()}})

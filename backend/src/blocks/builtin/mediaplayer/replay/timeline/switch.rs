@@ -277,7 +277,9 @@ impl ReplayTimeline {
             return;
         };
         let tai = a.tai.unwrap_or(b.start).clamp(b.start, b.end - 1);
-        if a.region.is_some_and(|r| r.start >= b.end || r.end <= b.start) {
+        if a.region
+            .is_some_and(|r| r.start >= b.end || r.end <= b.start)
+        {
             *a = Anchor {
                 rt: now,
                 tai: Some(tai),
