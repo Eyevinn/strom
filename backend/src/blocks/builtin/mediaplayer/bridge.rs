@@ -905,6 +905,8 @@ fn link_pad_through_clocksync(
     let media_type_owned = media_type.to_string();
     let timing = Arc::clone(&state.timing);
     let is_paused = Arc::clone(&state.is_paused);
+    // Sync off: nothing paces the player, so the consumer does.
+    let backpressure = (!sync).then(|| Arc::clone(&state.backpressure));
     let main_pipeline_weak = state.main_pipeline.clone();
     let internal_pipeline_weak = pipeline.downgrade();
     let instance = clocksync_name
@@ -941,6 +943,16 @@ fn link_pad_through_clocksync(
                         return Err(gst::FlowError::Eos);
                     }
                 };
+                // Before the timing below, and a buffer whose wait a seek
+                // ended is dropped, so that it sets no baseline from before it.
+                if let Some(backpressure) = &backpressure {
+                    let pad = sink.static_pad("sink").ok_or(gst::FlowError::Error)?;
+                    if !backpressure.wait_for_room(&appsrc, &pad, &is_paused)
+                        || is_paused.load(Ordering::SeqCst)
+                    {
+                        return Ok(gst::FlowSuccess::Ok);
+                    }
+                }
 
                 let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                 let pts = buffer.pts();
@@ -1253,6 +1265,7 @@ mod tests {
     /// stash a weak ref to the source element, nothing else, before returning.
     fn test_state() -> Arc<MediaPlayerState> {
         Arc::new(MediaPlayerState {
+            backpressure: Default::default(),
             instance_id: uuid::Uuid::new_v4(),
             source_element: gst::glib::WeakRef::new(),
             internal_pipeline: RwLock::new(None),

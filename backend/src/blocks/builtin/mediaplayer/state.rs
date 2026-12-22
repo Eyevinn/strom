@@ -1,5 +1,6 @@
 //! Media player runtime state, global registry, and lifecycle methods.
 
+use super::backpressure::Backpressure;
 use super::normalize_uri;
 use super::timing::Timing;
 use gstreamer as gst;
@@ -101,6 +102,8 @@ pub struct MediaPlayerState {
     /// by every stream so audio and video stay together. Reset on file
     /// switch, seek and resume.
     pub timing: Arc<Timing>,
+    /// Makes the bridge of a player with sync off wait for its consumer.
+    pub backpressure: Arc<Backpressure>,
     /// Weak reference to the main pipeline (for computing running time in the bridge).
     pub main_pipeline: gst::glib::WeakRef<gst::Pipeline>,
     /// Handler id of the signal watch on the internal pipeline's bus.
@@ -658,6 +661,7 @@ impl MediaPlayerState {
 
         // Set internal pipeline to READY to flush the old stream
         self.settle();
+        let released = self.backpressure.release();
         pipeline.set_state(gst::State::Ready).map_err(|e| {
             error!("Failed to set internal pipeline to Ready: {:?}", e);
             "Failed to prepare pipeline for file switch".to_string()
@@ -680,6 +684,8 @@ impl MediaPlayerState {
         for elem in &dynamic_elements {
             let _ = pipeline.remove(elem);
         }
+        // The new file waits for the consumer as the old one did.
+        drop(released);
 
         // Reset linked flags and timestamp offset so new pads get linked
         // and the bridge recomputes the offset from the first buffer
@@ -818,6 +824,8 @@ impl MediaPlayerState {
             .as_ref()
             .ok_or("Internal pipeline not created")?;
         self.settle();
+        // Until the appsinks are paused: see `backpressure`.
+        let _released = self.backpressure.release();
         let result = if is_stopped(pipeline) {
             // Pausing a pipeline that never started starts its source.
             self.expect_source();
@@ -1262,6 +1270,8 @@ impl MediaPlayerState {
             self.timing.reset(guard.as_ref(), &self.main_pipeline);
         }
 
+        // No `backpressure.release()`: the flush itself ends a waiting bridge,
+        // which then drops its pre-seek buffer.
         let seek_result = source.seek_simple(
             gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
             gst::ClockTime::from_nseconds(position_ns),
@@ -1353,6 +1363,7 @@ impl MediaPlayerState {
     /// callback — which reads the same lock — cannot be blocked by a
     /// `set_state(Null)` that is itself waiting for the callback's thread.
     pub fn shutdown(&self) {
+        self.backpressure.release_for_good();
         // Wait out a control call in progress, then for the source to finish
         // setting up: going to NULL while it does deadlocks like any other
         // state change (see `settle`).
@@ -1400,6 +1411,7 @@ fn is_stopped(pipeline: &gst::Pipeline) -> bool {
 /// down explicitly and leaves nothing for this to do.
 impl Drop for MediaPlayerState {
     fn drop(&mut self) {
+        self.backpressure.release_for_good();
         if let Ok(guard) = self.internal_pipeline.read() {
             if let Some(ref pipeline) = *guard {
                 debug!(
