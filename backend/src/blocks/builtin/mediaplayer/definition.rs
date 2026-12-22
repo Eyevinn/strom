@@ -461,6 +461,23 @@ pub fn media_player_definition() -> BlockDefinition {
                 visible_when: in_modes(&[PlayerMode::Playlist]),
             },
             ExposedProperty {
+                name: "eos_at_end".to_string(),
+                label: "EOS At End".to_string(),
+                description: "Send EOS when a non-looping playlist has played to its end. \
+                              Nothing more plays until the flow restarts"
+                    .to_string(),
+                property_type: PropertyType::Bool,
+                default_value: Some(PropertyValue::Bool(false)),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: "eos_at_end".to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: in_modes(&[PlayerMode::Playlist]),
+            },
+            ExposedProperty {
                 name: "position_update_interval".to_string(),
                 label: "Position Update Interval (ms)".to_string(),
                 description: "How often to broadcast position updates (lower = more responsive)"
@@ -549,6 +566,7 @@ mod tests {
                 "num_video_tracks",
                 "num_audio_tracks",
                 "loop_playlist",
+                "eos_at_end",
                 "position_update_interval",
             ])
         );

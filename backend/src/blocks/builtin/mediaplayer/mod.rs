@@ -239,6 +239,7 @@ mod tests {
             is_paused: Arc::new(AtomicBool::new(false)),
             ended: AtomicBool::new(false),
             loop_playlist: AtomicBool::new(true),
+            eos_at_end: false,
             block_id: block_id.to_string(),
             flow_id,
             control: std::sync::Mutex::new(()),

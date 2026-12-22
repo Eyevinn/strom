@@ -124,11 +124,21 @@ impl BlockBuilder for MediaPlayerBuilder {
             })
             .unwrap_or(true);
 
+        let eos_at_end = properties
+            .get("eos_at_end")
+            .and_then(|v| match v {
+                PropertyValue::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(false);
+
         // A stinger clip source feeds a vision mixer's stinger input: raw
         // frames, paced, one play per take. It overrides what would get in
         // the way of that.
         let stinger_mode = mode == PlayerMode::Stinger;
         let loop_playlist = loop_playlist && !stinger_mode;
+        // Its outputs carry the next take: they must never end.
+        let eos_at_end = eos_at_end && !stinger_mode;
 
         let decode = stinger_mode
             || properties
@@ -238,6 +248,7 @@ impl BlockBuilder for MediaPlayerBuilder {
             flow_id,
             stinger_mode,
             loop_playlist,
+            eos_at_end,
             decode,
             decoder,
             sync,
@@ -264,6 +275,7 @@ fn build_media_player(
     flow_id: FlowId,
     stinger_mode: bool,
     loop_playlist: bool,
+    eos_at_end: bool,
     decode: bool,
     decoder: bridge::Decoder,
     sync: bool,
@@ -356,6 +368,7 @@ fn build_media_player(
         is_paused: Arc::new(AtomicBool::new(stinger_mode)),
         ended: AtomicBool::new(false),
         loop_playlist: AtomicBool::new(loop_playlist),
+        eos_at_end,
         block_id: block_id.to_string(),
         flow_id,
         control: std::sync::Mutex::new(()),
