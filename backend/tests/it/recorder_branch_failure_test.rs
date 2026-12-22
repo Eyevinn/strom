@@ -23,11 +23,9 @@
 //!
 //! `FLUSHING` (#1353) is injected like the other returns. Two more tests make a
 //! real failure, two Recorders on one source of which one writes into a folder
-//! that does not exist. What flow return that gives the failing input is not
-//! known: in the first two CI runs neither saw a refusal at all. In the second
-//! the mp4 case stopped after one buffer with the failing branch not yet in
-//! PLAYING, and the TS case passed no buffer at all. A timeout there reports
-//! the pipeline, its elements and its state changes.
+//! that does not exist. In CI the failing input of the mp4 case got `FLUSHING`
+//! from its branch, and that of the TS case `ERROR`. Both report the pipeline,
+//! its elements and its state changes to stderr.
 //!
 //! TAMS Output is guarded the same way (#1354):
 //! `an_error_from_the_tams_branch_does_not_stop_the_source` builds it through the
@@ -117,9 +115,18 @@ fn tear_down(pipeline: &gst::Pipeline) {
     if !matches!(result.recv_timeout(TEARDOWN), Ok(true)) {
         let _ = writeln!(
             std::io::stderr(),
-            "teardown: {} did not reach NULL, leaking it",
-            pipeline.name()
+            "teardown: {} did not reach NULL (it is {:?}), leaking it",
+            pipeline.name(),
+            pipeline.current_state()
         );
+        // DIAGNOSTIC (#1353): which elements stayed above NULL.
+        for element in pipeline.iterate_recurse().into_iter().flatten() {
+            if element.current_state() != gst::State::Null {
+                let mut line = String::new();
+                describe_element(&element, &mut line);
+                let _ = write!(std::io::stderr(), "{line}");
+            }
+        }
         std::mem::forget(pipeline.clone());
     }
 }
@@ -543,9 +550,14 @@ fn describe_element(element: &gst::Element, report: &mut String) {
         element.pending_state(),
         element.is_locked_state(),
     ));
-    if element.find_property("current-level-buffers").is_some() {
-        let level = element.property::<u32>("current-level-buffers");
-        report.push_str(&format!(" queued buffers {level}"));
+    let has_level = element
+        .find_property("current-level-buffers")
+        .is_some_and(|p| p.flags().contains(gst::glib::ParamFlags::READABLE));
+    if has_level {
+        // A `guint` on a queue, a `guint64` on an appsink: print the value
+        // without asking for a type, since a wrong one panics.
+        let level = element.property_value("current-level-buffers");
+        report.push_str(&format!(" queued buffers {level:?}"));
     }
     for pad in element.pads() {
         report.push_str(&format!(
