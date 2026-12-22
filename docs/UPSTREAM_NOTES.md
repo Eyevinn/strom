@@ -889,12 +889,17 @@ workaround can go once we move past that version.
 - **Hint:** measured in CI: the push into the failed branch returns `FLUSHING` to the recorder's
   input, which a `tee` hands on to the source. With the input guard containing it, the other leg
   of the `tee` received 60 buffers in the next 2 s. Also measured: a pipeline holding the failed
-  `splitmuxsink` did not reach `NULL` when the test tore it down. The cause of that is unknown.
+  `splitmuxsink` did not reach `NULL`: the sink stays in `READY` with `PAUSED` pending, and
+  `set_state(NULL)` on the pipeline fails with the other elements still `PLAYING`. Inferred from
+  the bus errors: on the way down the pipeline asks the sink for `PAUSED`, which opens the file
+  again and fails.
 - **Tests:** `recorder_branch_failure_test::an_mp4_recorder_that_cannot_open_its_file_does_not_stop_the_others`
   reports what the branch did.
 - **Upstream:** not searched.
 - **Found in:** strom#1353. Workaround: the recording guard treats `FLUSHING` as a failure of the
-  branch (`backend/src/blocks/builtin/branch_guard.rs`). Not yet repeated on a beta build.
+  branch (`backend/src/blocks/builtin/branch_guard.rs`), and a flow stop locks such a sink and sets it
+  to `NULL` by itself (`set_pipeline_null` in `backend/src/gst/pipeline/lifecycle.rs`). Not yet
+  repeated on a beta build.
 
 ## Switching
 

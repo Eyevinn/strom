@@ -93,6 +93,51 @@ pub(super) fn elements_above_null(pipeline: &gst::Pipeline) -> String {
     }
 }
 
+/// The sinks of `pipeline` that are below its state and still in a state
+/// change: one that could not start, such as the `splitmuxsink` of a recording
+/// whose file cannot be opened.
+fn stuck_sinks(pipeline: &gst::Pipeline) -> Vec<gst::Element> {
+    let reached = pipeline.current_state();
+    pipeline
+        .children()
+        .into_iter()
+        .filter(|element| {
+            element.element_flags().contains(gst::ElementFlags::SINK)
+                && element.pending_state() != gst::State::VoidPending
+                && element.current_state() < reached
+        })
+        .collect()
+}
+
+/// Take `pipeline` to NULL, also when a sink in it could not start (#1353).
+///
+/// On its way down the pipeline asks such a sink for each state in between.
+/// The sink tries to start again, fails, and the pipeline stops there with the
+/// other elements still running. So when the first attempt fails, those sinks
+/// are locked, set to NULL by themselves, and the pipeline is set to NULL
+/// again. A sink that does not reach NULL, or any other element that fails the
+/// second attempt, is still an error.
+///
+/// Blocks the calling thread. Never call it from a streaming thread.
+pub fn set_pipeline_null(pipeline: &gst::Pipeline) -> Result<(), gst::StateChangeError> {
+    let Err(error) = pipeline.set_state(gst::State::Null) else {
+        return Ok(());
+    };
+    let stuck = stuck_sinks(pipeline);
+    if stuck.is_empty() {
+        return Err(error);
+    }
+    for sink in &stuck {
+        warn!(
+            "Sink {} could not start; setting it to NULL by itself",
+            sink.name()
+        );
+        sink.set_locked_state(true);
+        sink.set_state(gst::State::Null)?;
+    }
+    pipeline.set_state(gst::State::Null).map(|_| ())
+}
+
 /// The message for a stop whose `set_state(Null)` missed its deadline.
 fn stop_timeout_message(pipeline: &gst::Pipeline) -> String {
     format!(
@@ -508,8 +553,8 @@ impl PipelineManager {
         // sinks go to PAUSED (see quiesce_underlay_restarts).
         crate::gst::underlay::quiesce_underlay_restarts(self.pipeline.upcast_ref());
         let pipeline = self.pipeline.clone();
-        match run_with_deadline(move || pipeline.set_state(gst::State::Null), null_deadline) {
-            Ok(Ok(_)) => {}
+        match run_with_deadline(move || set_pipeline_null(&pipeline), null_deadline) {
+            Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 return Err(PipelineError::StateChange(format!("Failed to stop: {}", e)));
             }

@@ -58,6 +58,7 @@ use gstreamer_app as gst_app;
 use strom::blocks::builtin::live_recorder::LiveRecorderBuilder;
 use strom::blocks::builtin::tams_output::{segment_dir, TamsOutputBuilder};
 use strom::blocks::BlockBuilder;
+use strom::gst::pipeline::set_pipeline_null;
 use strom_types::PropertyValue;
 
 /// Fewest buffers the counting leg must receive in `WINDOW`: a third of what a
@@ -141,7 +142,7 @@ impl Running {
         let (done, result) = std::sync::mpsc::channel();
         let pipeline = self.0.clone();
         std::thread::spawn(move || {
-            let _ = done.send(pipeline.set_state(gst::State::Null).map(|_| ()));
+            let _ = done.send(set_pipeline_null(&pipeline));
         });
         match result.recv_timeout(DEADLINE) {
             Ok(changed) => changed.map_err(|e| format!("stopping the flow failed: {e}")),
@@ -864,6 +865,7 @@ fn run_two_recorders_one_unwritable(
         diagnostics.write(error, counts(), counts());
     }
     stopped.expect("stopping the flow after the failure");
+    assert!(all_null(&pipeline), "the stop left elements above NULL");
     Some(refusal)
 }
 
