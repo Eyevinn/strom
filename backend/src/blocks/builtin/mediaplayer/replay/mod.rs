@@ -1326,19 +1326,30 @@ mod tests {
     /// The same over the source directories `dirs`, each with the Hz of its
     /// tone; the first is the player's `source`.
     fn export_av_from(id: &str, dirs: &[(&str, u32)], extra: &[(&str, PropertyValue)]) -> AvOut {
-        gst::init().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        for (dir, hz) in dirs {
-            if write_av_segments_at(root.path(), dir, *hz).is_none() {
-                skip_for_missing_elements("the AAC elements");
-                return Default::default();
-            }
-        }
-        let flow_id = Uuid::new_v4().to_string();
+        export_av_missing(id, dirs, extra, &[]).0
+    }
+
+    /// An offline player with audio, both outputs into appsinks, not started.
+    struct OfflineRig {
+        pipeline: gst::Pipeline,
+        video_sink: gst_app::AppSink,
+        audio_sink: gst_app::AppSink,
+        bus: gst::Bus,
+        handler: gst::glib::SignalHandlerId,
+    }
+
+    fn offline_rig(
+        id: &str,
+        flow_uuid: Uuid,
+        root: &std::path::Path,
+        source: &str,
+        extra: &[(&str, PropertyValue)],
+    ) -> OfflineRig {
+        let flow_id = flow_uuid.to_string();
         let mut list = vec![
             ("_flow_id", st(&flow_id)),
-            ("_media_path", st(root.path().to_str().unwrap())),
-            (SOURCE_PROPERTY, st(dirs[0].0)),
+            ("_media_path", st(root.to_str().unwrap())),
+            (SOURCE_PROPERTY, st(source)),
             (PACING_PROPERTY, st("offline")),
             (AUDIO_PROPERTY, PropertyValue::Bool(true)),
         ];
@@ -1375,6 +1386,39 @@ mod tests {
             Uuid::nil(),
             crate::events::EventBroadcaster::default(),
         );
+        OfflineRig {
+            pipeline,
+            video_sink,
+            audio_sink,
+            bus,
+            handler,
+        }
+    }
+
+    /// The same over sources that lack the pictures `missing`, also giving
+    /// the `held_frames` the group's state reports: (TAI, frames).
+    fn export_av_missing(
+        id: &str,
+        dirs: &[(&str, u32)],
+        extra: &[(&str, PropertyValue)],
+        missing: &[(usize, std::ops::Range<u64>)],
+    ) -> (AvOut, Vec<(String, u64)>) {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        for (dir, hz) in dirs {
+            if write_av_segments_missing(root.path(), dir, *hz, 320, 240, missing).is_none() {
+                skip_for_missing_elements("the AAC elements");
+                return Default::default();
+            }
+        }
+        let flow_uuid = Uuid::new_v4();
+        let OfflineRig {
+            pipeline,
+            video_sink,
+            audio_sink,
+            bus,
+            handler,
+        } = offline_rig(id, flow_uuid, root.path(), dirs[0].0, extra);
         pipeline.set_state(gst::State::Playing).unwrap();
         // Both outputs are drained at once: each blocks when its queue is full.
         let audio_reader = std::thread::spawn(move || {
@@ -1421,9 +1465,164 @@ mod tests {
             "the export ended without end of stream"
         );
         let audio = audio_reader.join().unwrap();
+        // An offline player has a group of its own, there while it is.
+        let report = timeline::get(flow_uuid, &format!("@{}", id))
+            .expect("the player's group")
+            .state()
+            .angles
+            .iter()
+            .flat_map(|a| a.held_frames.iter())
+            .map(|h| (h.at.t.clone(), h.frames))
+            .collect();
         pipeline.set_state(gst::State::Null).unwrap();
         bus.disconnect(handler);
-        (frames, audio)
+        ((frames, audio), report)
+    }
+
+    /// Frames missing in the middle of one segment and at the end of the
+    /// next: the export finishes at its full length with the last picture
+    /// held, the sound is as with every picture there, and each short segment
+    /// is reported once. Without the hold the export waits 30 s for the first
+    /// missing frame, past the 20 s the sinks are given.
+    #[test]
+    fn an_offline_export_holds_the_picture_over_frames_a_segment_lacks() {
+        let clip = [(
+            CLIPS_PROPERTY,
+            st(r#"[{"in": "1800000001:0", "out": "1800000003:0"}]"#),
+        )];
+        let ((frames, audio), report) = export_av_missing(
+            "short_segments",
+            &[("av", 440)],
+            &clip,
+            &[(1, 10..15), (2, 15..25)],
+        );
+        if frames.is_empty() {
+            return;
+        }
+        assert_eq!(frames.len(), 50);
+        for (k, (pts, tai)) in frames.iter().enumerate() {
+            let k = k as u64;
+            assert_eq!(*pts, k * 40_000_000, "PTS of frame {}", k);
+            let shown = match k {
+                10..15 => 9,
+                40..50 => 39,
+                _ => k,
+            };
+            assert_eq!(
+                *tai,
+                1_800_000_001_000_000_000 + shown * 40_000_000,
+                "source frame of {}",
+                k
+            );
+        }
+        assert_eq!(
+            report,
+            vec![
+                ("1800000001400000000".to_string(), 5),
+                ("1800000002600000000".to_string(), 10)
+            ]
+        );
+        let (_, full) = export_av("short_segments_full", &clip);
+        let (len, contiguous) = audio_span(&audio);
+        assert!(contiguous, "audio buffers are not back to back");
+        assert_eq!(len, audio_span(&full).0);
+        let sound = |a: &[(u64, u64, f64, u64)]| a.iter().map(|b| b.2).sum::<f64>();
+        assert!(
+            (sound(&audio) - sound(&full)).abs() <= sound(&full) * 0.02,
+            "sound {} with frames missing, {} without",
+            sound(&audio),
+            sound(&full)
+        );
+    }
+
+    /// A clip whose in point is on missing frames, in the middle of a segment
+    /// or in its missing tail, shows the first frame that exists for them,
+    /// never one from before the clip.
+    #[test]
+    fn an_offline_clip_that_starts_on_missing_frames_shows_the_first_there_is() {
+        let ((frames, _), report) = export_av_missing(
+            "starts_missing",
+            &[("av", 440)],
+            &[(
+                CLIPS_PROPERTY,
+                st(r#"[{"in": "1800000001:440000000", "out": "1800000002:0"},
+                       {"in": "1800000002:720000000", "out": "1800000003:200000000"}]"#),
+            )],
+            &[(1, 10..15), (2, 15..25)],
+        );
+        if frames.is_empty() {
+            return;
+        }
+        // Ticks 11 to 24 of segment 1, then 18 to 24 of segment 2 and five
+        // of segment 3.
+        let ms = |v: u64| 1_800_000_000_000_000_000 + v * 1_000_000;
+        let want: Vec<u64> = (11..25u64)
+            .map(|k| ms(1000 + k.max(15) * 40))
+            .chain((0..7).map(|_| ms(3000)))
+            .chain((0..5).map(|k| ms(3000 + k * 40)))
+            .collect();
+        assert_eq!(frames.iter().map(|f| f.1).collect::<Vec<_>>(), want);
+        assert!(frames
+            .iter()
+            .enumerate()
+            .all(|(k, f)| f.0 == k as u64 * 40_000_000));
+        assert_eq!(
+            report,
+            vec![
+                ("1800000001440000000".to_string(), 4),
+                ("1800000002720000000".to_string(), 7)
+            ]
+        );
+    }
+
+    /// A clip that starts in the missing tail of the last segment has no
+    /// picture to show: the export fails at once and says why, and does not
+    /// wait 30 s for a segment that is already decoded.
+    #[test]
+    fn an_offline_clip_with_no_picture_to_show_fails_at_once() {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let missing = [(3, 15..25)];
+        if write_av_segments_missing(root.path(), "av", 440, 320, 240, &missing).is_none() {
+            skip_for_missing_elements("the AAC elements");
+            return;
+        }
+        let clip = [(
+            CLIPS_PROPERTY,
+            st(r#"[{"in": "1800000003:720000000", "out": "1800000003:920000000"}]"#),
+        )];
+        let OfflineRig {
+            pipeline,
+            bus,
+            handler,
+            ..
+        } = offline_rig("no_picture", Uuid::new_v4(), root.path(), "av", &clip);
+        let started = std::time::Instant::now();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let timeout = gst::ClockTime::from_seconds(20);
+        let message = bus.timed_pop_filtered(timeout, &[gst::MessageType::Error]);
+        let waited = started.elapsed();
+        pipeline.set_state(gst::State::Null).unwrap();
+        bus.disconnect(handler);
+        let error = message
+            .as_ref()
+            .and_then(|m| match m.view() {
+                // The player's text is the debug part of the message.
+                gst::MessageView::Error(e) => e.debug().map(|d| d.to_string()),
+                _ => None,
+            })
+            .expect("the export did not fail within 20 s");
+        assert!(
+            error.contains("gave fewer frames than its timerange")
+                && error.contains("there is no picture to show"),
+            "{}",
+            error
+        );
+        assert!(
+            waited < std::time::Duration::from_secs(15),
+            "failed only after {:?}",
+            waited
+        );
     }
 
     /// The audio's total length and whether its buffers follow each other
@@ -2697,6 +2896,19 @@ mod tests {
         width: u32,
         height: u32,
     ) -> Option<()> {
+        write_av_segments_missing(root, dir, hz, width, height, &[])
+    }
+
+    /// The same, with the pictures `missing` (segment, frames in it) never
+    /// encoded: the segment's timerange holds more than its media.
+    fn write_av_segments_missing(
+        root: &std::path::Path,
+        dir: &str,
+        hz: u32,
+        width: u32,
+        height: u32,
+        missing: &[(usize, std::ops::Range<u64>)],
+    ) -> Option<()> {
         const BASE: i64 = 1_800_000_000_000_000_000;
         for e in ["avenc_aac", "avdec_aac", "aacparse", "mpegtsmux", "x264enc"] {
             gst::ElementFactory::find(e)?;
@@ -2722,12 +2934,58 @@ mod tests {
             p.set_state(gst::State::Null).unwrap();
             out
         };
-        let video = collect(&format!(
-            "videotestsrc num-buffers=100 ! video/x-raw,width={width},height={height},\
-             framerate=25/1 ! x264enc bframes=2 key-int-max=25 \
-             option-string=\"keyint=25:min-keyint=25:scenecut=0\" ! h264parse ! \
-             video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false"
-        ));
+        // One encode per segment, so that leaving pictures out does not move
+        // the keyframes. B-frames, as a camera sends.
+        let mut video = Vec::new();
+        for i in 0..4usize {
+            let p = gst::parse::launch(&format!(
+                "videotestsrc name=src num-buffers=25 ! \
+                 video/x-raw,width={width},height={height},framerate=25/1 ! \
+                 x264enc bframes=2 key-int-max=25 \
+                 option-string=\"keyint=25:min-keyint=25:scenecut=0\" ! h264parse ! \
+                 video/x-h264,stream-format=byte-stream,alignment=au ! \
+                 appsink name=sink sync=false"
+            ))
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            let gone: Vec<_> = missing
+                .iter()
+                .filter(|(s, _)| *s == i)
+                .map(|(_, r)| r.clone())
+                .collect();
+            // A buffer probe, in the test's own source only: it leaves
+            // pictures out before they are encoded.
+            let seen = std::sync::atomic::AtomicU64::new(0);
+            p.by_name("src")
+                .unwrap()
+                .static_pad("src")
+                .unwrap()
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    let k = seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if gone.iter().any(|r| r.contains(&k)) {
+                        gst::PadProbeReturn::Drop
+                    } else {
+                        gst::PadProbeReturn::Ok
+                    }
+                });
+            let sink = p
+                .by_name("sink")
+                .unwrap()
+                .downcast::<gst_app::AppSink>()
+                .unwrap();
+            p.set_state(gst::State::Playing).unwrap();
+            // Each encode starts at the same PTS: move it to its second.
+            let at = gst::ClockTime::from_seconds(i as u64);
+            while let Ok(s) = sink.pull_sample() {
+                let mut b = s.buffer_owned().unwrap();
+                let b_mut = b.make_mut();
+                b_mut.set_pts(b_mut.pts().map(|t| t + at));
+                b_mut.set_dts(b_mut.dts().map(|t| t + at));
+                video.push(b);
+            }
+            p.set_state(gst::State::Null).unwrap();
+        }
         let audio = collect(&format!(
             "audiotestsrc num-buffers=190 samplesperbuffer=1024 wave=sine freq={hz} \
                  volume=0.5 ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! \
@@ -2742,8 +3000,15 @@ mod tests {
             gops.last_mut().unwrap().push(b);
         }
         assert!(gops.len() >= 4, "{} GOPs", gops.len());
+        let held = |i: usize| -> u64 {
+            let gone = missing.iter().filter(|(s, _)| *s == i);
+            25 - gone.map(|(_, r)| r.end - r.start).sum::<u64>()
+        };
         assert!(
-            gops.iter().take(4).all(|g| g.len() == 25),
+            gops.iter()
+                .take(4)
+                .enumerate()
+                .all(|(i, g)| g.len() as u64 == held(i)),
             "frames per GOP at {}x{}: {:?}",
             width,
             height,

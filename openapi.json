@@ -11405,6 +11405,13 @@
               "$ref": "#/components/schemas/ReplaySpan"
             }
           },
+          "held_frames": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReplayHeldFrames"
+            },
+            "description": "Offline export: the segments that gave fewer frames than their\ntimerange, where a picture was held (at most 64)."
+          },
           "in_gap": {
             "oneOf": [
               {
@@ -12514,6 +12521,24 @@
           },
           "time_domain": {
             "$ref": "#/components/schemas/ReplayTimeDomain"
+          }
+        }
+      },
+      "ReplayHeldFrames": {
+        "type": "object",
+        "description": "Output frames an export held for one short segment: the group time of the\nfirst of them, and their number.",
+        "required": [
+          "at",
+          "frames"
+        ],
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/ReplayInstant"
+          },
+          "frames": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },

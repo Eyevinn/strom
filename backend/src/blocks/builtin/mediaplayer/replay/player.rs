@@ -215,6 +215,69 @@ fn held_in(store: &FrameStore, seg: &Segment) -> Option<TaiFrame> {
     store.frames.get(&last).map(|b| (last, b.clone()))
 }
 
+/// What [`held_in_short`] found, with the start of the short segment.
+enum ShortPick {
+    Show(i64, TaiFrame),
+    /// Every listed segment is decoded and none of them, nor the clip, has a
+    /// picture for the tick.
+    NoPicture(i64),
+}
+
+/// Offline: what to show at `t` when the timerange of a decoded segment
+/// covers it and no frame holds it (the segment gave fewer frames than its
+/// timerange). `listed` is what the index has from
+/// `t` on, by start. The latest picture of the clip at or before `t`: one
+/// from after `floor` in the store, or `last`, the one pushed last (its
+/// segment may be evicted). A clip that starts on missing frames has neither
+/// and gets the first frame after `t`, once every segment up to it is decoded.
+/// With no such frame and every listed segment decoded there is nothing to
+/// show. `None`: not decoded yet, or not such a case.
+fn held_in_short(
+    store: &FrameStore,
+    listed: &[Arc<Segment>],
+    t: i64,
+    floor: i64,
+    last: Option<&TaiFrame>,
+) -> Option<ShortPick> {
+    let decoded = |s: &Arc<Segment>| store.segments.contains_key(&s.start_ns);
+    let covers = |s: &&Arc<Segment>| s.start_ns <= t && t < s.end_ns;
+    let seg = listed.iter().filter(covers).map(|s| s.start_ns).max()?;
+    if !listed.iter().filter(covers).all(decoded) {
+        return None;
+    }
+    let stored = store
+        .frames
+        .range(..=t)
+        .next_back()
+        .filter(|(f, _)| **f > floor)
+        .map(|(f, b)| (*f, b.clone()));
+    let pushed = last.filter(|l| l.0 <= t).cloned();
+    if let Some(f) = stored.into_iter().chain(pushed).max_by_key(|f| f.0) {
+        return Some(ShortPick::Show(seg, f));
+    }
+    let Some((&ft, b)) = store.frames.range(t..).next() else {
+        return listed
+            .iter()
+            .all(decoded)
+            .then_some(ShortPick::NoPicture(seg));
+    };
+    listed
+        .iter()
+        .take_while(|s| s.start_ns <= ft)
+        .all(decoded)
+        .then(|| ShortPick::Show(seg, (ft, b.clone())))
+}
+
+/// The picture of an offline tick (see `ReplayPlayer::wait_frame`).
+struct OfflinePick {
+    ft: i64,
+    buffer: gst::Buffer,
+    /// The hole of the recording the tick is in.
+    gap: Option<(i64, i64)>,
+    /// The start of the segment that is short of the tick's frame.
+    short: Option<i64>,
+}
+
 /// How a player opens another source for a switch: from a URI as the
 /// `source` property takes it, with the block's auth and media path.
 pub type OpenSource = dyn Fn(&str) -> Result<OpenedSource, String> + Send + Sync;
@@ -1277,6 +1340,16 @@ impl ReplayPlayer {
     fn offline_loop(self: Arc<Self>) {
         let started = Instant::now();
         let result = self.run_offline();
+        for h in self.stats.held_frames() {
+            warn!(
+                "Replay {}: held {} output frame(s) from TAI {}: the segment at TAI {} gave \
+                 fewer frames than its timerange",
+                self.block_id,
+                h.frames,
+                super::timeline::tai_string(h.at),
+                super::timeline::tai_string(h.segment)
+            );
+        }
         // Held only for the end: a strong ref across the run would keep the
         // element alive after its flow is torn down.
         let Some(appsrc) = self.appsrc.upgrade() else {
@@ -1419,6 +1492,10 @@ impl ReplayPlayer {
             let tracks = audio::TrackMask::of(item.audio_tracks.as_deref());
             // As in playback: heard at exactly 1x, silent at any other speed.
             let heard = (applied.speed - 1.0).abs() < 1e-9;
+            // The clip's first tick and its last picture: a short segment is
+            // held over from this clip only.
+            let mut clip_start: Option<i64> = None;
+            let mut held: Option<TaiFrame> = None;
             loop {
                 let rt = tick_rt(k, on, od);
                 self.timeline.set_counter(rt);
@@ -1427,9 +1504,20 @@ impl ReplayPlayer {
                 };
                 self.stats.wanted_tai.store(t_group, Ordering::Relaxed);
                 let t = t_group.saturating_sub(self.stats.offset_ns());
-                let (ft, b, gap) = self.wait_frame(t, lookup_ns)?;
+                let floor = clip_start.get_or_insert(t).saturating_sub(lookup_ns);
+                let OfflinePick {
+                    ft,
+                    buffer: b,
+                    gap,
+                    short,
+                } = self.wait_frame(t, lookup_ns, floor, held.as_ref())?;
+                held = Some((ft, b.clone()));
                 self.stats.set_gap(gap);
-                if self.read_strip && gap.is_none() && last_frame != Some(ft) {
+                if let Some(segment) = short {
+                    self.stats.note_held(segment, t_group);
+                }
+                let repeat = last_frame == Some(ft);
+                if self.read_strip && gap.is_none() && short.is_none() && !repeat {
                     if let Some(info) = &video_info {
                         self.check_picture(&b, info, &grid, ft, t);
                     }
@@ -1444,7 +1532,7 @@ impl ReplayPlayer {
                     // Silence is delivered too, so the audio stays in step
                     // with the pictures across a clip that is not heard.
                     if heard {
-                        self.wait_audio(ft);
+                        self.wait_audio(ft, t);
                     }
                     let chunk = {
                         let cur = self.current();
@@ -1477,7 +1565,10 @@ impl ReplayPlayer {
                 let shown_caps = {
                     let cur = self.current();
                     let d = lock(&cur.decoded);
-                    d.caps_at(ft).or_else(|| lock(&cur.caps).clone())
+                    // A repeated picture keeps its layout, also once its
+                    // segment is evicted.
+                    d.caps_at(ft)
+                        .or_else(|| (!repeat).then(|| lock(&cur.caps).clone()).flatten())
                 };
                 let mut changed: Option<gst::Caps> = None;
                 if let Some(lc) = shown_caps.filter(|lc| !same_layout(&out_caps, lc)) {
@@ -1609,19 +1700,26 @@ impl ReplayPlayer {
         }
     }
 
-    /// Offline: wait until the audio of the segment that holds the picture
-    /// `ft` is decoded (the picture is stored first), so the audio cut for
-    /// this tick is not silence only because it is late. Gives up after
+    /// Offline: wait until the audio of the segments that hold the picture
+    /// `ft` and the time `t` (another one when a picture is held) is decoded
+    /// (the picture is stored first), so the audio cut for this tick is not
+    /// silence only because it is late. Gives up after
     /// [`OFFLINE_FRAME_TIMEOUT`]: the audio then goes out silent.
-    fn wait_audio(&self, ft: i64) {
+    fn wait_audio(&self, ft: i64, t: i64) {
         let deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
         let lane = self.current();
+        let at_t: Vec<i64> = lane
+            .store()
+            .segments_in(t, t.saturating_add(1))
+            .iter()
+            .map(|s| s.start_ns)
+            .collect();
         let mut store = lock(&lane.decoded);
         loop {
-            let pending = store
-                .segments
-                .iter()
-                .any(|(k, d)| d.first <= ft && ft <= d.last && !store.audio_done.contains(k));
+            let pending = store.segments.iter().any(|(k, d)| {
+                ((d.first <= ft && ft <= d.last) || at_t.contains(k))
+                    && !store.audio_done.contains(k)
+            });
             if !pending || !self.alive() {
                 return;
             }
@@ -1644,15 +1742,18 @@ impl ReplayPlayer {
     }
 
     /// The frame that holds `t`, waiting until it is decoded: the latest
-    /// frame at or before `t`, or in a hole of the recording the last frame
-    /// before the hole (and the hole). An error after
-    /// [`OFFLINE_FRAME_TIMEOUT`]; `None` when the player stops.
-    #[allow(clippy::type_complexity)]
+    /// frame at or before `t`, in a hole of the recording the last frame
+    /// before the hole (and the hole), or in a decoded segment that is short
+    /// of frames the one [`held_in_short`] gives. An error at once when that
+    /// finds no picture to show, else after [`OFFLINE_FRAME_TIMEOUT`]; `None`
+    /// when the player stops.
     fn wait_frame(
         &self,
         t: i64,
         period_ns: i64,
-    ) -> Result<(i64, gst::Buffer, Option<(i64, i64)>), Option<String>> {
+        floor: i64,
+        last: Option<&TaiFrame>,
+    ) -> Result<OfflinePick, Option<String>> {
         let deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
         // The lane shown: a clip of another source puts its lane there before
         // its first tick (`open_clip_lane`).
@@ -1660,12 +1761,44 @@ impl ReplayPlayer {
         let mut store = lock(&lane.decoded);
         loop {
             if let Some((ft, b)) = frame_holding(&store.frames, t, period_ns) {
-                return Ok((ft, b, None));
+                return Ok(OfflinePick {
+                    ft,
+                    buffer: b,
+                    gap: None,
+                    short: None,
+                });
             }
             if let Some(h) = lane.store().hold().filter(|h| h.holds(t)) {
                 if let Some((ft, b)) = held_in(&store, &h.seg) {
-                    return Ok((ft, b, Some(h.hole)));
+                    return Ok(OfflinePick {
+                        ft,
+                        buffer: b,
+                        gap: Some(h.hole),
+                        short: None,
+                    });
                 }
+            }
+            let listed = lane
+                .store()
+                .segments_in(t, t.saturating_add(self.decode_ahead_ns));
+            match held_in_short(&store, &listed, t, floor, last) {
+                Some(ShortPick::Show(segment, (ft, b))) => {
+                    return Ok(OfflinePick {
+                        ft,
+                        buffer: b,
+                        gap: None,
+                        short: Some(segment),
+                    });
+                }
+                Some(ShortPick::NoPicture(segment)) => {
+                    return Err(Some(format!(
+                        "the segment at TAI {} gave fewer frames than its timerange: \
+                         there is no picture to show at TAI {}",
+                        super::timeline::tai_string(segment),
+                        super::timeline::tai_string(t)
+                    )));
+                }
+                None => {}
             }
             if !self.alive() {
                 return Err(None);
@@ -1934,6 +2067,67 @@ mod tests {
             object_id: i.to_string(),
             location: Location::Urls(vec![]),
         })
+    }
+
+    /// A decoded segment short of the tick's frame: the clip's latest picture
+    /// is held, or the first one there is when the clip starts on the missing
+    /// frames, and with neither there is no picture. A segment not decoded
+    /// gives nothing yet.
+    #[test]
+    fn a_short_segment_holds_only_a_picture_of_the_clip() {
+        gst::init().unwrap();
+        const MS: i64 = 1_000_000;
+        let listed = vec![seg(1), seg(2)];
+        let mut store = FrameStore::default();
+        // Segment 1 lacks its first 200 ms; the picture before it is at 960 ms.
+        for ft in [960 * MS, 1200 * MS] {
+            store.frames.insert(ft, gst::Buffer::new());
+        }
+        let pick = |store: &FrameStore, t: i64, floor: i64, last: Option<&TaiFrame>| {
+            held_in_short(store, &listed, t, floor, last).map(|p| match p {
+                ShortPick::Show(s, (ft, _)) => (s, Some(ft)),
+                ShortPick::NoPicture(s) => (s, None),
+            })
+        };
+        let t = 1080 * MS;
+        assert_eq!(pick(&store, t, 0, None), None, "not decoded");
+        store.segments.insert(
+            S,
+            DecodedSegment {
+                first: 1200 * MS,
+                last: 1200 * MS,
+                bytes: 0,
+            },
+        );
+        // The clip began before the hole: hold its picture, stored or pushed.
+        assert_eq!(pick(&store, t, 0, None), Some((S, Some(960 * MS))));
+        let last = (920 * MS, gst::Buffer::new());
+        assert_eq!(
+            pick(&store, t, 1040 * MS, Some(&last)),
+            Some((S, Some(920 * MS)))
+        );
+        // The clip begins on the missing frames: the first one there is.
+        assert_eq!(pick(&store, t, 1040 * MS, None), Some((S, Some(1200 * MS))));
+        // Past the last frame of the segment, with nothing of the clip to
+        // hold: the next segment's first, once that is decoded.
+        let t = 1600 * MS;
+        assert_eq!(pick(&store, t, 1560 * MS, None), None);
+        // No segment listed after it: there is no picture to show.
+        assert!(matches!(
+            held_in_short(&store, &listed[..1], t, 1560 * MS, None),
+            Some(ShortPick::NoPicture(S))
+        ));
+        store.frames.insert(2 * S, gst::Buffer::new());
+        assert_eq!(pick(&store, t, 1560 * MS, None), None);
+        store.segments.insert(
+            2 * S,
+            DecodedSegment {
+                first: 2 * S,
+                last: 2 * S,
+                bytes: 0,
+            },
+        );
+        assert_eq!(pick(&store, t, 1560 * MS, None), Some((S, Some(2 * S))));
     }
 
     #[test]
