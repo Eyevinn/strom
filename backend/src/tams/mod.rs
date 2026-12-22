@@ -14,6 +14,7 @@ pub mod segmenter;
 pub mod tai_mapping;
 pub mod ts_rebase;
 pub mod uploader;
+pub mod write_report;
 
 pub use client::{FlowSpec, TamsClient, FORMAT_AUDIO, FORMAT_VIDEO};
 pub use uploader::{channel, spawn_uploader, FragmentReady};

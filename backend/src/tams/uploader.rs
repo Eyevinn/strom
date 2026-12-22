@@ -51,6 +51,7 @@
 
 use crate::events::EventBroadcaster;
 use crate::tams::client::{CollectionItem, FlowSpec, TamsClient};
+use crate::tams::write_report::ChainWrite;
 use gstreamer as gst;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -551,7 +552,9 @@ pub(crate) fn mark_history_known(segment: &Path) {
 /// with a timerange that ends where its media ends (`media_end`), or one
 /// `tail_segment_ns` after its start when that is unknown. `run` stays live
 /// until the task ends. `retention_s` (0: none) goes into the park manifest, so
-/// the drainer does not upload parked segments older than the window.
+/// the drainer does not upload parked segments older than the window. `write`
+/// is set in offline mode: a segment that cannot be uploaded then ends the write
+/// instead of being parked (see [`crate::tams::write_report`]).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_uploader(
     client: TamsClient,
@@ -568,6 +571,7 @@ pub fn spawn_uploader(
     tail_segment_ns: u64,
     run: RunGuard,
     retention_s: u64,
+    write: Option<Arc<ChainWrite>>,
 ) {
     // Counted from now, so a teardown that has stopped the pipeline waits for
     // the queue and the final segment before it frees the TAMS flow ids.
@@ -606,6 +610,7 @@ pub fn spawn_uploader(
                 retention_s,
                 written: None,
             }),
+            write: write.as_deref(),
         };
         // Written now, so the drainer can upload what the streaming side parks
         // (a full channel) even after this flow stops.
@@ -614,7 +619,7 @@ pub fn spawn_uploader(
         // Only new segments: the drainer uploads parked ones, and pauses while
         // segments wait in this uploader's queue.
         while let Some(frag) = rx.recv().await {
-            process_fragment(&mut ctx, frag).await;
+            write_fragment(&mut ctx, frag).await;
         }
 
         // Channel closed: the pipeline is tearing down. The segmenter has finalized
@@ -631,8 +636,11 @@ pub fn spawn_uploader(
                     end_ns,
                     ts_offset_ns: tf.ts_offset_ns,
                 };
-                process_fragment(&mut ctx, frag).await;
+                write_fragment(&mut ctx, frag).await;
             }
+        }
+        if let Some(write) = &write {
+            write.uploads_done(&events, strom_flow_id, segments_registered);
         }
 
         info!(
@@ -640,6 +648,23 @@ pub fn spawn_uploader(
             block_id, tams_flow_id
         );
     });
+}
+
+/// [`process_fragment`] for the uploader's own segments. A failed offline
+/// write takes no more of them: they are deleted.
+async fn write_fragment(ctx: &mut UploadCtx<'_>, frag: FragmentReady) {
+    let Some(write) = ctx.write else {
+        process_fragment(ctx, frag).await;
+        return;
+    };
+    if write.report.failed() {
+        discard_segment(&frag.path).await;
+        return;
+    }
+    let (start_ns, end_ns) = (frag.start_ns, frag.end_ns);
+    if process_fragment(ctx, frag).await == Outcome::Registered {
+        write.report.registered(start_ns, end_ns);
+    }
 }
 
 /// Shared mutable state for one uploader task, threaded through the fragment and
@@ -672,6 +697,9 @@ pub(crate) struct UploadCtx<'a> {
     /// The live uploader keeps its directory's park manifest up to date; the
     /// drainer (`None`) does not write it.
     pub(crate) manifest: Option<ManifestState>,
+    /// The offline write this uploader is part of; `None` in live mode and in
+    /// the drainer.
+    pub(crate) write: Option<&'a ChainWrite>,
 }
 
 /// The park manifest a live uploader writes, and what it last wrote.
@@ -683,8 +711,19 @@ pub(crate) struct ManifestState {
 }
 
 impl UploadCtx<'_> {
+    /// End the offline write as failed. `false` in live mode, where a failed
+    /// segment is kept instead.
+    fn fail_write(&self, reason: &str) -> bool {
+        let Some(write) = self.write else {
+            return false;
+        };
+        write.report.fail(self.events, self.strom_flow_id, reason);
+        true
+    }
+
     fn set_failing(&mut self, failing: bool) {
-        if failing == self.failing {
+        // An offline write parks nothing, so it has no outage to ride out.
+        if failing == self.failing || self.write.is_some() {
             return;
         }
         self.failing = failing;
@@ -1012,6 +1051,10 @@ pub(crate) async fn upload_segment(
             let msg = format!("reading segment {}: {}", frag.path.display(), e);
             error!("TAMS {}: {}", ctx.block_id, msg);
             emit_error(ctx.events, ctx.strom_flow_id, ctx.block_id, msg);
+            if ctx.fail_write(&format!("a segment file could not be read: {}", e)) {
+                discard_segment(&frag.path).await;
+                return Outcome::Dropped;
+            }
             return if e.kind() == std::io::ErrorKind::NotFound {
                 Outcome::Unreadable
             } else {
@@ -1082,10 +1125,14 @@ pub(crate) async fn upload_segment(
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             Failure::Auth => {
-                let msg = format!(
-                    "gateway refused the credentials, segment parked until they are fixed: {:#}",
-                    e
-                );
+                let msg = if ctx.write.is_some() {
+                    format!("gateway refused the credentials: {:#}", e)
+                } else {
+                    format!(
+                        "gateway refused the credentials, segment parked until they are fixed: {:#}",
+                        e
+                    )
+                };
                 // Reported once, then every few minutes: the drainer tries again
                 // every few seconds while they stay refused.
                 if ctx.should_report_auth() {
@@ -1115,6 +1162,7 @@ pub(crate) async fn upload_segment(
                 );
                 error!("TAMS {}: {}", ctx.block_id, msg);
                 emit_error(ctx.events, ctx.strom_flow_id, ctx.block_id, msg);
+                ctx.fail_write(&format!("the gateway rejected a segment: {:#}", e));
                 discard_segment(&frag.path).await;
                 return Outcome::Dropped;
             }
@@ -1124,7 +1172,11 @@ pub(crate) async fn upload_segment(
                         ctx.events,
                         ctx.strom_flow_id,
                         ctx.block_id,
-                        format!("segment upload failed, parked for retry: {:#}", e),
+                        if ctx.write.is_some() {
+                            format!("segment upload failed: {:#}", e)
+                        } else {
+                            format!("segment upload failed, parked for retry: {:#}", e)
+                        },
                     );
                 }
                 ctx.set_failing(true);
@@ -1147,6 +1199,10 @@ async fn park_kept(
     slot: Mutex<Option<Allocation>>,
     reason: &str,
 ) -> Outcome {
+    if ctx.fail_write(&format!("a segment could not be uploaded: {}", reason)) {
+        discard_segment(&frag.path).await;
+        return Outcome::Dropped;
+    }
     if let Some(a) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
         allocations().insert(frag.path.clone(), a);
     }
@@ -2349,6 +2405,7 @@ mod tests {
             auth_reported_at: None,
             auth_refused: false,
             manifest: None,
+            write: None,
         };
         assert!(ensure_flow(&mut ctx, 1).await);
         assert!(ensure_flow(&mut ctx, 1).await);
@@ -2443,6 +2500,7 @@ mod tests {
             auth_reported_at: None,
             auth_refused: false,
             manifest: None,
+            write: None,
         };
         let collection = |body: &serde_json::Value| -> Vec<String> {
             body["flow_collection"]
@@ -2638,6 +2696,7 @@ mod tests {
             auth_reported_at: None,
             auth_refused: false,
             manifest: None,
+            write: None,
         };
         let dir =
             std::env::temp_dir().join(format!("strom-tams-uploader-{}", uuid::Uuid::new_v4()));
@@ -2884,6 +2943,7 @@ mod tests {
                 auth_reported_at: None,
                 auth_refused: false,
                 manifest: None,
+                write: None,
             }
         }
 
@@ -2917,6 +2977,85 @@ mod tests {
         ParkedLimits {
             max_bytes: u64::MAX,
             max_segments: usize::MAX,
+        }
+    }
+
+    /// A stop before end of stream closes the uploader's channel with no end
+    /// of stream. The segments still queued are uploaded: when they go through
+    /// nothing is said about the write, and one that fails still reports
+    /// `failed` and is deleted, not parked (#1619).
+    #[tokio::test]
+    async fn a_stop_before_end_of_stream_reports_only_a_failed_upload() {
+        use crate::tams::write_report::WriteReport;
+        use strom_types::events::TamsWriteResult;
+        use tokio::sync::broadcast::error::RecvError;
+
+        for refused in [false, true] {
+            let stub = Stub::default();
+            if refused {
+                stub.storage.lock().unwrap().push_back(401);
+            }
+            let url = start_stub(stub).await;
+            let client = TamsClient::new(url, crate::client_auth::AuthMethod::None).unwrap();
+            let events = EventBroadcaster::with_capacity(16);
+            let mut seen = events.subscribe();
+            let report = WriteReport::new("t".into(), "src-1".into(), "flow-1".into(), 1);
+            let chain = ChainWrite::new(report);
+            chain.segment_opened();
+            let dir = temp_dir();
+            let path = dir.join(segment_file_name("r1", 0, "ts"));
+            std::fs::write(&path, b"bytes").unwrap();
+            let (tx, rx) = channel();
+            let queued = tx.try_send(FragmentReady {
+                path: path.clone(),
+                start_ns: 10_000_000_000,
+                end_ns: 12_000_000_000,
+                ts_offset_ns: None,
+            });
+            assert!(queued.is_ok());
+            drop(tx);
+            spawn_uploader(
+                client,
+                spec(),
+                Arc::default(),
+                "video/mp2t".into(),
+                dir.clone(),
+                FlowId::new_v4(),
+                "t".into(),
+                events,
+                rx,
+                new_tail_slot(),
+                Arc::default(),
+                2_000_000_000,
+                new_run(),
+                0,
+                Some(chain),
+            );
+
+            // The task holds the only broadcaster: the channel closes when it ends.
+            let mut results = Vec::new();
+            let mut registered = 0;
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(20), seen.recv())
+                    .await
+                    .expect("the uploader ended");
+                match event {
+                    Ok(StromEvent::TamsWriteFinished { result, .. }) => results.push(result),
+                    Ok(StromEvent::TamsSegmentRegistered { .. }) => registered += 1,
+                    Ok(_) => {}
+                    Err(RecvError::Closed) => break,
+                    Err(e) => panic!("event channel: {:?}", e),
+                }
+            }
+            if refused {
+                assert_eq!(results, [TamsWriteResult::Failed]);
+                assert_eq!(registered, 0);
+            } else {
+                assert!(results.is_empty(), "{:?}", results);
+                assert_eq!(registered, 1);
+            }
+            assert!(!path.exists() && !sidecar_path(&path).exists());
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
