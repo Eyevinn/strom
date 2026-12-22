@@ -20,7 +20,9 @@
 //! - `audio`: with `audio=true` the player also decodes the source's AAC from
 //!   the same segments (`decode`), keeps it beside the frames on the same
 //!   timeline and outputs one audio buffer per tick on `audio_out`: heard at
-//!   exactly 1x forward with the group's audio switch on, silence otherwise.
+//!   exactly 1x forward with the group's audio switch on, silence otherwise;
+//! - `audio_tracks`: with `audio_out_tracks=N` also one pad per track,
+//!   `audio_out_<k>`, beside the sum (real time only).
 //!
 //! `pacing=offline` exports a clip (`clip_in`, `clip_out`, `clip_speed`) or a
 //! list of clips (`clips`, instead of those three):
@@ -51,6 +53,7 @@
 //! clip's index in the list.
 
 pub mod audio;
+pub mod audio_tracks;
 pub mod backoff;
 pub mod cache;
 pub mod decode;
@@ -607,6 +610,7 @@ pub fn build(
             .map_err(invalid)?;
     let clips = clips_of(properties).map_err(invalid)?;
     let offline = !clips.is_empty();
+    let track_pads = audio_tracks::checked_pads(properties, offline).map_err(invalid)?;
     let spec = source::parse_source(&source, &media_path).map_err(invalid)?;
     let config = player_config(properties, &source, &spec).map_err(invalid)?;
     // Gateway auth is checked against the gateway it goes to (env token and
@@ -682,6 +686,8 @@ pub fn build(
         None
     };
 
+    let tracks = audio_tracks::build_pads(instance_id, track_pads)?;
+
     let timeline = timeline::get_or_create(flow_id, &group);
     let player = player::ReplayPlayer::new(
         instance_id,
@@ -702,6 +708,7 @@ pub fn build(
 
     if let Some((_, audio_appsrc, ..)) = &audio {
         player.attach_audio(audio_appsrc);
+        player.attach_audio_tracks(&tracks.appsrcs);
     }
 
     // The bus handler owns the player for the flow's run: when the flow
@@ -744,6 +751,8 @@ pub fn build(
         elements.push((queue_id, queue));
         elements.push((out_id, out));
     }
+    elements.extend(tracks.elements);
+    internal_links.extend(tracks.links);
 
     Ok(BlockBuildResult {
         elements,

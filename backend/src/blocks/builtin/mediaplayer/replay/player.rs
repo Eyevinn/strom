@@ -28,6 +28,7 @@
 
 use super::super::bridge::NetworkBuffer;
 use super::audio::{self, AudioClip, AudioOut, AudioStore, Want};
+use super::audio_tracks::{self, TrackOutputs};
 use super::backoff::{worth_warning, Backoff};
 #[cfg(test)]
 use super::cache::Hold;
@@ -330,6 +331,8 @@ pub struct ReplayPlayer {
     /// The audio output (`attach_audio`), when the block has one: the
     /// segments' audio is decoded and an audio buffer goes out per tick.
     audio_appsrc: OnceLock<gst::glib::WeakRef<gst_app::AppSrc>>,
+    /// The track pads (`attach_audio_tracks`), pad `k` for track `k`.
+    track_appsrcs: OnceLock<Vec<gst::glib::WeakRef<gst_app::AppSrc>>>,
     caps: Mutex<Option<gst::Caps>>,
     decoder: &'static str,
     /// The memory frames are decoded into, chosen once for all workers.
@@ -424,6 +427,7 @@ impl ReplayPlayer {
             stats,
             appsrc: appsrc.downgrade(),
             audio_appsrc: OnceLock::new(),
+            track_appsrcs: OnceLock::new(),
             caps: Mutex::new(None),
             decoder,
             memory: OnceLock::new(),
@@ -462,6 +466,16 @@ impl ReplayPlayer {
                 "Replay {}: no AAC decoder (avdec_aac, aacparse): the audio output stays silent",
                 self.block_id
             );
+        }
+    }
+
+    /// Give the player its track pads: after `attach_audio`, before `start`.
+    /// Without an audio output there the pads stay silent too.
+    pub fn attach_audio_tracks(&self, appsrcs: &[gst_app::AppSrc]) {
+        if self.audio_appsrc.get().is_some() {
+            let _ = self
+                .track_appsrcs
+                .set(appsrcs.iter().map(|a| a.downgrade()).collect());
         }
     }
 
@@ -919,6 +933,12 @@ impl ReplayPlayer {
             seg.start_ns - BEYOND,
             seg.end_ns + BEYOND,
         );
+        audio_tracks::note_extra_tracks(
+            &self.block_id,
+            &lane.extra_tracks_logged,
+            self.track_appsrcs.get().map_or(0, Vec::len),
+            &clips,
+        );
         for c in &clips {
             debug!(
                 "Replay {}: segment {} audio track {}: {} bytes",
@@ -1124,6 +1144,7 @@ impl ReplayPlayer {
             a.set_caps(Some(&audio_caps()));
             (a.downgrade(), AudioOut::new())
         });
+        let mut track_out = self.track_appsrcs.get().map(|a| TrackOutputs::new(a));
 
         // Output tick period.
         let fd = 1e9 * od_ as f64 / on as f64;
@@ -1274,20 +1295,22 @@ impl ReplayPlayer {
                     && (speed - 1.0).abs() < 1e-9
                     && want.is_some();
                 if let Some(a) = aw.upgrade() {
-                    let chunk = {
+                    let asked = Want {
+                        source_ns: want,
+                        active,
+                        tracks: self.timeline.audio_track_mask(),
+                    };
+                    let (chunk, track_chunks) = {
                         let cur = self.current();
                         let d = lock(&cur.decoded);
-                        ao.chunk(
-                            &d.audio,
-                            rt,
-                            fd as i64,
-                            Want {
-                                source_ns: want,
-                                active,
-                                tracks: self.timeline.audio_track_mask(),
-                            },
-                        )
+                        let tracks = track_out
+                            .as_mut()
+                            .map(|t| t.router.chunks(&d.audio, rt, fd as i64, asked));
+                        (ao.chunk(&d.audio, rt, fd as i64, asked), tracks)
                     };
+                    if let (Some(t), Some(c)) = (&track_out, track_chunks) {
+                        t.push(&self.block_id, c);
+                    }
                     self.stats
                         .audio_levels
                         .update(chunk.as_ref().map(|c| &c.samples[..]), fd as i64);
@@ -1862,8 +1885,8 @@ impl ReplayPlayer {
     }
 }
 
-/// The caps of the audio output.
-fn audio_caps() -> gst::Caps {
+/// The caps of the audio outputs.
+pub(super) fn audio_caps() -> gst::Caps {
     gst::Caps::builder("audio/x-raw")
         .field("format", "F32LE")
         .field("layout", "interleaved")
@@ -1874,7 +1897,7 @@ fn audio_caps() -> gst::Caps {
 }
 
 /// The buffer for one tick's audio, on running time.
-fn audio_buffer(c: &audio::Chunk) -> gst::Buffer {
+pub(super) fn audio_buffer(c: &audio::Chunk) -> gst::Buffer {
     let bytes: Vec<u8> = c.samples.iter().flat_map(|v| v.to_le_bytes()).collect();
     let mut buf = gst::Buffer::from_mut_slice(bytes);
     if let Some(m) = buf.get_mut() {
