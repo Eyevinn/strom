@@ -314,7 +314,10 @@ impl OfflineWrite {
             ("segment_duration_ms", PropertyValue::UInt(segment_ms)),
             ("container", PropertyValue::String(container.into())),
             ("num_video_tracks", PropertyValue::UInt(1)),
-            ("num_audio_tracks", PropertyValue::UInt(u64::from(with_audio))),
+            (
+                "num_audio_tracks",
+                PropertyValue::UInt(u64::from(with_audio)),
+            ),
             ("offline", PropertyValue::Bool(offline)),
             ("offline_start_tai", PropertyValue::String(start_tai.into())),
         ]
@@ -1265,7 +1268,10 @@ fn a_stop_in_the_middle_of_an_offline_write_sends_no_write_finished_event() {
     while registered.lock().unwrap().is_empty() && started.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(!registered.lock().unwrap().is_empty(), "nothing was written");
+    assert!(
+        !registered.lock().unwrap().is_empty(),
+        "nothing was written"
+    );
     let bus = write.pipeline.bus().unwrap();
     assert!(
         bus.pop_filtered(&[gst::MessageType::Eos]).is_none(),
