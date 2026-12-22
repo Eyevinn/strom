@@ -20,7 +20,8 @@
 //! The end of a write is reported once, as `TamsWriteFinished` (#1619):
 //! complete after the last segment is registered, without a stop; failed, with
 //! nothing parked, when the gateway refuses the registrations; never in live
-//! mode.
+//! mode, and not for a flow stopped before its end of stream. In MP4 it comes
+//! after the last segment of every essence flow.
 //!
 //! The gateway is a stub on a local port, as in `tams_output_test`.
 
@@ -283,23 +284,37 @@ impl OfflineWrite {
     /// into a TAMS Output with `segment_ms` segments, in offline mode with
     /// `start_tai` (a TAMS timestamp; empty = host TAI at the first buffer).
     fn new(gateway: &str, segment_ms: u64, frames: i32, start_tai: &str) -> Self {
-        Self::build(gateway, segment_ms, frames, start_tai, true)
+        Self::build(gateway, segment_ms, frames, start_tai, true, "mpegts", true)
+    }
+
+    /// [`OfflineWrite::new`] in MP4: one TAMS flow per essence. Without
+    /// `audio` the block has the video track only.
+    fn new_mp4(gateway: &str, segment_ms: u64, frames: i32, start_tai: &str, audio: bool) -> Self {
+        Self::build(gateway, segment_ms, frames, start_tai, true, "mp4", audio)
     }
 
     /// The same pipeline with offline mode off and live sources.
     fn new_live(gateway: &str, segment_ms: u64, frames: i32) -> Self {
-        Self::build(gateway, segment_ms, frames, "", false)
+        Self::build(gateway, segment_ms, frames, "", false, "mpegts", true)
     }
 
-    fn build(gateway: &str, segment_ms: u64, frames: i32, start_tai: &str, offline: bool) -> Self {
+    fn build(
+        gateway: &str,
+        segment_ms: u64,
+        frames: i32,
+        start_tai: &str,
+        offline: bool,
+        container: &str,
+        with_audio: bool,
+    ) -> Self {
         let pipeline = gst::Pipeline::new();
         let instance_id = format!("tams_offline_{}", uuid::Uuid::new_v4().simple());
         let properties: HashMap<String, PropertyValue> = [
             ("gateway_url", PropertyValue::String(gateway.into())),
             ("segment_duration_ms", PropertyValue::UInt(segment_ms)),
-            ("container", PropertyValue::String("mpegts".into())),
+            ("container", PropertyValue::String(container.into())),
             ("num_video_tracks", PropertyValue::UInt(1)),
-            ("num_audio_tracks", PropertyValue::UInt(1)),
+            ("num_audio_tracks", PropertyValue::UInt(u64::from(with_audio))),
             ("offline", PropertyValue::Bool(offline)),
             ("offline_start_tai", PropertyValue::String(start_tai.into())),
         ]
@@ -349,32 +364,34 @@ impl OfflineWrite {
         gst::Element::link_many([&video, &video_caps, &enc]).unwrap();
         enc.link(&input("video_input_0")).unwrap();
 
-        // 1024 samples per buffer at 48 kHz; pinned, see #1579.
-        let audio_buffers = (frames as i64 * 48_000 / 25 / 1024) as i32;
-        let audio = gst::ElementFactory::make("audiotestsrc")
-            .property("num-buffers", audio_buffers)
-            .property("samplesperbuffer", 1024i32)
-            .property("is-live", !offline)
-            .build()
-            .unwrap();
-        let rate = gst::ElementFactory::make("capsfilter")
-            .property(
-                "caps",
-                gst::Caps::builder("audio/x-raw")
-                    .field("rate", 48_000i32)
-                    .field("channels", 2i32)
-                    .build(),
-            )
-            .build()
-            .unwrap();
-        let conv = gst::ElementFactory::make("audioconvert").build().unwrap();
-        let resample = gst::ElementFactory::make("audioresample").build().unwrap();
-        let aac = gst::ElementFactory::make("avenc_aac").build().unwrap();
-        pipeline
-            .add_many([&audio, &rate, &conv, &resample, &aac])
-            .unwrap();
-        gst::Element::link_many([&audio, &rate, &conv, &resample, &aac]).unwrap();
-        aac.link(&input("audio_input_0")).unwrap();
+        if with_audio {
+            // 1024 samples per buffer at 48 kHz; pinned, see #1579.
+            let audio_buffers = (frames as i64 * 48_000 / 25 / 1024) as i32;
+            let audio = gst::ElementFactory::make("audiotestsrc")
+                .property("num-buffers", audio_buffers)
+                .property("samplesperbuffer", 1024i32)
+                .property("is-live", !offline)
+                .build()
+                .unwrap();
+            let rate = gst::ElementFactory::make("capsfilter")
+                .property(
+                    "caps",
+                    gst::Caps::builder("audio/x-raw")
+                        .field("rate", 48_000i32)
+                        .field("channels", 2i32)
+                        .build(),
+                )
+                .build()
+                .unwrap();
+            let conv = gst::ElementFactory::make("audioconvert").build().unwrap();
+            let resample = gst::ElementFactory::make("audioresample").build().unwrap();
+            let aac = gst::ElementFactory::make("avenc_aac").build().unwrap();
+            pipeline
+                .add_many([&audio, &rate, &conv, &resample, &aac])
+                .unwrap();
+            gst::Element::link_many([&audio, &rate, &conv, &resample, &aac]).unwrap();
+            aac.link(&input("audio_input_0")).unwrap();
+        }
 
         Self {
             pipeline,
@@ -453,7 +470,10 @@ impl OfflineWrite {
 
 impl Drop for OfflineWrite {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(segment_dir(&self.gateway, &self.instance_id, "mux"));
+        for suffix in ["mux", "video", "audio-0"] {
+            let dir = segment_dir(&self.gateway, &self.instance_id, suffix);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -1157,6 +1177,103 @@ fn a_live_write_sends_no_write_finished_event() {
         "nothing was written: {:?}",
         events
     );
+    assert_eq!(finished_count(&events), 0, "{:?}", events);
+    runtime.shutdown_background();
+}
+
+/// MP4 writes one TAMS flow per essence: one complete event, after the last
+/// segment of all of them, with the timerange of all of them. Its ids are those
+/// of the multi flow, or of the only essence flow of a block with one track.
+#[test]
+fn an_offline_mp4_write_reports_complete_once_after_every_essence() {
+    if !ready() || !common::plugins_available(&["mp4mux"]) {
+        return;
+    }
+    let runtime = runtime();
+    for audio in [true, false] {
+        let (gateway, registered, _segments, _recorded) = start_gateway(&runtime, Duration::ZERO);
+        let write = OfflineWrite::new_mp4(&gateway, 500, 75, "1700000000:0", audio);
+        let mut rx = write.events.subscribe();
+        write.start(&runtime);
+        assert!(write.wait_for_eos(Duration::from_secs(60)).is_some());
+        let events = events_until_finished(&mut rx, 1, Duration::from_secs(30));
+
+        let Some(StromEvent::TamsWriteFinished {
+            tams_source_id,
+            tams_flow_id,
+            timerange,
+            result,
+            reason,
+            ..
+        }) = events.last()
+        else {
+            panic!("the last event is not the end of the write: {:?}", events);
+        };
+        assert_eq!(*result, TamsWriteResult::Complete, "{:?}", reason);
+        let id = |suffix: &str| derived_id(&write.instance_id, suffix);
+        let (flow, source, mut essence_flows) = if audio {
+            (id("mux"), id("source"), vec![id("video"), id("audio-0")])
+        } else {
+            (id("video"), id("video-source"), vec![id("video")])
+        };
+        assert_eq!(*tams_flow_id, flow);
+        assert_eq!(*tams_source_id, source);
+
+        essence_flows.sort();
+        assert_eq!(tams_flows(&registered), essence_flows);
+        let mut ranges = Vec::new();
+        for essence in &essence_flows {
+            let of_flow = ranges_of(&registered, essence);
+            assert!(of_flow.len() >= 5, "{}: {:?}", essence, of_flow);
+            ranges.extend(of_flow);
+        }
+        let announced = events
+            .iter()
+            .filter(|e| matches!(e, StromEvent::TamsSegmentRegistered { .. }))
+            .count();
+        assert_eq!(announced, ranges.len(), "a segment came after the end");
+        let start = ranges.iter().map(|r| r.0).min().unwrap();
+        let end = ranges.iter().map(|r| r.1).max().unwrap();
+        let timerange = timerange.as_deref().expect("a timerange");
+        assert_eq!(range_ns(timerange), (start, end));
+
+        write.stop();
+        std::thread::sleep(Duration::from_millis(500));
+        let later = events_so_far(&mut rx);
+        assert_eq!(finished_count(&later), 0, "a second event: {:?}", later);
+        assert_eq!(registered.lock().unwrap().len(), ranges.len());
+    }
+    runtime.shutdown_background();
+}
+
+/// A flow stopped in the middle of an offline write, with every upload going
+/// through, reports neither complete nor failed.
+#[test]
+fn a_stop_in_the_middle_of_an_offline_write_sends_no_write_finished_event() {
+    if !ready() {
+        return;
+    }
+    let runtime = runtime();
+    let (gateway, registered, _segments, _recorded) =
+        start_gateway(&runtime, Duration::from_millis(100));
+    // 80 s of input: the uploads, at 100 ms each, hold the producer far from
+    // its end.
+    let write = OfflineWrite::new(&gateway, 200, 2_000, "1700000000:0");
+    let mut rx = write.events.subscribe();
+    write.start(&runtime);
+    let started = Instant::now();
+    while registered.lock().unwrap().is_empty() && started.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!registered.lock().unwrap().is_empty(), "nothing was written");
+    let bus = write.pipeline.bus().unwrap();
+    assert!(
+        bus.pop_filtered(&[gst::MessageType::Eos]).is_none(),
+        "the input ended before the stop"
+    );
+    write.stop();
+    wait_for_registrations(&registered, Duration::from_secs(60));
+    let events = events_so_far(&mut rx);
     assert_eq!(finished_count(&events), 0, "{:?}", events);
     runtime.shutdown_background();
 }

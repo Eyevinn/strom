@@ -1297,7 +1297,8 @@ fn build_flow_chain(
         // What a segment parked from the streaming side is meant for.
         let park_target = ParkTarget::new(client.base_url(), &spec.flow_id);
         // Rolling buffer: delete this flow's segments older than the window,
-        // for as long as the chain runs (its sender lives with the segmenter).
+        // for as long as the chain runs (its sender lives with the segmenter,
+        // which in offline mode lets it go at end of stream).
         if let Some(window) = retention {
             let alive = tx.downgrade();
             let tai = HostTai::new();
@@ -2163,7 +2164,7 @@ fn tams_output_definition() -> BlockDefinition {
             simple_prop(
                 RETENTION_S,
                 "Retention (s)",
-                "Rolling buffer in seconds: delete this block's TAMS segments older than this (min 30; 0 = keep all). Runs while the flow runs.",
+                "Rolling buffer in seconds: delete this block's TAMS segments older than this (min 30; 0 = keep all). Runs while the flow runs; in offline mode it stops when the input ends, and what is in the store then stays there.",
                 PropertyType::Int,
                 PropertyValue::Int(0),
             ),

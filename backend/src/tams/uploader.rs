@@ -2980,6 +2980,85 @@ mod tests {
         }
     }
 
+    /// A stop before end of stream closes the uploader's channel with no end
+    /// of stream. The segments still queued are uploaded: when they go through
+    /// nothing is said about the write, and one that fails still reports
+    /// `failed` and is deleted, not parked (#1619).
+    #[tokio::test]
+    async fn a_stop_before_end_of_stream_reports_only_a_failed_upload() {
+        use crate::tams::write_report::WriteReport;
+        use strom_types::events::TamsWriteResult;
+        use tokio::sync::broadcast::error::RecvError;
+
+        for refused in [false, true] {
+            let stub = Stub::default();
+            if refused {
+                stub.storage.lock().unwrap().push_back(401);
+            }
+            let url = start_stub(stub).await;
+            let client = TamsClient::new(url, crate::client_auth::AuthMethod::None).unwrap();
+            let events = EventBroadcaster::with_capacity(16);
+            let mut seen = events.subscribe();
+            let report = WriteReport::new("t".into(), "src-1".into(), "flow-1".into(), 1);
+            let chain = ChainWrite::new(report);
+            chain.segment_opened();
+            let dir = temp_dir();
+            let path = dir.join(segment_file_name("r1", 0, "ts"));
+            std::fs::write(&path, b"bytes").unwrap();
+            let (tx, rx) = channel();
+            let queued = tx.try_send(FragmentReady {
+                path: path.clone(),
+                start_ns: 10_000_000_000,
+                end_ns: 12_000_000_000,
+                ts_offset_ns: None,
+            });
+            assert!(queued.is_ok());
+            drop(tx);
+            spawn_uploader(
+                client,
+                spec(),
+                Arc::default(),
+                "video/mp2t".into(),
+                dir.clone(),
+                FlowId::new_v4(),
+                "t".into(),
+                events,
+                rx,
+                new_tail_slot(),
+                Arc::default(),
+                2_000_000_000,
+                new_run(),
+                0,
+                Some(chain),
+            );
+
+            // The task holds the only broadcaster: the channel closes when it ends.
+            let mut results = Vec::new();
+            let mut registered = 0;
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(20), seen.recv())
+                    .await
+                    .expect("the uploader ended");
+                match event {
+                    Ok(StromEvent::TamsWriteFinished { result, .. }) => results.push(result),
+                    Ok(StromEvent::TamsSegmentRegistered { .. }) => registered += 1,
+                    Ok(_) => {}
+                    Err(RecvError::Closed) => break,
+                    Err(e) => panic!("event channel: {:?}", e),
+                }
+            }
+            if refused {
+                assert_eq!(results, [TamsWriteResult::Failed]);
+                assert_eq!(registered, 0);
+            } else {
+                assert!(results.is_empty(), "{:?}", results);
+                assert_eq!(registered, 1);
+            }
+            assert!(!path.exists() && !sidecar_path(&path).exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// No per-flow cap unless one is set.
     #[test]
     fn tams_per_flow_cap_is_off_unless_set() {

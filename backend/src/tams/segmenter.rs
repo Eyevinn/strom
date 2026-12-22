@@ -1108,6 +1108,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// End of stream on every essence ends the segmenter and calls `on_end`
+    /// (offline mode). After a stop drain it does not: the file was cut short,
+    /// and the write must not be reported complete (#1619).
+    #[test]
+    fn end_of_stream_after_a_stop_drain_is_not_the_end_of_the_write() {
+        use std::sync::atomic::AtomicBool;
+        if !available() {
+            return;
+        }
+        for stopped in [false, true] {
+            let (seg, dir) = segmenter();
+            let ended = Arc::new(AtomicBool::new(false));
+            let flag = ended.clone();
+            seg.set_on_end(Box::new(move || flag.store(true, Ordering::SeqCst)));
+            if stopped {
+                assert!(seg.drain());
+            }
+            seg.eos(0);
+            seg.eos(1);
+            assert_eq!(ended.load(Ordering::SeqCst), !stopped, "{}", stopped);
+            drop(seg);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     /// Audio written per fragment, as (fragment, running time).
     fn audio_written(seg: &Segmenter) -> Vec<(u32, u64)> {
         seg.written

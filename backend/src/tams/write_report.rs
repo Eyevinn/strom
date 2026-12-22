@@ -6,11 +6,14 @@
 //! of them sharing the block's [`WriteReport`].
 //!
 //! - **Complete**: every chain reached end of stream and registered every
-//!   segment it opened.
+//!   segment it opened. A chain that ends with no segment opened fails the
+//!   write.
 //! - **Failed**: sent at once when a segment cannot be uploaded (after the
 //!   uploader's retries) or written. Nothing more is written or parked.
 //! - **Neither**: the flow was stopped before its end of stream, or a stop
 //!   handed a finished segment to the drainer (see [`WriteReport::abandon`]).
+//!   An upload that fails while the uploader finishes after such a stop still
+//!   ends the write as failed.
 //!
 //! The state belongs to one built block, so nothing here is shared by flows.
 
@@ -236,6 +239,30 @@ mod tests {
         let (report, events, mut rx) = report(1);
         ended_chain(&report, 3).uploads_done(&events, FlowId::new_v4(), 2);
         assert_eq!(finished(&mut rx).1, TamsWriteResult::Failed);
+    }
+
+    #[test]
+    fn a_chain_that_ends_with_no_media_fails_the_write() {
+        for chains in [1, 2] {
+            let (report, events, mut rx) = report(chains);
+            let flow = FlowId::new_v4();
+            if chains == 2 {
+                report.registered(1_000_000_000, 2_000_000_000);
+                ended_chain(&report, 1).uploads_done(&events, flow, 1);
+            }
+            ended_chain(&report, 0).uploads_done(&events, flow, 0);
+            match rx.try_recv() {
+                Ok(StromEvent::TamsWriteFinished { result, reason, .. }) => {
+                    assert_eq!(result, TamsWriteResult::Failed);
+                    assert_eq!(
+                        reason.as_deref(),
+                        Some("the input ended with no media to write")
+                    );
+                }
+                other => panic!("no TamsWriteFinished: {:?}", other),
+            }
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]
