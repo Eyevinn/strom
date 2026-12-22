@@ -34,8 +34,12 @@
 //! The warning is read from the `StromEvent` stream of the flow's own bus
 //! handler, so it also shows the repeat gate in the handler lets it through.
 //!
-//! The GL tests run with the other GL tests (`serial(gl)`, #1095). They skip
-//! when the host cannot create a GL context, unless `STROM_REQUIRE_GL` is set.
+//! Every test runs with the other GL tests (`serial(gl)`, #1095), the CPU ones
+//! too: each calls `strom::gpu::detect_gpu_capabilities`, which creates an EGL
+//! display and context, and that races the GL context creation of the GPU tests
+//! on Mesa's software rasteriser (#1643). The same rule and its reason are in
+//! `vision_mixer_input_format_test.rs`. The GL tests skip when the host cannot
+//! create a GL context, unless `STROM_REQUIRE_GL` is set.
 
 use crate::common;
 use crate::vision_mixer_input_format::{elem, link, mixer_block, ready, Backend};
@@ -410,16 +414,19 @@ fn run(block_id: &str, backend: Backend, shape: Shape) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn a_failing_pgm_consumer_does_not_stop_the_cpu_mixer_or_the_others() {
     run("vm_outc_cpu_pgm", Backend::Cpu, Shape::SharedPgm);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn a_failing_multiview_consumer_does_not_stop_the_cpu_mixer_or_the_others() {
     run("vm_outc_cpu_mv", Backend::Cpu, Shape::SharedMultiview);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn a_failing_single_multiview_consumer_does_not_stop_the_cpu_mixer_or_the_inputs() {
     run("vm_outc_cpu_single", Backend::Cpu, Shape::SingleMultiview);
 }

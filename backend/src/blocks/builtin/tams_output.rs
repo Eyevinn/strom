@@ -25,17 +25,21 @@ use super::refusal::{accept_input, audio_refusal, refuse_input, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use crate::tams::auth::TamsAuth;
 use crate::tams::client::{CollectedFlow, CollectionItem, FlowSpec, TamsClient};
+use crate::tams::offline::{
+    element_is_up, offline_tai_ns, parse_start_tai, room_in, Offline, OfflineGate,
+    OFFLINE_CHANNEL_CAPACITY,
+};
 use crate::tams::retention::Retention;
-use crate::tams::segmenter::{MuxStream, OpenDecision, OpenRequest, Segmenter};
+use crate::tams::segmenter::{MuxStream, OpenDecision, OpenRequest, Segmenter, Skew};
 use crate::tams::tai_mapping::{
     first_on_grid_fragment, grid_miss_ns, reference_tai_ns, shared_pipeline_mapping, AnchorKind,
     FragmentTimeline, HostTai,
 };
 use crate::tams::ts_rebase;
 use crate::tams::uploader::{
-    channel, clear_orphans, closed_end_ns, media_end_running_time_ns, new_run, new_tail_slot,
-    park_on_disk, segment_file_name, spawn_uploader, FragmentReady, MediaEnd, PadMediaEnd,
-    ParkTarget, SharedDetected, TailFragment, TrackEssence,
+    channel, channel_with_capacity, clear_orphans, closed_end_ns, media_end_running_time_ns,
+    new_run, new_tail_slot, park_on_disk, segment_file_name, spawn_uploader, FragmentReady,
+    MediaEnd, PadMediaEnd, ParkTarget, SharedDetected, TailFragment, TrackEssence,
 };
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -71,6 +75,14 @@ const DEFAULT_NUM_AUDIO_TRACKS: usize = 1;
 /// exploding into thousands of pads/uploaders. Programs rarely exceed a handful.
 const MAX_AUDIO_TRACKS: usize = 32;
 const DEFAULT_CONTAINER: &str = "mpegts";
+/// Offline mode (default off): write a file into the store faster than real
+/// time. Segment times are `start_tai` plus running time, and a full upload
+/// channel makes the producer wait instead of parking segments on disk. See
+/// [`crate::tams::offline`].
+const OFFLINE: &str = "offline";
+/// Start TAI of an offline write, as a TAMS timestamp `<seconds>:<nanoseconds>`.
+/// Empty: host TAI when the first buffer arrives.
+const OFFLINE_START_TAI: &str = "offline_start_tai";
 /// Labels of the audio tracks in track order, e.g. `PGM,IS`.
 const AUDIO_LABELS: &str = "audio_labels";
 /// ISO 639 languages of the audio tracks in track order, e.g. `swe,eng`.
@@ -143,6 +155,22 @@ fn prop_u64(props: &HashMap<String, PropertyValue>, key: &str, default: u64) -> 
         Some(PropertyValue::Int(i)) if *i >= 0 => *i as u64,
         _ => default,
     }
+}
+
+/// The offline settings of a block, when it is in offline mode.
+fn offline_mode(
+    properties: &HashMap<String, PropertyValue>,
+) -> Result<Option<Offline>, BlockBuildError> {
+    if !matches!(properties.get(OFFLINE), Some(PropertyValue::Bool(true))) {
+        return Ok(None);
+    }
+    let start_tai_ns = prop_str(properties, OFFLINE_START_TAI)
+        .map(|text| parse_start_tai(&text))
+        .transpose()
+        .map_err(|e| {
+            BlockBuildError::InvalidProperty(format!("TAMS Output: {}: {}", OFFLINE_START_TAI, e))
+        })?;
+    Ok(Some(Offline { start_tai_ns }))
 }
 
 /// Rewrite the released `segment_duration_secs` (at least 1) to
@@ -532,6 +560,7 @@ impl BlockBuilder for TamsOutputBuilder {
         }
         let auth_plan = auth;
 
+        let offline = offline_mode(properties)?;
         let segment_ns = segment_duration_ns(properties);
         let retention_s = prop_u64(properties, RETENTION_S, 0);
         let retention = crate::tams::retention::window_from_secs(retention_s);
@@ -630,6 +659,7 @@ impl BlockBuilder for TamsOutputBuilder {
                         ctx,
                         vec![MuxStream::default()],
                         retention,
+                        offline,
                         &mut elements,
                     )?;
                 }
@@ -669,6 +699,7 @@ impl BlockBuilder for TamsOutputBuilder {
                             input: Some(format!("audio_in_{}", i)),
                         }],
                         retention,
+                        offline,
                         &mut elements,
                     )?;
                 }
@@ -798,6 +829,7 @@ impl BlockBuilder for TamsOutputBuilder {
                     ctx,
                     streams,
                     retention,
+                    offline,
                     &mut elements,
                 )?;
             }
@@ -875,6 +907,7 @@ fn build_flow_chain(
     ctx: &BlockBuildContext,
     mux_streams: Vec<MuxStream>,
     retention: Option<std::time::Duration>,
+    offline: Option<Offline>,
     elements: &mut Vec<(String, gst::Element)>,
 ) -> Result<(), BlockBuildError> {
     if inputs.is_empty() {
@@ -902,6 +935,9 @@ fn build_flow_chain(
         )));
     }
 
+    // Offline mode only: what ends a producer's wait for room in the upload
+    // channel (see `crate::tams::offline`).
+    let offline_gate: Option<Arc<OfflineGate>> = offline.map(|_| Arc::default());
     // Each essence ends in an appsink; the segmenter cuts the streams into
     // fragment files on the TAI grid and closes each file as soon as the
     // first frame after it has arrived (see `crate::tams::segmenter`, and why
@@ -930,6 +966,22 @@ fn build_flow_chain(
             .map_err(|e| BlockBuildError::ElementCreation(format!("appsink: {}", e)))?
             .downcast::<gst_app::AppSink>()
             .map_err(|_| BlockBuildError::ElementCreation("appsink: wrong type".into()))?;
+        // A flush on the appsink ends a wait for room in offline mode: the
+        // flush is held up until the streaming thread leaves its callback.
+        // Flush events are rare, so this probe is not on the buffer path.
+        if let (Some(gate), Some(pad)) = (&offline_gate, sink.static_pad("sink")) {
+            let gate = gate.clone();
+            pad.add_probe(gst::PadProbeType::EVENT_FLUSH, move |_pad, info| {
+                if let Some(gst::PadProbeData::Event(event)) = info.data.as_ref() {
+                    match event.type_() {
+                        gst::EventType::FlushStart => gate.set_flushing(true),
+                        gst::EventType::FlushStop => gate.set_flushing(false),
+                        _ => {}
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
         elements.push((sink_id, sink.clone().upcast()));
         sinks.push(sink);
     }
@@ -950,7 +1002,13 @@ fn build_flow_chain(
     let segmenter_slot: Arc<Mutex<Option<std::sync::Weak<Segmenter>>>> = Arc::default();
     {
         let slot = segmenter_slot.clone();
+        let gate = offline_gate.clone();
         ctx.register_stop_drain(Box::new(move || {
+            // First, so that no producer waits for room while the drain waits
+            // for the fragments to finish.
+            if let Some(gate) = &gate {
+                gate.stop();
+            }
             let seg = slot
                 .lock()
                 .ok()
@@ -1191,7 +1249,11 @@ fn build_flow_chain(
             }
         };
 
-        let (tx, rx) = channel();
+        let (tx, rx) = match offline {
+            Some(_) => channel_with_capacity(OFFLINE_CHANNEL_CAPACITY),
+            None => channel(),
+        };
+        let room_tx = tx.downgrade();
         // Holds the currently-open (not-yet-rotated) fragment; flushed on shutdown.
         let tail = new_tail_slot();
         // Segment files of this run carry its id, so they never overwrite what an
@@ -1268,8 +1330,10 @@ fn build_flow_chain(
             let location_str = location.to_string_lossy().to_string();
 
             // Capture time of the fragment's first buffer, when it carries one.
+            // Offline mode places by running time only.
             let reference_ns = buffer
                 .as_ref()
+                .filter(|_| offline.is_none())
                 .and_then(|b| reference_tai_ns(b.as_ref(), tai.tai_minus_utc_ns()));
             // One frame: a capture time this close to where running time puts
             // the buffer continues the previous fragment.
@@ -1280,7 +1344,7 @@ fn build_flow_chain(
             // The shared mapping is asked for every fragment without a capture
             // time, so a jump (the pipeline clock stopped during a sleep) is
             // noticed and the timeline re-anchors on the re-sampled mapping.
-            let pipeline = if reference_ns.is_none() {
+            let pipeline = if reference_ns.is_none() && offline.is_none() {
                 element.as_ref().and_then(|el| {
                     let (clock, base) = (el.clock()?, el.base_time()?.nseconds());
                     Some((shared_pipeline_mapping(flow_id, &clock, base, &tai), base))
@@ -1298,9 +1362,20 @@ fn build_flow_chain(
                     segment_ns,
                     reference_ns,
                     frame_ns,
-                    || match pipeline {
-                        Some((m, base)) => (m.tai_ns(base, running_time_ns), AnchorKind::Pipeline),
-                        None => (tai.now_ns(), AnchorKind::Arrival),
+                    || match (offline, pipeline) {
+                        // start_tai + running time, shared by the pipeline run.
+                        (Some(off), _) => {
+                            let base = element
+                                .as_ref()
+                                .and_then(|el| el.base_time())
+                                .map_or(0, |b| b.nseconds());
+                            let start = off.start_tai(flow_id, base, || tai.now_ns());
+                            (offline_tai_ns(start, running_time_ns), AnchorKind::Pipeline)
+                        }
+                        (None, Some((m, base))) => {
+                            (m.tai_ns(base, running_time_ns), AnchorKind::Pipeline)
+                        }
+                        (None, None) => (tai.now_ns(), AnchorKind::Arrival),
                     },
                 )
             };
@@ -1449,7 +1524,28 @@ fn build_flow_chain(
         // delete older segments for space and syncs to disk.
         let deliver_label = Arc::new(format!("{} ({})", block_id, suffix_owned));
         let overflowed = Arc::new(AtomicU64::new(0));
+        let deliver_gate = offline_gate.clone();
+        // Weak, for the finisher thread's wait: an appsink of this chain says
+        // whether the pipeline is still up (see `element_is_up`).
+        let deliver_sink = sinks.first().map(|s| s.downgrade());
         let deliver = move |ready: FragmentReady| {
+            // Offline mode waits for room instead of parking (this is the
+            // finisher thread, not a streaming thread). The fragment comes back
+            // only when the channel is closed or the flow is stopping, and then
+            // takes the live path below.
+            let pipeline_is_up = || {
+                deliver_sink
+                    .as_ref()
+                    .and_then(|w| w.upgrade())
+                    .is_some_and(|s| element_is_up(s.upcast_ref()))
+            };
+            let ready = match &deliver_gate {
+                Some(gate) => match gate.send_waiting(&tx, ready, pipeline_is_up) {
+                    None => return,
+                    Some(ready) => ready,
+                },
+                None => ready,
+            };
             let Err(e) = tx.try_send(ready) else {
                 return;
             };
@@ -1498,16 +1594,30 @@ fn build_flow_chain(
             Box::new(on_open),
             Box::new(deliver),
         );
+        if offline.is_some() {
+            // No real-time pacing: one essence can be segments ahead.
+            segmenter.set_skew(Skew::UNPACED);
+        }
         if let Ok(mut slot) = segmenter_slot.lock() {
             *slot = Some(Arc::downgrade(&segmenter));
         }
         for (idx, sink) in sinks.iter().enumerate() {
             let on_sample = segmenter.clone();
             let on_eos = segmenter.clone();
+            // Offline mode: the producer waits here for room in the upload
+            // channel, holding no lock. Weak, so that it keeps the channel
+            // open for nobody.
+            let room = offline_gate.clone().map(|gate| (gate, room_tx.clone()));
             sink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |sink| {
                         let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                        if let Some((gate, room_tx)) = &room {
+                            gate.wait_for_room(
+                                || room_in(room_tx),
+                                || element_is_up(sink.upcast_ref()),
+                            );
+                        }
                         on_sample.push(idx, sample, sink.upcast_ref());
                         Ok(gst::FlowSuccess::Ok)
                     })
@@ -1993,6 +2103,20 @@ fn tams_output_definition() -> BlockDefinition {
                 PropertyValue::Int(0),
             ),
             simple_prop(
+                OFFLINE,
+                "Offline",
+                "Write a file into the store faster than real time (a Media Player in Playlist mode with sync off). Segment times are the start TAI plus the media's running time, with no re-anchoring against the host clock, and a full upload queue makes the producer wait instead of parking segments on disk. Leave off for live input.",
+                PropertyType::Bool,
+                PropertyValue::Bool(false),
+            ),
+            simple_prop(
+                OFFLINE_START_TAI,
+                "Offline Start TAI",
+                "Offline only: the TAI of running time 0, as a TAMS timestamp \"<seconds>:<nanoseconds>\". Empty: host TAI when the first buffer arrives, shared by every TAMS Output of the flow.",
+                PropertyType::String,
+                PropertyValue::String(String::new()),
+            ),
+            simple_prop(
                 TAMS_KEY,
                 "TAMS Key",
                 "Optional key that every TAMS id (source and flows) derives from, instead of this block's id. Set it when the Strom flow is created anew for each run with new block ids (a product that creates a flow per activation): a key that is stable for the product, e.g. \"<production id>/<source>\", makes a new run write to the same TAMS source and flows. Two running TAMS Outputs with the same key on one gateway are refused. Leave empty to derive the ids from the block id. TAMS Source ID, when set, still sets the source id.",
@@ -2152,6 +2276,32 @@ mod tests {
         .collect();
         let ctx = BlockBuildContext::new(vec![], "all".to_string());
         TamsOutputBuilder.build("gw_test", &properties, &ctx)
+    }
+
+    #[test]
+    fn offline_is_off_unless_asked_for() {
+        let mut p: HashMap<String, PropertyValue> = HashMap::new();
+        assert_eq!(offline_mode(&p).unwrap(), None);
+        // A start time alone does not turn it on, so a stored flow stays live.
+        p.insert(
+            OFFLINE_START_TAI.into(),
+            PropertyValue::String("1700000000:0".into()),
+        );
+        assert_eq!(offline_mode(&p).unwrap(), None);
+        p.insert(OFFLINE.into(), PropertyValue::Bool(true));
+        assert_eq!(
+            offline_mode(&p).unwrap(),
+            Some(Offline {
+                start_tai_ns: Some(1_700_000_000_000_000_000)
+            })
+        );
+        p.remove(OFFLINE_START_TAI);
+        assert_eq!(
+            offline_mode(&p).unwrap(),
+            Some(Offline { start_tai_ns: None })
+        );
+        p.insert(OFFLINE_START_TAI.into(), PropertyValue::String("x".into()));
+        assert!(offline_mode(&p).is_err());
     }
 
     /// A gateway URL the client cannot use fails the build. Before, the

@@ -985,6 +985,22 @@ impl SessionActivity {
         }
         Some(idle)
     }
+
+    /// The stall the block's health reports, if this session has one: the side
+    /// that stopped, once `idle` is past `TAKEOVER_IDLE_THRESHOLD`.
+    ///
+    /// The bar is the one that lets a new client displace the session, so
+    /// health says "stalled" for exactly the seats the server would give away.
+    /// Like takeover it judges only a session that has delivered audio, and
+    /// reads `idle`, so a medium the publisher stopped on purpose is no stall.
+    pub fn reported_stall(&self) -> Option<StallSide> {
+        if !self.has_delivered_audio() {
+            return None;
+        }
+        self.idle()
+            .filter(|(idle, _)| *idle >= TAKEOVER_IDLE_THRESHOLD)
+            .map(|(_, side)| side)
+    }
 }
 
 /// An active WHIP session (one whipserversrc element per client).
@@ -1502,6 +1518,57 @@ impl WhipSessionManager {
             .collect();
         found.sort_by_key(|s| s.slot);
         found
+    }
+
+    /// The slots of an endpoint whose session has a stall to report, by slot.
+    /// Takes the sessions read lock briefly and reads atomic stamps only, so the
+    /// health poll never waits on a session.
+    pub fn slot_stalls(&self, endpoint_id: &str) -> Vec<(usize, StallSide)> {
+        let sessions = self.sessions.read().unwrap();
+        let mut stalls: Vec<(usize, StallSide)> = sessions
+            .values()
+            .filter(|s| s.endpoint_id == endpoint_id)
+            .filter_map(|s| Some((s.slot, s.activity.reported_stall()?)))
+            .collect();
+        stalls.sort_by_key(|(slot, _)| *slot);
+        stalls
+    }
+
+    /// Register a session on `endpoint_id`, slot 0, with the given liveness, on
+    /// a config with no pipeline playing behind it. The caller passes the
+    /// (never started) session pipeline, so this file builds no pipeline
+    /// outside its test module. For tests of what reads the manager.
+    #[cfg(test)]
+    pub(crate) fn register_stalled_session_for_tests(
+        &self,
+        endpoint_id: &str,
+        activity: Arc<SessionActivity>,
+        session_pipeline: gst::Pipeline,
+    ) {
+        let _ = gst::init();
+        self.register_endpoint(
+            endpoint_id.to_string(),
+            WhipEndpointConfig::for_tests(endpoint_id, 1),
+        );
+        let config = self
+            .get_endpoint_config(endpoint_id)
+            .expect("endpoint was just registered");
+        let resource_id = format!("{endpoint_id}-session");
+        assert_eq!(config.allocate_slot(&resource_id), Some(0));
+        let registered = self.register_session(NewWhipSession {
+            resource_id,
+            port: 0,
+            element: gst::ElementFactory::make("fakesrc")
+                .build()
+                .expect("fakesrc is part of gstreamer core"),
+            session_pipeline,
+            endpoint_id: endpoint_id.to_string(),
+            slot: 0,
+            config,
+            cleanup_sent: Arc::new(AtomicBool::new(false)),
+            activity,
+        });
+        assert!(registered, "session should register");
     }
 
     /// Look up the port for a session by resource_id.

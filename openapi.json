@@ -3684,6 +3684,55 @@
         }
       }
     },
+    "/api/flows/{id}/debug/fault": {
+      "post": {
+        "tags": [
+          "debug"
+        ],
+        "summary": "Make an element of a running flow fail (testing only).",
+        "description": "Refused with 404 unless fault injection is switched on at startup, so a\ndefault instance answers as if the route did not exist.",
+        "operationId": "inject_fault",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Flow ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InjectFaultRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Fault injected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InjectFaultResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid flow ID"
+          },
+          "404": {
+            "description": "Fault injection is not enabled, or the flow is not running, or it has no such element"
+          }
+        }
+      }
+    },
     "/api/flows/{id}/dynamic-pads": {
       "get": {
         "tags": [
@@ -5032,7 +5081,7 @@
             }
           },
           "400": {
-            "description": "Invalid URL, path or file name",
+            "description": "Invalid URL, path, file name or request header",
             "content": {
               "application/json": {
                 "schema": {
@@ -5082,7 +5131,7 @@
             }
           },
           "422": {
-            "description": "The request failed validation (URL or file name too long)",
+            "description": "The request failed validation (URL or file name too long, or more than 8 headers)",
             "content": {
               "application/json": {
                 "schema": {
@@ -5123,7 +5172,7 @@
         "operationId": "list_downloads",
         "responses": {
           "200": {
-            "description": "Downloads, oldest first",
+            "description": "Downloads, oldest first, and the largest file a download may write",
             "content": {
               "application/json": {
                 "schema": {
@@ -7225,7 +7274,7 @@
               "string",
               "null"
             ],
-            "description": "Human-readable detail naming the element and pad whose task stopped.\n`None` when the block is healthy."
+            "description": "Human-readable detail naming the element and pad whose task stopped,\nor the WHIP slot that stalled. `None` when the block is healthy."
           },
           "status": {
             "$ref": "#/components/schemas/BlockHealthStatus",
@@ -7237,6 +7286,39 @@
         "oneOf": [
           {
             "type": "object",
+            "description": "One medium of a WHIP Input slot has stopped producing usable media.\n\nSent only for a session that has carried audio, and never for a\nmedium the publisher stopped sending on purpose. It goes away when the\nmedium produces again or the session ends.",
+            "required": [
+              "slot",
+              "medium",
+              "fault",
+              "kind"
+            ],
+            "properties": {
+              "fault": {
+                "$ref": "#/components/schemas/WhipStallFault",
+                "description": "Whether the publisher or the flow is the suspect."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "whip_medium"
+                ]
+              },
+              "medium": {
+                "$ref": "#/components/schemas/WhipStallMedium",
+                "description": "The medium that stalled."
+              },
+              "slot": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Slot index within the WHIP Input block, counted from 0.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A `kind` this build does not know, from a newer server. Never sent.",
             "required": [
               "kind"
             ],
@@ -7250,7 +7332,7 @@
             }
           }
         ],
-        "description": "One structured reason a block reported failed.\n\nA block can carry several at once. No kind is defined yet: the first one\narrives with the producer that reports it. Clients should ignore a `kind`\nthey do not know; this type reads one as [`BlockHealthCause::Unknown`].\nAn older client cannot read a known `kind` that lacks a field or carries a\nvalue it does not know, so those changes ship as a new `kind` instead."
+        "description": "One structured reason a block reported failed.\n\nA block can carry several at once. Clients should ignore a `kind` they do\nnot know; this type reads one as [`BlockHealthCause::Unknown`]. An older\nclient cannot read a known `kind` that lacks a field or carries a value it\ndoes not know, so those changes ship as a new `kind` instead.\n\nKinds: `whip_medium`, from a WHIP Input block."
       },
       "BlockHealthStatus": {
         "type": "string",
@@ -8576,6 +8658,13 @@
           }
         }
       },
+      "FaultMode": {
+        "type": "string",
+        "description": "How an injected fault makes an element fail.",
+        "enum": [
+          "error"
+        ]
+      },
       "Flow": {
         "type": "object",
         "description": "A complete GStreamer pipeline definition.\n\nA flow represents a named, configured GStreamer pipeline that can be\nstarted, stopped, and persisted.",
@@ -9316,6 +9405,49 @@
           }
         }
       },
+      "InjectFaultRequest": {
+        "type": "object",
+        "description": "Request to make a named element of a running flow fail. Testing only.",
+        "required": [
+          "element_id",
+          "mode"
+        ],
+        "properties": {
+          "element_id": {
+            "type": "string",
+            "description": "Element to fail: a standalone element id, or `block_id:element` for an\nelement inside a block"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Text of the error (default \"injected fault\")"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/FaultMode",
+            "description": "How to fail it"
+          }
+        }
+      },
+      "InjectFaultResponse": {
+        "type": "object",
+        "description": "Response after a fault was injected.",
+        "required": [
+          "element_id",
+          "mode"
+        ],
+        "properties": {
+          "element_id": {
+            "type": "string",
+            "description": "Element the fault was injected into"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/FaultMode",
+            "description": "How it was failed"
+          }
+        }
+      },
       "InputResolution": {
         "type": "object",
         "description": "Negotiated resolution of a video input, read from the compositor sink pad\ncaps. Inputs can have arbitrary resolutions and aspect ratios — nothing\nnormalizes them before the mixer.",
@@ -9538,6 +9670,24 @@
           }
         }
       },
+      "MediaDownloadHeader": {
+        "type": "object",
+        "description": "One HTTP request header to send with a download, for example\n`Authorization`. Lives as long as the request: it is not stored in the job.",
+        "required": [
+          "name",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Header name. `Host`, `Content-Length`, `Transfer-Encoding` and\n`Connection` are refused."
+          },
+          "value": {
+            "type": "string",
+            "description": "Header value. Never logged or returned by the API."
+          }
+        }
+      },
       "MediaDownloadJob": {
         "type": "object",
         "description": "One URL download into the media library.\n\nCarried by `POST /api/media/download`, `GET /api/media/downloads` and the\n`MediaDownloadProgress` WebSocket event.",
@@ -9606,6 +9756,12 @@
           "downloads"
         ],
         "properties": {
+          "download_max_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Largest file a download may write, in bytes: the effective\n`STROM_MEDIA_DOWNLOAD_MAX_BYTES`. A download above it fails with 413.",
+            "minimum": 0
+          },
           "downloads": {
             "type": "array",
             "items": {
@@ -9628,6 +9784,13 @@
               "null"
             ],
             "description": "File name to save as. When absent, the name comes from the response's\n`Content-Disposition` header, then from the URL's last path segment.\nAt most 200 bytes."
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MediaDownloadHeader"
+            },
+            "description": "Headers to send with the request, for a server that gates the file\nbehind a credential. At most 8. They go to the URL and to a redirect\nonly when it has the same scheme, host and port; a redirect elsewhere\nis followed without them."
           },
           "overwrite": {
             "type": "boolean",
@@ -15758,7 +15921,7 @@
           },
           {
             "type": "object",
-            "description": "A block's element chain stopped passing data, or resumed.\n\nEmitted on a change of status, and on a change of `causes` while the\nblock stays failed; not on every health poll.",
+            "description": "A block stopped passing data, or resumed: a pad task in its element\nchain stopped, or a WHIP Input slot stopped producing usable media.\n\nEmitted on a change of status, and on a change of `causes` while the\nblock stays failed; not on every health poll.",
             "required": [
               "data",
               "type"
@@ -15766,7 +15929,7 @@
             "properties": {
               "data": {
                 "type": "object",
-                "description": "A block's element chain stopped passing data, or resumed.\n\nEmitted on a change of status, and on a change of `causes` while the\nblock stays failed; not on every health poll.",
+                "description": "A block stopped passing data, or resumed: a pad task in its element\nchain stopped, or a WHIP Input slot stopped producing usable media.\n\nEmitted on a change of status, and on a change of `causes` while the\nblock stays failed; not on every health poll.",
                 "required": [
                   "flow_id",
                   "block_id",
@@ -15789,7 +15952,7 @@
                       "string",
                       "null"
                     ],
-                    "description": "Element and pad whose task stopped; None when the block recovered"
+                    "description": "Element and pad whose task stopped, or the WHIP slot that stalled;\nNone when the block recovered"
                   },
                   "flow_id": {
                     "type": "string",
@@ -18392,6 +18555,22 @@
           }
         }
       },
+      "WhipStallFault": {
+        "type": "string",
+        "description": "Which side of a WHIP Input slot a stall points at.",
+        "enum": [
+          "publisher_stopped",
+          "flow_stalled"
+        ]
+      },
+      "WhipStallMedium": {
+        "type": "string",
+        "description": "A medium of a WHIP Input slot.",
+        "enum": [
+          "audio",
+          "video"
+        ]
+      },
       "Zone": {
         "type": "object",
         "description": "A sub-region of a PiP that hosts one or more overlay sources.\n\nSources inside a zone auto-tile within its `rect` (using\n[`compute_pip_overlay_rects`]) so the zone behaves like a \"mini-PiP\"\nnested inside the parent PiP region. The `capacity` puts a cap on how\nmany sources can occupy the zone; pushing a new source into a full zone\nis expected to evict the oldest (client-side FIFO). The `/pip` endpoint\nrejects a zone whose `sources` outgrow its `capacity` rather than\ntruncating it, so stored state always matches what renders.",
@@ -18521,6 +18700,10 @@
     {
       "name": "probes",
       "description": "Buffer age probe endpoints"
+    },
+    {
+      "name": "debug",
+      "description": "Testing aids, off unless switched on at startup"
     },
     {
       "name": "websocket",
