@@ -8,6 +8,7 @@
 //! from the tick the queue starts the clip on.
 
 use super::*;
+use crate::blocks::builtin::mediaplayer::replay::timeline::SourceMedia;
 
 /// Longest a source switch waits for the new source's first picture before
 /// it gives up and stays on the old source.
@@ -231,6 +232,8 @@ impl ReplayPlayer {
         }
         p.halt();
         self.stats.set_pending_source(None);
+        // Before the client hears of it: the state it reads then is settled.
+        self.timeline.drop_incoming(&self.stats, Some(&p.ident));
         warn!(
             "Replay {}: switch to {} given up, staying on {}: {}",
             self.block_id,
@@ -426,6 +429,7 @@ impl ReplayPlayer {
         if p.announce {
             self.stats.set_pending_source(None);
         }
+        self.timeline.drop_incoming(&self.stats, Some(&p.ident));
         debug!("Replay {}: prepared lane dropped: {}", self.block_id, why);
         self.lane_failed(p, why.to_string());
     }
@@ -440,7 +444,9 @@ impl ReplayPlayer {
         item: u64,
         announce: bool,
     ) -> Arc<Lane> {
-        let OpenedSource { index, uri, ident } = source;
+        let OpenedSource {
+            index, uri, ident, ..
+        } = source;
         let stats = Arc::new(PlayerStats::with_config(
             &self.block_id,
             PlayerConfig {
@@ -518,8 +524,14 @@ impl SourceControl for ReplayPlayer {
     }
 
     fn begin_switch(&self, source: OpenedSource, client_ref: Option<String>) {
-        let OpenedSource { index, uri, ident } = source;
+        let OpenedSource {
+            index,
+            uri,
+            ident,
+            media,
+        } = source;
         if !self.alive() || !self.started.load(Ordering::SeqCst) {
+            self.timeline.drop_incoming(&self.stats, None);
             self.timeline.source_failed(
                 &self.block_id,
                 ident.source,
@@ -531,11 +543,18 @@ impl SourceControl for ReplayPlayer {
         let (current, pending) = self.lanes();
         if pending.is_none() && current.uri.as_deref() == Some(uri.as_str()) {
             // Already shown: nothing to switch.
+            self.stats.set_incoming(None);
             self.timeline
                 .source_changed(&self.block_id, ident.source, client_ref);
             return;
         }
-        let lane = self.new_lane(OpenedSource { index, uri, ident }, client_ref, 0, true);
+        let source = OpenedSource {
+            index,
+            uri,
+            ident: ident.clone(),
+            media,
+        };
+        let lane = self.new_lane(source, client_ref, 0, true);
         info!(
             "Replay {}: switching from {} to {}",
             self.block_id,
@@ -545,6 +564,11 @@ impl SourceControl for ReplayPlayer {
         lane.spawn();
         let replaced = lock(&self.lanes).pending.replace(Arc::clone(&lane));
         self.stats.set_pending_source(lane.ident.source.clone());
+        // The latest switch says which media is on its way.
+        match media {
+            SourceMedia::Range(from, to) => self.stats.set_incoming(Some((ident, (from, to)))),
+            _ => self.timeline.drop_incoming(&self.stats, None),
+        }
         if let Some(old) = replaced {
             old.halt();
             if old.item != 0 {

@@ -2434,6 +2434,7 @@ mod tests {
                 source: Some(uri.to_string()),
                 ..Default::default()
             },
+            media: Default::default(),
         })
     }
 
@@ -2490,6 +2491,154 @@ mod tests {
         player.prepare_queued();
         assert_eq!(pending_item(), Some((1, Some("cam2".into()))));
         player.shutdown();
+    }
+
+    /// A switch the player gives up takes the other source's media out of
+    /// the group's range again, and the cue that lay in it (#1692).
+    #[tokio::test]
+    async fn a_given_up_switch_returns_the_range_to_the_source_shown() {
+        use super::super::timeline::switch_tests::Media;
+        use super::super::timeline::{get_or_create, parse_command, TimeDomain};
+        const BASE: i64 = 1_800_000_000_000_000_000;
+        const FAR: i64 = BASE + 3600 * S;
+        gst::init().unwrap();
+        let appsrc = gst::ElementFactory::make("appsrc")
+            .build()
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let tl = get_or_create(uuid::Uuid::new_v4(), "g");
+        let open: Arc<OpenSource> = Arc::new(|uri: &str| {
+            opened(uri).map(|o| OpenedSource {
+                index: Arc::new(Media(Some((FAR, FAR + 10 * S)))),
+                ..o
+            })
+        });
+        let player = ReplayPlayer::new(
+            "a",
+            Arc::new(NoIndex),
+            Arc::clone(&tl),
+            &appsrc,
+            2,
+            4,
+            Output {
+                switching: Some(("cam1".into(), open)),
+                ..Default::default()
+            },
+            super::super::decode::PipelineThreads::Outside,
+        );
+        player.stats.start_tai.store(BASE, Ordering::Relaxed);
+        player.stats.end_tai.store(BASE + 60 * S, Ordering::Relaxed);
+        player.stats.init_grid(50, 1, BASE);
+        player.stats.set_time_domain(TimeDomain::Tai);
+        // As built: registered, with the player as its own switch control.
+        player.started.store(true, Ordering::SeqCst);
+        tl.apply_reading(
+            parse_command(serde_json::json!({"cmd": "cue",
+                "in": {"t": (FAR + 2 * S).to_string()},
+                "out": {"t": (FAR + 4 * S).to_string()},
+                "source": "clip"}))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tl.bounds().unwrap().end, FAR + 10 * S);
+        let lane = player.lanes().1.expect("a switch is pending");
+        *lock(&lane.error) = Some("cannot be decoded".into());
+        assert_eq!(
+            player.settle_switch(Some(FAR + 2 * S), 0),
+            lane::Settle::None
+        );
+        assert_eq!(tl.bounds().unwrap().end, BASE + 60 * S);
+        assert!(tl.cue().is_none());
+        player.shutdown();
+    }
+
+    /// A queued clip on a source that does not overlap the one shown, whose
+    /// lane failed before the clip started or was never prepared, still plays
+    /// its time; once it is over the group's range is the shown media again,
+    /// for the cursor and for a `cue` without `source` (#1692).
+    #[tokio::test]
+    async fn a_clip_without_a_lane_leaves_no_range_behind() {
+        use super::super::timeline::switch_tests::Media;
+        use super::super::timeline::{get_or_create, parse_command, CommandError, TimeDomain};
+        const BASE: i64 = 1_800_000_000_000_000_000;
+        const FAR: i64 = BASE + 3600 * S;
+        gst::init().unwrap();
+        for prepared in [true, false] {
+            let appsrc = gst::ElementFactory::make("appsrc")
+                .build()
+                .unwrap()
+                .downcast::<gst_app::AppSrc>()
+                .unwrap();
+            let tl = get_or_create(uuid::Uuid::new_v4(), "g");
+            let open: Arc<OpenSource> = Arc::new(|uri: &str| {
+                opened(uri).map(|o| OpenedSource {
+                    index: Arc::new(Media(Some((FAR, FAR + 10 * S)))),
+                    ..o
+                })
+            });
+            let player = ReplayPlayer::new(
+                "a",
+                Arc::new(NoIndex),
+                Arc::clone(&tl),
+                &appsrc,
+                2,
+                4,
+                Output {
+                    switching: Some(("cam1".into(), open)),
+                    ..Default::default()
+                },
+                super::super::decode::PipelineThreads::Outside,
+            );
+            player.stats.start_tai.store(BASE, Ordering::Relaxed);
+            player.stats.end_tai.store(BASE + 60 * S, Ordering::Relaxed);
+            player.stats.init_grid(50, 1, BASE);
+            player.stats.set_time_domain(TimeDomain::Tai);
+            player.started.store(true, Ordering::SeqCst);
+            let at =
+                |cmd: serde_json::Value, rt: i64| tl.apply_req_at(parse_command(cmd).unwrap(), rt);
+            let cue = |from: i64| {
+                serde_json::json!({"cmd": "cue", "in": {"t": from.to_string()},
+                    "out": {"t": (from + S).to_string()}})
+            };
+            at(cue(BASE + 10 * S), S).unwrap();
+            tl.apply_reading(
+                parse_command(serde_json::json!({"cmd": "cue_next",
+                    "in": {"t": (FAR + 2 * S).to_string()},
+                    "out": {"t": (FAR + 4 * S).to_string()},
+                    "source": "clip"}))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            if prepared {
+                player.prepare_queued();
+                let lane = player.lanes().1.expect("the clip's lane");
+                *lock(&lane.error) = Some("cannot be decoded".into());
+                assert_eq!(
+                    player.settle_switch(Some(BASE + 10 * S), 0),
+                    lane::Settle::None
+                );
+                assert!(player.lanes().1.is_none());
+            }
+            at(serde_json::json!({"cmd": "play"}), 10 * S).unwrap();
+            // The clip plays its time.
+            assert_eq!(tl.cursor_item(12 * S), Some((FAR + 3 * S, 1)));
+            assert_eq!(tl.bounds().unwrap().end, FAR + 10 * S);
+            player.prepare_queued();
+            assert!(player.lanes().1.is_none());
+            // And reaches its out.
+            assert_eq!(tl.cursor_item(20 * S), Some((BASE + 60 * S - 1, 0)));
+            assert_eq!(tl.bounds().unwrap().end, BASE + 60 * S);
+            assert!(tl.cue().is_none());
+            assert!(matches!(
+                at(cue(FAR + 5 * S), 21 * S),
+                Err(CommandError::OutOfRange(_))
+            ));
+            at(cue(BASE + 20 * S), 22 * S).unwrap();
+            player.shutdown();
+        }
     }
 
     #[test]
@@ -2654,6 +2803,7 @@ mod tests {
                         source: Some(uri.to_string()),
                         ..Default::default()
                     },
+                    media: Default::default(),
                 })
             })
         };
