@@ -91,6 +91,19 @@ pub(crate) fn log_strom_event(event: &StromEvent) {
             "{}",
             description
         ),
+        StromEvent::TamsWriteFinished {
+            flow_id,
+            result: strom_types::events::TamsWriteResult::Failed,
+            reason,
+            ..
+        } => error!(
+            event.domain = "strom",
+            event.name = %name,
+            strom.flow.id = %flow_id,
+            error.message = reason.as_deref().unwrap_or_default(),
+            "{}",
+            description
+        ),
         other => match other.flow_id() {
             Some(flow_id) => info!(
                 event.domain = "strom",

@@ -240,6 +240,8 @@ pub struct Segmenter {
     mux_streams: Vec<MuxStream>,
     inner: Mutex<Inner>,
     finisher: Mutex<Option<mpsc::Sender<FinishJob>>>,
+    /// Offline mode: called at end of stream (see [`Self::set_on_end`]).
+    on_end: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Jobs handed to the finisher and not finished yet. It takes them one
     /// at a time, each up to [`FINISH_TIMEOUT`], so a stop drain waits for
     /// as many of them as are queued.
@@ -324,6 +326,7 @@ impl Segmenter {
                 on_open,
             }),
             finisher: Mutex::new(spawned.ok().map(|_| tx)),
+            on_end: Mutex::new(None),
             finishing,
             #[cfg(test)]
             written: Mutex::new(Vec::new()),
@@ -812,7 +815,34 @@ impl Segmenter {
         }
         if g.eos.iter().all(|e| *e) {
             self.close_all(&mut g, None);
+            // Not after a stop drain: the file was cut short.
+            if !g.stopped {
+                self.end_stream(&mut g);
+            }
         }
+    }
+
+    /// Make end of stream on every essence the end of this segmenter: call
+    /// `on_end`, write nothing more, and let the finisher thread run out. That
+    /// drops `deliver`, so the uploader's channel closes and the last segment
+    /// is uploaded without waiting for a stop (#1619). Without this (live
+    /// mode) a segmenter lives until the pipeline is torn down.
+    pub fn set_on_end(&self, on_end: Box<dyn FnOnce() + Send>) {
+        *self.on_end.lock().unwrap_or_else(|e| e.into_inner()) = Some(on_end);
+    }
+
+    fn end_stream(&self, g: &mut Inner) {
+        let on_end = self.on_end.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(on_end) = on_end else {
+            return;
+        };
+        g.stopped = true;
+        on_end();
+        // The jobs already queued are still finished and delivered.
+        self.finisher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 
     fn close_all(&self, g: &mut Inner, done: Option<&mpsc::SyncSender<()>>) -> usize {

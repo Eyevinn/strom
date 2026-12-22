@@ -453,6 +453,7 @@ use utoipa::OpenApi;
             JsonRpcRequest,
             // WebSocket event types
             StromEvent,
+            strom_types::events::TamsWriteResult,
             AudioProcessorGovernorState,
             ServerMessage,
             ClientMessage,
