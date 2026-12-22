@@ -8,9 +8,9 @@ use super::definition::{
     DEFAULT_FRAMERATE, DEFAULT_INPUTS, DEFAULT_LATENCY_MS, DEFAULT_PGM_RESOLUTION,
     DEFAULT_TILE_HEIGHT, DEFAULT_TILE_WIDTH, MAX_BUSES, MAX_INPUTS,
 };
+use super::gl_bus;
 use super::input_gate::{self, Change, InputGates};
 use super::layout::{self, StripLayout, StripParams};
-use super::spike::{self, BuildVariant};
 use crate::blocks::builtin::vision_mixer::properties::{parse_framerate, parse_resolution};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use crate::gst::download_front;
@@ -390,21 +390,16 @@ impl BlockBuilder for StripSwitcherBuilder {
         properties: &HashMap<String, PropertyValue>,
         ctx: &BlockBuildContext,
     ) -> Result<BlockBuildResult, BlockBuildError> {
-        self.build_with(instance_id, properties, ctx, BuildVariant::default())
+        self.build_block(instance_id, properties, ctx)
     }
 }
 
 impl StripSwitcherBuilder {
-    /// [`BlockBuilder::build`] with a build variant. The variant is crate-internal
-    /// test machinery (see [`BuildVariant`]): it is not a block property, so it
-    /// is not in the block definition, the API or a stored flow.
-    #[doc(hidden)]
-    pub fn build_with(
+    fn build_block(
         &self,
         instance_id: &str,
         properties: &HashMap<String, PropertyValue>,
         _ctx: &BlockBuildContext,
-        variant: BuildVariant,
     ) -> Result<BlockBuildResult, BlockBuildError> {
         let settings = Settings::parse(properties);
         settings
@@ -414,11 +409,6 @@ impl StripSwitcherBuilder {
             .layout()
             .map_err(BlockBuildError::InvalidConfiguration)?;
         let gpu = backend::choose(settings.backend, instance_id)?;
-        if variant.selectors_on_gl && !gpu {
-            return Err(BlockBuildError::InvalidConfiguration(
-                "selectors_on_gl needs the GPU backend".to_string(),
-            ));
-        }
         let (pgm_w, pgm_h) = parse_resolution(properties, "pgm_resolution", DEFAULT_PGM_RESOLUTION);
         let (pgm_n, pgm_d) = parse_framerate(properties, "pgm_framerate", DEFAULT_FRAMERATE);
         let (strip_n, strip_d) = parse_framerate(properties, "strip_framerate", DEFAULT_FRAMERATE);
@@ -624,9 +614,9 @@ impl StripSwitcherBuilder {
                 })?;
                 let selector_pad_ref =
                     ElementPadRef::pad(selector_id.as_str(), selector_pad.name().as_str());
-                if variant.selectors_on_gl {
-                    // Test variant (#1388): the selector carries GL memory.
-                    let (up_sink, cc_src) = spike::selector_feed(
+                if gpu {
+                    // The GPU backend: the selector carries GL memory (#1601).
+                    let (up_sink, cc_src) = gl_bus::selector_feed(
                         instance_id,
                         bus_prefixes[bus],
                         i,
@@ -696,18 +686,21 @@ impl StripSwitcherBuilder {
                 )
                 .build()
                 .map_err(|e| BlockBuildError::ElementCreation(format!("{}_caps: {}", prefix, e)))?;
-            let mut chain = vec![&selector_id, &convert_id, &scale_id, &rate_id, &caps_id];
             let q_id = id(&format!("{}_q", bus_ids[bus]));
-            let download_id = id(&format!("{}_gldownload", prefix));
+            // On the GPU backend: scale on GL behind the queue, then download
+            // (see `gl_bus`).
+            let gl_ids = if gpu {
+                gl_bus::scale_and_download(instance_id, prefix, (pgm_w, pgm_h), &mut elements)?
+            } else {
+                Vec::new()
+            };
+            let mut chain = vec![&selector_id, &convert_id, &scale_id, &rate_id, &caps_id];
             // A queue behind every selector, whatever the buses and sets (see
             // `decoupling_queue`).
             chain.insert(1, &q_id);
             elements.push((q_id.clone(), decoupling_queue(&q_id)?));
-            if variant.selectors_on_gl {
-                // Test variant (#1388): the selector's GL memory is downloaded
-                // behind its queue, in front of the converter.
-                chain.insert(2, &download_id);
-                elements.push((download_id.clone(), make("gldownload", &download_id)?));
+            for (k, gl_id) in gl_ids.iter().enumerate() {
+                chain.insert(2 + k, gl_id);
             }
             for w in chain.windows(2) {
                 links.push((
