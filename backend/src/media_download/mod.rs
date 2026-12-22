@@ -336,6 +336,9 @@ impl MediaDownloads {
         let resolver = self.resolver.read().clone();
         let started = Instant::now();
 
+        // Checked before anything else; the values stay in this call and are
+        // dropped with it. They are never copied into the job.
+        let headers = guard::build_headers(&request.headers)?;
         let url = Url::parse(request.url.trim())
             .map_err(|e| DownloadError::BadRequest(format!("Invalid URL: {e}")))?;
         if !matches!(url.scheme(), "http" | "https") {
@@ -372,7 +375,8 @@ impl MediaDownloads {
             check_existing(&path, name, request.overwrite).await?;
         }
 
-        let (mut response, final_url) = guard::open(url, &settings, resolver.as_ref()).await?;
+        let (mut response, final_url) =
+            guard::open(url, &headers, &settings, resolver.as_ref()).await?;
 
         let status = response.status();
         if !status.is_success() {
