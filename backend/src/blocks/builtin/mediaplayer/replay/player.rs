@@ -1702,13 +1702,10 @@ impl ReplayPlayer {
             .collect();
         let mut store = lock(&lane.decoded);
         loop {
-            let pending = store
-                .segments
-                .iter()
-                .any(|(k, d)| {
-                    ((d.first <= ft && ft <= d.last) || at_t.contains(k))
-                        && !store.audio_done.contains(k)
-                });
+            let pending = store.segments.iter().any(|(k, d)| {
+                ((d.first <= ft && ft <= d.last) || at_t.contains(k))
+                    && !store.audio_done.contains(k)
+            });
             if !pending || !self.alive() {
                 return;
             }
