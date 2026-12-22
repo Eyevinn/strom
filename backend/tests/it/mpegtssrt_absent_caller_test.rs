@@ -6,6 +6,7 @@
 //! decoded. Either alone could be satisfied by a change that breaks the other.
 
 use crate::common;
+use crate::common::bounded::{run_bounded, Progress};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -135,13 +136,16 @@ fn build_receiver(port: u16) -> Receiver {
     }
 }
 
-fn stop_receiver(receiver: &Receiver) {
+fn stop_receiver(receiver: &Receiver, progress: &Progress) {
     let srtsrc = &receiver.by_id[&format!("{}:srtsrc", INSTANCE_ID)];
+    progress.at("receiver srtsrc to NULL");
     let _ = srtsrc.set_state(gst::State::Null);
+    progress.at("receiver to NULL");
     receiver
         .pipeline
         .set_state(gst::State::Null)
         .expect("receiver to NULL");
+    progress.at("checking the results and dropping the pipelines");
 }
 
 fn wait_for(count: &AtomicUsize, secs: u64) -> usize {
@@ -163,22 +167,31 @@ fn decodebin_state(receiver: &Receiver) -> String {
 #[test]
 #[serial_test::serial(srt)]
 fn absent_srt_caller_does_not_block_playing() {
+    run_bounded(absent_srt_caller_scenario);
+}
+
+fn absent_srt_caller_scenario(progress: &Progress) {
     gst::init().expect("gstreamer init");
     if !common::plugins_available(REQUIRED) {
         eprintln!("skipping: required GStreamer elements missing");
         return;
     }
 
+    progress.at("building the receiver");
     let receiver = build_receiver(srt_port());
+    progress.at("receiver to PLAYING");
     receiver
         .pipeline
         .set_state(gst::State::Playing)
         .expect("pipeline accepts PLAYING");
 
+    progress.at("waiting for the receiver to reach PLAYING");
     let (result, current, pending) = receiver.pipeline.state(gst::ClockTime::from_seconds(5));
+    progress.at("waiting for buffers from the program branch");
     let program_buffers = wait_for(&receiver.program_buffers, 2);
+    progress.at("reading the decodebin state");
     let decodebin = decodebin_state(&receiver);
-    stop_receiver(&receiver);
+    stop_receiver(&receiver, progress);
 
     assert_eq!(
         (result, current),
@@ -204,6 +217,10 @@ fn absent_srt_caller_does_not_block_playing() {
 #[test]
 #[serial_test::serial(srt)]
 fn late_srt_caller_is_decoded() {
+    run_bounded(late_srt_caller_scenario);
+}
+
+fn late_srt_caller_scenario(progress: &Progress) {
     gst::init().expect("gstreamer init");
     if !common::plugins_available(REQUIRED) {
         eprintln!("skipping: required GStreamer elements missing");
@@ -211,11 +228,14 @@ fn late_srt_caller_is_decoded() {
     }
 
     let port = srt_port();
+    progress.at("building the receiver");
     let receiver = build_receiver(port);
+    progress.at("receiver to PLAYING");
     receiver
         .pipeline
         .set_state(gst::State::Playing)
         .expect("pipeline accepts PLAYING");
+    progress.at("waiting for the receiver to reach PLAYING");
     let (result, current, _) = receiver.pipeline.state(gst::ClockTime::from_seconds(5));
     assert_eq!(
         (result, current),
@@ -223,8 +243,10 @@ fn late_srt_caller_is_decoded() {
         "pipeline did not reach PLAYING before the caller connected; decodebin: {}",
         decodebin_state(&receiver)
     );
+    progress.at("waiting before the caller connects");
     std::thread::sleep(Duration::from_millis(500));
 
+    progress.at("building the caller");
     let caller = gst::parse::launch(&format!(
         "audiotestsrc is-live=true ! audioconvert ! audioresample ! avenc_aac ! aacparse \
          ! mpegtsmux ! srtsink name=caller uri=srt://127.0.0.1:{}?mode=caller latency=20 \
@@ -237,10 +259,13 @@ fn late_srt_caller_is_decoded() {
 
     let bus = receiver.pipeline.bus().expect("pipeline bus");
     while bus.pop().is_some() {}
+    progress.at("caller to PLAYING");
     caller.set_state(gst::State::Playing).expect("caller plays");
 
+    progress.at("waiting for decoded buffers");
     let decoded = wait_for(&receiver.decoded_buffers, 15);
     // Let the decodebin finish prerolling before reading the bus.
+    progress.at("waiting for the decodebin to preroll");
     std::thread::sleep(Duration::from_millis(500));
     let pipeline_transitions: Vec<String> = std::iter::from_fn(|| bus.pop())
         .filter(|msg| msg.src() == Some(receiver.pipeline.upcast_ref::<gst::Object>()))
@@ -251,13 +276,16 @@ fn late_srt_caller_is_decoded() {
             _ => None,
         })
         .collect();
+    progress.at("reading the decodebin state");
     let decodebin = decodebin_state(&receiver);
 
     if let Some(srtsink) = caller.by_name("caller") {
+        progress.at("caller srtsink to NULL");
         let _ = srtsink.set_state(gst::State::Null);
     }
+    progress.at("caller to NULL");
     caller.set_state(gst::State::Null).expect("caller to NULL");
-    stop_receiver(&receiver);
+    stop_receiver(&receiver, progress);
 
     assert!(
         decoded > 0,

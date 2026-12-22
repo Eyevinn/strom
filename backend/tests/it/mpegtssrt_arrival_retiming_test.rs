@@ -16,6 +16,7 @@
 //! long as the caller waited.
 
 use crate::common;
+use crate::common::bounded::{run_bounded, Progress};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -74,7 +75,8 @@ fn srt_port() -> u16 {
 }
 
 /// Start the receiver, or fail with what its bus says.
-fn play(r: &Receiver) {
+fn play(r: &Receiver, progress: &Progress) {
+    progress.at("receiver to PLAYING");
     if r.pipeline.set_state(gst::State::Playing).is_err() {
         let error = r
             .pipeline
@@ -130,7 +132,8 @@ fn running_time(pad: &gst::Pad, pts: gst::ClockTime) -> Option<i64> {
     })
 }
 
-fn build_receiver(port: u16, decode: bool, retiming: bool) -> Receiver {
+fn build_receiver(port: u16, decode: bool, retiming: bool, progress: &Progress) -> Receiver {
+    progress.at("building the receiver");
     let mut props: HashMap<String, PropertyValue> = HashMap::new();
     props.insert(
         "srt_uri".to_string(),
@@ -257,11 +260,12 @@ fn build_receiver(port: u16, decode: bool, retiming: bool) -> Receiver {
 const NO_B_FRAMES: &str = "tune=zerolatency speed-preset=ultrafast";
 const B_FRAMES: &str = "speed-preset=superfast bframes=2 b-adapt=false rc-lookahead=5";
 
-fn start_caller(port: u16) -> gst::Pipeline {
-    start_caller_with(port, NO_B_FRAMES)
+fn start_caller(port: u16, who: &str, progress: &Progress) -> gst::Pipeline {
+    start_caller_with(port, NO_B_FRAMES, who, progress)
 }
 
-fn start_caller_with(port: u16, x264: &str) -> gst::Pipeline {
+fn start_caller_with(port: u16, x264: &str, who: &str, progress: &Progress) -> gst::Pipeline {
+    progress.at(format!("{who} to PLAYING"));
     let caller = gst::parse::launch(&format!(
         "videotestsrc is-live=true ! video/x-raw,width=320,height=180,framerate=30/1 \
          ! x264enc {x264} key-int-max=30 ! h264parse ! mux. \
@@ -276,21 +280,32 @@ fn start_caller_with(port: u16, x264: &str) -> gst::Pipeline {
     caller
 }
 
-fn stop(pipeline: &gst::Pipeline, srt_element: Option<gst::Element>) {
-    if let Some(e) = srt_element {
-        let _ = e.set_state(gst::State::Null);
+fn stop_caller(caller: &gst::Pipeline, who: &str, progress: &Progress) {
+    if let Some(srtsink) = caller.by_name("caller") {
+        progress.at(format!("{who} srtsink to NULL"));
+        let _ = srtsink.set_state(gst::State::Null);
     }
+    progress.at(format!("{who} to NULL"));
+    caller.set_state(gst::State::Null).expect("to NULL");
+}
+
+fn stop_receiver(pipeline: &gst::Pipeline, srtsrc: &gst::Element, progress: &Progress) {
+    progress.at("receiver srtsrc to NULL");
+    let _ = srtsrc.set_state(gst::State::Null);
+    progress.at("receiver to NULL");
     pipeline.set_state(gst::State::Null).expect("to NULL");
+    progress.at("checking the results and dropping the pipelines");
 }
 
 /// Stops the caller, waits, then the receiver. With `keep-listening`, srtsrc
 /// restarts its listener when the caller leaves, and the restart resets the
 /// cancellable a stop has just cancelled: a stop that lands in that window
 /// hangs in `gst_srt_object_wait_caller` forever (see `docs/UPSTREAM_NOTES.md`).
-fn stop_caller_then_receiver(caller: &gst::Pipeline, r: &Receiver) {
-    stop(caller, caller.by_name("caller"));
+fn stop_caller_then_receiver(caller: &gst::Pipeline, who: &str, r: &Receiver, progress: &Progress) {
+    stop_caller(caller, who, progress);
+    progress.at(format!("waiting after the {who} stopped"));
     std::thread::sleep(Duration::from_millis(500));
-    stop(&r.pipeline, Some(r.srtsrc.clone()));
+    stop_receiver(&r.pipeline, &r.srtsrc, progress);
 }
 
 fn summary(samples: &[Sample]) -> String {
@@ -318,19 +333,21 @@ fn leads_from(samples: &[Sample], from_ms: i64) -> Vec<i64> {
         .collect()
 }
 
-fn early_caller_is_retimed(decode: bool) {
+fn early_caller_is_retimed(decode: bool, progress: &Progress) {
     gst::init().unwrap();
     if !common::plugins_available(REQUIRED) {
         return;
     }
     let port = srt_port();
-    let caller = start_caller(port);
+    let caller = start_caller(port, "caller", progress);
+    progress.at("waiting while the caller runs with no listener");
     std::thread::sleep(EARLY_START);
 
-    let r = build_receiver(port, decode, true);
-    play(&r);
+    let r = build_receiver(port, decode, true, progress);
+    play(&r, progress);
+    progress.at("waiting for media from the caller");
     std::thread::sleep(Duration::from_secs(5));
-    stop_caller_then_receiver(&caller, &r);
+    stop_caller_then_receiver(&caller, "caller", &r, progress);
 
     let samples = r.samples.lock().unwrap().clone();
     let media: std::collections::HashSet<_> = samples.iter().map(|s| s.media).collect();
@@ -374,7 +391,7 @@ fn a_caller_that_encoded_before_connecting_is_retimed_passthrough() {
     ) {
         return;
     }
-    early_caller_is_retimed(false);
+    run_bounded(|progress| early_caller_is_retimed(false, progress));
 }
 
 #[test]
@@ -386,7 +403,7 @@ fn a_caller_that_encoded_before_connecting_is_retimed_decoded() {
     ) {
         return;
     }
-    early_caller_is_retimed(true);
+    run_bounded(|progress| early_caller_is_retimed(true, progress));
 }
 
 /// A caller that connects to a running listener: never late, and the latest
@@ -402,17 +419,23 @@ fn a_clean_caller_stays_within_the_margin() {
     ) {
         return;
     }
+    run_bounded(a_clean_caller_stays_within_the_margin_scenario);
+}
+
+fn a_clean_caller_stays_within_the_margin_scenario(progress: &Progress) {
     gst::init().unwrap();
     if !common::plugins_available(REQUIRED) {
         return;
     }
     let port = srt_port();
-    let r = build_receiver(port, false, true);
-    play(&r);
+    let r = build_receiver(port, false, true, progress);
+    play(&r, progress);
+    progress.at("waiting for the listener to come up");
     std::thread::sleep(Duration::from_millis(500));
-    let caller = start_caller(port);
+    let caller = start_caller(port, "caller", progress);
+    progress.at("waiting for media from the caller");
     std::thread::sleep(Duration::from_secs(4));
-    stop_caller_then_receiver(&caller, &r);
+    stop_caller_then_receiver(&caller, "caller", &r, progress);
 
     let samples = r.samples.lock().unwrap().clone();
     let leads = leads_from(&samples, 500);
@@ -453,23 +476,31 @@ fn a_clean_caller_after_a_corrected_one_is_not_late() {
     ) {
         return;
     }
+    run_bounded(a_clean_caller_after_a_corrected_one_is_not_late_scenario);
+}
+
+fn a_clean_caller_after_a_corrected_one_is_not_late_scenario(progress: &Progress) {
     gst::init().unwrap();
     if !common::plugins_available(REQUIRED) {
         return;
     }
     let port = srt_port();
-    let first = start_caller(port);
+    let first = start_caller(port, "first caller", progress);
+    progress.at("waiting while the first caller runs with no listener");
     std::thread::sleep(EARLY_START);
-    let r = build_receiver(port, false, true);
-    play(&r);
+    let r = build_receiver(port, false, true, progress);
+    play(&r, progress);
+    progress.at("waiting for media from the first caller");
     std::thread::sleep(Duration::from_secs(3));
-    stop(&first, first.by_name("caller"));
+    stop_caller(&first, "first caller", progress);
     let switch_at = r.samples.lock().unwrap().last().map_or(0, |s| s.at_ms);
+    progress.at("waiting after the first caller stopped");
     std::thread::sleep(Duration::from_millis(500));
 
-    let second = start_caller(port);
+    let second = start_caller(port, "second caller", progress);
+    progress.at("waiting for media from the second caller");
     std::thread::sleep(Duration::from_secs(4));
-    stop_caller_then_receiver(&second, &r);
+    stop_caller_then_receiver(&second, "second caller", &r, progress);
 
     let samples = r.samples.lock().unwrap().clone();
     let second_first = samples
@@ -502,17 +533,23 @@ fn b_frames_get_the_offset_of_every_other_stream() {
     ) {
         return;
     }
+    run_bounded(b_frames_get_the_offset_of_every_other_stream_scenario);
+}
+
+fn b_frames_get_the_offset_of_every_other_stream_scenario(progress: &Progress) {
     gst::init().unwrap();
     if !common::plugins_available(REQUIRED) {
         return;
     }
     let port = srt_port();
-    let r = build_receiver(port, false, true);
-    play(&r);
+    let r = build_receiver(port, false, true, progress);
+    play(&r, progress);
+    progress.at("waiting for the listener to come up");
     std::thread::sleep(Duration::from_millis(500));
-    let caller = start_caller_with(port, B_FRAMES);
+    let caller = start_caller_with(port, B_FRAMES, "caller", progress);
+    progress.at("waiting for media from the caller");
     std::thread::sleep(Duration::from_secs(5));
-    stop_caller_then_receiver(&caller, &r);
+    stop_caller_then_receiver(&caller, "caller", &r, progress);
 
     let samples = r.samples.lock().unwrap().clone();
     let of = |media: &str| -> Vec<(i64, i64)> {
@@ -589,7 +626,14 @@ fn b_frames_get_the_offset_of_every_other_stream() {
 const STALL: Duration = Duration::from_millis(400);
 const STALL_EVERY: Duration = Duration::from_millis(1500);
 
-fn start_stalling_caller(port: u16, x264: &str, (width, height): (u32, u32)) -> gst::Pipeline {
+fn start_stalling_caller(
+    port: u16,
+    x264: &str,
+    (width, height): (u32, u32),
+    who: &str,
+    progress: &Progress,
+) -> gst::Pipeline {
+    progress.at(format!("{who} to PLAYING"));
     let caller = gst::parse::launch(&format!(
         "videotestsrc is-live=true ! video/x-raw,width={width},height={height},framerate=30/1 \
          ! x264enc {x264} key-int-max=150 ! h264parse ! mux. \
@@ -637,18 +681,20 @@ fn video_offset_changes(samples: &[Sample]) -> Vec<(i64, i64)> {
 /// again. A video decoder takes a repeated stream-start as a new stream,
 /// drains, and decodes every frame up to the next keyframe without its
 /// references: gray (#1325). One caller must reach the output as one stream.
-fn offset_changes_do_not_restart_the_stream(decode: bool, x264: &str) {
+fn offset_changes_do_not_restart_the_stream(decode: bool, x264: &str, progress: &Progress) {
     gst::init().unwrap();
     if !common::plugins_available(REQUIRED) {
         return;
     }
     let port = srt_port();
-    let r = build_receiver(port, decode, true);
-    play(&r);
+    let r = build_receiver(port, decode, true, progress);
+    play(&r, progress);
+    progress.at("waiting for the listener to come up");
     std::thread::sleep(Duration::from_millis(500));
-    let caller = start_stalling_caller(port, x264, (320, 180));
+    let caller = start_stalling_caller(port, x264, (320, 180), "caller", progress);
+    progress.at("waiting for media from the caller");
     std::thread::sleep(Duration::from_secs(10));
-    stop_caller_then_receiver(&caller, &r);
+    stop_caller_then_receiver(&caller, "caller", &r, progress);
 
     let samples = r.samples.lock().unwrap().clone();
     let video = r.video.lock().unwrap().clone();
@@ -685,19 +731,19 @@ fn offset_changes_do_not_restart_the_decoder() {
     ) {
         return;
     }
-    offset_changes_do_not_restart_the_stream(true, NO_B_FRAMES);
+    run_bounded(|progress| offset_changes_do_not_restart_the_stream(true, NO_B_FRAMES, progress));
 }
 
 #[test]
 #[serial_test::serial(srt)]
 fn offset_changes_do_not_restart_the_decoder_with_b_frames() {
-    offset_changes_do_not_restart_the_stream(true, B_FRAMES);
+    run_bounded(|progress| offset_changes_do_not_restart_the_stream(true, B_FRAMES, progress));
 }
 
 #[test]
 #[serial_test::serial(srt)]
 fn offset_changes_do_not_restart_the_stream_passthrough() {
-    offset_changes_do_not_restart_the_stream(false, B_FRAMES);
+    run_bounded(|progress| offset_changes_do_not_restart_the_stream(false, B_FRAMES, progress));
 }
 
 /// A new caller with another resolution after the first one leaves: its
@@ -712,22 +758,30 @@ fn a_new_caller_with_another_resolution_gets_through() {
     ) {
         return;
     }
+    run_bounded(a_new_caller_with_another_resolution_gets_through_scenario);
+}
+
+fn a_new_caller_with_another_resolution_gets_through_scenario(progress: &Progress) {
     gst::init().unwrap();
     if !common::plugins_available(REQUIRED) {
         return;
     }
     let port = srt_port();
-    let r = build_receiver(port, true, true);
-    play(&r);
+    let r = build_receiver(port, true, true, progress);
+    play(&r, progress);
+    progress.at("waiting for the listener to come up");
     std::thread::sleep(Duration::from_millis(500));
-    let first = start_stalling_caller(port, B_FRAMES, (320, 180));
+    let first = start_stalling_caller(port, B_FRAMES, (320, 180), "first caller", progress);
+    progress.at("waiting for media from the first caller");
     std::thread::sleep(Duration::from_secs(5));
-    stop(&first, first.by_name("caller"));
+    stop_caller(&first, "first caller", progress);
     let switch_at = r.video.lock().unwrap().buffers;
+    progress.at("waiting after the first caller stopped");
     std::thread::sleep(Duration::from_millis(500));
-    let second = start_stalling_caller(port, B_FRAMES, (640, 360));
+    let second = start_stalling_caller(port, B_FRAMES, (640, 360), "second caller", progress);
+    progress.at("waiting for media from the second caller");
     std::thread::sleep(Duration::from_secs(6));
-    stop_caller_then_receiver(&second, &r);
+    stop_caller_then_receiver(&second, "second caller", &r, progress);
 
     let samples = r.samples.lock().unwrap().clone();
     let video = r.video.lock().unwrap().clone();
@@ -765,6 +819,10 @@ fn a_new_caller_with_another_resolution_gets_through() {
 #[test]
 #[serial_test::serial(srt)]
 fn a_pad_linked_right_after_an_offset_change_gets_its_caps() {
+    run_bounded(pad_linked_after_offset_change_scenario);
+}
+
+fn pad_linked_after_offset_change_scenario(progress: &Progress) {
     gst::init().unwrap();
     common::init_static_plugins();
     if !common::plugins_available(REQUIRED) {
@@ -779,6 +837,7 @@ fn a_pad_linked_right_after_an_offset_change_gets_its_caps() {
     props.insert("num_video_tracks".to_string(), PropertyValue::UInt(0));
     props.insert("num_audio_tracks".to_string(), PropertyValue::UInt(1));
     props.insert("decode".to_string(), PropertyValue::Bool(false));
+    progress.at("building the receiver");
     let ctx = common::block::context();
     let built = MpegTsSrtInputBuilder
         .build(INSTANCE_ID, &props, &ctx)
@@ -843,12 +902,14 @@ fn a_pad_linked_right_after_an_offset_change_gets_its_caps() {
             gst::PadProbeReturn::Ok
         });
     });
-    play(&Receiver {
+    let r = Receiver {
         pipeline: pipeline.clone(),
         srtsrc: by_id[&format!("{}:srtsrc", INSTANCE_ID)].clone(),
         samples: Default::default(),
         video: Default::default(),
-    });
+    };
+    play(&r, progress);
+    progress.at("waiting for the listener to come up");
     std::thread::sleep(Duration::from_millis(500));
     let caller = gst::parse::launch(&format!(
         "mpegtsmux name=mux alignment=7 \
@@ -877,14 +938,11 @@ fn a_pad_linked_right_after_an_offset_change_gets_its_caps() {
             gst::PadProbeReturn::Ok
         },
     );
+    progress.at("caller to PLAYING");
     caller.set_state(gst::State::Playing).expect("caller plays");
+    progress.at("waiting for media from the caller");
     std::thread::sleep(Duration::from_secs(9));
-    stop(&caller, caller.by_name("caller"));
-    std::thread::sleep(Duration::from_millis(500));
-    stop(
-        &pipeline,
-        by_id.get(&format!("{}:srtsrc", INSTANCE_ID)).cloned(),
-    );
+    stop_caller_then_receiver(&caller, "caller", &r, progress);
 
     assert!(
         linked.load(std::sync::atomic::Ordering::Relaxed),
