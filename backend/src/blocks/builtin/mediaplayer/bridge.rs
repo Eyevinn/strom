@@ -2345,6 +2345,39 @@ mod tests {
         main.set_state(gst::State::Null).unwrap();
     }
 
+    /// An appsink that gets no further buffer must not stay PLAYING, pending
+    /// PAUSED (#1469).
+    #[test]
+    fn a_pause_completes_when_no_further_buffer_arrives() {
+        let _ = gst::init();
+        let state = test_state();
+        let pipeline = gst::Pipeline::new();
+        let src = gst_app::AppSrc::builder().format(gst::Format::Time).build();
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        pipeline
+            .add_many([src.upcast_ref::<gst::Element>(), sink.upcast_ref()])
+            .unwrap();
+        src.link(&sink).unwrap();
+        *state.internal_pipeline.write().unwrap() = Some(pipeline.clone());
+
+        pipeline.set_state(gst::State::Paused).unwrap();
+        let mut buffer = gst::Buffer::with_size(4).unwrap();
+        buffer.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+        src.push_buffer(buffer).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        pipeline.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+        assert_eq!(sink.current_state(), gst::State::Playing);
+
+        state.pause().unwrap();
+        assert_eq!(sink.current_state(), gst::State::Paused);
+        assert_eq!(sink.pending_state(), gst::State::VoidPending);
+        assert!(
+            sink.property::<bool>("async"),
+            "only the pause is synchronous"
+        );
+        state.shutdown();
+    }
+
     /// A pipeline that gains a sink while playing loses its state, and a pause
     /// sent then only changes its target.
     #[test]

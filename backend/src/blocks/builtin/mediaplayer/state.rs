@@ -830,13 +830,24 @@ impl MediaPlayerState {
             // appsinks are paused themselves. That alone has not held back a
             // stream that starts late (#1469): the bridge also drops what an
             // appsink hands it while `is_paused` is set.
-            pipeline.set_state(gst::State::Paused).inspect(|_| {
-                for sink in pipeline
+            let appsinks = || {
+                pipeline
                     .iterate_elements()
                     .into_iter()
                     .flatten()
                     .filter(|e| e.is::<gst_app::AppSink>())
-                {
+                    .collect::<Vec<_>>()
+            };
+            // An async sink that leaves PLAYING waits for a new buffer before
+            // it is PAUSED, and the paused clocksync in front of it holds that
+            // buffer back: it would stay PLAYING, pending PAUSED, until the
+            // next play. Only this change is made synchronous.
+            let synchronous = appsinks();
+            for sink in &synchronous {
+                sink.set_property("async", false);
+            }
+            let result = pipeline.set_state(gst::State::Paused).inspect(|_| {
+                for sink in appsinks() {
                     if let Err(e) = sink.set_state(gst::State::Paused) {
                         warn!(
                             "Media Player {}: failed to pause {}, it may keep sending: {}",
@@ -846,7 +857,11 @@ impl MediaPlayerState {
                         );
                     }
                 }
-            })
+            });
+            for sink in &synchronous {
+                sink.set_property("async", true);
+            }
+            result
         };
         result.map_err(|e| {
             self.mark_source_ready();

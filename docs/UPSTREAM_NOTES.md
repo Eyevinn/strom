@@ -40,6 +40,11 @@ workaround can go once we move past that version.
   current or pending state 2 s later. The cause inside GStreamer is not identified. The bridge drops
   samples while the player is paused (#1469); test
   `media_player_pause_late_audio_test::pause_right_after_a_load_keeps_late_audio_silent`.
+- **Also:** an `async=true` sink going from PLAYING to PAUSED is not PAUSED until another buffer
+  reaches it, and a paused `clocksync` in front of it lets none through, so it stays PLAYING,
+  pending PAUSED (`gstbasesink.c` and `gstclocksync.c` at 1.28.2, read, not traced). Expected
+  GStreamer behaviour, not a bug. The player turns `async` off on its appsinks for the pause;
+  test `bridge::tests::a_pause_completes_when_no_further_buffer_arrives`.
 - **Repro:** not possible with `gst-launch-1.0`; the two tests below.
 - **Hint:** read in `gstelement.c` at 1.28.8, not traced: while a change is under way,
   `gst_element_set_state_func` returns after updating the target and pending state (`was_busy`)
