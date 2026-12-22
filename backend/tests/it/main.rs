@@ -66,6 +66,7 @@ pub mod macos_dock_test;
 pub mod mcp_endpoint_test;
 pub mod media_download_test;
 pub mod media_player_ended_test;
+pub mod media_player_eos_at_end_test;
 pub mod media_player_error_event_test;
 pub mod media_player_hls_test;
 pub mod media_player_offline_test;

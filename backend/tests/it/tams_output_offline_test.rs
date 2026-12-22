@@ -87,7 +87,7 @@ type TsOffsets = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
 /// What else the stub keeps of what it was sent.
 #[derive(Clone, Default)]
-struct Recorded {
+pub(crate) struct Recorded {
     /// Each flow registration body (`PUT /flows/{id}`), in order.
     flows: Arc<Mutex<Vec<serde_json::Value>>>,
     ts_offsets: TsOffsets,
@@ -117,7 +117,7 @@ struct Stub {
 }
 
 /// A stub gateway whose uploads take `delay` each. Returns its base URL.
-fn start_gateway(
+pub(crate) fn start_gateway(
     runtime: &tokio::runtime::Runtime,
     delay: Duration,
 ) -> (String, Registered, Segments, Recorded) {
