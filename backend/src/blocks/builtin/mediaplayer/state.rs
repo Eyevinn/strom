@@ -1270,8 +1270,8 @@ impl MediaPlayerState {
             self.timing.reset(guard.as_ref(), &self.main_pipeline);
         }
 
-        // The flush waits for the appsinks: see `backpressure`.
-        let _released = self.backpressure.release();
+        // No `backpressure.release()`: the flush itself ends a waiting bridge,
+        // which then drops its pre-seek buffer.
         let seek_result = source.seek_simple(
             gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
             gst::ClockTime::from_nseconds(position_ns),

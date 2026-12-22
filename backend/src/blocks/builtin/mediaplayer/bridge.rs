@@ -943,11 +943,13 @@ fn link_pad_through_clocksync(
                         return Err(gst::FlowError::Eos);
                     }
                 };
-                // Before the timing below, so that a buffer that waited across
-                // a seek sets no baseline from before it.
+                // Before the timing below, and a buffer whose wait a seek
+                // ended is dropped, so that it sets no baseline from before it.
                 if let Some(backpressure) = &backpressure {
-                    backpressure.wait_for_room(&appsrc, &is_paused);
-                    if is_paused.load(Ordering::SeqCst) {
+                    let pad = sink.static_pad("sink").ok_or(gst::FlowError::Error)?;
+                    if !backpressure.wait_for_room(&appsrc, &pad, &is_paused)
+                        || is_paused.load(Ordering::SeqCst)
+                    {
                         return Ok(gst::FlowSuccess::Ok);
                     }
                 }
