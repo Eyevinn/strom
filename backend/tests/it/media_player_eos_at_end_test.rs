@@ -43,6 +43,7 @@ fn start_flow(
     runtime: &tokio::runtime::Runtime,
     flow: Flow,
 ) -> (common::state::TestState, Receiver<StromEvent>) {
+    let _guard = runtime.enter();
     let state = common::state::new();
     let events = state.events().subscribe();
     let flow_id = flow.id;
