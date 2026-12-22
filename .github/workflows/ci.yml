@@ -417,8 +417,11 @@ jobs:
       # --no-fail-fast: without it cargo stops at the first failing test
       # binary, and every binary after it alphabetically never runs, so one
       # flaky or crashing test hides the rest of the suite.
+      # name-crashed-test.sh names the tests that were running when a test
+      # binary stops without a `test result:` line (#1422); it adds no run time
+      # unless that happens, and keeps cargo's exit status.
       - name: Run tests on backend
-        run: cargo test --no-fail-fast --package strom --features efp
+        run: .github/scripts/name-crashed-test.sh cargo test --no-fail-fast --package strom --features efp
         env:
           # Turn a missing-element skip into a failure — see plugins_available().
           STROM_REQUIRE_GST_PLUGINS: 1
@@ -430,7 +433,7 @@ jobs:
           STROM_SKIP_KNOWN_CI_FAILURES: 1
 
       - name: Run tests on shared types
-        run: cargo test --package strom-types
+        run: .github/scripts/name-crashed-test.sh cargo test --package strom-types
 
       # The frontend's own tests are plain logic (no wasm, no GL), so this
       # Linux job is the only place they need to run. The wasm job below
@@ -438,7 +441,7 @@ jobs:
       # cfg(test) module is not built for a crate pulled in as a dependency,
       # so without this step frontend test code is neither run nor compiled.
       - name: Run tests on frontend
-        run: cargo test --package strom-frontend
+        run: .github/scripts/name-crashed-test.sh cargo test --package strom-frontend
 
   # fmt + clippy on Linux, in parallel with check-linux's tests. Clippy only
   # type-checks, so it shares no build output with the test build and gains

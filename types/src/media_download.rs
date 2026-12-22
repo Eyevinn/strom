@@ -20,6 +20,63 @@ pub const MEDIA_DOWNLOAD_MAX_REDIRECTS: usize = 5;
 /// Shortest interval between two progress events for one download, in milliseconds.
 pub const MEDIA_DOWNLOAD_PROGRESS_INTERVAL_MS: u64 = 250;
 
+/// Most request headers one download may carry.
+pub const MEDIA_DOWNLOAD_MAX_HEADERS: usize = 8;
+
+/// Longest request header name, in bytes.
+pub const MEDIA_DOWNLOAD_MAX_HEADER_NAME_BYTES: usize = 128;
+
+/// Longest request header value, in bytes.
+pub const MEDIA_DOWNLOAD_MAX_HEADER_VALUE_BYTES: usize = 4096;
+
+/// Header names the HTTP client owns; a request that sets one is refused.
+pub const MEDIA_DOWNLOAD_FORBIDDEN_HEADERS: [&str; 4] =
+    ["host", "content-length", "transfer-encoding", "connection"];
+
+/// A string that may be a credential. Its `Debug` and `Display` print
+/// `<redacted>`, so a `{:?}` of a request that holds one shows no value.
+/// On the wire it is a plain string.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    /// Wrap a value.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The value. Only the code that sends it should call this.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl std::fmt::Display for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// One HTTP request header to send with a download, for example
+/// `Authorization`. Lives as long as the request: it is not stored in the job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct MediaDownloadHeader {
+    /// Header name. `Host`, `Content-Length`, `Transfer-Encoding` and
+    /// `Connection` are refused.
+    pub name: String,
+    /// Header value. Never logged or returned by the API.
+    #[cfg_attr(feature = "openapi", schema(value_type = String))]
+    pub value: SecretString,
+}
+
 /// Request to download a file from a URL into the media library.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -43,6 +100,13 @@ pub struct MediaDownloadRequest {
     #[serde(default)]
     #[cfg_attr(feature = "validation", garde(skip))]
     pub overwrite: bool,
+    /// Headers to send with the request, for a server that gates the file
+    /// behind a credential. At most 8. They go to the URL and to a redirect
+    /// only when it has the same scheme, host and port; a redirect elsewhere
+    /// is followed without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "validation", garde(length(max = MEDIA_DOWNLOAD_MAX_HEADERS)))]
+    pub headers: Vec<MediaDownloadHeader>,
 }
 
 /// Where a URL download is in its life.
@@ -102,4 +166,47 @@ pub struct MediaDownloadJob {
 pub struct MediaDownloadListResponse {
     /// Downloads, oldest first.
     pub downloads: Vec<MediaDownloadJob>,
+    /// Largest file a download may write, in bytes: the effective
+    /// `STROM_MEDIA_DOWNLOAD_MAX_BYTES`. A download above it fails with 413.
+    #[serde(default)]
+    pub download_max_bytes: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_of_request_does_not_show_header_value() {
+        let request = MediaDownloadRequest {
+            url: "https://example.com/a.mp4".into(),
+            path: String::new(),
+            filename: None,
+            overwrite: false,
+            headers: vec![MediaDownloadHeader {
+                name: "Authorization".into(),
+                value: SecretString::new("marker-secret-value"),
+            }],
+        };
+        let shown = format!("{request:?} {:#?}", request.headers[0]);
+        assert!(!shown.contains("marker-secret-value"), "{shown}");
+        assert!(shown.contains("<redacted>"));
+        assert!(shown.contains("Authorization"));
+        assert_eq!(request.headers[0].value.to_string(), "<redacted>");
+    }
+
+    #[test]
+    fn header_value_is_a_plain_string_on_the_wire() {
+        let request: MediaDownloadRequest = serde_json::from_str(
+            r#"{"url":"https://example.com/a","headers":[{"name":"X-Key","value":"v1"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(request.headers[0].value.expose(), "v1");
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains(r#""value":"v1""#));
+        let none: MediaDownloadRequest =
+            serde_json::from_str(r#"{"url":"https://example.com/a"}"#).unwrap();
+        assert!(none.headers.is_empty());
+        assert!(!serde_json::to_string(&none).unwrap().contains("headers"));
+    }
 }

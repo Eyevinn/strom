@@ -166,6 +166,7 @@ fn listed_sessions(sink: &gst::Element) -> Option<Vec<String>> {
 /// The diagnostic runs only after a failure, so its call into the real element
 /// is checked here: it must return, not panic, whatever the signal's type is.
 #[test]
+#[serial_test::serial(gl)]
 fn listed_sessions_returns_on_a_real_whepserversink() {
     gst::init().expect("gstreamer init");
     if !plugins_available() {
@@ -202,6 +203,7 @@ fn leak_report(alive: &[String], sessions: Option<&[String]>, removed: &[String]
 /// The diagnostic names what holds a `webrtcbin`. The test holds one on
 /// purpose, so it does not depend on the leak happening.
 #[test]
+#[serial_test::serial(gl)]
 fn leak_report_names_refcount_parent_and_state() {
     gst::init().expect("gstreamer init");
     if !plugins_available() {
@@ -277,6 +279,7 @@ fn leak_report_names_refcount_parent_and_state() {
 }
 
 #[test]
+#[serial_test::serial(gl)]
 fn viewer_that_never_connects_is_ended() {
     gst::init().expect("gstreamer init");
     if !plugins_available() {

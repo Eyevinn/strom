@@ -3,7 +3,7 @@
 //! Called inline from `EventBroadcaster::broadcast()` so events cannot be silently
 //! dropped under broadcast-channel lag. Gating is done by the caller.
 
-use strom_types::StromEvent;
+use strom_types::{BlockHealthStatus, StromEvent};
 use tracing::{error, info, warn};
 
 /// Emit a `StromEvent` as a structured tracing log record.
@@ -53,12 +53,29 @@ pub(crate) fn log_strom_event(event: &StromEvent) {
             flow_id,
             warning,
             source,
+            contained,
         } => warn!(
             event.domain = "strom",
             event.name = %name,
             strom.flow.id = %flow_id,
+            strom.contained = contained.is_some(),
             error.message = %warning,
             error.source = source.as_deref().unwrap_or_default(),
+            "{}",
+            description
+        ),
+        StromEvent::BlockHealthChanged {
+            flow_id,
+            block_id,
+            status: BlockHealthStatus::Failed,
+            detail,
+            ..
+        } => error!(
+            event.domain = "strom",
+            event.name = %name,
+            strom.flow.id = %flow_id,
+            strom.block.id = %block_id,
+            error.message = detail.as_deref().unwrap_or_default(),
             "{}",
             description
         ),
@@ -71,6 +88,19 @@ pub(crate) fn log_strom_event(event: &StromEvent) {
             event.name = %name,
             strom.flow.id = %flow_id,
             error.message = %err,
+            "{}",
+            description
+        ),
+        StromEvent::TamsWriteFinished {
+            flow_id,
+            result: strom_types::events::TamsWriteResult::Failed,
+            reason,
+            ..
+        } => error!(
+            event.domain = "strom",
+            event.name = %name,
+            strom.flow.id = %flow_id,
+            error.message = reason.as_deref().unwrap_or_default(),
             "{}",
             description
         ),
@@ -127,6 +157,35 @@ mod tests {
             error: "boom".to_string(),
             source: None,
         });
+    }
+
+    #[test]
+    fn logs_block_health_failure_without_panicking() {
+        log_strom_event(&StromEvent::BlockHealthChanged {
+            flow_id: FlowId::nil(),
+            block_id: "b0".to_string(),
+            status: BlockHealthStatus::Failed,
+            detail: None,
+            causes: Vec::new(),
+        });
+    }
+
+    #[test]
+    fn logs_pipeline_warning_with_and_without_the_contained_field() {
+        for contained in [
+            None,
+            Some(strom_types::ContainedFailure {
+                block_id: "mixer".to_string(),
+                part: Some("multiviewer".to_string()),
+            }),
+        ] {
+            log_strom_event(&StromEvent::PipelineWarning {
+                flow_id: FlowId::nil(),
+                warning: "careful".to_string(),
+                source: None,
+                contained,
+            });
+        }
     }
 
     #[test]

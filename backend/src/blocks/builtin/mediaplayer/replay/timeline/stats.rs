@@ -93,6 +93,20 @@ pub struct IndexView {
 /// Decodes kept per player in [`PlayerStats`]' log.
 const DECODE_LOG: usize = 16;
 
+/// Most short segments kept per player in [`PlayerStats`].
+const HELD_LOG: usize = 64;
+
+/// Output frames an export held because a segment gave fewer frames than its
+/// timerange.
+#[derive(Debug, Clone)]
+pub struct HeldRecord {
+    /// The segment's start, source time.
+    pub segment: i64,
+    /// The group time of the first held frame.
+    pub at: i64,
+    pub frames: u64,
+}
+
 /// One segment decode, for diagnostics.
 #[derive(Debug, Clone)]
 pub struct DecodeRecord {
@@ -101,6 +115,8 @@ pub struct DecodeRecord {
     pub end_ns: i64,
     /// Wall time of the decode, ms.
     pub ms: u64,
+    /// Frames the decoder gave, before they were placed.
+    pub decoded: usize,
     /// Frames placed on the player's grid.
     pub frames: usize,
     /// Why the segment gave no usable frames.
@@ -173,6 +189,8 @@ pub struct PlayerStats {
     pub(super) decode_ms_max: AtomicU64,
     /// The decoder element and the number of decode workers.
     pub(super) decoder: Mutex<Option<(String, usize)>>,
+    /// The short segments of an export, at most [`HELD_LOG`].
+    held: Mutex<Vec<HeldRecord>>,
     /// The latest decodes, oldest first (diagnostics).
     pub(super) decode_log: Mutex<std::collections::VecDeque<DecodeRecord>>,
     /// No frame rate is known: none in the index, the stream's caps or its
@@ -268,6 +286,7 @@ impl PlayerStats {
             decode_ms_total: AtomicU64::new(0),
             decode_ms_max: AtomicU64::new(0),
             decoder: Mutex::new(None),
+            held: Mutex::new(Vec::new()),
             decode_log: Mutex::new(std::collections::VecDeque::new()),
             frame_rate_missing: AtomicBool::new(false),
             time_domain: AtomicU8::new(TimeDomain::Unknown as u8),
@@ -397,6 +416,27 @@ impl PlayerStats {
         *lock(&self.decoder) = Some((name.to_string(), workers));
     }
 
+    /// The recent decodes in a line: per segment, the frames decoded and
+    /// those placed (for an error that names what a lane lacks).
+    pub fn describe_decodes(&self) -> String {
+        let log = lock(&self.decode_log);
+        let items: Vec<String> = log
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} decoded {} placed {}{}",
+                    super::tai_string(r.start_ns),
+                    r.decoded,
+                    r.frames,
+                    r.error
+                        .as_ref()
+                        .map_or(String::new(), |e| format!(" ({})", e))
+                )
+            })
+            .collect();
+        items.join(", ")
+    }
+
     /// One segment decoded (or failed to), for the counters and the log.
     pub fn note_decode(&self, rec: DecodeRecord) {
         if rec.error.is_some() {
@@ -489,6 +529,26 @@ impl PlayerStats {
                 .wrapping_mul(1_000_003)
                 .wrapping_add(e as u64)
         })
+    }
+
+    /// An output frame at group time `at` was held for the segment starting
+    /// at `segment`.
+    pub fn note_held(&self, segment: i64, at: i64) {
+        let mut held = lock(&self.held);
+        if let Some(h) = held.iter_mut().find(|h| h.segment == segment) {
+            h.frames += 1;
+        } else if held.len() < HELD_LOG {
+            held.push(HeldRecord {
+                segment,
+                at,
+                frames: 1,
+            });
+        }
+    }
+
+    /// The short segments of the export, in the order met.
+    pub fn held_frames(&self) -> Vec<HeldRecord> {
+        lock(&self.held).clone()
     }
 
     pub fn set_gap(&self, gap: Option<(i64, i64)>) {

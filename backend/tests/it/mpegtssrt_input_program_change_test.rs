@@ -12,10 +12,10 @@
 //! are driven here.
 
 use crate::common;
+use crate::common::bounded::{run_bounded, Progress};
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::mpegtssrt_input::MpegTsSrtInputBuilder;
 use strom::blocks::BlockBuilder;
@@ -58,9 +58,9 @@ fn caller(port: u16, mux_pad: &str) -> gst::Pipeline {
 /// Run caller A on audio PID 0x41, stop it, then run caller B on 0x42. Returns
 /// the buffers that reached the block's audio output from A and from B, and
 /// the first error the block's pipeline posted.
-fn buffers_across_pid_change(decode: bool) -> (u64, u64, Option<String>) {
+fn buffers_across_pid_change(decode: bool, progress: &Progress) -> (u64, u64, Option<String>) {
     let instance_id = "tsin";
-    let port = common::free_udp_port();
+    let port = common::listener_port();
 
     let mut props: HashMap<String, PropertyValue> = HashMap::new();
     props.insert("decode".to_string(), PropertyValue::Bool(decode));
@@ -73,6 +73,7 @@ fn buffers_across_pid_change(decode: bool) -> (u64, u64, Option<String>) {
     props.insert("latency".to_string(), PropertyValue::UInt(20));
     props.insert("keep_listening".to_string(), PropertyValue::Bool(true));
 
+    progress.at("building the block");
     let ctx = common::block::context();
     let built = MpegTsSrtInputBuilder
         .build(instance_id, &props, &ctx)
@@ -95,7 +96,7 @@ fn buffers_across_pid_change(decode: bool) -> (u64, u64, Option<String>) {
         .link(&sink)
         .expect("link audio output to fakesink");
 
-    let buffers = Arc::new(AtomicU64::new(0));
+    let buffers = progress.count_buffers();
     let counter = buffers.clone();
     audio_output
         .static_pad("src")
@@ -109,35 +110,43 @@ fn buffers_across_pid_change(decode: bool) -> (u64, u64, Option<String>) {
     common::block::run_setups(&ctx);
 
     let bus = pipeline.bus().expect("pipeline has a bus");
+    progress.at("block pipeline to PLAYING");
     pipeline
         .set_state(gst::State::Playing)
         .expect("block pipeline goes to PLAYING");
     // Let the listener come up before the first caller dials it.
+    progress.at("waiting for the listener to come up");
     let mut error =
         common::bus::first_error(&bus, Duration::from_millis(500)).map(|e| e.to_string());
 
     let caller_a = caller(port, "sink_65");
+    progress.at("caller A to PLAYING");
     caller_a
         .set_state(gst::State::Playing)
         .expect("caller A goes to PLAYING");
+    progress.at("waiting for buffers from caller A");
     if error.is_none() {
         error = common::bus::first_error_until(&bus, Duration::from_millis(2500), || {
             buffers.load(Ordering::Relaxed) >= MIN_BUFFERS_FROM_B
         })
         .map(|e| e.to_string());
     }
+    progress.at("caller A to NULL");
     let _ = caller_a.set_state(gst::State::Null);
     let from_a = buffers.load(Ordering::Relaxed);
 
+    progress.at("waiting after caller A stopped");
     if error.is_none() {
         error = common::bus::first_error(&bus, Duration::from_millis(700)).map(|e| e.to_string());
     }
     let before_b = buffers.load(Ordering::Relaxed);
 
     let caller_b = caller(port, "sink_66");
+    progress.at("caller B to PLAYING");
     caller_b
         .set_state(gst::State::Playing)
         .expect("caller B goes to PLAYING");
+    progress.at("waiting for buffers from caller B");
     let deadline = Instant::now() + Duration::from_secs(3);
     let b_delivered = || buffers.load(Ordering::Relaxed) - before_b >= MIN_BUFFERS_FROM_B;
     if error.is_none() {
@@ -149,9 +158,12 @@ fn buffers_across_pid_change(decode: bool) -> (u64, u64, Option<String>) {
     }
     let from_b = buffers.load(Ordering::Relaxed) - before_b;
 
+    progress.at("caller B to NULL");
     let _ = caller_b.set_state(gst::State::Null);
+    progress.at("block pipeline to NULL");
     let _ = pipeline.set_state(gst::State::Null);
 
+    progress.at("done");
     (from_a, from_b, error)
 }
 
@@ -168,7 +180,8 @@ fn assert_survives_pid_change(decode: bool) {
     }
 
     let mode = if decode { "decode" } else { "passthrough" };
-    let (from_a, from_b, error) = buffers_across_pid_change(decode);
+    let (from_a, from_b, error) =
+        run_bounded(move |progress| buffers_across_pid_change(decode, progress));
 
     assert!(
         from_a > 0,
@@ -183,11 +196,13 @@ fn assert_survives_pid_change(decode: bool) {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn passthrough_input_survives_a_caller_with_a_different_audio_pid() {
     assert_survives_pid_change(false);
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn decode_input_survives_a_caller_with_a_different_audio_pid() {
     assert_survives_pid_change(true);
 }

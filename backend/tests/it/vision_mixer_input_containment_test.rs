@@ -23,8 +23,9 @@
 //! The warning is read from the `StromEvent` stream of the flow's own bus
 //! handler, so it also shows the repeat gate in the handler lets it through.
 //!
-//! The GL test runs with the other GL tests (`serial(gl)`, #1095). It skips
-//! when the host cannot create a GL context, unless `STROM_REQUIRE_GL` is set.
+//! Both tests run with the other GL tests (`serial(gl)`, #1095), since both
+//! probe GL. The GL one skips when the host cannot create a GL context, unless
+//! `STROM_REQUIRE_GL` is set.
 
 use crate::common;
 use crate::vision_mixer_input_format::{elem, link, mixer_block, ready, Backend};
@@ -55,6 +56,8 @@ const DEADLINE: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct Seen {
     warnings: Vec<(String, String)>,
+    /// The `contained` field of each warning, in step with `warnings`.
+    contained: Vec<Option<strom_types::ContainedFailure>>,
     errors: Vec<String>,
 }
 
@@ -62,8 +65,14 @@ fn drain(rx: &mut tokio::sync::broadcast::Receiver<StromEvent>, seen: &mut Seen)
     loop {
         match rx.try_recv() {
             Ok(StromEvent::PipelineWarning {
-                warning, source, ..
-            }) => seen.warnings.push((source.unwrap_or_default(), warning)),
+                warning,
+                source,
+                contained,
+                ..
+            }) => {
+                seen.warnings.push((source.unwrap_or_default(), warning));
+                seen.contained.push(contained);
+            }
             Ok(StromEvent::PipelineError { error, source, .. }) => {
                 seen.errors.push(format!("{} (from {:?})", error, source))
             }
@@ -231,6 +240,20 @@ fn run(block_id: &str, backend: Backend) {
         seen.warnings
     );
     assert_eq!(from_mixer[0].0, guard_name);
+    // The warning says, as data, which block and part were contained.
+    let index = seen
+        .warnings
+        .iter()
+        .position(|(src, _)| *src == guard_name)
+        .expect("the guard's warning");
+    assert_eq!(
+        seen.contained[index],
+        Some(strom_types::ContainedFailure {
+            block_id: block_id.to_string(),
+            part: Some("input".to_string()),
+        }),
+        "the guard's warning has the wrong contained field"
+    );
     assert!(
         from_mixer[0]
             .1
@@ -252,6 +275,7 @@ fn run(block_id: &str, backend: Backend) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn a_failing_cpu_mixer_does_not_stop_its_inputs_or_their_recording() {
     run("vm_contain_cpu", Backend::Cpu);
 }

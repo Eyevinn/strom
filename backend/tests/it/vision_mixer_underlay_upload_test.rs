@@ -383,6 +383,7 @@ async fn borders_keep_up_with_a_mixer_behind_the_clock_gpu() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn static_underlays_are_not_repushed_cpu() {
     common::require_elements(&["compositor", "videotestsrc"]);
     // The CPU mixer's converters ask for the detected GPU mode, which
@@ -543,22 +544,27 @@ fn run(block_id: &str, backend: &str, mixer_frame_delay: Option<Duration>) {
         held_on, 3,
         "{held_on} underlay pads hold a frame with one bordered source"
     );
+    // An unchanged underlay is not uploaded again. Streaming at 5 fps
+    // would be 5 per underlay per second here. Checked before the frame
+    // rate, so a slow runner still reports the upload result (#1490).
+    assert_eq!(
+        window_uploads, 0,
+        "static underlays pushed {window_uploads} frames in {elapsed:.2}s"
+    );
     // Frames keep coming (a loose bound: CI GL is slow, and slower still with
-    // the mixer held on purpose).
+    // the mixer held on purpose). The macOS runner's software GL measured
+    // 9.7 fps (29 frames in 3 s) against 10, with every other check passing
+    // (#1490), so macOS gets half the floor: still far above a stall.
     let min_fps = if mixer_frame_delay.is_some() {
         3.0
+    } else if cfg!(target_os = "macos") {
+        5.0
     } else {
         10.0
     };
     assert!(
         frames as f64 / elapsed > min_fps,
         "PGM stalled: {frames} frames in {elapsed:.2}s"
-    );
-    // An unchanged underlay is not uploaded again. Streaming at 5 fps
-    // would be 5 per underlay per second here.
-    assert_eq!(
-        window_uploads, 0,
-        "static underlays pushed {window_uploads} frames in {elapsed:.2}s"
     );
 
     // A border colour change still reaches PGM.

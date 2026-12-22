@@ -51,6 +51,7 @@
 
 use crate::events::EventBroadcaster;
 use crate::tams::client::{CollectionItem, FlowSpec, TamsClient};
+use crate::tams::write_report::ChainWrite;
 use gstreamer as gst;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -94,6 +95,12 @@ pub struct FragmentReady {
     pub start_ns: u64,
     /// Segment end (exclusive) on the flow timeline, in nanoseconds (TAI).
     pub end_ns: u64,
+    /// TAMS `ts_offset` to register with (flow time minus object time, in
+    /// nanoseconds): set when the file's timestamps are the flow time modulo
+    /// 2^33 at 90 kHz (MPEG-TS, see `crate::tams::ts_rebase`). `None`: the file
+    /// keeps its own timestamps (MP4, and segments parked before this was
+    /// written), and no `ts_offset` is sent.
+    pub ts_offset_ns: Option<i64>,
 }
 
 /// The currently-open (not-yet-rotated) fragment. The segmenter has opened this
@@ -105,6 +112,8 @@ pub struct TailFragment {
     pub start_ns: u64,
     /// Running time of the fragment's first buffer (`start_ns` on the timeline).
     pub start_running_time_ns: u64,
+    /// See [`FragmentReady::ts_offset_ns`].
+    pub ts_offset_ns: Option<i64>,
 }
 
 /// Buffers a [`PadMediaEnd`] remembers. Buffers with B-frames arrive out of
@@ -298,7 +307,15 @@ const SEGMENT_PREFIX: &str = "seg_";
 /// Create the fragment channel for one flow.
 /// The drainer watches its queue (see [`crate::tams::drain::LiveBusy`]).
 pub fn channel() -> (mpsc::Sender<FragmentReady>, mpsc::Receiver<FragmentReady>) {
-    let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+    channel_with_capacity(CHANNEL_CAPACITY)
+}
+
+/// [`channel`] holding `capacity` fragments (offline mode, see
+/// [`crate::tams::offline`]).
+pub fn channel_with_capacity(
+    capacity: usize,
+) -> (mpsc::Sender<FragmentReady>, mpsc::Receiver<FragmentReady>) {
+    let (tx, rx) = mpsc::channel(capacity);
     crate::tams::drain::live().watch(&tx);
     (tx, rx)
 }
@@ -535,7 +552,9 @@ pub(crate) fn mark_history_known(segment: &Path) {
 /// with a timerange that ends where its media ends (`media_end`), or one
 /// `tail_segment_ns` after its start when that is unknown. `run` stays live
 /// until the task ends. `retention_s` (0: none) goes into the park manifest, so
-/// the drainer does not upload parked segments older than the window.
+/// the drainer does not upload parked segments older than the window. `write`
+/// is set in offline mode: a segment that cannot be uploaded then ends the write
+/// instead of being parked (see [`crate::tams::write_report`]).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_uploader(
     client: TamsClient,
@@ -552,6 +571,7 @@ pub fn spawn_uploader(
     tail_segment_ns: u64,
     run: RunGuard,
     retention_s: u64,
+    write: Option<Arc<ChainWrite>>,
 ) {
     // Counted from now, so a teardown that has stopped the pipeline waits for
     // the queue and the final segment before it frees the TAMS flow ids.
@@ -590,6 +610,7 @@ pub fn spawn_uploader(
                 retention_s,
                 written: None,
             }),
+            write: write.as_deref(),
         };
         // Written now, so the drainer can upload what the streaming side parks
         // (a full channel) even after this flow stops.
@@ -598,7 +619,7 @@ pub fn spawn_uploader(
         // Only new segments: the drainer uploads parked ones, and pauses while
         // segments wait in this uploader's queue.
         while let Some(frag) = rx.recv().await {
-            process_fragment(&mut ctx, frag).await;
+            write_fragment(&mut ctx, frag).await;
         }
 
         // Channel closed: the pipeline is tearing down. The segmenter has finalized
@@ -613,9 +634,13 @@ pub fn spawn_uploader(
                     path: tf.path,
                     start_ns: tf.start_ns,
                     end_ns,
+                    ts_offset_ns: tf.ts_offset_ns,
                 };
-                process_fragment(&mut ctx, frag).await;
+                write_fragment(&mut ctx, frag).await;
             }
+        }
+        if let Some(write) = &write {
+            write.uploads_done(&events, strom_flow_id, segments_registered);
         }
 
         info!(
@@ -623,6 +648,23 @@ pub fn spawn_uploader(
             block_id, tams_flow_id
         );
     });
+}
+
+/// [`process_fragment`] for the uploader's own segments. A failed offline
+/// write takes no more of them: they are deleted.
+async fn write_fragment(ctx: &mut UploadCtx<'_>, frag: FragmentReady) {
+    let Some(write) = ctx.write else {
+        process_fragment(ctx, frag).await;
+        return;
+    };
+    if write.report.failed() {
+        discard_segment(&frag.path).await;
+        return;
+    }
+    let (start_ns, end_ns) = (frag.start_ns, frag.end_ns);
+    if process_fragment(ctx, frag).await == Outcome::Registered {
+        write.report.registered(start_ns, end_ns);
+    }
 }
 
 /// Shared mutable state for one uploader task, threaded through the fragment and
@@ -655,6 +697,9 @@ pub(crate) struct UploadCtx<'a> {
     /// The live uploader keeps its directory's park manifest up to date; the
     /// drainer (`None`) does not write it.
     pub(crate) manifest: Option<ManifestState>,
+    /// The offline write this uploader is part of; `None` in live mode and in
+    /// the drainer.
+    pub(crate) write: Option<&'a ChainWrite>,
 }
 
 /// The park manifest a live uploader writes, and what it last wrote.
@@ -666,8 +711,19 @@ pub(crate) struct ManifestState {
 }
 
 impl UploadCtx<'_> {
+    /// End the offline write as failed. `false` in live mode, where a failed
+    /// segment is kept instead.
+    fn fail_write(&self, reason: &str) -> bool {
+        let Some(write) = self.write else {
+            return false;
+        };
+        write.report.fail(self.events, self.strom_flow_id, reason);
+        true
+    }
+
     fn set_failing(&mut self, failing: bool) {
-        if failing == self.failing {
+        // An offline write parks nothing, so it has no outage to ride out.
+        if failing == self.failing || self.write.is_some() {
             return;
         }
         self.failing = failing;
@@ -995,6 +1051,10 @@ pub(crate) async fn upload_segment(
             let msg = format!("reading segment {}: {}", frag.path.display(), e);
             error!("TAMS {}: {}", ctx.block_id, msg);
             emit_error(ctx.events, ctx.strom_flow_id, ctx.block_id, msg);
+            if ctx.fail_write(&format!("a segment file could not be read: {}", e)) {
+                discard_segment(&frag.path).await;
+                return Outcome::Dropped;
+            }
             return if e.kind() == std::io::ErrorKind::NotFound {
                 Outcome::Unreadable
             } else {
@@ -1065,10 +1125,14 @@ pub(crate) async fn upload_segment(
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             Failure::Auth => {
-                let msg = format!(
-                    "gateway refused the credentials, segment parked until they are fixed: {:#}",
-                    e
-                );
+                let msg = if ctx.write.is_some() {
+                    format!("gateway refused the credentials: {:#}", e)
+                } else {
+                    format!(
+                        "gateway refused the credentials, segment parked until they are fixed: {:#}",
+                        e
+                    )
+                };
                 // Reported once, then every few minutes: the drainer tries again
                 // every few seconds while they stay refused.
                 if ctx.should_report_auth() {
@@ -1098,6 +1162,7 @@ pub(crate) async fn upload_segment(
                 );
                 error!("TAMS {}: {}", ctx.block_id, msg);
                 emit_error(ctx.events, ctx.strom_flow_id, ctx.block_id, msg);
+                ctx.fail_write(&format!("the gateway rejected a segment: {:#}", e));
                 discard_segment(&frag.path).await;
                 return Outcome::Dropped;
             }
@@ -1107,7 +1172,11 @@ pub(crate) async fn upload_segment(
                         ctx.events,
                         ctx.strom_flow_id,
                         ctx.block_id,
-                        format!("segment upload failed, parked for retry: {:#}", e),
+                        if ctx.write.is_some() {
+                            format!("segment upload failed: {:#}", e)
+                        } else {
+                            format!("segment upload failed, parked for retry: {:#}", e)
+                        },
                     );
                 }
                 ctx.set_failing(true);
@@ -1130,6 +1199,10 @@ async fn park_kept(
     slot: Mutex<Option<Allocation>>,
     reason: &str,
 ) -> Outcome {
+    if ctx.fail_write(&format!("a segment could not be uploaded: {}", reason)) {
+        discard_segment(&frag.path).await;
+        return Outcome::Dropped;
+    }
     if let Some(a) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
         allocations().insert(frag.path.clone(), a);
     }
@@ -1338,11 +1411,14 @@ async fn batch_requests(
         // Each segment's idempotency round goes into the batch key: a segment
         // the store answered as failed moves to its next round, so a batch
         // that is tried again is not answered from the store's cache.
-        let pairs: Vec<(String, String, u32)> = segments
+        let pairs: Vec<(String, String, u32, Option<String>)> = segments
             .iter()
             .map(|(k, o, t)| {
                 let round = allocs[*k].as_ref().map_or(0, |a| a.key_round);
-                (o.clone(), t.clone(), round)
+                let ts_offset = frags[todo[*k]]
+                    .ts_offset_ns
+                    .map(strom_types::tams::format_timestamp_signed);
+                (o.clone(), t.clone(), round, ts_offset)
             })
             .collect();
         let next_round = |allocs: &mut Vec<Option<Allocation>>, k: usize| {
@@ -1436,6 +1512,9 @@ pub(crate) struct Parked {
     /// Where it is meant to go; `None` for a sidecar written before sidecars
     /// carried it.
     pub(crate) target: Option<ParkTarget>,
+    /// `None` for a sidecar written before the segment's timestamps followed
+    /// the flow time: such a segment is registered without `ts_offset`.
+    pub(crate) ts_offset_ns: Option<i64>,
 }
 
 /// Record a successful registration: emit the event, bump the counter, delete the
@@ -1476,6 +1555,7 @@ async fn park_segment(ctx: &mut UploadCtx<'_>, frag: &FragmentReady, reason: &st
         path: frag.path.clone(),
         start_ns: frag.start_ns,
         end_ns: frag.end_ns,
+        ts_offset_ns: frag.ts_offset_ns,
     };
     // The live uploader's own segment; the drainer's was parked before.
     let own = ctx.manifest.is_some();
@@ -1589,7 +1669,7 @@ fn park_on_disk_as(
     crate::tams::park::parking().park(
         &frag.path,
         frag.start_ns,
-        &sidecar_contents(frag.start_ns, frag.end_ns, target),
+        &sidecar_contents(frag.start_ns, frag.end_ns, target, frag.ts_offset_ns),
     )?;
     if own {
         mark_history_known(&frag.path);
@@ -1706,6 +1786,9 @@ async fn upload_one(
 ) -> anyhow::Result<(String, String)> {
     let lock = || slot.lock().unwrap_or_else(|e| e.into_inner());
     let timerange = crate::tams::client::format_timerange(frag.start_ns, frag.end_ns);
+    let ts_offset = frag
+        .ts_offset_ns
+        .map(strom_types::tams::format_timestamp_signed);
     let mut timing = Timing::default();
     if check_existing {
         let t = Instant::now();
@@ -1757,7 +1840,13 @@ async fn upload_one(
     }
     let t = Instant::now();
     if let Err(e) = client
-        .register_segment(tams_flow_id, &obj.object_id, &timerange, alloc.key_round)
+        .register_segment(
+            tams_flow_id,
+            &obj.object_id,
+            &timerange,
+            ts_offset.as_deref(),
+            alloc.key_round,
+        )
         .await
     {
         if crate::tams::client::needs_new_idempotency_key(&e) {
@@ -1829,20 +1918,42 @@ pub(crate) fn sidecar_tmp_path(segment: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Sidecar contents: the timerange and the target, as JSON.
-pub(crate) fn sidecar_contents(start_ns: u64, end_ns: u64, target: &ParkTarget) -> String {
-    serde_json::json!({
+/// Sidecar contents: the timerange, the target and the `ts_offset` (when the
+/// segment has one), as JSON. A sidecar without `ts_offset_ns` means the
+/// segment has none: it was parked before the file's timestamps followed the
+/// flow time, so none is derived for it later.
+pub(crate) fn sidecar_contents(
+    start_ns: u64,
+    end_ns: u64,
+    target: &ParkTarget,
+    ts_offset_ns: Option<i64>,
+) -> String {
+    let mut v = serde_json::json!({
         "start_ns": start_ns,
         "end_ns": end_ns,
         "gateway": target.gateway,
         "flow_id": target.flow_id,
-    })
-    .to_string()
+    });
+    if let Some(o) = ts_offset_ns {
+        v["ts_offset_ns"] = o.into();
+    }
+    v.to_string()
+}
+
+/// What a sidecar holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SidecarMeta {
+    pub(crate) start_ns: u64,
+    pub(crate) end_ns: u64,
+    /// `None` for a sidecar written before sidecars carried it.
+    pub(crate) target: Option<ParkTarget>,
+    /// `None`: no `ts_offset` is registered.
+    pub(crate) ts_offset_ns: Option<i64>,
 }
 
 /// Parse a sidecar: the JSON of [`sidecar_contents`], or `"<start_ns> <end_ns>"`
 /// as written before sidecars carried their target.
-pub(crate) fn parse_sidecar(s: &str) -> Option<(u64, u64, Option<ParkTarget>)> {
+pub(crate) fn parse_sidecar(s: &str) -> Option<SidecarMeta> {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
         let start = v.get("start_ns")?.as_u64()?;
         let end = v.get("end_ns")?.as_u64()?;
@@ -1850,12 +1961,22 @@ pub(crate) fn parse_sidecar(s: &str) -> Option<(u64, u64, Option<ParkTarget>)> {
             gateway: v.get("gateway")?.as_str()?.to_string(),
             flow_id: v.get("flow_id")?.as_str()?.to_string(),
         };
-        return Some((start, end, Some(target)));
+        return Some(SidecarMeta {
+            start_ns: start,
+            end_ns: end,
+            target: Some(target),
+            ts_offset_ns: v.get("ts_offset_ns").and_then(|o| o.as_i64()),
+        });
     }
     let mut it = s.split_whitespace();
     let start = it.next()?.parse().ok()?;
     let end = it.next()?.parse().ok()?;
-    it.next().is_none().then_some((start, end, None))
+    it.next().is_none().then_some(SidecarMeta {
+        start_ns: start,
+        end_ns: end,
+        target: None,
+        ts_offset_ns: None,
+    })
 }
 
 /// Scan `temp_dir` for parked segments (a `.meta` sidecar plus its segment file),
@@ -1891,13 +2012,14 @@ pub(crate) fn collect_parked_blocking(temp_dir: &Path) -> VecDeque<Parked> {
             .and_then(|s| parse_sidecar(&s));
         let size = std::fs::metadata(&segment).ok().map(|m| m.len());
         match (range, size) {
-            (Some((start_ns, end_ns, target)), Some(bytes)) => {
+            (Some(meta), Some(bytes)) => {
                 parked.push(Parked {
                     path: segment,
-                    start_ns,
-                    end_ns,
+                    start_ns: meta.start_ns,
+                    end_ns: meta.end_ns,
                     bytes,
-                    target,
+                    target: meta.target,
+                    ts_offset_ns: meta.ts_offset_ns,
                 });
             }
             _ => {
@@ -1959,6 +2081,7 @@ mod tests {
             path: PathBuf::new(),
             start_ns: 1_800_000_000_000_000_000,
             start_running_time_ns: first_rt,
+            ts_offset_ns: None,
         };
         let rt = media_end_running_time_ns(&end);
         assert_eq!(rt, Some(first_rt + 7 * FRAME));
@@ -1976,6 +2099,7 @@ mod tests {
             path: PathBuf::new(),
             start_ns: 10_000_000_000,
             start_running_time_ns: 1_000_000_000,
+            ts_offset_ns: None,
         };
         let frame = 21_000_000;
         // 0.9 s of media, then 5.3 s without input: ends at its media.
@@ -2038,6 +2162,7 @@ mod tests {
             path: PathBuf::new(),
             start_ns: 5_000,
             start_running_time_ns: 100,
+            ts_offset_ns: None,
         };
         assert_eq!(tail_end_ns(&tail, None, 1_000), 6_000);
         // Media that ends at or before the start (stale) is not trusted.
@@ -2081,6 +2206,7 @@ mod tests {
             path: seg.clone(),
             start_ns: 12_000_000_000,
             end_ns: 14_000_000_000,
+            ts_offset_ns: None,
         };
         let target = ParkTarget::new("http://gw", "flow-1");
         park_on_disk(&frag, &target).unwrap();
@@ -2094,6 +2220,7 @@ mod tests {
                 end_ns: 14_000_000_000,
                 bytes: 13,
                 target: Some(target),
+                ts_offset_ns: None,
             }])
         );
 
@@ -2146,6 +2273,7 @@ mod tests {
                 path: old_parked.clone(),
                 start_ns: 1,
                 end_ns: 2,
+                ts_offset_ns: None,
             },
             &ParkTarget::new("http://gw", "flow-1"),
         )
@@ -2277,6 +2405,7 @@ mod tests {
             auth_reported_at: None,
             auth_refused: false,
             manifest: None,
+            write: None,
         };
         assert!(ensure_flow(&mut ctx, 1).await);
         assert!(ensure_flow(&mut ctx, 1).await);
@@ -2371,6 +2500,7 @@ mod tests {
             auth_reported_at: None,
             auth_refused: false,
             manifest: None,
+            write: None,
         };
         let collection = |body: &serde_json::Value| -> Vec<String> {
             body["flow_collection"]
@@ -2566,6 +2696,7 @@ mod tests {
             auth_reported_at: None,
             auth_refused: false,
             manifest: None,
+            write: None,
         };
         let dir =
             std::env::temp_dir().join(format!("strom-tams-uploader-{}", uuid::Uuid::new_v4()));
@@ -2576,6 +2707,7 @@ mod tests {
             path: path.clone(),
             start_ns: 10_000_000_000,
             end_ns: 12_000_000_000,
+            ts_offset_ns: None,
         };
         let outcome = match fresh {
             Some(_) => process_fragment(&mut ctx, frag).await,
@@ -2620,6 +2752,7 @@ mod tests {
             path: path.clone(),
             start_ns: 10_000_000_000,
             end_ns: 12_000_000_000,
+            ts_offset_ns: None,
         };
         assert_eq!(process_fragment(&mut ctx, frag).await, Outcome::Registered);
         assert!(!ctx.failing && ctx.next_probe.is_none());
@@ -2810,6 +2943,7 @@ mod tests {
                 auth_reported_at: None,
                 auth_refused: false,
                 manifest: None,
+                write: None,
             }
         }
 
@@ -2833,6 +2967,7 @@ mod tests {
             path: path.clone(),
             start_ns: start_s * 1_000_000_000,
             end_ns: (start_s + 1) * 1_000_000_000,
+            ts_offset_ns: None,
         };
         park_on_disk(&frag, target).unwrap();
         path
@@ -2842,6 +2977,85 @@ mod tests {
         ParkedLimits {
             max_bytes: u64::MAX,
             max_segments: usize::MAX,
+        }
+    }
+
+    /// A stop before end of stream closes the uploader's channel with no end
+    /// of stream. The segments still queued are uploaded: when they go through
+    /// nothing is said about the write, and one that fails still reports
+    /// `failed` and is deleted, not parked (#1619).
+    #[tokio::test]
+    async fn a_stop_before_end_of_stream_reports_only_a_failed_upload() {
+        use crate::tams::write_report::WriteReport;
+        use strom_types::events::TamsWriteResult;
+        use tokio::sync::broadcast::error::RecvError;
+
+        for refused in [false, true] {
+            let stub = Stub::default();
+            if refused {
+                stub.storage.lock().unwrap().push_back(401);
+            }
+            let url = start_stub(stub).await;
+            let client = TamsClient::new(url, crate::client_auth::AuthMethod::None).unwrap();
+            let events = EventBroadcaster::with_capacity(16);
+            let mut seen = events.subscribe();
+            let report = WriteReport::new("t".into(), "src-1".into(), "flow-1".into(), 1);
+            let chain = ChainWrite::new(report);
+            chain.segment_opened();
+            let dir = temp_dir();
+            let path = dir.join(segment_file_name("r1", 0, "ts"));
+            std::fs::write(&path, b"bytes").unwrap();
+            let (tx, rx) = channel();
+            let queued = tx.try_send(FragmentReady {
+                path: path.clone(),
+                start_ns: 10_000_000_000,
+                end_ns: 12_000_000_000,
+                ts_offset_ns: None,
+            });
+            assert!(queued.is_ok());
+            drop(tx);
+            spawn_uploader(
+                client,
+                spec(),
+                Arc::default(),
+                "video/mp2t".into(),
+                dir.clone(),
+                FlowId::new_v4(),
+                "t".into(),
+                events,
+                rx,
+                new_tail_slot(),
+                Arc::default(),
+                2_000_000_000,
+                new_run(),
+                0,
+                Some(chain),
+            );
+
+            // The task holds the only broadcaster: the channel closes when it ends.
+            let mut results = Vec::new();
+            let mut registered = 0;
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(20), seen.recv())
+                    .await
+                    .expect("the uploader ended");
+                match event {
+                    Ok(StromEvent::TamsWriteFinished { result, .. }) => results.push(result),
+                    Ok(StromEvent::TamsSegmentRegistered { .. }) => registered += 1,
+                    Ok(_) => {}
+                    Err(RecvError::Closed) => break,
+                    Err(e) => panic!("event channel: {:?}", e),
+                }
+            }
+            if refused {
+                assert_eq!(results, [TamsWriteResult::Failed]);
+                assert_eq!(registered, 0);
+            } else {
+                assert!(results.is_empty(), "{:?}", results);
+                assert_eq!(registered, 1);
+            }
+            assert!(!path.exists() && !sidecar_path(&path).exists());
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -2924,6 +3138,7 @@ mod tests {
                 path: path.clone(),
                 start_ns: 1,
                 end_ns: 2,
+                ts_offset_ns: None,
             },
             &target,
         )
@@ -2931,8 +3146,30 @@ mod tests {
         assert!(!sidecar_tmp_path(&path).exists());
         let contents = std::fs::read_to_string(sidecar_path(&path)).unwrap();
         assert!(!contents.contains("pw") && !contents.contains("token"));
-        assert_eq!(parse_sidecar(&contents), Some((1, 2, Some(target))));
-        assert_eq!(parse_sidecar("3 4"), Some((3, 4, None)));
+        assert_eq!(
+            parse_sidecar(&contents),
+            Some(SidecarMeta {
+                start_ns: 1,
+                end_ns: 2,
+                target: Some(target.clone()),
+                ts_offset_ns: None,
+            })
+        );
+        // A sidecar carries `ts_offset_ns` when the segment has one.
+        let with = sidecar_contents(1, 2, &target, Some(-5));
+        assert_eq!(parse_sidecar(&with).and_then(|m| m.ts_offset_ns), Some(-5));
+        // One written before it did not: the segment has none.
+        let old = r#"{"start_ns":1,"end_ns":2,"gateway":"http://gw","flow_id":"flow-1"}"#;
+        assert_eq!(parse_sidecar(old).map(|m| m.ts_offset_ns), Some(None));
+        assert_eq!(
+            parse_sidecar("3 4"),
+            Some(SidecarMeta {
+                start_ns: 3,
+                end_ns: 4,
+                target: None,
+                ts_offset_ns: None,
+            })
+        );
         assert_eq!(parse_sidecar("3"), None);
         assert_eq!(parse_sidecar("{\"start_ns\":3}"), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2952,6 +3189,7 @@ mod tests {
             path: path.clone(),
             start_ns: 10_000_000_000,
             end_ns: 12_000_000_000,
+            ts_offset_ns: None,
         };
         let mut ctx = f.ctx();
         assert_eq!(
@@ -2995,6 +3233,7 @@ mod tests {
             path: path.clone(),
             start_ns: 10_000_000_000,
             end_ns: 12_000_000_000,
+            ts_offset_ns: None,
         };
         let mut ctx = f.ctx();
         assert_eq!(

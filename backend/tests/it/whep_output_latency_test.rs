@@ -190,6 +190,7 @@ fn live_pipeline_latency(pipeline: &gst::Pipeline) -> gst::ClockTime {
 }
 
 #[test]
+#[serial_test::serial(gl)]
 fn whep_output_latency_excludes_appsink_processing_deadline() {
     let built = build_block("latency-test", 1, 0);
     wait_playing(&built.pipeline);
@@ -218,6 +219,7 @@ fn whep_output_latency_excludes_appsink_processing_deadline() {
 /// The latency check above covers a single audio input. Each input track gets
 /// its own appsink, so check every one across several audio and video tracks.
 #[test]
+#[serial_test::serial(gl)]
 fn every_input_appsink_is_zeroed_multi_track() {
     let built = build_block("latency-multi", 2, 2);
     // Check after data has reached every appsink, so the test also catches

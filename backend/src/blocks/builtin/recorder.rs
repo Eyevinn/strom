@@ -34,7 +34,9 @@
 
 use super::branch_guard::branch_guard_input;
 use super::inputs::input_is_connected;
-use super::refusal::{audio_refusal, refuse_input, video_refusal};
+use super::refusal::{
+    accept_any_caps, audio_refusal, refuse_input, refuse_video_codec_change, video_refusal,
+};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use chrono;
 use gst::glib::prelude::ToValue;
@@ -62,6 +64,7 @@ const DEFAULT_CONTAINER: &str = "mp4";
 const DEFAULT_MAX_SIZE_TIME_SECS: u64 = 0; // 0 = unlimited
 const DEFAULT_MAX_SIZE_BYTES: u64 = 0; // 0 = unlimited
 const DEFAULT_MAX_DURATION_MINS: u64 = 0; // 0 = disabled
+const DEFAULT_COMPACT_MP4: bool = false;
 const DEFAULT_NUM_VIDEO_TRACKS: usize = 1;
 const DEFAULT_NUM_AUDIO_TRACKS: usize = 1;
 
@@ -639,6 +642,16 @@ impl BlockBuilder for RecorderBuilder {
             })
             .unwrap_or(DEFAULT_MAX_DURATION_MINS);
 
+        // Compact MP4 applies to the mp4 container only; any other container ignores it.
+        let compact_mp4 = container == "mp4"
+            && properties
+                .get("compact_mp4")
+                .and_then(|v| match v {
+                    PropertyValue::Bool(b) => Some(*b),
+                    _ => None,
+                })
+                .unwrap_or(DEFAULT_COMPACT_MP4);
+
         let num_video_tracks = properties
             .get("num_video_tracks")
             .and_then(|v| match v {
@@ -729,6 +742,22 @@ impl BlockBuilder for RecorderBuilder {
                 m.set_property("alignment", 7i32);
                 m
             }
+            "mp4" if compact_mp4 => {
+                // Compact MP4 (strom#1626): for a recording that ends with end-of-stream
+                // (an offline export). No reserved moov space and no robust muxing, so the
+                // file holds no large `free` box; `faststart` puts moov before mdat so it
+                // can start playing from a URL. A recording that is killed before EOS is
+                // not playable: that is the price, and why this is off by default.
+                // Applies to every split file the same way when `max_size_time_secs` is set.
+                let m = gst::ElementFactory::make("mp4mux")
+                    .name(&mux_id)
+                    .build()
+                    .map_err(|e| BlockBuildError::ElementCreation(format!("mp4mux: {}", e)))?;
+                if m.has_property("faststart") {
+                    m.set_property("faststart", true);
+                }
+                m
+            }
             _ => {
                 // MP4 (default): use robust muxing so the file is playable even if killed.
                 // reserved-max-duration: upper bound on recording duration (12 hours).
@@ -780,7 +809,8 @@ impl BlockBuilder for RecorderBuilder {
         // reserved moov header, keeping the file playable if the pipeline is killed.
         // Not needed for MKV or MPEG-TS (inherently robust).
         // Note: use-robust-muxing and async-finalize are mutually exclusive.
-        if container == "mp4" && splitmuxsink.has_property("use-robust-muxing") {
+        // Compact MP4 leaves it off: robust muxing is what needs the reservation.
+        if container == "mp4" && !compact_mp4 && splitmuxsink.has_property("use-robust-muxing") {
             splitmuxsink.set_property("use-robust-muxing", true);
         }
 
@@ -841,6 +871,18 @@ impl BlockBuilder for RecorderBuilder {
                 retired: AtomicBool::new(false),
             });
             add_retired_input_probe(&sink_pad_for_drops, &activity);
+            // The parser linked behind the input refuses a codec it was not built
+            // for, in the ACCEPT_CAPS query, before any caps event arrives: upstream
+            // would fail with not-negotiated. Answer the queries here, and refuse a
+            // codec change with a message when its caps arrive (#931).
+            accept_any_caps(&sink_pad_for_drops);
+            let refused_activity = Arc::clone(&activity);
+            refuse_video_codec_change(
+                &video_input,
+                BLOCK_NAME,
+                &format!("video track {}", vi),
+                move |input| end_stalled_track(input, &refused_activity),
+            );
             let probe_activity = Arc::clone(&activity);
             video_activities.push(activity);
 
@@ -1477,15 +1519,15 @@ pub(crate) fn build_ts_passthrough(
     prepare_idle_recording_sink(&multifilesink);
 
     multifilesink.set_property("location", location);
-    // next-file=4 means split on each buffer that has the DISCONT flag, which
-    // aligns well with TS packet boundaries when used with tsparse upstream.
-    // We override to time/size-based splitting when limits are configured.
+    // `next-file` is an enum: set it by nick, as `set_property` with an integer
+    // panics (#1684). Without a limit it keeps the element's default, `buffer`,
+    // which writes one file per buffer (#1685).
     if max_size_bytes > 0 {
-        multifilesink.set_property("next-file", 3i32); // max-size
+        multifilesink.set_property_from_str("next-file", "max-size");
         multifilesink.set_property("max-file-size", max_size_bytes);
     } else if max_size_time_secs > 0 {
         let max_ns = max_size_time_secs * 1_000_000_000u64;
-        multifilesink.set_property("next-file", 2i32); // max-duration
+        multifilesink.set_property_from_str("next-file", "max-duration");
         multifilesink.set_property("max-file-duration", max_ns);
     }
     // sync=false: don't block on clock, write as fast as data arrives
@@ -1682,6 +1724,21 @@ fn recorder_definition() -> BlockDefinition {
                 visible_when: None,
             },
             ExposedProperty {
+                name: "compact_mp4".to_string(),
+                label: "Compact MP4 (for recordings that end normally)".to_string(),
+                description: "MP4 only. Header at the start, no reserved space, for recordings that end normally (offline export). A killed recording is not playable.".to_string(),
+                property_type: PropertyType::Bool,
+                default_value: Some(PropertyValue::Bool(DEFAULT_COMPACT_MP4)),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: "compact_mp4".to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: Some(PropertyCondition::one_of_strings("container", &["mp4"])),
+            },
+            ExposedProperty {
                 name: "max_duration_mins".to_string(),
                 label: "Auto-stop After (min)".to_string(),
                 description: "Stop the flow automatically after this many minutes of recording. 0 = disabled.".to_string(),
@@ -1854,5 +1911,20 @@ mod tests {
         );
 
         let _ = pipeline.set_state(gst::State::Null);
+    }
+
+    #[test]
+    fn compact_mp4_is_listed_and_off_by_default() {
+        let definition = recorder_definition();
+        let property = definition
+            .exposed_properties
+            .iter()
+            .find(|p| p.name == "compact_mp4")
+            .expect("the Recorder lists compact_mp4");
+        assert!(matches!(property.property_type, PropertyType::Bool));
+        assert!(matches!(
+            property.default_value,
+            Some(PropertyValue::Bool(false))
+        ));
     }
 }

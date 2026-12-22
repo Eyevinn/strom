@@ -113,6 +113,14 @@ impl Lane {
     }
 }
 
+/// What an offline preflight found out about a source at a clip's in point.
+pub(super) struct SourceFacts {
+    /// The layout (size, format, memory) its pictures decode to.
+    pub(super) caps: gst::Caps,
+    /// The audio tracks of the first segment; 0 when none or not asked for.
+    pub(super) audio_tracks: usize,
+}
+
 /// The source shown, and the one being switched to.
 pub(super) struct Lanes {
     pub(super) current: Arc<Lane>,
@@ -312,6 +320,93 @@ impl ReplayPlayer {
         if !self.alive() {
             lane.halt();
         }
+    }
+
+    /// Offline: show the source `uri` (opened with `open`) from now on, once
+    /// its lane has the picture at group time `aim`, the in point of the clip
+    /// that plays from it. The same lane, decode and commit as a switch at
+    /// runtime, without a client to tell. `Err(None)` when the player stops;
+    /// `Err(Some(why))` when the source cannot be shown (a picture size the
+    /// output refuses, no picture in time): the export fails.
+    pub(super) fn open_clip_lane(
+        &self,
+        open: &OpenSource,
+        uri: &str,
+        aim: i64,
+    ) -> Result<(), Option<String>> {
+        let opened = open(uri).map_err(Some)?;
+        let lane = self.new_lane(opened, None, 0, false);
+        lane.fetcher.set_aim(Some(aim));
+        lock(&self.lanes).pending = Some(Arc::clone(&lane));
+        lane.spawn();
+        loop {
+            if !self.alive() {
+                lane.halt();
+                return Err(None);
+            }
+            match switch_ready(&lane, Some(aim)) {
+                Ok(true) => {
+                    self.commit(&lane);
+                    return Ok(());
+                }
+                Ok(false) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => {
+                    self.abandon(&lane, e.clone());
+                    return Err(Some(e));
+                }
+            }
+        }
+    }
+
+    /// Offline preflight: open the source `uri` as a lane at group time
+    /// `aim` (the in point of the first clip that plays from it), wait until
+    /// its first segment is decoded, and report what was found; the lane is
+    /// then dropped, never shown. With `want_audio` (the block has an audio
+    /// output) it also waits for the audio of that segment, so the number of
+    /// tracks is known. `Err(None)` when the player stops; `Err(Some(why))`
+    /// when the source cannot be played or gives no picture in time.
+    pub(super) fn preflight_source(
+        &self,
+        open: &OpenSource,
+        uri: &str,
+        aim: i64,
+        want_audio: bool,
+    ) -> Result<SourceFacts, Option<String>> {
+        let opened = open(uri).map_err(Some)?;
+        let lane = self.new_lane(opened, None, 0, false);
+        lane.fetcher.set_aim(Some(aim));
+        lock(&self.lanes).pending = Some(Arc::clone(&lane));
+        lane.spawn();
+        let result = loop {
+            if !self.alive() {
+                break Err(None);
+            }
+            // The layout is stored before a segment is refused for it, so a
+            // source of another size is seen here, not as an error.
+            let caps = lock(&lane.caps).clone();
+            if let Some(caps) = caps {
+                let audio_known = !want_audio
+                    || lane.error().is_some()
+                    || !lock(&lane.decoded).audio_done.is_empty();
+                if audio_known {
+                    break Ok(SourceFacts {
+                        caps,
+                        audio_tracks: lock(&lane.stats().audio_track_labels).len(),
+                    });
+                }
+            } else if let Err(e) = usable(&lane) {
+                break Err(Some(e));
+            }
+            if lane.created.elapsed() > SWITCH_TIMEOUT {
+                break Err(Some(format!(
+                    "no picture from the source within {} s",
+                    SWITCH_TIMEOUT.as_secs()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        self.drop_pending(&lane, "preflight done");
+        result
     }
 
     /// Drop the pending lane `p` without showing it.

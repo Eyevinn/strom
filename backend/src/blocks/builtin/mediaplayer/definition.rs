@@ -164,7 +164,7 @@ pub fn media_player_definition() -> BlockDefinition {
             ExposedProperty {
                 name: CLIPS_PROPERTY.to_string(),
                 label: "Clips".to_string(),
-                description: "Offline: a JSON list of clips rendered back to back as one continuous stream, instead of Clip In, Clip Out and Clip Speed (giving both is an error). Each item: {\"in\": .., \"out\": .., \"speed\": 1.0, \"audio_tracks\": [0, 1]}; in and out as Clip In and Clip Out, speed above 0 and at most 8 (default 1), audio_tracks optional (absent = all tracks, empty = silence, at most 8). Audio follows playback: heard at 1x, silent at any other speed, always delivered in step with the pictures. Reverse is not supported."
+                description: "Offline: a JSON list of clips rendered back to back as one continuous stream, instead of Clip In, Clip Out and Clip Speed (giving both is an error). Each item: {\"in\": .., \"out\": .., \"speed\": 1.0, \"audio_tracks\": [0, 1], \"source\": ..}; in and out as Clip In and Clip Out, speed above 0 and at most 8 (default 1), audio_tracks optional (absent = all tracks, empty = silence, at most 8), source optional (a source in the same form and store as Source: the same TAMS gateway, or a local directory; absent = Source) so one export can mix cameras. The output rate and grid stay those of Source (Output Frame Rate); a clip source in another store or one that does not open is refused when the flow is built, before the first frame each distinct source is decoded once at its clip's in point, and the whole export is refused, with nothing written, when a clip's source has another picture size than Source (Layout Changes off; on, the output changes size at the cut) or a clip's audio_tracks names a track its own source lacks. Audio follows playback: heard at 1x, silent at any other speed, always delivered in step with the pictures. Reverse is not supported."
                     .to_string(),
                 property_type: PropertyType::String,
                 default_value: Some(PropertyValue::String(String::new())),
@@ -373,7 +373,8 @@ pub fn media_player_definition() -> BlockDefinition {
             ExposedProperty {
                 name: "sync".to_string(),
                 label: "Sync".to_string(),
-                description: "Pace playback at real-time rate. Disable for fastest-possible throughput."
+                description: "Pace playback at real-time rate. Disable to play as fast as the \
+                              outputs take the media, for file import."
                     .to_string(),
                 property_type: PropertyType::Bool,
                 default_value: Some(PropertyValue::Bool(true)),
@@ -453,6 +454,23 @@ pub fn media_player_definition() -> BlockDefinition {
                 mapping: PropertyMapping {
                     element_id: "_block".to_string(),
                     property_name: "loop_playlist".to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: in_modes(&[PlayerMode::Playlist]),
+            },
+            ExposedProperty {
+                name: "eos_at_end".to_string(),
+                label: "EOS At End".to_string(),
+                description: "Send EOS when a non-looping playlist has played to its end. \
+                              Nothing more plays until the flow restarts"
+                    .to_string(),
+                property_type: PropertyType::Bool,
+                default_value: Some(PropertyValue::Bool(false)),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: "eos_at_end".to_string(),
                     transform: None,
                 },
                 live: false,
@@ -548,6 +566,7 @@ mod tests {
                 "num_video_tracks",
                 "num_audio_tracks",
                 "loop_playlist",
+                "eos_at_end",
                 "position_update_interval",
             ])
         );

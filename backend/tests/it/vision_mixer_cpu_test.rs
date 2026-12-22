@@ -452,27 +452,32 @@ mod keyed_alpha {
     /// One test per branch of `alpha_blend_format`, so a format that loses its key
     /// is named by the failure rather than hidden behind the first one to break.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(gl)]
     async fn keyed_pads_keep_alpha_with_nv12_output_format() {
         assert_keyed_alpha_survives("vmk_nv12", "NV12", "A420");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(gl)]
     async fn keyed_pads_keep_alpha_with_yuy2_output_format() {
         assert_keyed_alpha_survives("vmk_yuy2", "YUY2", "A422");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(gl)]
     async fn keyed_pads_keep_alpha_with_v210_output_format() {
         assert_keyed_alpha_survives("vmk_v210", "v210", "A422_10LE");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(gl)]
     async fn keyed_pads_keep_alpha_with_rgb_output_format() {
         assert_keyed_alpha_survives("vmk_rgb", "RGB", "RGBA");
     }
 
     /// Baseline: the same flow with `output_format=Auto`, which was never broken.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(gl)]
     async fn keyed_pads_keep_alpha_with_auto_output_format() {
         let m = run_flow("vmk_auto", "");
         eprintln!(
@@ -508,6 +513,7 @@ mod keyed_alpha {
     /// keyed tests on the macOS runner). Here the multiview's streaming thread
     /// is held, the PGM compositor renegotiates, and PGM must keep running.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(gl)]
     async fn pgm_allocation_does_not_wait_on_a_stalled_multiview() {
         use gstreamer::prelude::*;
         let block_id = "vmk_alloc";
@@ -588,6 +594,7 @@ mod keyed_alpha {
     /// proposes. `tee_pgm` keeps only metas every branch reports, so an empty
     /// answer drops the PGM compositor's video meta.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(gl)]
     async fn the_pgm_tile_answers_allocation_like_the_multiview() {
         use gstreamer::prelude::*;
         let block_id = "vmk_alloc_answer";
@@ -693,6 +700,7 @@ mod pip_capacity {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(gl)]
     async fn over_capacity_zone_is_rejected() {
         let mut manager = start_vm(BLOCK_ID, NUM_INPUTS);
 
@@ -785,6 +793,7 @@ mod pip_capacity {
     /// `MAX_PIP_OVERLAYS` is `MAX_NUM_INPUTS - 1`, and sources must be distinct
     /// and in range. So this needs a full-size mixer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(gl)]
     async fn overlay_ceiling_applies_after_source_checks() {
         let mut manager = start_vm(CEILING_BLOCK_ID, MAX_NUM_INPUTS as u64);
         let transforms = strom_types::vision_mixer::PipTransforms::new();

@@ -1,8 +1,8 @@
-use super::{PipelineError, PipelineManager, ProcessedLinks};
+use super::{GuardedLinks, PipelineError, PipelineManager, ProcessedLinks};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use strom_types::element::ElementPadRef;
-use strom_types::Link;
+use strom_types::{BlockInstance, Link};
 use tracing::{debug, error, info, warn};
 
 /// Adapt an element-level link that GStreamer refused, or report the refusal.
@@ -32,6 +32,43 @@ fn adapt_element_link(
             format!("{} - {} ({})", link.to, refusal, adapt_error),
         )),
     }
+}
+
+/// Block definition id of the vision mixer.
+const VISION_MIXER_BLOCK_ID: &str = "builtin.vision_mixer";
+
+/// Block definition id of the audio mixer.
+const AUDIO_MIXER_BLOCK_ID: &str = crate::blocks::builtin::mixer::MIXER_BLOCK_ID;
+
+/// Whether `id` is a block whose every output is guarded: a mixing block
+/// (#1429 for the vision mixer, #933 for the audio mixer).
+fn is_mixing_block(id: &str) -> bool {
+    id == VISION_MIXER_BLOCK_ID || id == AUDIO_MIXER_BLOCK_ID
+}
+
+/// The resolved `element:pad` specs of a mixing block's output pads (the vision
+/// mixer's and the audio mixer's), as they appear as the `from` side of an
+/// expanded link. Empty for any other block.
+fn mixer_output_specs(block: &BlockInstance) -> Vec<String> {
+    if !is_mixing_block(&block.block_definition_id) {
+        return Vec::new();
+    }
+    let outputs = match &block.computed_external_pads {
+        Some(pads) => pads.outputs.clone(),
+        None => match crate::blocks::builtin::builtin_definition(&block.block_definition_id) {
+            Some(definition) => definition.external_pads.outputs.clone(),
+            None => return Vec::new(),
+        },
+    };
+    outputs
+        .iter()
+        .map(|pad| {
+            format!(
+                "{}:{}:{}",
+                block.id, pad.internal_element_id, pad.internal_pad_name
+            )
+        })
+        .collect()
 }
 
 impl PipelineManager {
@@ -687,6 +724,86 @@ impl PipelineManager {
         }
     }
 
+    /// Put one reporting guard at the start of every link that leaves a vision
+    /// mixer's output (PGM, multiview), so a consumer outside the mixer that
+    /// refuses buffers does not stop the mixer or the other consumers (#1429).
+    ///
+    /// The link `mixer_out -> consumer` becomes `mixer_out -> guard` and
+    /// `guard -> consumer`. This runs before [`Self::insert_tees_if_needed`], so
+    /// a mixer output with several consumers gets a tee that feeds one guard
+    /// per consumer, and an output with one consumer is guarded the same way.
+    /// Links that do not start at a mixer output are returned as they are.
+    ///
+    /// Each guard is named `<consumer block or element id>:mixer_out_guard_<n>`.
+    /// Open Live attributes a warning to the part of the source before the first
+    /// colon, and ends the production on an error from the mixer's block, so the
+    /// name never carries the mixer's id.
+    ///
+    /// A consumer that is itself a mixing block is not guarded here: a guard
+    /// would turn its own errors into warnings, and a vision mixer's inputs
+    /// start with a guard of their own.
+    ///
+    /// Every output of the audio mixer (main, monitor, aux, group) is guarded
+    /// the same way, and those guards also contain `FLUSHING`: the ids are in
+    /// `contain_flushing` (#933).
+    pub(super) fn guard_mixer_output_consumers(
+        links: Vec<Link>,
+        blocks: &[BlockInstance],
+    ) -> GuardedLinks {
+        let mut outputs: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        for block in blocks {
+            // The audio mixer's guards also contain FLUSHING (#933).
+            let audio = block.block_definition_id == AUDIO_MIXER_BLOCK_ID;
+            for spec in mixer_output_specs(block) {
+                outputs.insert(spec, audio);
+            }
+        }
+        if outputs.is_empty() {
+            return GuardedLinks {
+                links,
+                guards: Vec::new(),
+                contain_flushing: Vec::new(),
+            };
+        }
+
+        let mut guarded = Vec::with_capacity(links.len());
+        let mut guards: Vec<String> = Vec::new();
+        let mut contain_flushing: Vec<String> = Vec::new();
+        for link in links {
+            let Some(&flushing) = outputs.get(&link.from) else {
+                guarded.push(link);
+                continue;
+            };
+            let consumer_element = ElementPadRef::from_string(&link.to).element_id;
+            let consumer = blocks
+                .iter()
+                .find(|b| consumer_element.starts_with(&format!("{}:", b.id)));
+            if consumer.is_some_and(|b| is_mixing_block(&b.block_definition_id)) {
+                guarded.push(link);
+                continue;
+            }
+            let owner = consumer.map_or(consumer_element.as_str(), |b| b.id.as_str());
+            let guard_id = format!("{}:mixer_out_guard_{}", owner, guards.len());
+            guarded.push(Link {
+                from: link.from,
+                to: format!("{}:sink", guard_id),
+            });
+            guarded.push(Link {
+                from: format!("{}:src", guard_id),
+                to: link.to,
+            });
+            if flushing {
+                contain_flushing.push(guard_id.clone());
+            }
+            guards.push(guard_id);
+        }
+        GuardedLinks {
+            links: guarded,
+            guards,
+            contain_flushing,
+        }
+    }
+
     /// Analyze links and insert tee elements where multiple links share the same source.
     pub(super) fn insert_tees_if_needed(original_links: &[strom_types::Link]) -> ProcessedLinks {
         use std::collections::HashMap;
@@ -760,5 +877,138 @@ impl PipelineManager {
             links: new_links,
             tees,
         }
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use strom_types::block::Position;
+
+    fn block(id: &str, definition: &str) -> BlockInstance {
+        BlockInstance {
+            id: id.to_string(),
+            block_definition_id: definition.to_string(),
+            name: None,
+            properties: HashMap::new(),
+            position: Position { x: 0.0, y: 0.0 },
+            runtime_data: None,
+            computed_external_pads: None,
+        }
+    }
+
+    fn link(from: &str, to: &str) -> Link {
+        Link {
+            from: from.to_string(),
+            to: to.to_string(),
+        }
+    }
+
+    fn pairs(links: &[Link]) -> Vec<(&str, &str)> {
+        links
+            .iter()
+            .map(|l| (l.from.as_str(), l.to.as_str()))
+            .collect()
+    }
+
+    /// Only the links that start at the mixer's PGM or multiview output get a
+    /// guard. The mixer's inputs, other blocks' outputs and plain elements stay
+    /// as they are, and the guard is named for the consumer, never the mixer.
+    #[test]
+    fn a_guard_is_added_only_on_mixer_output_links() {
+        let blocks = vec![
+            block("vm", "builtin.vision_mixer"),
+            block("rec", "builtin.recorder"),
+        ];
+        let links = vec![
+            // Into the mixer.
+            link("src:src", "vm:guard_0:sink"),
+            // PGM to a block, and to a plain element.
+            link("vm:queue_dist_out:src", "rec:video_in:sink"),
+            link("vm:queue_dist_out:src", "pgm_sink:sink"),
+            // Multiview to a plain element.
+            link("vm:queue_mv_out:src", "mv_sink:sink"),
+            // An element inside the mixer, and an unrelated link.
+            link("vm:queue_0:src", "vm:mixer:sink_0"),
+            link("other:src", "other_sink:sink"),
+        ];
+        let out = PipelineManager::guard_mixer_output_consumers(links, &blocks);
+
+        assert_eq!(
+            pairs(&out.links),
+            vec![
+                ("src:src", "vm:guard_0:sink"),
+                ("vm:queue_dist_out:src", "rec:mixer_out_guard_0:sink"),
+                ("rec:mixer_out_guard_0:src", "rec:video_in:sink"),
+                ("vm:queue_dist_out:src", "pgm_sink:mixer_out_guard_1:sink"),
+                ("pgm_sink:mixer_out_guard_1:src", "pgm_sink:sink"),
+                ("vm:queue_mv_out:src", "mv_sink:mixer_out_guard_2:sink"),
+                ("mv_sink:mixer_out_guard_2:src", "mv_sink:sink"),
+                ("vm:queue_0:src", "vm:mixer:sink_0"),
+                ("other:src", "other_sink:sink"),
+            ]
+        );
+        assert_eq!(
+            out.guards,
+            vec![
+                "rec:mixer_out_guard_0",
+                "pgm_sink:mixer_out_guard_1",
+                "mv_sink:mixer_out_guard_2",
+            ]
+        );
+        // Open Live attributes by the part before the first colon: never the
+        // mixer.
+        for guard in &out.guards {
+            assert_ne!(guard.split(':').next(), Some("vm"));
+        }
+    }
+
+    /// Without a vision mixer nothing changes, and a mixer feeding another
+    /// mixer is left to that mixer's own input guards.
+    #[test]
+    fn no_guard_without_a_mixer_output_link_or_for_another_mixer() {
+        let links = vec![link("a:src", "b:sink")];
+        let out = PipelineManager::guard_mixer_output_consumers(links.clone(), &[]);
+        assert_eq!(pairs(&out.links), pairs(&links));
+        assert!(out.guards.is_empty());
+
+        let blocks = vec![
+            block("vm1", "builtin.vision_mixer"),
+            block("vm2", "builtin.vision_mixer"),
+        ];
+        let links = vec![link("vm1:queue_dist_out:src", "vm2:guard_0:sink")];
+        let out = PipelineManager::guard_mixer_output_consumers(links.clone(), &blocks);
+        assert_eq!(pairs(&out.links), pairs(&links));
+        assert!(out.guards.is_empty());
+    }
+
+    /// The audio mixer's outputs are guarded too, and only those guards also
+    /// contain `FLUSHING` (#933). A vision mixer's guard does not.
+    #[test]
+    fn audio_mixer_output_guards_contain_flushing() {
+        let blocks = vec![
+            block("mix", "builtin.mixer"),
+            block("vm", "builtin.vision_mixer"),
+            block("rec", "builtin.recorder"),
+        ];
+        let links = vec![
+            link("mix:main_out_tee:src_%u", "rec:audio_in:sink"),
+            link("mix:monitor_out_tee:src_%u", "mon:sink"),
+            link("vm:queue_dist_out:src", "pgm:sink"),
+        ];
+        let out = PipelineManager::guard_mixer_output_consumers(links, &blocks);
+        assert_eq!(
+            out.guards,
+            vec![
+                "rec:mixer_out_guard_0",
+                "mon:mixer_out_guard_1",
+                "pgm:mixer_out_guard_2",
+            ]
+        );
+        assert_eq!(
+            out.contain_flushing,
+            vec!["rec:mixer_out_guard_0", "mon:mixer_out_guard_1"]
+        );
     }
 }

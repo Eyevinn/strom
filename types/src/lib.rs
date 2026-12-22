@@ -63,8 +63,11 @@ pub use block::{
     DEFAULT_TS_ARRIVAL_MARGIN_MS, DEFAULT_TS_ARRIVAL_RETIMING,
 };
 pub use element::{Element, ElementId, Link, MediaType, PropertyValue};
-pub use events::{AudioOutputMapping, StromEvent};
-pub use flow::{CpuAffinity, Flow, FlowId, ThreadPriority, ThreadPriorityStatus};
+pub use events::{AudioOutputMapping, ContainedFailure, StromEvent};
+pub use flow::{
+    BlockHealth, BlockHealthCause, BlockHealthStatus, CpuAffinity, Flow, FlowId, ThreadPriority,
+    ThreadPriorityStatus, WhipStallFault, WhipStallMedium,
+};
 pub use network::{
     Ipv4AddressInfo, Ipv6AddressInfo, NetworkInterfaceInfo, NetworkInterfacesResponse,
 };

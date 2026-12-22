@@ -105,7 +105,7 @@ type AudioMap = (Vec<i32>, Vec<bool>);
 /// the first error the block's pipeline posted.
 fn run(decode: bool, a: &[u32], b: &[u32]) -> (Seen, Seen, Option<String>) {
     let instance_id = "tsin";
-    let port = common::free_udp_port();
+    let port = common::listener_port();
 
     let mut props: HashMap<String, PropertyValue> = HashMap::new();
     props.insert("decode".to_string(), PropertyValue::Bool(decode));
@@ -399,11 +399,13 @@ fn assert_outputs_follow_pid_order(decode: bool) {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn passthrough_audio_outputs_follow_pid_order() {
     assert_outputs_follow_pid_order(false);
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn decode_audio_outputs_follow_pid_order() {
     assert_outputs_follow_pid_order(true);
 }

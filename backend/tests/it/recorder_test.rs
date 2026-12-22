@@ -451,6 +451,51 @@ mod ts_passthrough_idle {
     }
 }
 
+/// The size and time limits of a `ts_passthrough` recorder, which set the
+/// `next-file` mode of its `multifilesink` (#1684).
+mod ts_passthrough_split {
+    use super::*;
+
+    fn record(num_buffers: i32, pattern: &str, limit: (&str, u64), media_root: &Path) {
+        let pipeline = gst::Pipeline::new();
+        let rec = add_recorder(
+            &pipeline,
+            "ts_split",
+            media_root,
+            &[
+                ("container", PropertyValue::String("ts_passthrough".into())),
+                (limit.0, PropertyValue::UInt(limit.1)),
+            ],
+        );
+        b_frame_ts_source(&pipeline, num_buffers, pattern)
+            .link(&rec.input("ts_input"))
+            .expect("link muxer into recorder");
+        play_to_eos(&pipeline);
+    }
+
+    #[test]
+    fn ts_passthrough_splits_by_time() {
+        if !plugins_available() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        record(390, "smpte", ("max_size_time_secs", 4), tmp.path());
+        assert_split_every_four_seconds(&recordings(tmp.path(), "ts_split"));
+    }
+
+    #[test]
+    fn ts_passthrough_splits_by_size() {
+        if !plugins_available() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        record(150, "snow", ("max_size_mb", 1), tmp.path());
+        assert_split_by_size(&recordings(tmp.path(), "ts_split"), 1024 * 1024);
+    }
+}
+
 /// How the recorder hands out `splitmuxsink` sink pads.
 ///
 /// `splitmuxsink` releases a GOP only once every requested pad has reached the
@@ -462,7 +507,7 @@ mod ts_passthrough_idle {
 ///
 /// These tests assert on the streams inside the file, not its size: a dropped
 /// track still leaves a large, valid, single-stream recording.
-mod unfed_track {
+pub(crate) mod unfed_track {
     use super::*;
 
     /// The muxers and demuxers are per-container, so they are checked where
@@ -547,7 +592,7 @@ mod unfed_track {
 
     /// Demux a recording and report which media kinds it contains, as
     /// `(has_video, has_audio)`.
-    pub(super) fn stream_kinds(path: &Path, container: &str) -> (bool, bool) {
+    pub(crate) fn stream_kinds(path: &Path, container: &str) -> (bool, bool) {
         let demux_factory = match container {
             "mkv" => "matroskademux",
             "mpegts" => "tsdemux",
@@ -1242,5 +1287,237 @@ mod late_first_data {
     #[test]
     fn late_first_buffer_next_to_a_recorder_without_data_does_not_pause_the_pipeline() {
         assert_late_join_is_quiet(true);
+    }
+}
+
+/// `compact_mp4` (#1626): an MP4 for a recording that ends with EOS holds no
+/// reserved header space, and the default keeps it.
+///
+/// The two tests record the same clip and read the same boxes, so the default
+/// test is the proof that the reader tells a reserved file from a compact one:
+/// without the property's code, the compact test sees what the default sees.
+mod compact_mp4 {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A `free` box above this is reserved space. Compact files have none, or
+    /// a few bytes of padding.
+    const SMALL_FREE_BOX_BYTES: u64 = 4096;
+
+    /// The default reservation is hours of header, tens of megabytes. Anything
+    /// over this is that reservation and not padding.
+    const RESERVED_FREE_BOX_MIN_BYTES: u64 = 1024 * 1024;
+
+    /// Record 1 s of video and audio to MP4 with `compact_mp4` as given, end
+    /// with EOS, and return the file.
+    fn record_mp4(compact_mp4: Option<bool>, media_root: &Path) -> PathBuf {
+        let pipeline = gst::Pipeline::new();
+        let mut props = vec![
+            ("container", PropertyValue::String("mp4".to_string())),
+            ("num_video_tracks", PropertyValue::UInt(1)),
+            ("num_audio_tracks", PropertyValue::UInt(1)),
+        ];
+        if let Some(on) = compact_mp4 {
+            props.push(("compact_mp4", PropertyValue::Bool(on)));
+        }
+        let rec = add_recorder(&pipeline, "rec", media_root, &props);
+        video_source(&pipeline, 30, false)
+            .link(&rec.input("video_input_0"))
+            .expect("link video into recorder");
+        audio_source(&pipeline, 50, false)
+            .link(&rec.input("audio_input_0"))
+            .expect("link audio into recorder");
+        rec.run_setups();
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline goes to PLAYING");
+        let reached_eos = wait_for_eos(&pipeline, Duration::from_secs(30));
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert!(reached_eos, "pipeline never reached EOS within 30s");
+
+        let mut files = recordings(media_root, "");
+        assert_eq!(files.len(), 1, "expected one recording, got {files:?}");
+        files.remove(0)
+    }
+
+    /// The top-level boxes of an ISO BMFF file as `(type, size in bytes)`, in
+    /// file order. Reads headers only, so a file with a large `free` box costs
+    /// a few seeks, not its size.
+    fn top_level_boxes(path: &Path) -> Vec<(String, u64)> {
+        let mut file = std::fs::File::open(path).expect("open recording");
+        let total = file.metadata().expect("stat recording").len();
+        let mut boxes = Vec::new();
+        let mut pos = 0u64;
+        while pos < total {
+            file.seek(SeekFrom::Start(pos)).expect("seek to box");
+            let mut header = [0u8; 8];
+            file.read_exact(&mut header).expect("read box header");
+            let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+            let kind = String::from_utf8_lossy(&header[4..8]).to_string();
+            let size = match size32 {
+                // 64-bit largesize follows the type.
+                1 => {
+                    let mut large = [0u8; 8];
+                    file.read_exact(&mut large).expect("read largesize");
+                    u64::from_be_bytes(large)
+                }
+                // The box runs to the end of the file.
+                0 => total - pos,
+                n => u64::from(n),
+            };
+            assert!(
+                size >= 8 && pos + size <= total,
+                "box {kind:?} at {pos} claims {size} bytes in a file of {total}"
+            );
+            boxes.push((kind, size));
+            pos += size;
+        }
+        boxes
+    }
+
+    fn largest_free_box(boxes: &[(String, u64)]) -> u64 {
+        boxes
+            .iter()
+            .filter(|(kind, _)| kind == "free")
+            .map(|(_, size)| *size)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn box_index(boxes: &[(String, u64)], kind: &str) -> usize {
+        boxes
+            .iter()
+            .position(|(k, _)| k == kind)
+            .unwrap_or_else(|| panic!("no top-level {kind} box in {boxes:?}"))
+    }
+
+    /// Push the whole file through `appsrc ! qtdemux ! fakesink`. appsrc is not
+    /// seekable, so qtdemux runs in push mode, as it does behind a URL that
+    /// does not answer range requests. Panics on a bus error; returns how many
+    /// streams qtdemux exposed.
+    fn demux_in_push_mode(path: &Path) -> usize {
+        let bytes = std::fs::read(path).expect("read recording");
+
+        let pipeline = gst::Pipeline::new();
+        let src = gst::ElementFactory::make("appsrc")
+            .property("caps", gst::Caps::builder("video/quicktime").build())
+            .property("max-bytes", 0u64)
+            .build()
+            .expect("appsrc");
+        let demux = gst::ElementFactory::make("qtdemux")
+            .build()
+            .expect("qtdemux");
+        pipeline.add_many([&src, &demux]).unwrap();
+        src.link(&demux).expect("appsrc -> qtdemux");
+
+        let streams = Arc::new(AtomicUsize::new(0));
+        let streams_for_cb = Arc::clone(&streams);
+        let pipeline_weak = pipeline.downgrade();
+        demux.connect_pad_added(move |_, pad| {
+            let Some(pipeline) = pipeline_weak.upgrade() else {
+                return;
+            };
+            streams_for_cb.fetch_add(1, Ordering::SeqCst);
+            let sink = gst::ElementFactory::make("fakesink")
+                .property("sync", false)
+                .build()
+                .expect("fakesink");
+            pipeline.add(&sink).expect("add fakesink");
+            sink.sync_state_with_parent().expect("sync fakesink");
+            let sink_pad = sink.static_pad("sink").expect("fakesink sink pad");
+            let _ = pad.link(&sink_pad);
+        });
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("demux pipeline plays");
+        let appsrc = src
+            .dynamic_cast::<gstreamer_app::AppSrc>()
+            .expect("appsrc is an AppSrc");
+        for chunk in bytes.chunks(64 * 1024) {
+            appsrc
+                .push_buffer(gst::Buffer::from_slice(chunk.to_vec()))
+                .expect("push file bytes");
+        }
+        appsrc.end_of_stream().expect("end of stream");
+
+        let bus = pipeline.bus().expect("demux bus");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut reached_eos = false;
+        while Instant::now() < deadline {
+            let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) else {
+                continue;
+            };
+            match msg.view() {
+                gst::MessageView::Eos(_) => {
+                    reached_eos = true;
+                    break;
+                }
+                gst::MessageView::Error(err) => panic!(
+                    "qtdemux in push mode failed on {}: {} ({:?})",
+                    path.display(),
+                    err.error(),
+                    err.debug()
+                ),
+                _ => {}
+            }
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert!(reached_eos, "qtdemux never reached EOS within 30s");
+        streams.load(Ordering::SeqCst)
+    }
+
+    fn mp4_available() -> bool {
+        plugins_available() && common::plugins_available(&["mp4mux", "qtdemux"])
+    }
+
+    /// With `compact_mp4` on: no large `free` box, `moov` ahead of `mdat`, and
+    /// the file demuxes in push mode to EOS with both streams.
+    #[test]
+    fn compact_mp4_has_no_reserved_space_and_demuxes_in_push_mode() {
+        if !mp4_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = record_mp4(Some(true), tmp.path());
+        let boxes = top_level_boxes(&file);
+
+        assert!(
+            largest_free_box(&boxes) <= SMALL_FREE_BOX_BYTES,
+            "compact MP4 holds a free box of {} bytes: {boxes:?}",
+            largest_free_box(&boxes)
+        );
+        assert!(
+            box_index(&boxes, "moov") < box_index(&boxes, "mdat"),
+            "compact MP4 does not start with its moov: {boxes:?}"
+        );
+        assert_eq!(
+            demux_in_push_mode(&file),
+            2,
+            "qtdemux should expose the video and the audio stream"
+        );
+    }
+
+    /// The counterpart, and what makes the test above fail without the
+    /// property's code: the same clip with the property unset or off keeps the
+    /// reserved header as a large `free` box, so the reader can tell the two
+    /// apart.
+    #[test]
+    fn default_mp4_keeps_the_reserved_free_box() {
+        if !mp4_available() {
+            return;
+        }
+        for compact_mp4 in [None, Some(false)] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let file = record_mp4(compact_mp4, tmp.path());
+            let boxes = top_level_boxes(&file);
+            assert!(
+                largest_free_box(&boxes) > RESERVED_FREE_BOX_MIN_BYTES,
+                "compact_mp4 {compact_mp4:?}: expected the reserved free box, got {boxes:?}"
+            );
+        }
     }
 }
