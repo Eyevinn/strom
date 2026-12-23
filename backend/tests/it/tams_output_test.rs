@@ -993,6 +993,15 @@ fn timerange_start_ns(tr: &str) -> u64 {
 mod shared_timeline {
     use super::*;
 
+    /// The TAMS flow id an MPEG-TS TAMS Output without a `tams_key` writes to.
+    fn flow_of(t: &TamsOutput) -> String {
+        uuid::Uuid::new_v5(
+            &uuid::Uuid::from_u128(0x7a3f_2b10_5c84_4e6d_9f12_a8b7_c6d5_e4f3),
+            format!("{}:mux", t.instance_id).as_bytes(),
+        )
+        .to_string()
+    }
+
     /// The same encoded audio goes to two TAMS Outputs, one of them through a
     /// queue that holds it back 600 ms. Both must register the same timeranges,
     /// split on the TAI grid.
@@ -1046,13 +1055,6 @@ mod shared_timeline {
         runtime.shutdown_background();
         assert_eq!(error, None, "the pipeline posted an error");
 
-        let flow_of = |t: &TamsOutput| {
-            uuid::Uuid::new_v5(
-                &uuid::Uuid::from_u128(0x7a3f_2b10_5c84_4e6d_9f12_a8b7_c6d5_e4f3),
-                format!("{}:mux", t.instance_id).as_bytes(),
-            )
-            .to_string()
-        };
         let ranges = |flow: String| -> Vec<String> {
             registered
                 .iter()
@@ -1214,7 +1216,20 @@ mod shared_timeline {
         runtime.shutdown_background();
         assert_eq!(error, None, "the pipeline posted an error");
 
-        let ranges: Vec<String> = registered.into_iter().map(|(_, tr)| tr).collect();
+        // This test's TAMS flow only: the stub records whatever reaches its
+        // port (#1711).
+        let own_flow = flow_of(&out);
+        let ranges: Vec<String> = registered
+            .iter()
+            .filter(|(f, _)| *f == own_flow)
+            .map(|(_, tr)| tr.clone())
+            .collect();
+        assert!(
+            !ranges.is_empty(),
+            "no segment registered for this test's TAMS flow {}; the stub recorded: {:?}",
+            own_flow,
+            registered
+        );
         assert!(
             ranges.len() >= 4,
             "too few segments registered: {:?}",
@@ -2680,11 +2695,9 @@ mod parked_drain {
         }
         gst::init().unwrap();
         let runtime = runtime();
-        // A port nothing listens on while the flow runs.
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        // A port nothing listens on while the flow runs. No test beside this
+        // one is handed it before the store binds it (#1711).
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], common::tcp_listener_port()));
         let gateway = format!("http://{}", addr);
 
         let pipeline = gst::Pipeline::new();
