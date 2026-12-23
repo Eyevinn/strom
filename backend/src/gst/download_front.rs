@@ -17,6 +17,9 @@
 //! * GL, CUDA, D3D12 or D3D11 memory it leaves out goes through its download,
 //!   pinned to system memory, which the consumer's converter then turns into a
 //!   format the encoder takes;
+//!   For a consumer whose output is 8-bit 4:2:0 anyway
+//!   ([`convert_front_subsampled`]), 8-bit RGB in GL memory is converted to
+//!   NV12 on the GPU first, so less is downloaded;
 //! * memory nothing here downloads, a download that is not installed, or
 //!   encoded video, fail the flow with an element error that names what
 //!   arrived, the consumer, and what is missing.
@@ -78,6 +81,9 @@ struct Front {
     label: String,
     /// Names the consumer in errors, e.g. `Video Encoder (x264enc)`.
     consumer: String,
+    /// The consumer's output is 8-bit 4:2:0 whatever arrives, so RGB in GL
+    /// memory is converted to NV12 before it is downloaded.
+    subsampled: bool,
     front_src: glib::WeakRef<gst::Pad>,
     consumer_sink: glib::WeakRef<gst::Pad>,
     /// Taken per CAPS event only, on the streaming thread.
@@ -94,6 +100,17 @@ struct Front {
 /// with `silent=true`). `label` names the input in logs, errors and the
 /// inserted elements; `consumer` names the consumer in errors.
 pub fn install(front: &gst::Element, consumer_sink: &gst::Pad, label: &str, consumer: &str) {
+    install_with(front, consumer_sink, label, consumer, false)
+}
+
+/// [`install`]; `subsampled` as in [`Front::subsampled`].
+fn install_with(
+    front: &gst::Element,
+    consumer_sink: &gst::Pad,
+    label: &str,
+    consumer: &str,
+    subsampled: bool,
+) {
     let (Some(front_sink), Some(front_src)) = (front.static_pad("sink"), front.static_pad("src"))
     else {
         warn!(
@@ -105,6 +122,7 @@ pub fn install(front: &gst::Element, consumer_sink: &gst::Pad, label: &str, cons
     let state = Arc::new(Front {
         label: label.to_string(),
         consumer: consumer.to_string(),
+        subsampled,
         front_src: front_src.downgrade(),
         consumer_sink: consumer_sink.downgrade(),
         spliced: Mutex::new(Spliced::default()),
@@ -171,6 +189,26 @@ pub fn convert_front(
     convert_id: &str,
     consumer: &str,
 ) -> Result<ConvertFront, BlockBuildError> {
+    build_convert_front(front_id, convert_id, consumer, false)
+}
+
+/// [`convert_front`] for a consumer whose output is 8-bit 4:2:0 whatever
+/// arrives: 8-bit RGB in GL memory is converted to NV12 on the GPU before it
+/// is downloaded (see [`video_adapt::convert_before_gl_download`]).
+pub fn convert_front_subsampled(
+    front_id: &str,
+    convert_id: &str,
+    consumer: &str,
+) -> Result<ConvertFront, BlockBuildError> {
+    build_convert_front(front_id, convert_id, consumer, true)
+}
+
+fn build_convert_front(
+    front_id: &str,
+    convert_id: &str,
+    consumer: &str,
+    subsampled: bool,
+) -> Result<ConvertFront, BlockBuildError> {
     let front = gst::ElementFactory::make("identity")
         .name(front_id)
         .property("silent", true)
@@ -186,7 +224,7 @@ pub fn convert_front(
     let convert_sink = convert.static_pad("sink").ok_or_else(|| {
         BlockBuildError::ElementCreation(format!("{} has no sink pad", VIDEO_CONVERT_FACTORY))
     })?;
-    install(&front, &convert_sink, front_id, consumer);
+    install_with(&front, &convert_sink, front_id, consumer, subsampled);
     Ok(ConvertFront {
         front_id: front_id.to_string(),
         front,
@@ -316,6 +354,9 @@ fn on_caps(front: &Front, pad: &gst::Pad, caps: &gst::CapsRef) {
     };
     let decision = decide(&consumer_sink, caps);
     let wanted = match decision.adapters {
+        Ok(wanted) if front.subsampled => {
+            video_adapt::convert_before_gl_download(wanted, caps, video_adapt::factory_available)
+        }
         Ok(wanted) => wanted,
         Err(problem) => {
             if !front.refused.swap(true, Ordering::AcqRel) {

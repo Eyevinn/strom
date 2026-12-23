@@ -771,6 +771,7 @@ fn every_adapter_is_listed_in_all() {
             | Adapter::CudaScale
             | Adapter::D3d12Scale
             | Adapter::D3d11Scale
+            | Adapter::GlToNv12
             | Adapter::SystemMemoryPin => {}
         }
     }
@@ -897,4 +898,65 @@ fn every_adapter_is_made_from_its_factory() {
     }
     assert_eq!(Adapter::D3d12Download.factory(), "d3d12download");
     assert_eq!(Adapter::D3d11Download.factory(), "d3d11download");
+}
+
+/// 8-bit RGB in GL memory is made NV12 on the GPU before its download, and
+/// nothing else is.
+#[test]
+fn only_even_8bit_rgb_is_converted_before_a_gl_download() {
+    let _ = gst::init();
+    if !factory_available(GL_CONVERT_FACTORY) {
+        return;
+    }
+    let pinned = vec![Adapter::GlDownload, Adapter::SystemMemoryPin];
+    let plan = |producer: &str| {
+        convert_before_gl_download(pinned.clone(), &caps(producer), factory_available)
+    };
+    let gl = |format: &str, width: i32| {
+        format!("video/x-raw(memory:GLMemory), format={format}, width={width}, height=720")
+    };
+    for format in ["RGBA", "BGRA", "RGBx"] {
+        assert_eq!(
+            plan(&gl(format, 1280)),
+            [
+                Adapter::GlToNv12,
+                Adapter::GlDownload,
+                Adapter::SystemMemoryPin
+            ],
+            "{format}"
+        );
+    }
+    for format in ["NV12", "I420", "Y444", "RGBA64_LE", "RGB10A2_LE"] {
+        assert_eq!(plan(&gl(format, 1280)), pinned, "{format}");
+    }
+    assert_eq!(plan(&gl("RGBA", 1281)), pinned, "an odd width");
+
+    let rgba = caps(&gl("RGBA", 1280));
+    assert_eq!(
+        convert_before_gl_download(pinned.clone(), &rgba, |_| false),
+        pinned,
+        "glcolorconvert missing"
+    );
+    let cuda = vec![Adapter::CudaDownload, Adapter::SystemMemoryPin];
+    assert_eq!(
+        convert_before_gl_download(cuda.clone(), &rgba, factory_available),
+        cuda,
+        "another memory's download"
+    );
+}
+
+#[test]
+fn the_gl_conversion_is_pinned_to_nv12_in_gl_memory() {
+    let _ = gst::init();
+    if !factory_available(GL_CONVERT_FACTORY) {
+        return;
+    }
+    let elements =
+        build_elements(&[Adapter::GlToNv12, Adapter::GlDownload], "in").expect("elements");
+    let names: Vec<String> = elements.iter().map(|e| e.name().to_string()).collect();
+    assert_eq!(names, ["in_glcolorconvert", "in_gl_nv12", "in_gldownload"]);
+    assert_eq!(
+        elements[1].property::<gst::Caps>("caps"),
+        caps("video/x-raw(memory:GLMemory), format=NV12")
+    );
 }
