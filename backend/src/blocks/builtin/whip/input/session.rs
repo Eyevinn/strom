@@ -15,6 +15,7 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use strom_types::whip::WHIP_INPUT_VIDEO_CODECS;
 use strom_types::WhipSessionEndReason;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -213,7 +214,7 @@ pub fn create_whipserversrc_for_session(
         whipserversrc.set_property("audio-codecs", &empty);
     }
     if config.mode.has_video() {
-        let video_codecs = gst::Array::new(["H264"]);
+        let video_codecs = gst::Array::new(WHIP_INPUT_VIDEO_CODECS);
         whipserversrc.set_property("video-codecs", &video_codecs);
     } else {
         let empty = gst::Array::new(Vec::<&str>::new());

@@ -6759,6 +6759,9 @@
           "404": {
             "description": "WHIP endpoint not found"
           },
+          "422": {
+            "description": "The offer has video but no supported video codec; the body names the supported codecs"
+          },
           "502": {
             "description": "Proxy error forwarding to internal WHIP server"
           },

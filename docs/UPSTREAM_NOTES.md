@@ -797,6 +797,23 @@ workaround can go once we move past that version.
 - **Upstream:** not searched, not reported.
 - **Found in:** #1593, for #1564.
 
+### `whipserversrc` (webrtcsrc): an offer with no codec it may take is answered as accepted, with no pad
+- **Seen on:** gst-plugin-webrtc 0.15.4, Linux beta build. GStreamer version not recorded.
+- **Symptom:** with `video-codecs=["H264"]`, an offer whose video is only VP8, VP9 or H.265 gets
+  an answer that lists that codec as `recvonly`. The publisher connects and sends (about 245
+  frames measured), no `video_0` pad appears, and after a while the connection goes to
+  "disconnected". Neither side reports an error.
+- **Repro:** untested as `gst-launch`. POST a VP8-only offer to a `whipserversrc` with
+  `video-codecs` set to `H264`.
+- **Hint:** read in `src/webrtcsrc/imp.rs` of the 0.15.4 crate, not traced: only payloads in the
+  configured list are kept, and when none is left it logs "Not using media ... doesn't match our
+  codec restrictions" and leaves the transceiver alone. Since GStreamer 1.26 webrtcbin creates the
+  transceiver from the offer itself, which would explain the accepting answer (guess).
+- **Tests:** none run the upstream behaviour. WHIP Input refuses such an offer before forwarding
+  it (`whip_input_codec_refusal_test`).
+- **Upstream:** not searched, not reported.
+- **Found in:** #1700.
+
 ## Data flow
 
 ### `GstAggregator` stops on `not-negotiated` without posting to the bus
