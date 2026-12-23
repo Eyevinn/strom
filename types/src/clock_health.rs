@@ -130,6 +130,15 @@ mod tests {
     }
 
     #[test]
+    fn zero_tai_offset_alone_is_degraded() {
+        let info = SystemClockInfo {
+            tai_offset_sec: 0,
+            ..chrony_with_leap_table()
+        };
+        assert_eq!(assess_clock_health(&info).level, ClockHealthLevel::Degraded);
+    }
+
+    #[test]
     fn timesyncd_clock_is_degraded_on_leap_table_and_max_error() {
         let info = SystemClockInfo {
             tai_offset_sec: 0,
