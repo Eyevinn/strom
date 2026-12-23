@@ -1,8 +1,13 @@
 //! WHIP Input inactivity watchdog: reaps a session that stops producing usable media.
 
-use crate::whip_session_manager::{SessionActivity, StallSide, DECODE_GRACE};
+use crate::whip_session_manager::{
+    SessionActivity, SessionCleanupRequest, StallSide, DECODE_GRACE,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+use strom_types::WhipSessionEndReason;
+use tokio::sync::mpsc::UnboundedSender;
+use tracing::info;
 
 /// How long a session may go without producing usable media before the watchdog
 /// tears it down; see `SessionActivity::idle`.
@@ -52,7 +57,7 @@ fn wait_until_deadline_or_stop(stop: &AtomicBool, deadline: Instant) -> bool {
 /// `timeout`: evaluating once per `timeout` puts detection anywhere between one and
 /// two full timeouts, since a drop landing just after a check goes unnoticed until
 /// the next one.
-pub(super) fn wait_for_inactivity(
+fn wait_for_inactivity(
     stop: &AtomicBool,
     activity: &SessionActivity,
     timeout: std::time::Duration,
@@ -67,6 +72,34 @@ pub(super) fn wait_for_inactivity(
         if idle >= timeout {
             return Some((idle.as_millis() as u64, side));
         }
+    }
+}
+
+/// The body of a session's watchdog thread: wait until the session on `port`
+/// has gone `timeout` without usable media, then ask for its cleanup. Returns
+/// without asking when another path finishes with the session first.
+pub(super) fn watch_session(
+    stop: &AtomicBool,
+    activity: &SessionActivity,
+    timeout: std::time::Duration,
+    port: u16,
+    cleanup_tx: &UnboundedSender<SessionCleanupRequest>,
+) {
+    // None when another path (ICE callback, DELETE, flow stop) finished with
+    // this session first.
+    let Some((idle_ms, side)) = wait_for_inactivity(stop, activity, timeout) else {
+        return;
+    };
+    if !stop.swap(true, Ordering::SeqCst) {
+        info!(
+            "WHIP Input: Inactivity timeout ({}ms without usable media: {}) on port {}, triggering cleanup",
+            idle_ms, side, port
+        );
+        let _ = cleanup_tx.send(SessionCleanupRequest {
+            port,
+            reason: format!("inactivity ({}ms without usable media: {})", idle_ms, side),
+            end_reason: WhipSessionEndReason::IdleReaped,
+        });
     }
 }
 
@@ -248,6 +281,66 @@ mod tests {
             "a seat receiving RTP it never decodes must be reaped against the \
              slot's output, not held alive by its arriving-bytes counter: {:?}",
             reaped
+        );
+    }
+
+    /// A session the watchdog reaps is reported as `idle_reaped`, through the
+    /// real watchdog body and the manager's cleanup task.
+    #[tokio::test]
+    async fn a_reaped_session_ends_as_idle_reaped() {
+        use crate::events::EventBroadcaster;
+        use crate::whip_session_manager::WhipSessionManager;
+        use strom_types::StromEvent;
+
+        gstreamer::init().unwrap();
+        let events = EventBroadcaster::default();
+        let mut rx = events.subscribe();
+        let manager = Arc::new(WhipSessionManager::with_events(events));
+        manager.start_cleanup_task();
+
+        let long_dead = || {
+            ActivityStamp::backdated(
+                std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(30),
+            )
+        };
+        let activity = Arc::new(SessionActivity::from_stamps(
+            long_dead(),
+            Arc::new(SlotOutput::with_audio(long_dead())),
+        ));
+        // The fixture registers on port 0.
+        manager.register_stalled_session_for_tests(
+            "endpoint",
+            activity.clone(),
+            gstreamer::Pipeline::new(),
+        );
+
+        let cleanup_tx = manager.cleanup_sender();
+        tokio::task::spawn_blocking(move || {
+            let stop = AtomicBool::new(false);
+            watch_session(&stop, &activity, INACTIVITY_TIMEOUT, 0, &cleanup_tx);
+        })
+        .await
+        .unwrap();
+
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let StromEvent::WhipSessionEnded {
+                    session_id, reason, ..
+                } = rx.recv().await.expect("event channel open")
+                {
+                    return (session_id, reason);
+                }
+            }
+        })
+        .await
+        .expect("no WhipSessionEnded within 5 s of the reap");
+        assert_eq!(
+            ended,
+            (
+                "endpoint-session".to_string(),
+                WhipSessionEndReason::IdleReaped,
+            )
         );
     }
 }
