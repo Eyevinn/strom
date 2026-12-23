@@ -76,23 +76,6 @@ workaround can go once we move past that version.
 
 ## Video
 
-### H.264 frames after a PTS gap come out of the decode with PTS two frames early
-- **Seen on:** GStreamer 1.28.2, NVIDIA L4 (`nvh264dec`, the replay player's first choice
-  there). Not checked with `avdec_h264` or other versions.
-- **Symptom:** in a 2 s, 50 fps MPEG-TS segment that lacks the frames at offsets 6 to 29, the
-  70 frames after the gap were placed at offsets 28 to 97 (40 ms early) by the PTS that came
-  out. A second segment in the same export, lacking offsets 5 to 24, was right.
-- **Repro:** untested. Sketch: encode 50 fps H.264 with B-frames, drop a run of frames before
-  the encoder, then compare PTS in front of and behind `nvh264dec`.
-- **Hint:** guess: the decoder, or `GstVideoDecoder` under it, stamps the frames after the gap
-  from a reordered timestamp. It is inferred from where the replay player put the frames;
-  the PTS on the two sides of the decoder were not logged, so `h264parse` is not ruled out.
-- **Tests:** `place_segment`'s tests in `replay/decode.rs` cover the workaround with PTS made
-  up in the same pattern; none runs the real decoder.
-- **Upstream:** not searched, not reported.
-- **Found in:** [#1666](https://github.com/Eyevinn/strom/issues/1666). Workaround: a segment
-  that comes out short is placed by the PTS of its coded frames.
-
 ### `videoscale`: borders are pink in YUV formats deeper than 8 bits
 - **Seen on:** GStreamer 1.28.8 (Windows MSI). Not seen on 1.26.10, but the trigger path
   was different there. 1.22 not checked.
@@ -386,6 +369,26 @@ workaround can go once we move past that version.
 - **Found in:** [#1225](https://github.com/Eyevinn/strom/pull/1225)
 
 ## Transport
+
+### `tsdemux`: timestamps move early behind a hole in the PCR
+- **Seen on:** GStreamer 1.22.0 (Debian 12). The same frames came out wrong on Strom's Linux
+  CI (GStreamer 1.28) and on a beta build (1.28.2).
+- **Symptom:** MPEG-TS from `appsrc format=bytes` with a continuous PCR that has a step over
+  about 500 ms (`mpegtsmux` writes it on the video packets, so missing video leaves one).
+  Every stream comes out early behind it. 50 fps H.264 with 24 frames missing (520 ms
+  step): video and audio 20 ms early. More missing frames, a larger shift. A 500 ms step
+  was right.
+- **Repro:** mux 50 fps H.264 that lacks 30 frames in a row with `mpegtsmux`, then compare
+  the PTS out of `tsdemux` with the PTS in the PES headers.
+- **Hint:** guess: `mpegtspacketizer.c` takes a long PCR step for a discontinuity and
+  estimates the time behind it. Source not read. `ignore-pcr=true` is no way out with byte
+  input: every PTS came out empty.
+- **Tests:** `an_offline_export_keeps_sound_and_picture_in_step_after_a_gap` in
+  `replay/mod.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1666](https://github.com/Eyevinn/strom/issues/1666). Workaround
+  (`replay/pcr.rs`): replay clears every PCR but the first in an object whose PCR has a step
+  over 400 ms and is otherwise continuous.
 
 ### `tsdemux`: PTS wrap puts timestamps 26.5 h ahead in `ignore-pcr` mode
 - **Seen on:** GStreamer 1.28.2 (Ubuntu 26.04) and earlier.

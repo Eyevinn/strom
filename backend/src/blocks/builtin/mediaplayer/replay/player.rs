@@ -34,8 +34,8 @@ use super::backoff::{worth_warning, Backoff};
 use super::cache::Hold;
 use super::cache::{by_urgency, within_budget, Fetcher, SegmentStore};
 use super::decode::{
-    caps_frame_rate, choose_memory, decode_timeout, expected_frames, pick_decoder, place_segment,
-    DecodeError, FrameMemory, PipelineThreads, Retimed, SegmentDecoder, AUDIO_PREROLL,
+    caps_frame_rate, choose_memory, decode_timeout, map_to_grid, origin_pts, pick_decoder,
+    DecodeError, FrameMemory, PipelineThreads, SegmentDecoder, AUDIO_PREROLL,
 };
 use super::source::{Segment, SourceIndex};
 
@@ -691,30 +691,8 @@ impl ReplayPlayer {
         };
         stats.frame_rate_missing.store(false, Ordering::Relaxed);
         let n_decoded = decoded.frames.len();
-        let placed = place_segment(
-            seg,
-            &grid,
-            decoded.frames,
-            &decoded.coded_pts,
-            decoded.first_pts,
-        );
-        match placed.retimed {
-            Retimed::No => {}
-            Retimed::Moved { frames, shift_ns } => warn!(
-                "Replay {}: segment {}: the decoder gave {} frames other PTS than their coded \
-                 ones, by up to {} ms; placed by the coded PTS",
-                self.block_id,
-                seg.object_id,
-                frames,
-                shift_ns as f64 / 1e6
-            ),
-            Retimed::Unmatched { decoded, coded } => warn!(
-                "Replay {}: segment {}: the decoder gave PTS that no coded frame has, and \
-                 {} frames for {} coded ones; placed by the decoder's PTS",
-                self.block_id, seg.object_id, decoded, coded
-            ),
-        }
-        let (frames, origin) = (placed.frames, placed.origin);
+        let origin = origin_pts(&decoded.frames, decoded.first_pts);
+        let frames = map_to_grid(seg, &grid, decoded.frames, decoded.first_pts);
         if frames.is_empty() {
             return Err(format!(
                 "none of {} decoded frames fall inside the segment's timerange",
@@ -722,7 +700,7 @@ impl ReplayPlayer {
             ));
         }
         let n_frames = frames.len();
-        let expected = expected_frames(seg, &grid);
+        let expected = ((seg.end_ns - seg.start_ns) as f64 / grid.frame_ns()).round() as usize;
         if frames.len() != expected {
             let first = frames[0].0;
             let offset = |t: i64| ((t - first) as f64 / grid.frame_ns()).round() as i64;

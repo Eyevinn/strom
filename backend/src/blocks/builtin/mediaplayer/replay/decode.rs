@@ -13,8 +13,7 @@
 //!
 //! Frames come out as NV12 in presentation order with their container PTS,
 //! which [`map_to_grid`] turns into frames on the group's TAI grid. The PTS
-//! are those the demuxer gave, as with a pipeline per segment; in a short
-//! segment [`place_segment`] holds the decoder to that.
+//! are those the demuxer gave, as with a pipeline per segment.
 //!
 //! The frames are in the memory [`choose_memory`] picked for the player
 //! ([`FrameMemory`]): CUDA memory from `nvh264dec`, GL memory from
@@ -29,6 +28,7 @@
 
 use super::audio::TrackPieces;
 use super::grid::FrameGrid;
+use super::pcr::bridge_pcr_holes;
 use super::source::Segment;
 use super::track_ids::{free_index, pid_from_pad_name, TrackIds};
 use crate::gst::SessionThreadConfig;
@@ -319,11 +319,6 @@ pub struct Decoded {
     /// decoder that put out too few frames from one that put out frames it
     /// did not stamp (#1495).
     pub untimed: usize,
-    /// The PTS of the demuxed access units, in decode order: where
-    /// [`place_segment`] puts a short segment's frames when the decoder
-    /// stamped them otherwise. Empty when the demux and the decoder shared a
-    /// pipeline ([`decode_bytes`]).
-    pub coded_pts: Vec<u64>,
 }
 
 /// How long a decode may take before it is given up: five times the
@@ -791,6 +786,15 @@ fn run_once(
     result
 }
 
+/// `bytes` as `demux` is to read it (see [`bridge_pcr_holes`]).
+fn bridged(demux: &str, bytes: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+    if demux == "tsdemux" {
+        bridge_pcr_holes(bytes)
+    } else {
+        bytes
+    }
+}
+
 /// Demux one object into access units in `sink_caps` (the decoder's).
 pub fn demux_bytes(
     bytes: Arc<Vec<u8>>,
@@ -800,6 +804,7 @@ pub fn demux_bytes(
     threads: &PipelineThreads,
 ) -> Result<Demuxed, DecodeError> {
     let (demux, src_caps) = demux_for(container).map_err(DecodeError::Unsupported)?;
+    let bytes = bridged(demux, bytes);
     let desc = format!(
         "appsrc name=src format=bytes is-live=false caps=\"{}\" ! {} name=demux ! \
          h264parse name=parse ! appsink name=sink sync=false",
@@ -824,6 +829,7 @@ pub fn decode_bytes(
     threads: &PipelineThreads,
 ) -> Result<Decoded, DecodeError> {
     let (demux, src_caps) = demux_for(container).map_err(DecodeError::Unsupported)?;
+    let bytes = bridged(demux, bytes);
     let desc = format!(
         "appsrc name=src format=bytes is-live=false caps=\"{}\" ! {} name=demux ! \
          h264parse name=parse ! {} ! videoconvert ! video/x-raw,format=NV12 ! appsink name=sink sync=false",
@@ -837,7 +843,6 @@ pub fn decode_bytes(
         caps,
         first_pts,
         untimed,
-        coded_pts: Vec::new(),
     })
 }
 
@@ -986,12 +991,6 @@ impl DecoderSession {
             self.caps = Some(d.caps.clone());
         }
         let first_pts = d.first_pts;
-        let coded_pts = d
-            .units
-            .iter()
-            .filter_map(|u| u.pts())
-            .map(|p| p.nseconds())
-            .collect();
         let feed = self.feed.clone();
         let errors = self.errors.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1022,7 +1021,6 @@ impl DecoderSession {
             caps,
             first_pts,
             untimed,
-            coded_pts,
         })
     }
 }
@@ -1163,98 +1161,6 @@ pub fn map_to_grid<T>(
     out.sort_by_key(|(k, _)| *k);
     out.dedup_by_key(|(k, _)| *k);
     out
-}
-
-/// How many frames of `grid`'s rate the segment's timerange holds.
-pub fn expected_frames(seg: &Segment, grid: &FrameGrid) -> usize {
-    ((seg.end_ns - seg.start_ns) as f64 / grid.frame_ns()).round() as usize
-}
-
-/// What [`place_segment`] did with the decoder's PTS.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Retimed {
-    /// They stand.
-    No,
-    /// `frames` frames took their coded PTS. `shift_ns` is the largest
-    /// difference, decoded minus coded.
-    Moved { frames: usize, shift_ns: i64 },
-    /// Some are PTS that no coded unit has, but the counts differ, so which
-    /// frame is which is not known: they stand.
-    Unmatched { decoded: usize, coded: usize },
-}
-
-/// A segment's frames on the TAI timeline, from [`place_segment`].
-pub struct Placed<T> {
-    pub frames: Vec<(i64, T)>,
-    /// [`origin_pts`] of the PTS the frames were placed by.
-    pub origin: Option<u64>,
-    pub retimed: Retimed,
-}
-
-/// [`map_to_grid`], for a segment that may hold fewer frames than its
-/// timerange. After a gap in such a segment a decoder can stamp the frames
-/// with other PTS than their access units had, which moves them against the
-/// sound (#1666). So when the segment comes out short, the frames take the
-/// coded PTS (`coded_pts`, in any order): the k-th frame the decoder put out,
-/// in presentation order, takes the k-th smallest.
-pub fn place_segment<T>(
-    seg: &Segment,
-    grid: &FrameGrid,
-    mut frames: Vec<(u64, T)>,
-    coded_pts: &[u64],
-    first_pts: Option<u64>,
-) -> Placed<T> {
-    let stamped: Vec<(u64, ())> = frames.iter().map(|f| (f.0, ())).collect();
-    let short = map_to_grid(seg, grid, stamped, first_pts).len() < expected_frames(seg, grid);
-    let retimed = if short {
-        take_coded_pts(&mut frames, coded_pts)
-    } else {
-        Retimed::No
-    };
-    Placed {
-        origin: origin_pts(&frames, first_pts),
-        frames: map_to_grid(seg, grid, frames, first_pts),
-        retimed,
-    }
-}
-
-/// Give `frames`, in presentation order, the PTS of their access units.
-fn take_coded_pts<T>(frames: &mut [(u64, T)], coded_pts: &[u64]) -> Retimed {
-    if coded_pts.is_empty() {
-        return Retimed::No;
-    }
-    let mut coded = coded_pts.to_vec();
-    coded.sort_unstable();
-    if frames.len() != coded.len() {
-        // A decoder that drops pictures leaves the others' PTS as they were.
-        return if frames.iter().all(|f| coded.binary_search(&f.0).is_ok()) {
-            Retimed::No
-        } else {
-            Retimed::Unmatched {
-                decoded: frames.len(),
-                coded: coded.len(),
-            }
-        };
-    }
-    let (mut moved, mut shift_ns) = (0, 0i64);
-    for (frame, pts) in frames.iter_mut().zip(coded) {
-        let diff = frame.0 as i64 - pts as i64;
-        if diff != 0 {
-            moved += 1;
-            if diff.unsigned_abs() > shift_ns.unsigned_abs() {
-                shift_ns = diff;
-            }
-            frame.0 = pts;
-        }
-    }
-    if moved == 0 {
-        Retimed::No
-    } else {
-        Retimed::Moved {
-            frames: moved,
-            shift_ns,
-        }
-    }
 }
 
 /// The PTS the object's time starts from: the earliest demuxed video PTS
@@ -1433,6 +1339,7 @@ pub fn demux_audio(
     ids: Option<Arc<TrackIds>>,
 ) -> Result<DemuxedAudio, DecodeError> {
     let (demux, src_caps) = demux_for(container).map_err(DecodeError::Unsupported)?;
+    let bytes = bridged(demux, bytes);
     let desc = format!(
         "appsrc name=src format=bytes is-live=false caps=\"{}\" ! {} name=demux \
          demux. ! aacparse ! audio/mpeg,mpegversion=(int)4,stream-format=(string)adts ! \
@@ -1875,91 +1782,6 @@ pub(super) mod tests {
         }
     }
 
-    /// A two-second 50 fps segment that lacks offsets 6 to 29: the offsets
-    /// it has, and their coded PTS in an order that is not presentation
-    /// order, as B-frames are stored.
-    fn gapped_segment() -> (Vec<u64>, Vec<u64>) {
-        let stored: Vec<u64> = (0..6).chain(30..100).collect();
-        let mut coded: Vec<u64> = stored.iter().map(|k| PTS0 + k * 20_000_000).collect();
-        coded.chunks_mut(2).for_each(<[u64]>::reverse);
-        (stored, coded)
-    }
-
-    const PTS0: u64 = 3_600_000_000_000;
-
-    /// Placed frames as (offset in the segment, frame).
-    fn offsets(placed: &Placed<u64>) -> Vec<(u64, u64)> {
-        placed
-            .frames
-            .iter()
-            .map(|(t, f)| (((t - BASE) / 20_000_000) as u64, *f))
-            .collect()
-    }
-
-    /// As decoded on the beta (#1666): the frames after the gap stamped two
-    /// frames early.
-    fn early_after_the_gap(stored: &[u64]) -> Vec<(u64, u64)> {
-        stored
-            .iter()
-            .map(|&k| {
-                let at = if k < 30 { k } else { k - 2 };
-                (PTS0 + at * 20_000_000, k)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn frames_a_decoder_restamps_after_a_gap_keep_their_coded_times() {
-        let grid = FrameGrid::new(50, 1, BASE).unwrap();
-        let s = seg(BASE, BASE + 2_000_000_000);
-        let (stored, coded) = gapped_segment();
-        let decoded = early_after_the_gap(&stored);
-        let placed = place_segment(&s, &grid, decoded, &coded, Some(PTS0));
-        let want: Vec<(u64, u64)> = stored.iter().map(|&k| (k, k)).collect();
-        assert_eq!(offsets(&placed), want);
-        assert_eq!(placed.origin, Some(PTS0));
-        assert_eq!(
-            placed.retimed,
-            Retimed::Moved {
-                frames: 70,
-                shift_ns: -40_000_000
-            }
-        );
-    }
-
-    #[test]
-    fn restamped_frames_stay_when_the_counts_differ() {
-        let grid = FrameGrid::new(50, 1, BASE).unwrap();
-        let s = seg(BASE, BASE + 2_000_000_000);
-        let (stored, coded) = gapped_segment();
-        let mut decoded = early_after_the_gap(&stored);
-        decoded.pop();
-        let placed = place_segment(&s, &grid, decoded, &coded, Some(PTS0));
-        assert_eq!(offsets(&placed)[6], (28, 30));
-        assert_eq!(
-            placed.retimed,
-            Retimed::Unmatched {
-                decoded: 75,
-                coded: 76
-            }
-        );
-    }
-
-    #[test]
-    fn dropped_pictures_in_a_short_segment_are_not_restamped() {
-        let grid = FrameGrid::new(50, 1, BASE).unwrap();
-        let s = seg(BASE, BASE + 2_000_000_000);
-        let (stored, coded) = gapped_segment();
-        let decoded: Vec<(u64, u64)> = stored[2..]
-            .iter()
-            .map(|&k| (PTS0 + k * 20_000_000, k))
-            .collect();
-        let placed = place_segment(&s, &grid, decoded, &coded, Some(PTS0));
-        let want: Vec<(u64, u64)> = stored[2..].iter().map(|&k| (k, k)).collect();
-        assert_eq!(offsets(&placed), want);
-        assert_eq!(placed.retimed, Retimed::No);
-    }
-
     #[test]
     fn empty_input() {
         let grid = FrameGrid::new(50, 1, BASE).unwrap();
@@ -2168,10 +1990,6 @@ pub(super) mod tests {
             let first = got.first_pts.expect("first pts");
             let expect: Vec<u64> = (0..n).map(|k| first + k * 40_000_000).collect();
             assert_eq!(pts_of(got), expect, "segment {}", i);
-            // The access units' PTS, which a short segment is placed by.
-            let mut coded = got.coded_pts.clone();
-            coded.sort_unstable();
-            assert_eq!(coded, expect, "segment {}", i);
         }
     }
 

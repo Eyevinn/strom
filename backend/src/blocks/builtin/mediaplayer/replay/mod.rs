@@ -58,6 +58,7 @@ pub mod backoff;
 pub mod cache;
 pub mod decode;
 pub mod grid;
+mod pcr;
 pub mod player;
 pub mod source;
 pub mod source_offsets;
@@ -1574,12 +1575,11 @@ mod tests {
     /// third. Every picture of the export comes from the TAI its PTS in the
     /// segment says, after each gap too, and the sound runs on beside it.
     ///
-    /// `avdec_h264` is not known to restamp frames after a gap, so this does
-    /// not show the fix by itself (`place_segment`'s tests do). It prints how
-    /// many frames the decoder here stamped otherwise than coded.
+    /// The first gap leaves half a second with no PCR, past which `tsdemux`
+    /// moves everything after it (see `pcr`): its sound is checked on its
+    /// own, frame after frame.
     #[test]
     fn an_offline_export_keeps_sound_and_picture_in_step_after_a_gap() {
-        use std::io::Write as _;
         const BASE: u64 = 1_800_000_000_000_000_000;
         const SHAPE: (u32, u64) = (50, 2);
         gst::init().unwrap();
@@ -1590,28 +1590,24 @@ mod tests {
             skip_for_missing_elements("the AAC elements");
             return;
         }
-        let mut decoder = super::decode::SegmentDecoder::new(super::decode::pick_decoder());
-        for i in [1, 2] {
-            let ts = std::fs::read(root.path().join(format!("av/seg_{}.ts", i))).unwrap();
-            let d = decoder
-                .decode(
-                    std::sync::Arc::new(ts),
-                    None,
-                    std::time::Duration::from_secs(10),
-                )
-                .expect("segment decodes");
-            let mut coded = d.coded_pts.clone();
-            coded.sort_unstable();
-            let other = d.frames.iter().zip(&coded).filter(|(f, p)| f.0 != **p);
-            writeln!(
-                std::io::stderr(),
-                "segment {}: {} decoded, {} coded, {} with other PTS",
-                i,
-                d.frames.len(),
-                coded.len(),
-                other.count()
-            )
-            .unwrap();
+        let ts = std::fs::read(root.path().join("av/seg_1.ts")).unwrap();
+        let demuxed = super::decode::demux_audio(
+            std::sync::Arc::new(ts),
+            None,
+            std::time::Duration::from_secs(10),
+            &super::decode::PipelineThreads::Outside,
+            None,
+        )
+        .expect("segment demuxes");
+        for pair in demuxed.tracks[0].windows(2) {
+            // An AAC frame is 1024 samples at 48 kHz.
+            let step = pair[1].pts - pair[0].pts;
+            assert!(
+                step.abs_diff(21_333_333) <= 100_000,
+                "sound at {} ns is {} ns after the frame before it",
+                pair[1].pts,
+                step
+            );
         }
         let ((frames, audio), report) = export_av_shaped(
             "beta_gaps",
