@@ -4,9 +4,9 @@
 
 use super::super::grid::FrameGrid;
 use super::{
-    covering_frame_start, eval, frame_centre, frame_in, lock, ms_to_ns, nearest_frame_start,
-    ramp_view, Anchor, Applied, Bounds, Clip, EndAction, Ramp, Region, ReplayTimeline, Switch,
-    TimeDomain, MAX_RAMP_MS, MAX_SPEED, MS,
+    clip_track_mask, covering_frame_start, eval, frame_centre, frame_in, lock, ms_to_ns,
+    nearest_frame_start, ramp_view, Anchor, Applied, Bounds, Clip, EndAction, Ramp, Region,
+    ReplayTimeline, Switch, TimeDomain, MAX_RAMP_MS, MAX_SPEED, MS,
 };
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -470,6 +470,8 @@ impl ReplayTimeline {
                 match until {
                     Some(u) => {
                         let until = resolve(u, "play until")?;
+                        // As the end action, the held clip's tracks stay.
+                        let tracks = held.and_then(|h| h.tracks);
                         let r = if forward {
                             if until <= cur {
                                 return Err(conflict("play: until is not ahead of the cursor"));
@@ -479,6 +481,7 @@ impl ReplayTimeline {
                                 start,
                                 end: until,
                                 end_action: EndAction::Freeze,
+                                tracks,
                             }
                         } else {
                             if until >= cur {
@@ -489,6 +492,7 @@ impl ReplayTimeline {
                                 start: until,
                                 end,
                                 end_action: EndAction::Freeze,
+                                tracks,
                             }
                         };
                         if r.start >= b.end || r.end <= b.start {
@@ -533,6 +537,7 @@ impl ReplayTimeline {
                                     start: next.start.max(clamp.start),
                                     end: next.end,
                                     end_action: end_action.unwrap_or(next.end_action),
+                                    tracks: next.tracks,
                                 };
                                 let from = next.start.clamp(clamp.start, clamp.end - 1);
                                 started = Some((next, waiting));
@@ -573,8 +578,10 @@ impl ReplayTimeline {
                 in_point,
                 out,
                 end_action,
+                audio_tracks,
                 ..
             } => {
+                let tracks = clip_track_mask("cue", audio_tracks.as_deref())?;
                 let start = resolve(in_point, "cue in")?;
                 let end = resolve(out, "cue out")?;
                 if end <= start {
@@ -588,6 +595,7 @@ impl ReplayTimeline {
                     start: start.max(cb.start),
                     end,
                     end_action: end_action.unwrap_or_default(),
+                    tracks,
                 };
                 (r.start, 0.0, Cue::Set(r))
             }
@@ -736,6 +744,7 @@ impl ReplayTimeline {
                 end_action: Some(EndAction::Freeze),
                 source: None,
                 block: None,
+                audio_tracks: None,
             },
             rt,
         )?;

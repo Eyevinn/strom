@@ -11702,6 +11702,18 @@
               "cmd"
             ],
             "properties": {
+              "audio_tracks": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The audio tracks that are heard while this clip is held, as on\nthe `audio` command, used instead of that command's choice.\nAbsent means the group's choice; `[]` means silence. An index of\n8 or more is refused (`out_of_range`)."
+              },
               "block": {
                 "type": [
                   "string",
@@ -11777,6 +11789,18 @@
               "cmd"
             ],
             "properties": {
+              "audio_tracks": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The audio tracks that are heard from the start of this clip, as\non the `audio` command, used instead of that command's choice.\nAbsent means the group's choice; `[]` means silence. An index of\n8 or more is refused (`out_of_range`)."
+              },
               "block": {
                 "type": [
                   "string",

@@ -650,6 +650,29 @@ mod tests {
         });
         assert_sum(&muted);
 
+        // A cued clip's own tracks, then the queued clip's: the player hears
+        // them, not the group's choice ([0, 2, 3]).
+        let at = |s: i64| serde_json::json!({"t": (BASE + s * 1_000_000_000).to_string()});
+        cmd(serde_json::json!({
+            "cmd": "cue", "in": at(1), "out": at(9), "audio_tracks": [1]
+        }));
+        cmd(serde_json::json!({"cmd": "play"}));
+        cmd(serde_json::json!({
+            "cmd": "cue_next", "in": at(20), "out": at(55), "audio_tracks": [2, 3]
+        }));
+        let first = wait_for(&sinks, "the cued clip's track", |h| {
+            silent(&h[1]) && silent(&h[3]) && silent(&h[4]) && carries(&h[2], HZ[1], &HZ)
+        });
+        assert_sum(&first);
+        let queued = wait_for(&sinks, "the queued clip's tracks", |h| {
+            silent(&h[1])
+                && silent(&h[2])
+                && [2usize, 3].iter().all(|k| carries(&h[1 + k], HZ[*k], &HZ))
+        });
+        assert_sum(&queued);
+        // Out of the clip: its cue and its tracks are dropped.
+        cmd(serde_json::json!({"cmd": "seek", "to": {"t": start}, "speed": 1.0}));
+
         cmd(serde_json::json!({"cmd": "audio", "on": true}));
         cmd(serde_json::json!({"cmd": "source", "source": "two"}));
         let switched = wait_for(&sinks, "two tracks", |h| {
