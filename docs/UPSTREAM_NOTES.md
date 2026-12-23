@@ -92,6 +92,25 @@ workaround can go once we move past that version.
 - **Upstream:** a quick search found no report. Not reported.
 - **Found in:** [#1156](https://github.com/Eyevinn/strom/issues/1156)
 
+### `gldownload` of RGBA is slow on Mesa's Intel driver
+- **Seen on:** GStreamer 1.28.2, Mesa 26.2.4, Intel Arc Pro B60 (Battlemage) through an SR-IOV
+  virtual function, `xe` kernel driver, Ubuntu 26.04. Not checked on a whole GPU, on other Intel
+  GPUs or on NVIDIA.
+- **Symptom:** downloading one RGBA frame to system memory takes 2.9 ms at 640x360, 13.5 ms at
+  1280x720 and 29.9 ms at 1920x1080 (measured). Converted to NV12 with `glcolorconvert` first,
+  conversion and download take 1.8 ms at 1280x720 and 3.4 ms at 1920x1080. Per byte, RGBA is
+  about 3 times slower. The CPU stays mostly idle, and nothing warns.
+- **Repro:** compare the running times of
+  `gst-launch-1.0 gltestsrc num-buffers=600 ! 'video/x-raw(memory:GLMemory),format=RGBA,width=1280,height=720' ! gldownload ! video/x-raw ! fakesink sync=false`
+  and the same with `glcolorconvert ! 'video/x-raw(memory:GLMemory),format=NV12' !` in front of
+  `gldownload`.
+- **Hint:** a guess: the driver reads RGBA textures back through a slower path than the one- and
+  two-channel textures NV12 is made of.
+- **Tests:** none for the speed. The Video Encoder block converts first;
+  `gl_memory_from_a_producer_that_asks_is_downloaded_and_encoded` checks that it does.
+- **Upstream:** not searched, not reported.
+- **Found in:** the PR that adds this entry.
+
 ### GL elements pick a pixel aspect ratio of 1/2147483647 for caps that state none
 - **Seen on:** GStreamer 1.28.2 (Ubuntu 26.04, Mesa software GL, CI). Other versions not
   checked.

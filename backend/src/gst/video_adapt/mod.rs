@@ -55,6 +55,7 @@
 //! WHEP Output's corrected caps do.
 
 use gstreamer as gst;
+use gstreamer_video as gst_video;
 
 mod adapter;
 pub use adapter::*;
@@ -262,6 +263,52 @@ fn decide_with(
         }
         Consumer::OtherPipeline => Ok(Vec::new()),
     }
+}
+
+/// `adapters`, converting to NV12 in GL memory before a `gldownload` of 8-bit
+/// RGB. For a consumer that ends up in 8-bit 4:2:0 whatever arrives, such as
+/// an encoder on its default profile: the chroma is subsampled either way, and
+/// done before the download, 1.5 bytes per pixel cross the bus instead of 4.
+///
+/// The download of an RGB frame can also be far slower per byte. On Mesa's
+/// Intel driver (Battlemage) a 1280x720 RGBA frame took 13.5 ms and an NV12
+/// one 1.8 ms with the conversion, so a mixer feeding three encoders ran at
+/// half its frame rate with the CPU mostly idle.
+///
+/// Returned unchanged for any other producer: one already in YUV, in more than
+/// 8 bits, or with an odd width or height, or when `glcolorconvert` is missing
+/// or does not take the caps.
+pub fn convert_before_gl_download(
+    mut adapters: Vec<Adapter>,
+    producer: &gst::CapsRef,
+    available: impl Fn(&str) -> bool,
+) -> Vec<Adapter> {
+    if adapters.first() == Some(&Adapter::GlDownload)
+        && is_even_8bit_rgb(producer)
+        && available(Adapter::GlToNv12.factory())
+        && Adapter::GlToNv12.sink_takes(producer)
+    {
+        adapters.insert(0, Adapter::GlToNv12);
+    }
+    adapters
+}
+
+/// True for fixed raw video caps in an 8-bit RGB format, with or without
+/// alpha, whose width and height are even.
+fn is_even_8bit_rgb(caps: &gst::CapsRef) -> bool {
+    let Some(structure) = caps.structure(0) else {
+        return false;
+    };
+    let even = |field| structure.get::<i32>(field).is_ok_and(|size| size % 2 == 0);
+    let Some(format) = structure
+        .get::<&str>("format")
+        .ok()
+        .and_then(|f| f.parse::<gst_video::VideoFormat>().ok())
+    else {
+        return false;
+    };
+    let info = gst_video::VideoFormatInfo::from_format(format);
+    info.is_rgb() && info.depth().iter().all(|bits| *bits == 8) && even("width") && even("height")
 }
 
 /// Scale and convert `producer` where it is, for an output that takes

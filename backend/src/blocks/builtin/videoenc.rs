@@ -159,7 +159,12 @@ impl BlockBuilder for VideoEncBuilder {
 
         // What arrives depends on the producer, often a decoder `decodebin`
         // picks at runtime, so the memory is adapted from the negotiated caps.
-        let front = download_front::convert_front(
+        let convert_front = if encodes_8bit_420(codec, profile) {
+            download_front::convert_front_subsampled
+        } else {
+            download_front::convert_front
+        };
+        let front = convert_front(
             &input_id,
             &convert_id,
             &format!("Video Encoder ({})", encoder_name),
@@ -1310,6 +1315,27 @@ fn pinned_profile(codec: Codec, profile: Profile) -> Option<&'static str> {
         profile
     };
     effective.as_caps_str()
+}
+
+/// True when the encoded output is 8-bit 4:2:0 whatever format arrives, so the
+/// input may be subsampled before it reaches the encoder. False for
+/// [`Profile::None`] (except VP8, which has nothing else), where the encoder
+/// follows its input, and for the 10-bit, 4:2:2 and 4:4:4 profiles.
+fn encodes_8bit_420(codec: Codec, profile: Profile) -> bool {
+    match codec {
+        Codec::VP8 => true,
+        // See `base_profile_input_caps`.
+        Codec::VP9 | Codec::AV1 => profile != Profile::None,
+        Codec::H264 | Codec::H265 => matches!(
+            profile,
+            Profile::Auto
+                | Profile::ConstrainedBaseline
+                | Profile::Baseline
+                | Profile::Main
+                | Profile::High
+                | Profile::MainStillPicture
+        ),
+    }
 }
 
 /// 8-bit 4:2:0 raw formats: the input that gives VP9 profile 0 and AV1 Main.

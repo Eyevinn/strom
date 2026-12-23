@@ -635,7 +635,8 @@ mod gl {
 
     /// `gltestsrc ! capsfilter(GL RGBA) ! queue ! [videoenc] ! fakesink`, run
     /// to EOS. Returns the encoded buffer count, the output media type and the
-    /// number of `gldownload` elements.
+    /// number of `gldownload` elements. Checks that the frames were made NV12
+    /// before they were downloaded.
     fn run(decides_alone: bool) -> (u64, Option<String>, usize) {
         let pipeline = gst::Pipeline::new();
         let (block_in, block_out) = add_block(&pipeline, "software");
@@ -688,10 +689,20 @@ mod gl {
             .iter()
             .filter(|f| f.as_str() == "gldownload")
             .count();
+        let downloaded = pipeline
+            .by_name(&format!("{}:videoconvert", INSTANCE))
+            .and_then(|c| c.static_pad("sink"))
+            .and_then(|p| p.current_caps())
+            .and_then(|c| c.structure(0).and_then(|s| s.get::<String>("format").ok()));
         pipeline.set_state(gst::State::Null).unwrap();
         if let gst::MessageView::Error(e) = msg.view() {
             panic!("pipeline error: {} ({:?})", e.error(), e.debug());
         }
+        assert_eq!(
+            downloaded.as_deref(),
+            Some("NV12"),
+            "RGBA was downloaded as it is"
+        );
         (encoded.load(Ordering::Relaxed), media, downloads)
     }
 
@@ -704,6 +715,68 @@ mod gl {
         assert_eq!(media.as_deref(), Some("video/x-h264"));
         assert!(encoded > 0, "no encoded buffers out of the block");
         assert_eq!(downloads, 1, "expected one gldownload");
+    }
+
+    /// One 320x240 NV12 frame of colour bars out of `chain`, with its caps.
+    fn one_frame(chain: &str) -> (gst::Caps, Vec<u8>) {
+        let pipeline = gst::parse::launch(&format!(
+            "gltestsrc num-buffers=1 pattern=smpte ! {GL_RGBA} ! {chain} ! \
+             appsink name=out sync=false"
+        ))
+        .expect("pipeline parses")
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let sink = pipeline
+            .by_name("out")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let sample = sink
+            .try_pull_sample(gst::ClockTime::from_seconds(20))
+            .expect("a frame");
+        let caps = sample.caps().unwrap().to_owned();
+        let bytes = sample
+            .buffer()
+            .unwrap()
+            .map_readable()
+            .unwrap()
+            .as_slice()
+            .to_vec();
+        pipeline.set_state(gst::State::Null).unwrap();
+        (caps, bytes)
+    }
+
+    /// Converting on the GPU gives the colours converting on the CPU does:
+    /// same colorimetry in the caps, and the same picture.
+    #[test]
+    fn nv12_made_on_the_gpu_matches_nv12_made_on_the_cpu() {
+        if !common::gl_available(&["gltestsrc", "gldownload", "glcolorconvert"])
+            || !common::plugins_available(&["videoconvert", "appsink"])
+        {
+            return;
+        }
+        let (gpu_caps, gpu) = one_frame(
+            "glcolorconvert ! video/x-raw(memory:GLMemory),format=NV12 ! \
+             gldownload ! video/x-raw",
+        );
+        let (cpu_caps, cpu) =
+            one_frame("gldownload ! video/x-raw ! videoconvert ! video/x-raw,format=NV12");
+        let colorimetry = |caps: &gst::Caps| {
+            gst_video::VideoInfo::from_caps(caps)
+                .expect("raw video caps")
+                .colorimetry()
+                .to_string()
+        };
+        assert_eq!(colorimetry(&gpu_caps), colorimetry(&cpu_caps));
+        assert_eq!(gpu.len(), cpu.len());
+        let off: u64 = gpu
+            .iter()
+            .zip(&cpu)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum();
+        let mean = off as f64 / gpu.len() as f64;
+        assert!(mean < 2.0, "planes differ by {mean:.2} on average");
     }
 
     #[test]

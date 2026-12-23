@@ -224,12 +224,13 @@ async fn a_video_encoder_encodes_the_gl_output() {
     );
     // The linker's GL-download retry (#802) also rescues a refused link, so
     // frames alone would not show which side adapted. The block's own input
-    // front has to.
+    // front has to, and it makes the mixer's RGBA NV12 before the download.
+    let converted = format!("{front}_gl_nv12");
     assert!(
         downloads
             .iter()
-            .any(|(_, upstream)| upstream.as_deref() == Some(front.as_str())),
-        "no download behind the Video Encoder's input front ({downloads:?}); \
+            .any(|(_, upstream)| upstream.as_deref() == Some(converted.as_str())),
+        "no NV12 download behind the Video Encoder's input front ({downloads:?}); \
          the block must adapt the GL memory itself, from the negotiated caps"
     );
     let caps = caps.expect("encoded caps");
