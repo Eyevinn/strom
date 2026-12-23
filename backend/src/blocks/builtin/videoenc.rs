@@ -789,21 +789,13 @@ fn set_encoder_properties(
         // QSV: target-usage for quality/speed tradeoff (1=best quality, 7=fastest)
         let target_usage = map_quality_preset_qsv(quality_preset);
         set_encoder_property(encoder, "target-usage", &target_usage.to_string())?;
+        // The qsv elements default to VBR.
+        set_listed_rate_control(encoder, encoder_name, rate_control)?;
     } else if encoder_name.starts_with("va") {
         // VA-API: bitrate in kbps. The keyframe interval goes to `key-int-max`
         // below, as for every encoder that names it so.
         set_encoder_property(encoder, "bitrate", &bitrate_str)?;
-        // `rate-control` lists only the modes the driver supports, so its
-        // values differ between GPUs.
-        let rc_nick = va_rate_control_nick(rate_control);
-        if enum_property_has_nick(encoder, "rate-control", rc_nick) {
-            set_encoder_property(encoder, "rate-control", rc_nick)?;
-        } else {
-            warn!(
-                "{} does not offer rate-control={}; the driver's default is used",
-                encoder_name, rc_nick
-            );
-        }
+        set_listed_rate_control(encoder, encoder_name, rate_control)?;
     } else if encoder_name.starts_with("amf") {
         // AMD AMF: bitrate in kbps
         set_encoder_property(encoder, "bitrate", &bitrate_str)?;
@@ -1049,7 +1041,27 @@ fn vpx_end_usage(rate_control: RateControl) -> &'static str {
     }
 }
 
-/// VA-API `rate-control` value for the block's rate control.
+/// Set `rate-control` on a va or qsv encoder. The va elements list only the
+/// modes the driver supports, so a mode the element does not list is left at
+/// its default, with a warning.
+fn set_listed_rate_control(
+    encoder: &gst::Element,
+    encoder_name: &str,
+    rate_control: RateControl,
+) -> Result<(), BlockBuildError> {
+    let nick = va_rate_control_nick(rate_control);
+    if enum_property_has_nick(encoder, "rate-control", nick) {
+        return set_encoder_property(encoder, "rate-control", nick);
+    }
+    warn!(
+        "{} does not offer rate-control={}; the driver's default is used",
+        encoder_name, nick
+    );
+    Ok(())
+}
+
+/// `rate-control` value for the block's rate control. The va and qsv elements
+/// name these modes alike.
 fn va_rate_control_nick(rate_control: RateControl) -> &'static str {
     match rate_control {
         RateControl::CBR => "cbr",
