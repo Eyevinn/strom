@@ -13,6 +13,12 @@ Ubuntu/Debian default to `systemd-timesyncd`, which has two problems for any hos
 
 The broader rationale follows Ateliere Live's recommendation for video production: <https://help.ateliere.com/live/docs/installation/base-platform/ntp/>. The Ubuntu NTP pool deliberately does **not** apply leap smearing, which is a feature for `CLOCK_TAI` consumers — a smeared second stretched across many hours produces a non-integer TAI/UTC offset and userspace drifts away from reality for the duration of the smear. A clean 1 s step is preferable.
 
+## Which platforms can reach Healthy
+
+The `System Clock` panel in Strom reads the kernel's clock state (Linux only). It can show **Healthy** only on a host where a time daemon marks the kernel clock synchronized and sets the TAI/UTC offset, such as the chrony setup in this file.
+
+Some platforms have no place for such a host time daemon. **Degraded** is the best level they can reach. When the kernel reports the clock as not synchronized there, Degraded means that the kernel's max error (at most 500 ms) and current offset (at most 1 ms) are small, but Strom cannot confirm that a time service keeps the clock right. Check the platform's time service by other means. If either value is over its limit, the panel shows **Unsynced**.
+
 ## Install
 
 ```bash
@@ -43,7 +49,7 @@ The full conf is embedded in the script. Key choices beyond Ateliere's baseline:
 
 ### From the strom UI
 
-Open the `Clocks` panel. After the switch, the `System Clock` should show:
+This applies to a host running the chrony setup above. Open the `Clocks` panel. After the switch, the `System Clock` should show:
 
 - **Health: Healthy** (was Degraded with `timesyncd`)
 - **TAI − UTC offset: 37 s** (was 0 s — the silent footgun)

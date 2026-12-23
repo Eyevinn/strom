@@ -288,3 +288,196 @@ fn every_gl_probing_test_is_serialised() {
          that does not goes in GL_WITHOUT_PROBE in test_layout_test.rs, with the reason."
     );
 }
+
+/// Files in `tests/it/` that may bind port 0 and keep only the number:
+/// `(file, why)`.
+const PORT_NUMBER_ONLY_ALLOWED: &[(&str, &str)] = &[];
+
+/// `code` up to the first `;` or `{` outside brackets, or up to the bracket
+/// that closes the expression around it.
+fn statement(code: &str) -> &str {
+    let mut depth = 0usize;
+    for (i, c) in code.char_indices() {
+        match c {
+            ';' | '{' if depth == 0 => return &code[..i],
+            ')' | ']' | '}' if depth == 0 => return &code[..i],
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    code
+}
+
+/// `code` up to the `}` that closes the block it is in.
+fn rest_of_block(code: &str) -> &str {
+    let mut depth = 0usize;
+    for (i, c) in code.char_indices() {
+        match c {
+            '}' if depth == 0 => return &code[..i],
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    code
+}
+
+/// Whether the address passed to `bind(`, which `code` starts after, is port 0:
+/// `"host:0"` or `(host, 0)`.
+fn binds_port_zero(code: &str) -> bool {
+    let mut depth = 0usize;
+    let argument: String = code
+        .chars()
+        .take_while(|c| {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 0 => return false,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            true
+        })
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let argument = argument.trim_end_matches([')', ',']);
+    argument.ends_with(":0\"") || argument.ends_with(",0")
+}
+
+fn is_identifier(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The name a `let` statement binds. `None` for a pattern.
+fn let_name(statement: &str) -> Option<&str> {
+    let rest = statement.trim_start().strip_prefix("let ")?;
+    let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+    let end = rest.find(|c: char| !is_identifier(c))?;
+    Some(&rest[..end]).filter(|name| !name.is_empty())
+}
+
+/// Whether the socket bound to `name` is only asked for its address in `code`,
+/// so nothing keeps it for longer than that.
+fn only_asked_for_its_address(code: &str, name: &str) -> bool {
+    let mut asked = false;
+    for (at, _) in code.match_indices(name) {
+        let (before, after) = (&code[..at], &code[at + name.len()..]);
+        if before.ends_with(|c: char| is_identifier(c) || c == '.')
+            || after.starts_with(is_identifier)
+        {
+            continue;
+        }
+        if after.trim_start().starts_with(".local_addr(") {
+            asked = true;
+        } else if !before.ends_with("drop(") {
+            return false;
+        }
+    }
+    asked
+}
+
+/// The lines of `text` that bind a socket to port 0 and keep only the port
+/// number: the address is read in the same statement, or the name the socket is
+/// bound to is used for nothing else. A match on the text, so it does not see
+/// an address passed in a variable.
+fn port_number_only_binds(text: &str) -> Vec<usize> {
+    let code: Vec<&str> = text
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with("//") {
+                ""
+            } else {
+                l
+            }
+        })
+        .collect();
+    let code = code.join("\n");
+    let mut lines = Vec::new();
+    for needle in ["TcpListener::bind(", "UdpSocket::bind("] {
+        for (at, _) in code.match_indices(needle) {
+            if !binds_port_zero(&code[at + needle.len()..]) {
+                continue;
+            }
+            let start = code[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1);
+            let bind = statement(&code[start..]);
+            let dropped = bind.contains(".local_addr(")
+                || let_name(bind).is_some_and(|name| {
+                    only_asked_for_its_address(rest_of_block(&code[start + bind.len()..]), name)
+                });
+            if dropped {
+                lines.push(code[..at].matches('\n').count() + 1);
+            }
+        }
+    }
+    lines.sort_unstable();
+    lines
+}
+
+/// Port 0 hands out ephemeral ports, which every test running beside this one
+/// draws from too. A port that is read and released can be handed to another
+/// test before it is used: the listener then fails to start (#1681), or another
+/// test's requests arrive at it (#1711).
+#[test]
+fn no_test_keeps_only_the_number_of_a_port_zero_socket() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it");
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("read tests/it") {
+        let path = entry.expect("directory entry").path();
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !path.extension().is_some_and(|e| e == "rs")
+            || file == "test_layout_test.rs"
+            || PORT_NUMBER_ONLY_ALLOWED.iter().any(|(f, _)| *f == file)
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("read test file");
+        for line in port_number_only_binds(&text) {
+            offenders.push(format!("{file}:{line}"));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "tests that bind port 0, read the port and release the socket (#1681, #1711): \
+         {offenders:?}. A listener started later takes `common::listener_port()` (or \
+         `tcp_listener_port()`); a port with nothing listening is a fixed one, such as \
+         127.0.0.1:9. An exception goes in PORT_NUMBER_ONLY_ALLOWED in test_layout_test.rs, \
+         with the reason."
+    );
+}
+
+/// The check above tells a released socket from one that is kept.
+#[test]
+fn port_zero_check_flags_released_sockets_only() {
+    let released = [
+        r#"let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();"#,
+        r#"let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();"#,
+        r#"let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };"#,
+        r#"let socket = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        drop(socket);"#,
+    ];
+    for code in released {
+        assert_eq!(port_number_only_binds(code).len(), 1, "not flagged: {code}");
+    }
+    let kept = [
+        r#"let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .expect("bind");
+        let base = listener.local_addr().unwrap();
+        runtime.spawn(async move { axum::serve(listener, app).await });"#,
+        r#"let tcp = TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        (tcp, port)"#,
+        r#"let socket = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        let addr = socket.local_addr().unwrap();"#,
+    ];
+    for code in kept {
+        assert!(port_number_only_binds(code).is_empty(), "flagged: {code}");
+    }
+}

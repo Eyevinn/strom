@@ -35,7 +35,10 @@
 //! real time. A file written faster than that (offline mode) has no such
 //! pacing, so one essence can be several segments ahead of another: it uses
 //! [`Skew::UNPACED`], with wider bounds, where every split-off fragment stays
-//! open until the others have passed its split.
+//! open until the others have passed its split. An essence may then also
+//! deliver its first buffer after the reference has opened a fragment: the
+//! fragment's muxer is not built until every essence has caps or has ended,
+//! and what is written meanwhile is kept (#1639).
 
 use crate::tams::uploader::{FragmentReady, PadMediaEnd};
 use gstreamer as gst;
@@ -79,9 +82,11 @@ pub struct Skew {
     /// [`MAX_HOLD_NS`] in [`Skew::LIVE`].
     max_hold_ns: u64,
     /// Keep every split-off fragment open until the other essences have passed
-    /// its split, also one that has not delivered yet. Otherwise at most one
-    /// waits: the next split closes it, and a buffer that comes for it later
-    /// goes into the fragment after it.
+    /// its split, also one that has not delivered yet, and build no fragment's
+    /// muxer before every essence has caps or has ended ([`Mux::Waiting`]).
+    /// Otherwise at most one waits: the next split closes it, and a buffer
+    /// that comes for it later goes into the fragment after it; and an essence
+    /// with no caps when a fragment opens starts in the next one.
     keep_closing: bool,
 }
 
@@ -154,15 +159,34 @@ pub struct MuxStream {
 pub type OpenFn = Box<dyn FnMut(OpenRequest<'_>) -> OpenDecision + Send>;
 pub type DeliverFn = Box<dyn Fn(FragmentReady) + Send>;
 
-/// One open segment file: its muxing pipeline and one `appsrc` per essence
-/// whose caps were known when it opened.
+/// One open segment file.
 struct Fragment {
-    #[cfg_attr(not(test), allow(dead_code))]
     id: u32,
-    pipeline: gst::Pipeline,
-    srcs: Vec<Option<gst_app::AppSrc>>,
+    mux: Mux,
     location: PathBuf,
     rebase: Option<Rebase>,
+}
+
+/// A fragment's muxing pipeline.
+enum Mux {
+    /// Not built yet: an essence has neither caps nor EOS, and a muxer built
+    /// now would have no pad for it ([`Skew::UNPACED`] only). It is built when
+    /// the last essence delivers or ends, when the fragment is finished (the
+    /// lag limit, a stop, teardown), or past [`MAX_HELD`] buffers of one
+    /// essence, with the essences that have caps by then.
+    Waiting {
+        /// What was written to the fragment, as (essence, sample), in order.
+        samples: Vec<(usize, gst::Sample)>,
+        /// Buffers in `samples` per essence.
+        count: Vec<usize>,
+    },
+    /// One `appsrc` per essence whose caps were known when it was built.
+    Running {
+        pipeline: gst::Pipeline,
+        srcs: Vec<Option<gst_app::AppSrc>>,
+    },
+    /// It could not be built after the fragment had opened.
+    Failed,
 }
 
 /// How a finished fragment's timestamps are put on the flow timeline.
@@ -221,6 +245,17 @@ struct Inner {
     on_open: OpenFn,
 }
 
+impl Inner {
+    /// Every essence has caps or has ended, so a muxer built now has a pad for
+    /// each essence that can still deliver.
+    fn every_essence_known(&self) -> bool {
+        self.caps
+            .iter()
+            .zip(&self.eos)
+            .all(|(caps, eos)| caps.is_some() || *eos)
+    }
+}
+
 /// Where a finished fragment goes: its pipeline is waited on and torn down on
 /// a separate thread, then its [`FragmentReady`] (if any) is delivered.
 struct FinishJob {
@@ -246,9 +281,13 @@ pub struct Segmenter {
     /// at a time, each up to [`FINISH_TIMEOUT`], so a stop drain waits for
     /// as many of them as are queued.
     finishing: Arc<AtomicUsize>,
-    /// Every buffer written: (fragment id, essence, running time).
+    /// Every buffer routed to a fragment, muxed or not: (fragment id,
+    /// essence, running time).
     #[cfg(test)]
     written: Mutex<Vec<(u32, usize, u64)>>,
+    /// Every buffer handed to a fragment's muxer, in the same form.
+    #[cfg(test)]
+    muxed: Mutex<Vec<(u32, usize, u64)>>,
 }
 
 /// Running time of a sample's PTS (or DTS when it has none).
@@ -334,6 +373,8 @@ impl Segmenter {
             finishing,
             #[cfg(test)]
             written: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            muxed: Mutex::new(Vec::new()),
         })
     }
 
@@ -367,6 +408,7 @@ impl Segmenter {
         if let Some(caps) = sample.caps() {
             if g.caps[idx].as_ref().map(|c| c.as_ref()) != Some(caps) {
                 g.caps[idx] = Some(caps.to_owned());
+                self.start_waiting_muxers(&mut g);
             }
         }
         let Some(rt) = running_time_ns(&sample) else {
@@ -444,7 +486,7 @@ impl Segmenter {
             // unless the skew keeps it open.
             if !g.skew.keep_closing {
                 while let Some(c) = g.closing.pop_front() {
-                    self.finish_fragment(c.fragment, c.ready, None);
+                    self.finish_fragment(g, c.fragment, c.ready, None);
                 }
             }
             if let Some(prev) = g.current.take() {
@@ -638,7 +680,7 @@ impl Segmenter {
                 );
             }
             if let Some(c) = g.closing.pop_front() {
-                self.finish_fragment(c.fragment, c.ready, None);
+                self.finish_fragment(g, c.fragment, c.ready, None);
             }
         }
     }
@@ -647,31 +689,70 @@ impl Segmenter {
     /// index `closing`.
     fn write(&self, g: &mut Inner, idx: usize, sample: &gst::Sample, closing: Option<usize>) {
         let fragment = match closing {
-            Some(i) => g.closing.get(i).map(|c| &c.fragment),
-            None => g.current.as_ref(),
+            Some(i) => g.closing.get_mut(i).map(|c| &mut c.fragment),
+            None => g.current.as_mut(),
         };
-        #[cfg(test)]
-        if let (Some(f), Some(rt)) = (fragment, running_time_ns(sample)) {
-            self.written.lock().unwrap().push((f.id, idx, rt));
-        }
-        let Some(src) = fragment
-            .and_then(|f| f.srcs.get(idx))
-            .and_then(|s| s.as_ref())
-        else {
-            // The essence had no caps when the fragment opened: it starts in
-            // the next one.
+        let Some(fragment) = fragment else {
             return;
         };
-        if let Some(end) = self.media_end.get(idx) {
-            if let Some(seg) = sample.segment() {
-                end.set_segment(seg);
+        #[cfg(test)]
+        if let Some(rt) = running_time_ns(sample) {
+            self.written.lock().unwrap().push((fragment.id, idx, rt));
+        }
+        let full = match &mut fragment.mux {
+            Mux::Running { srcs, .. } => {
+                let Some(src) = srcs.get(idx).and_then(|s| s.as_ref()) else {
+                    // The essence had no caps when the muxer was built: it
+                    // starts in the next fragment.
+                    return;
+                };
+                self.note_media_end(idx, sample);
+                self.push_to_muxer(fragment.id, idx, src, sample);
+                false
             }
-            if let Some(buf) = sample.buffer() {
-                end.add_buffer(
-                    buf.pts().or(buf.dts()).map(|t| t.nseconds()),
-                    buf.duration().map_or(0, |d| d.nseconds()),
-                );
+            Mux::Waiting { samples, count } => {
+                // It has caps (`push` took them from it or from an earlier
+                // one), so the muxer will have a pad for it.
+                self.note_media_end(idx, sample);
+                samples.push((idx, sample.clone()));
+                count[idx] += 1;
+                count[idx] > MAX_HELD
             }
+            Mux::Failed => false,
+        };
+        if full {
+            self.start_muxer(fragment, &g.caps, g.reference);
+        }
+    }
+
+    /// Count a sample written to the open fragment into where its media ends.
+    fn note_media_end(&self, idx: usize, sample: &gst::Sample) {
+        let Some(end) = self.media_end.get(idx) else {
+            return;
+        };
+        if let Some(seg) = sample.segment() {
+            end.set_segment(seg);
+        }
+        if let Some(buf) = sample.buffer() {
+            end.add_buffer(
+                buf.pts().or(buf.dts()).map(|t| t.nseconds()),
+                buf.duration().map_or(0, |d| d.nseconds()),
+            );
+        }
+    }
+
+    /// Hand one sample of essence `idx` to a fragment's `appsrc`.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn push_to_muxer(
+        &self,
+        fragment_id: u32,
+        idx: usize,
+        src: &gst_app::AppSrc,
+        sample: &gst::Sample,
+    ) {
+        #[cfg(test)]
+        if let Some(rt) = running_time_ns(sample) {
+            self.muxed.lock().unwrap().push((fragment_id, idx, rt));
         }
         if let Err(e) = src.push_sample(sample) {
             debug!(
@@ -679,6 +760,52 @@ impl Segmenter {
                 self.label, e
             );
         }
+    }
+
+    /// Build the muxers that waited, once every essence has caps or has ended.
+    fn start_waiting_muxers(&self, g: &mut Inner) {
+        if !g.every_essence_known() {
+            return;
+        }
+        let Inner {
+            caps,
+            reference,
+            current,
+            closing,
+            ..
+        } = g;
+        let fragments = closing.iter_mut().map(|c| &mut c.fragment);
+        for fragment in fragments.chain(current.as_mut()) {
+            self.start_muxer(fragment, caps, *reference);
+        }
+    }
+
+    /// Build a waiting fragment's muxer for the essences in `caps` and hand it
+    /// what was written meanwhile. Does nothing to one that is not waiting.
+    fn start_muxer(&self, fragment: &mut Fragment, caps: &[Option<gst::Caps>], reference: usize) {
+        let Mux::Waiting { samples, .. } = &mut fragment.mux else {
+            return;
+        };
+        let samples = std::mem::take(samples);
+        fragment.mux = match self.build_muxer(caps, reference, &fragment.location) {
+            Ok((pipeline, srcs)) => {
+                for (idx, sample) in &samples {
+                    if let Some(src) = srcs.get(*idx).and_then(|s| s.as_ref()) {
+                        self.push_to_muxer(fragment.id, *idx, src, sample);
+                    }
+                }
+                Mux::Running { pipeline, srcs }
+            }
+            Err(e) => {
+                error!(
+                    "TAMS {}: cannot open segment {}: {}",
+                    self.label,
+                    fragment.location.display(),
+                    e
+                );
+                Mux::Failed
+            }
+        };
     }
 
     /// The MPEG-TS PID the reference essence is muxed to, from its pad name
@@ -693,7 +820,8 @@ impl Segmenter {
             .ok()
     }
 
-    /// Build and start the muxing pipeline of a new fragment.
+    /// Open a new fragment, building its muxing pipeline now unless it has to
+    /// wait for an essence ([`Mux::Waiting`]).
     fn open_fragment(
         &self,
         g: &Inner,
@@ -701,6 +829,31 @@ impl Segmenter {
         location: &std::path::Path,
         rebase: Option<Rebase>,
     ) -> Result<Fragment, String> {
+        let mux = if g.skew.keep_closing && !g.every_essence_known() {
+            Mux::Waiting {
+                samples: Vec::new(),
+                count: vec![0; g.caps.len()],
+            }
+        } else {
+            let (pipeline, srcs) = self.build_muxer(&g.caps, g.reference, location)?;
+            Mux::Running { pipeline, srcs }
+        };
+        Ok(Fragment {
+            id,
+            mux,
+            location: location.to_path_buf(),
+            rebase,
+        })
+    }
+
+    /// Build and start a fragment's muxing pipeline, with one `appsrc` per
+    /// essence in `caps`.
+    fn build_muxer(
+        &self,
+        caps: &[Option<gst::Caps>],
+        reference: usize,
+        location: &std::path::Path,
+    ) -> Result<(gst::Pipeline, Vec<Option<gst_app::AppSrc>>), String> {
         let pipeline = gst::Pipeline::new();
         // Outside the flow: threads picked from GStreamer's pool may still
         // carry a WebRTC session's priority and CPUs.
@@ -721,14 +874,14 @@ impl Segmenter {
             .add_many([&mux, &sink])
             .map_err(|e| e.to_string())?;
         mux.link(&sink).map_err(|e| e.to_string())?;
-        let mut srcs = Vec::with_capacity(g.caps.len());
+        let mut srcs = Vec::with_capacity(caps.len());
         // The reference first, so that it gets the muxer's first pad (its
         // PCR stream in MPEG-TS).
-        let mut order: Vec<usize> = (0..g.caps.len()).collect();
-        order.sort_by_key(|&i| i != g.reference);
-        srcs.resize_with(g.caps.len(), || None);
+        let mut order: Vec<usize> = (0..caps.len()).collect();
+        order.sort_by_key(|&i| i != reference);
+        srcs.resize_with(caps.len(), || None);
         for idx in order {
-            let Some(caps) = &g.caps[idx] else {
+            let Some(caps) = &caps[idx] else {
                 continue;
             };
             let src = gst_app::AppSrc::builder()
@@ -770,27 +923,39 @@ impl Segmenter {
             .set_state(gst::State::Playing)
             .map_err(|e| e.to_string())?;
         debug!("TAMS {}: opened segment {}", self.label, location.display());
-        Ok(Fragment {
-            id,
-            pipeline,
-            srcs,
-            location: location.to_path_buf(),
-            rebase,
-        })
+        Ok((pipeline, srcs))
     }
 
     /// End a fragment's streams and hand it to the finisher.
     fn finish_fragment(
         &self,
-        fragment: Fragment,
+        g: &Inner,
+        mut fragment: Fragment,
         ready: Option<FragmentReady>,
         done: Option<mpsc::SyncSender<()>>,
     ) {
-        for src in fragment.srcs.iter().flatten() {
+        // One still waiting is muxed with the essences it has.
+        self.start_muxer(&mut fragment, &g.caps, g.reference);
+        let Mux::Running { pipeline, srcs } = fragment.mux else {
+            // Its muxer could not be built (logged there): a hole.
+            if let Some(ready) = ready {
+                warn!(
+                    "TAMS {}: segment {} was not written",
+                    self.label,
+                    ready.path.display()
+                );
+            }
+            let _ = std::fs::remove_file(&fragment.location);
+            if let Some(done) = done {
+                let _ = done.try_send(());
+            }
+            return;
+        };
+        for src in srcs.iter().flatten() {
             let _ = src.end_of_stream();
         }
         let job = FinishJob {
-            pipeline: fragment.pipeline,
+            pipeline,
             location: fragment.location,
             rebase: fragment.rebase,
             ready,
@@ -819,6 +984,7 @@ impl Segmenter {
             return;
         }
         g.eos[idx] = true;
+        self.start_waiting_muxers(&mut g);
         if idx == g.reference {
             // The encoder delivered everything: what is still held back has
             // a real hole before it.
@@ -866,12 +1032,12 @@ impl Segmenter {
         g.reorder.clear();
         let mut n = 0;
         while let Some(c) = g.closing.pop_front() {
-            self.finish_fragment(c.fragment, c.ready, done.cloned());
+            self.finish_fragment(g, c.fragment, c.ready, done.cloned());
             n += 1;
         }
         self.release_held(g, None);
         if let Some(f) = g.current.take() {
-            self.finish_fragment(f, None, done.cloned());
+            self.finish_fragment(g, f, None, done.cloned());
             n += 1;
         }
         n
@@ -1257,9 +1423,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Buffers of essence `idx` handed to a muxer, as (fragment, running
+    /// time).
+    fn muxed(seg: &Segmenter, idx: usize) -> Vec<(u32, u64)> {
+        seg.muxed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, i, _)| *i == idx)
+            .map(|(f, _, rt)| (*f, *rt))
+            .collect()
+    }
+
+    /// Unpaced essences: the video's first keyframe can come before the first
+    /// audio buffer (nothing paces the encoders). The audio still reaches the
+    /// first segment's muxer. That muxer was built at the keyframe, with no
+    /// audio pad, and the segment's audio was dropped (#1639).
+    #[test]
+    fn unpaced_audio_after_the_first_keyframe_is_muxed_into_the_first_segment() {
+        if !available() {
+            return;
+        }
+        let (seg, dir) = segmenter();
+        seg.set_skew(Skew::UNPACED);
+        let el = gst::ElementFactory::make("fakesink").build().unwrap();
+        let times: Vec<u64> = (0..10).map(|i| i * 20 * MS).collect();
+        for &rt in &times {
+            seg.push(0, sample(true, rt, rt == 0), &el);
+        }
+        for &rt in &times {
+            seg.push(1, sample(false, rt, true), &el);
+        }
+        let want: Vec<(u32, u64)> = times.iter().map(|&rt| (0, rt)).collect();
+        assert_eq!(muxed(&seg, 1), want);
+        assert_eq!(muxed(&seg, 0), want);
+        drop(seg);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Unpaced essences: a first segment that waits for audio which never
+    /// comes is still written, at the audio's end of stream or at a stop.
+    #[test]
+    fn unpaced_video_waiting_for_audio_is_muxed_at_end_of_stream_or_stop() {
+        if !available() {
+            return;
+        }
+        for stop in [false, true] {
+            let (seg, dir) = segmenter();
+            seg.set_skew(Skew::UNPACED);
+            let el = gst::ElementFactory::make("fakesink").build().unwrap();
+            let times: Vec<u64> = (0..10).map(|i| i * 20 * MS).collect();
+            for &rt in &times {
+                seg.push(0, sample(true, rt, rt == 0), &el);
+            }
+            assert!(muxed(&seg, 0).is_empty(), "built without the audio");
+            if stop {
+                assert!(seg.drain());
+            } else {
+                seg.eos(1);
+            }
+            let want: Vec<(u32, u64)> = times.iter().map(|&rt| (0, rt)).collect();
+            assert_eq!(muxed(&seg, 0), want, "stop: {}", stop);
+            drop(seg);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Unpaced essences: the wait for audio keeps at most [`MAX_HELD`] video
+    /// buffers; the next one builds the muxer without the audio.
+    #[test]
+    fn unpaced_wait_for_audio_is_bounded() {
+        if !available() {
+            return;
+        }
+        let (seg, dir) = segmenter();
+        seg.set_skew(Skew::UNPACED);
+        let el = gst::ElementFactory::make("fakesink").build().unwrap();
+        // All inside the first 1 s segment.
+        let step = SEG / (MAX_HELD as u64 + 2);
+        for i in 0..MAX_HELD as u64 {
+            seg.push(0, sample(true, i * step, i == 0), &el);
+        }
+        assert!(muxed(&seg, 0).is_empty());
+        seg.push(0, sample(true, MAX_HELD as u64 * step, false), &el);
+        assert_eq!(muxed(&seg, 0).len(), MAX_HELD + 1);
+        drop(seg);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Unpaced essences: audio that has not delivered anything when the video
     /// passes a split is waited for too, so that its first buffers are not put
-    /// into a later segment.
+    /// into a later segment, and they reach that segment's muxer.
     #[test]
     fn unpaced_audio_that_starts_late_is_not_moved_to_a_later_segment() {
         if !available() {
@@ -1281,7 +1535,7 @@ mod tests {
             seg.push(1, sample(false, rt, true), &el);
         }
         let want: Vec<(u32, u64)> = audio.iter().map(|&rt| ((rt / SEG) as u32, rt)).collect();
-        assert_eq!(audio_written(&seg), want);
+        assert_eq!(muxed(&seg, 1), want);
         drop(seg);
         let _ = std::fs::remove_dir_all(dir);
     }

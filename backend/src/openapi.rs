@@ -456,6 +456,7 @@ use utoipa::OpenApi;
             // WebSocket event types
             StromEvent,
             strom_types::events::TamsWriteResult,
+            strom_types::events::WhipSessionEndReason,
             AudioProcessorGovernorState,
             ServerMessage,
             ClientMessage,
