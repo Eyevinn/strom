@@ -485,6 +485,17 @@ mod tests {
         !heard.is_empty() && heard.iter().all(|(_, s)| s.iter().all(|v| *v == 0.0))
     }
 
+    /// The fewest buffers on all five outputs that [`assert_sum`] compares.
+    const MIN_COMMON: usize = 5;
+
+    /// The buffers of `audio_out` (first) whose PTS every pad has too.
+    fn common_pts(heard: &[Heard]) -> usize {
+        heard[0]
+            .iter()
+            .filter(|(pts, _)| heard[1..].iter().all(|h| h.iter().any(|(p, _)| p == pts)))
+            .count()
+    }
+
     /// `audio_out` (first) is sample for sample the sum of the pads, over the
     /// buffers all of them have.
     fn assert_sum(heard: &[Heard]) {
@@ -492,7 +503,6 @@ mod tests {
             .iter()
             .map(|h| h.iter().map(|(pts, s)| (*pts, s)).collect())
             .collect();
-        let mut compared = 0;
         for (pts, sum) in &heard[0] {
             let Some(parts) = pads.iter().map(|p| p.get(pts)).collect::<Option<Vec<_>>>() else {
                 continue;
@@ -501,12 +511,17 @@ mod tests {
                 let want: f32 = parts.iter().map(|p| p[i]).sum();
                 assert!((v - want).abs() < 1e-5, "at {} sample {}", pts, i);
             }
-            compared += 1;
         }
-        assert!(compared >= 5, "only {} buffers to compare", compared);
+        let compared = common_pts(heard);
+        assert!(
+            compared >= MIN_COMMON,
+            "only {} buffers to compare",
+            compared
+        );
     }
 
-    /// Windows of the five audio outputs until one is as `ok` says.
+    /// Windows of the five audio outputs until one is as `ok` says and has
+    /// enough buffers on all of them for [`assert_sum`] (#1696).
     fn wait_for(
         sinks: &[gst_app::AppSink],
         what: &str,
@@ -519,15 +534,18 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(600));
             let heard: Vec<Heard> = sinks.iter().map(drain).collect();
-            if ok(&heard) {
+            let common = common_pts(&heard);
+            if common >= MIN_COMMON && ok(&heard) {
                 return heard;
             }
             let sizes: Vec<usize> = heard.iter().map(Vec::len).collect();
             assert!(
                 started.elapsed() < Duration::from_secs(25),
-                "{}: not heard, buffers per output {:?}",
+                "{}: not heard, buffers per output {:?}, {} on all of them (at least {} needed)",
                 what,
-                sizes
+                sizes,
+                common,
+                MIN_COMMON
             );
         }
     }
