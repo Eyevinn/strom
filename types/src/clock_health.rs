@@ -17,7 +17,8 @@ const EXPECTED_TAI_OFFSET_SEC: i32 = 37;
 /// Where to point an operator whose system clock is poorly disciplined.
 const CHRONY_SETUP_HINT: &str = "The Strom repository has setup scripts that configure NTP for \
      broadcast use (chrony with multiple sources and the TAI/UTC leap table). \
-     Run them on the host.";
+     Run them on the host. Some platforms have no place for a host time daemon; \
+     Degraded is the best level they can reach there.";
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ClockHealthLevel {
@@ -43,12 +44,27 @@ pub fn assess_clock_health(info: &SystemClockInfo) -> ClockHealth {
         }
     };
 
+    let max_error_over_limit = info.max_error_us > MAX_ERROR_LIMIT_US;
+    let offset_over_limit = info.offset_ns.abs() > OFFSET_LIMIT_NS;
+
+    // Some platforms keep good time without ever marking the kernel clock
+    // synchronized, so the flag alone is not Bad while the error figures are small.
     if !info.synchronized || info.state == "error" {
-        bump(ClockHealthLevel::Bad, &mut level);
-        findings.push(
-            "Kernel reports the clock is NOT synchronized — discipline source missing or failing."
-                .into(),
-        );
+        if max_error_over_limit || offset_over_limit {
+            bump(ClockHealthLevel::Bad, &mut level);
+            findings.push(
+                "Kernel reports the clock is NOT synchronized — discipline source missing or \
+                 failing."
+                    .into(),
+            );
+        } else {
+            bump(ClockHealthLevel::Degraded, &mut level);
+            findings.push(
+                "Kernel reports the clock is not synchronized but the error is small. Strom \
+                 cannot confirm that a time service keeps the clock right."
+                    .into(),
+            );
+        }
     }
 
     if info.tai_offset_sec == 0 {
@@ -66,7 +82,7 @@ pub fn assess_clock_health(info: &SystemClockInfo) -> ClockHealth {
         ));
     }
 
-    if info.max_error_us > MAX_ERROR_LIMIT_US {
+    if max_error_over_limit {
         bump(ClockHealthLevel::Degraded, &mut level);
         findings.push(format!(
             "Max error estimate is {:.0} ms — kernel is uncertain about sync quality. \
@@ -75,7 +91,7 @@ pub fn assess_clock_health(info: &SystemClockInfo) -> ClockHealth {
         ));
     }
 
-    if info.offset_ns.abs() > OFFSET_LIMIT_NS {
+    if offset_over_limit {
         bump(ClockHealthLevel::Degraded, &mut level);
         findings.push(format!(
             "Current offset is {:.0} µs (>1 ms) — large correction in flight, sync is drifting.",
@@ -114,6 +130,15 @@ mod tests {
     }
 
     #[test]
+    fn zero_tai_offset_alone_is_degraded() {
+        let info = SystemClockInfo {
+            tai_offset_sec: 0,
+            ..chrony_with_leap_table()
+        };
+        assert_eq!(assess_clock_health(&info).level, ClockHealthLevel::Degraded);
+    }
+
+    #[test]
     fn timesyncd_clock_is_degraded_on_leap_table_and_max_error() {
         let info = SystemClockInfo {
             tai_offset_sec: 0,
@@ -128,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn unsynchronized_clock_is_bad() {
+    fn unsynchronized_clock_within_limits_is_degraded() {
         for info in [
             SystemClockInfo {
                 synchronized: false,
@@ -139,8 +164,55 @@ mod tests {
                 ..chrony_with_leap_table()
             },
         ] {
-            assert_eq!(assess_clock_health(&info).level, ClockHealthLevel::Bad);
+            assert_eq!(assess_clock_health(&info).level, ClockHealthLevel::Degraded);
         }
+    }
+
+    fn unsynchronized() -> SystemClockInfo {
+        SystemClockInfo {
+            synchronized: false,
+            state: "error".into(),
+            ..chrony_with_leap_table()
+        }
+    }
+
+    #[test]
+    fn unsynchronized_clock_without_tai_and_small_error_is_degraded() {
+        let info = SystemClockInfo {
+            tai_offset_sec: 0,
+            max_error_us: 160_000,
+            offset_ns: 0,
+            ..unsynchronized()
+        };
+        let health = assess_clock_health(&info);
+        assert_eq!(health.level, ClockHealthLevel::Degraded);
+        assert!(health.findings[0].contains("cannot confirm that a time service"));
+        assert!(health.findings[1].contains("TAI − UTC offset is 0"));
+        assert_eq!(health.findings.last().unwrap(), CHRONY_SETUP_HINT);
+    }
+
+    #[test]
+    fn unsynchronized_clock_over_max_error_limit_is_bad() {
+        let info = SystemClockInfo {
+            max_error_us: MAX_ERROR_LIMIT_US + 1,
+            ..unsynchronized()
+        };
+        let health = assess_clock_health(&info);
+        assert_eq!(health.level, ClockHealthLevel::Bad);
+        assert!(health.findings[0].contains("NOT synchronized"));
+        assert!(health.findings[1].contains("Max error estimate"));
+    }
+
+    #[test]
+    fn unsynchronized_clock_over_offset_limit_is_bad() {
+        let info = SystemClockInfo {
+            offset_ns: -(OFFSET_LIMIT_NS + 1),
+            ..unsynchronized()
+        };
+        let health = assess_clock_health(&info);
+        assert_eq!(health.level, ClockHealthLevel::Bad);
+        assert!(health.findings[0].contains("NOT synchronized"));
+        assert!(health.findings[1].contains("Current offset"));
     }
 
     #[test]

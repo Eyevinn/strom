@@ -750,10 +750,7 @@ async fn existing_file_needs_overwrite() {
 async fn failed_request_does_not_show_the_url_query() {
     // A port nothing listens on: the connect fails, which is where reqwest's
     // message used to carry the full URL.
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let port = 9;
     let app = TestApp::new(lab_settings()).await;
     let (status, json) = app
         .download(serde_json::json!({

@@ -1,16 +1,17 @@
 //! What one more WHEP viewer costs the server, measured on the real block.
 //!
 //! Builds the WHEP Output block, feeds it `videotestsrc` in a chosen pixel
-//! format, measures this process's CPU with no consumers and again with
-//! `STROM_BENCH_CONSUMERS` of them, and reports the difference per consumer,
-//! per thread group: threads are grouped by OS thread name with the digits
-//! removed (`queue12:src` and `queue3:src` are one group), and a group names the
-//! elements that own its threads where Strom's thread registry knows them. The
-//! pipeline here installs the same `StreamStatus` handler a flow does, so
-//! streaming threads are mapped to elements; threads outside GStreamer's pool
-//! (tokio, ICE and libnice, encoder workers) have no element and show `-`.
-//! Per-thread numbers are Linux only (`/proc/self/task`); elsewhere only the
-//! process total is reported.
+//! format (or H.264 encoded once in front of it), measures this process's CPU
+//! with no consumers and again with `STROM_BENCH_CONSUMERS` of them, and
+//! reports the difference per consumer, per thread group: threads are grouped
+//! by OS thread name with the digits removed (`queue12:src` and `queue3:src`
+//! are one group), and a group names the elements that own its threads where
+//! Strom's thread registry knows them. The pipeline here installs the same
+//! `StreamStatus` handler a flow does, and hands its settings to the session
+//! pipelines as a flow start does, so streaming threads are mapped to elements;
+//! threads outside GStreamer's pool (tokio, ICE and libnice, encoder workers)
+//! have no element and show `-`. Per-thread numbers are Linux only
+//! (`/proc/self/task`); elsewhere only the process total is reported.
 //!
 //! No installed gst-plugins-rs and no `gst-launch-1.0` are needed. Each consumer
 //! is a child process of this test binary (so its decryption and depayloading
@@ -19,24 +20,43 @@
 //! A consumer reports whether it reached PLAYING and how many RTP buffers
 //! arrived; a consumer that connected and received nothing fails the run.
 //!
+//! Two inputs. `raw` (the default) feeds raw video, so webrtcsink encodes once
+//! per consumer and the figure is mostly the encoder. `encoded` feeds
+//! `videotestsrc ! x264enc ! h264parse` into the block, with the Video Encoder
+//! block's default bitrate, preset, tune and keyframe interval, so nothing is
+//! encoded per viewer.
+//!
+//! Two switches, set in the bench only and never by the block:
+//! `STROM_BENCH_CONGESTION_CONTROL=disabled` sets `congestion-control` on the
+//! `whepserversink`, and `STROM_BENCH_WEBRTCBIN_CLOCKSYNC=off` sets
+//! `sync=false` on the `clocksync` in front of each sink pad of every
+//! session's `webrtcbin`. The report says what each switch found: a property or
+//! element this GStreamer does not have is reported, not a failure.
+//!
+//! The thread registry holds the element that named a thread, not every element
+//! the thread runs.
+//!
 //! The full bench is ignored. One command, for example N = 4 with H.264:
 //!
 //!   STROM_BENCH_CODEC=H264 STROM_BENCH_CONSUMERS=4 \
 //!     cargo test --features efp --test whep_fanout_bench \
 //!     fanout_cpu_per_consumer -- --ignored --nocapture
 //!
-//! Other knobs: `STROM_BENCH_FORMAT` (feed pixel format, default RGBA),
+//! Other knobs: `STROM_BENCH_INPUT` (`raw` or `encoded`), `STROM_BENCH_FORMAT`
+//! (feed pixel format, default RGBA, or I420 for encoded input),
 //! `STROM_BENCH_SETTLE` and `STROM_BENCH_WINDOW` (seconds, default 10 and 15).
 //!
-//! `whep_smoke` is not ignored: one consumer, a small feed, a few seconds. It
-//! keeps the bench from rotting and runs in CI on Linux.
+//! `whep_smoke` and `whep_smoke_encoded` are not ignored: one consumer, a small
+//! feed, a few seconds. They keep the bench from rotting and run in CI on
+//! Linux.
 
 pub mod common;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -233,16 +253,187 @@ fn whep_consumer_child() {
     }
 }
 
+/// The Video Encoder block's defaults, used for the encoded input.
+const ENCODED_BITRATE_KBPS: u32 = 4000;
+const ENCODED_KEYFRAME_INTERVAL: u32 = 60;
+
+/// What the block's video input is fed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Input {
+    /// Raw video: webrtcsink encodes once per consumer.
+    Raw,
+    /// H.264 encoded once in front of the block.
+    Encoded,
+}
+
+impl Input {
+    fn name(self) -> &'static str {
+        match self {
+            Input::Raw => "raw",
+            Input::Encoded => "encoded",
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Config {
+    input: Input,
     format: String,
     codec: String,
     consumers: usize,
     width: i32,
     height: i32,
+    /// `congestion-control` to set on `whepserversink`; `None` leaves the
+    /// block's element as it is.
+    congestion_control: Option<String>,
+    /// Set `sync=false` on the `clocksync` elements inside each session's
+    /// `webrtcbin`.
+    webrtcbin_clocksync_off: bool,
     /// Seconds to let a phase settle before measuring it.
     settle: u64,
     /// Seconds each measurement lasts.
     window: u64,
+}
+
+impl Config {
+    /// The bench's settings from `STROM_BENCH_*`. A value that is not
+    /// recognised panics: a typo would measure something else than asked.
+    fn from_env() -> Self {
+        let input = match env_or("STROM_BENCH_INPUT", "raw").as_str() {
+            "raw" => Input::Raw,
+            "encoded" => Input::Encoded,
+            other => panic!("STROM_BENCH_INPUT is raw or encoded, not {other}"),
+        };
+        let congestion_control = match env_or("STROM_BENCH_CONGESTION_CONTROL", "default").as_str()
+        {
+            "default" => None,
+            value @ ("disabled" | "homegrown" | "gcc") => Some(value.to_string()),
+            other => panic!(
+                "STROM_BENCH_CONGESTION_CONTROL is default, disabled, homegrown or gcc, not {other}"
+            ),
+        };
+        let webrtcbin_clocksync_off = match env_or("STROM_BENCH_WEBRTCBIN_CLOCKSYNC", "on").as_str()
+        {
+            "on" => false,
+            "off" => true,
+            other => panic!("STROM_BENCH_WEBRTCBIN_CLOCKSYNC is on or off, not {other}"),
+        };
+        let default_format = match input {
+            Input::Raw => "RGBA",
+            Input::Encoded => "I420",
+        };
+        Config {
+            input,
+            format: env_or("STROM_BENCH_FORMAT", default_format),
+            codec: env_or("STROM_BENCH_CODEC", "H264"),
+            consumers: env_or("STROM_BENCH_CONSUMERS", "2").parse().unwrap(),
+            width: 1920,
+            height: 1080,
+            congestion_control,
+            webrtcbin_clocksync_off,
+            settle: env_or("STROM_BENCH_SETTLE", "10").parse().unwrap(),
+            window: env_or("STROM_BENCH_WINDOW", "15").parse().unwrap(),
+        }
+    }
+}
+
+/// What the session pipelines were seen to contain.
+#[derive(Default)]
+struct SessionCounts {
+    /// `rtpgccbwe` elements added to session pipelines.
+    rtpgccbwe: AtomicUsize,
+    /// `clocksync` elements added directly to a session's `webrtcbin`.
+    clocksync_found: AtomicUsize,
+    /// Of those, the ones set to `sync=false`.
+    clocksync_disabled: AtomicUsize,
+}
+
+/// Watch every session pipeline `sink` creates, and switch off the clock wait
+/// in its `webrtcbin` if asked to. Returns false if `sink` has no signal to
+/// hook. The closures hold counters only, no GStreamer object.
+fn watch_sessions(sink: &gst::Element, clocksync_off: bool, counts: Arc<SessionCounts>) -> bool {
+    const SIGNAL: &str = "consumer-pipeline-created";
+    if gst::glib::subclass::signal::SignalId::lookup(SIGNAL, sink.type_()).is_none() {
+        return false;
+    }
+    sink.connect(SIGNAL, false, move |values| {
+        let pipeline = values.get(2).and_then(|v| v.get::<gst::Pipeline>().ok())?;
+        let counts = counts.clone();
+        pipeline.connect("deep-element-added", false, move |args| {
+            let parent = args.get(1).and_then(|v| v.get::<gst::Bin>().ok())?;
+            let added = args.get(2).and_then(|v| v.get::<gst::Element>().ok())?;
+            let factory = added.factory()?.name();
+            if factory == "rtpgccbwe" {
+                counts.rtpgccbwe.fetch_add(1, Ordering::Relaxed);
+            }
+            if factory == "clocksync" && parent.factory().is_some_and(|f| f.name() == "webrtcbin") {
+                counts.clocksync_found.fetch_add(1, Ordering::Relaxed);
+                // webrtcbin sets sync=TRUE before it adds the element, so
+                // this is the last write.
+                if clocksync_off && added.has_property("sync") {
+                    added.set_property("sync", false);
+                    counts.clocksync_disabled.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            None
+        });
+        None
+    });
+    true
+}
+
+/// Set `congestion-control` if asked to, and return the value the element then
+/// has.
+fn apply_congestion_control(sink: &gst::Element, wanted: Option<&str>) -> String {
+    if !sink.has_property("congestion-control") {
+        return "no such property".to_string();
+    }
+    if let Some(value) = wanted {
+        sink.set_property_from_str("congestion-control", value);
+    }
+    sink.property_value("congestion-control")
+        .serialize()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| "unreadable".to_string())
+}
+
+/// `x264enc ! capsfilter ! h264parse`, set up as the Video Encoder block sets
+/// up x264enc by default.
+fn encoder_chain() -> [gst::Element; 3] {
+    let encoder = gst::ElementFactory::make("x264enc")
+        .property_from_str("tune", "zerolatency")
+        .property_from_str("speed-preset", "ultrafast")
+        .property("bitrate", ENCODED_BITRATE_KBPS)
+        .property("key-int-max", ENCODED_KEYFRAME_INTERVAL)
+        .build()
+        .expect("x264enc");
+    let profile = gst::ElementFactory::make("capsfilter")
+        .property(
+            "caps",
+            gst::Caps::builder("video/x-h264")
+                .field("profile", "constrained-baseline")
+                .build(),
+        )
+        .build()
+        .expect("capsfilter");
+    let parser = gst::ElementFactory::make("h264parse")
+        .property("config-interval", 1i32)
+        .build()
+        .expect("h264parse");
+    [encoder, profile, parser]
+}
+
+/// Wait until the WHEP server accepts connections. It starts only after codec
+/// discovery, and a consumer that posts its offer before then does not retry.
+fn wait_for_server(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "WHEP Output never started serving on port {port}"
+        );
+        sleep(Duration::from_millis(50));
+    }
 }
 
 struct Outcome {
@@ -250,6 +441,16 @@ struct Outcome {
     loaded: ProcessThreadStats,
     consumers: Vec<ConsumerStatus>,
     encoders: Vec<String>,
+    /// RTP buffers per second each consumer received in the loaded window.
+    rtp_rates: Vec<u64>,
+    /// `congestion-control` as the element had it.
+    congestion_control: String,
+    /// The sink has the signal the session watcher needs.
+    sessions_watched: bool,
+    rtpgccbwe: usize,
+    clocksync_found: usize,
+    clocksync_disabled: usize,
+    bus_errors: Vec<String>,
 }
 
 /// CPU of the process and each thread over `window` seconds. The first
@@ -306,7 +507,16 @@ fn run(cfg: &Config) -> Outcome {
     }
     let video_queue = by_id.get("bench:video_queue").expect("video_queue");
     src.link(&filter).unwrap();
-    filter.link(video_queue).unwrap();
+    match cfg.input {
+        Input::Raw => filter.link(video_queue).unwrap(),
+        Input::Encoded => {
+            assert_eq!(cfg.codec, "H264", "the encoded input is H.264");
+            let [encoder, profile, parser] = encoder_chain();
+            pipeline.add_many([&encoder, &profile, &parser]).unwrap();
+            gst::Element::link_many([&filter, &encoder, &profile, &parser, video_queue])
+                .expect("link the encoded input");
+        }
+    }
     for (from, to) in &built.internal_links {
         let from_el = by_id.get(&from.element_id).expect("link source");
         let to_el = by_id.get(&to.element_id).expect("link sink");
@@ -358,18 +568,31 @@ fn run(cfg: &Config) -> Outcome {
         Some(false.to_value())
     });
 
+    let congestion_control = apply_congestion_control(sink, cfg.congestion_control.as_deref());
+    let counts = Arc::new(SessionCounts::default());
+    let sessions_watched = watch_sessions(sink, cfg.webrtcbin_clocksync_off, counts.clone());
+
     // Register streaming threads with a registry the same way a flow does, so
     // the report can name the element of every thread that is in it.
     let registry = ThreadRegistry::new();
-    let _priority_state = strom::gst::setup_thread_priority_handler(
+    let priority_state = strom::gst::setup_thread_priority_handler(
         &pipeline,
         ThreadPriority::Normal,
         None,
         FlowId::nil(),
         Some(registry.clone()),
     );
+    // As a flow start does: without it the threads of the session pipelines
+    // are not registered and show no element.
+    ctx.session_thread_config().populate(
+        &priority_state,
+        None,
+        FlowId::nil(),
+        Some(registry.clone()),
+    );
 
     pipeline.set_state(gst::State::Playing).unwrap();
+    wait_for_server(port);
     let mut sampler = ProcessThreadSampler::new();
 
     sleep(Duration::from_secs(cfg.settle));
@@ -378,9 +601,28 @@ fn run(cfg: &Config) -> Outcome {
     let mut consumers = Consumers::spawn(cfg.consumers, port, &cfg.codec);
     consumers.wait_for_data(Duration::from_secs(45));
     sleep(Duration::from_secs(cfg.settle));
+    let before = consumers.snapshot();
+    let started = Instant::now();
     let loaded = measure(&mut sampler, &registry, cfg.window);
+    let elapsed = started.elapsed().as_secs_f64();
+    let rtp_rates = consumers
+        .snapshot()
+        .iter()
+        .zip(&before)
+        .map(|(after, before)| {
+            (after.buffers.saturating_sub(before.buffers) as f64 / elapsed).round() as u64
+        })
+        .collect();
 
     let received = consumers.finish();
+    let mut bus_errors = Vec::new();
+    if let Some(bus) = pipeline.bus() {
+        while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
+            if let gst::MessageView::Error(err) = msg.view() {
+                bus_errors.push(err.error().to_string());
+            }
+        }
+    }
     pipeline.set_state(gst::State::Null).unwrap();
     let encoders = encoders.lock().unwrap().clone();
     Outcome {
@@ -388,6 +630,13 @@ fn run(cfg: &Config) -> Outcome {
         loaded,
         consumers: received,
         encoders,
+        rtp_rates,
+        congestion_control,
+        sessions_watched,
+        rtpgccbwe: counts.rtpgccbwe.load(Ordering::Relaxed),
+        clocksync_found: counts.clocksync_found.load(Ordering::Relaxed),
+        clocksync_disabled: counts.clocksync_disabled.load(Ordering::Relaxed),
+        bus_errors,
     }
 }
 
@@ -403,17 +652,23 @@ struct Group {
     loaded_threads: usize,
     idle: f32,
     loaded: f32,
-    elements: BTreeSet<String>,
+    /// The other half of what identifies the threads: their elements in a
+    /// table by thread name, their thread names in a table by element.
+    others: BTreeSet<String>,
 }
 
-fn group_threads(outcome: &Outcome) -> BTreeMap<String, Group> {
+/// Group the threads of both windows. `split` gives a thread's group and what
+/// to list beside it.
+fn group_by(
+    outcome: &Outcome,
+    split: impl Fn(&ProcessThreadCpu) -> (String, Option<String>),
+) -> BTreeMap<String, Group> {
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     let mut add = |threads: &[ProcessThreadCpu], loaded: bool| {
         for t in threads {
-            let group = groups.entry(group_key(&t.name)).or_default();
-            if let Some(element) = &t.element_name {
-                group.elements.insert(group_key(element));
-            }
+            let (key, other) = split(t);
+            let group = groups.entry(key).or_default();
+            group.others.extend(other);
             if loaded {
                 group.loaded_threads += 1;
                 group.loaded += t.cpu_usage;
@@ -428,48 +683,69 @@ fn group_threads(outcome: &Outcome) -> BTreeMap<String, Group> {
     groups
 }
 
-fn report(cfg: &Config, outcome: &Outcome) {
-    let n = cfg.consumers as f32;
-    let buffers: Vec<u64> = outcome.consumers.iter().map(|c| c.buffers).collect();
-    let idle = outcome.idle.process_cpu_usage;
-    let loaded = outcome.loaded.process_cpu_usage;
-    println!("feed format   : {}", cfg.format);
-    println!("consumer codec: {}", cfg.codec);
-    println!(
-        "consumers     : {} (RTP buffers received: {:?})",
-        cfg.consumers, buffers
-    );
-    println!(
-        "window        : {} s each, after {} s settle",
-        cfg.window, cfg.settle
-    );
-    println!("idle          : {:.1}% of a core", idle);
-    println!("loaded        : {:.1}% of a core", loaded);
-    println!("per consumer  : {:.1}% of a core", (loaded - idle) / n);
-    for line in &outcome.encoders {
-        println!("encoder       : {}", line);
-    }
+fn group_threads(outcome: &Outcome) -> BTreeMap<String, Group> {
+    group_by(outcome, |t| {
+        (group_key(&t.name), t.element_name.as_deref().map(group_key))
+    })
+}
 
-    if !outcome.loaded.per_thread_available {
-        println!("per thread    : not available on this platform");
-        return;
+fn group_elements(outcome: &Outcome) -> BTreeMap<String, Group> {
+    group_by(outcome, |t| {
+        let element = t.element_name.as_deref().map(group_key);
+        (
+            element.unwrap_or_else(|| "-".to_string()),
+            Some(group_key(&t.name)),
+        )
+    })
+}
+
+/// The cost per viewer of the threads whose OS name or registry element
+/// contains `needle`, and which name and element pairs those are.
+fn matching_threads(outcome: &Outcome, needle: &str, consumers: usize) -> (f32, BTreeSet<String>) {
+    let matches = |t: &&ProcessThreadCpu| {
+        t.name.contains(needle)
+            || t.element_name
+                .as_deref()
+                .is_some_and(|e| e.contains(needle))
+    };
+    let idle: f32 = outcome
+        .idle
+        .threads
+        .iter()
+        .filter(matches)
+        .map(|t| t.cpu_usage)
+        .sum();
+    let mut loaded = 0.0;
+    let mut pairs = BTreeSet::new();
+    for t in outcome.loaded.threads.iter().filter(matches) {
+        loaded += t.cpu_usage;
+        pairs.insert(format!(
+            "thread {} / element {}",
+            group_key(&t.name),
+            t.element_name
+                .as_deref()
+                .map(group_key)
+                .unwrap_or_else(|| "-".to_string())
+        ));
     }
-    let mut rows: Vec<(String, Group)> = group_threads(outcome).into_iter().collect();
+    ((loaded - idle) / consumers as f32, pairs)
+}
+
+fn table(out: &mut Vec<String>, groups: BTreeMap<String, Group>, key: &str, other: &str, n: f32) {
     let per_consumer = |g: &Group| (g.loaded - g.idle) / n;
+    let mut rows: Vec<(String, Group)> = groups.into_iter().collect();
     rows.sort_by(|a, b| per_consumer(&b.1).total_cmp(&per_consumer(&a.1)));
-    println!();
-    println!("CPU by thread group, % of a core (100 = one core)");
-    println!(
-        "{:<18} {:>9} {:>9} {:>10} {:>9}  elements",
-        "thread name", "idle", "loaded", "per viewer", "threads"
-    );
+    out.push(format!(
+        "{:<18} {:>9} {:>9} {:>10} {:>9}  {}",
+        key, "idle", "loaded", "per viewer", "threads", other
+    ));
     for (name, g) in &rows {
-        let elements = if g.elements.is_empty() {
+        let others = if g.others.is_empty() {
             "-".to_string()
         } else {
-            g.elements.iter().cloned().collect::<Vec<_>>().join(", ")
+            g.others.iter().cloned().collect::<Vec<_>>().join(", ")
         };
-        println!(
+        out.push(format!(
             "{:<18} {:>9.1} {:>9.1} {:>+10.1} {:>4}->{:<4}  {}",
             name,
             g.idle,
@@ -477,20 +753,161 @@ fn report(cfg: &Config, outcome: &Outcome) {
             per_consumer(g),
             g.idle_threads,
             g.loaded_threads,
-            elements
-        );
+            others
+        ));
     }
-    let unmapped = outcome
-        .loaded
-        .threads
-        .iter()
-        .filter(|t| t.element_name.is_none())
-        .count();
-    println!(
-        "threads with no element in the registry: {} of {} (loaded)",
-        unmapped,
-        outcome.loaded.threads.len()
-    );
+}
+
+/// The host's CPU model and core count.
+fn host() -> String {
+    let model = std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|info| {
+            info.lines()
+                .find(|l| l.starts_with("model name"))
+                .and_then(|l| l.split_once(':'))
+                .map(|(_, model)| model.trim().to_string())
+        })
+        .unwrap_or_else(|| "unknown CPU".to_string());
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    format!("{model}, {cores} cores")
+}
+
+fn received_all(outcome: &Outcome) -> bool {
+    outcome.consumers.iter().all(|c| c.playing && c.buffers > 0)
+}
+
+fn report(cfg: &Config, outcome: &Outcome) -> String {
+    let n = cfg.consumers as f32;
+    let buffers: Vec<u64> = outcome.consumers.iter().map(|c| c.buffers).collect();
+    let idle = outcome.idle.process_cpu_usage;
+    let loaded = outcome.loaded.process_cpu_usage;
+    let asked = cfg.congestion_control.as_deref().unwrap_or("default");
+    let clock_wait = if cfg.webrtcbin_clocksync_off {
+        "off"
+    } else {
+        "on"
+    };
+    let mut out = vec![
+        format!("host          : {}", host()),
+        format!(
+            "input         : {} ({} {}x{} at 30 fps{})",
+            cfg.input.name(),
+            cfg.format,
+            cfg.width,
+            cfg.height,
+            match cfg.input {
+                Input::Raw => String::new(),
+                Input::Encoded => format!(
+                    ", x264enc {ENCODED_BITRATE_KBPS} kbit/s, keyframe every {ENCODED_KEYFRAME_INTERVAL} frames"
+                ),
+            }
+        ),
+        format!(
+            "switch (a)    : congestion-control asked {}, element has {}; rtpgccbwe in sessions: {}",
+            asked, outcome.congestion_control, outcome.rtpgccbwe
+        ),
+        format!(
+            "switch (b)    : webrtcbin clocksync {}; found {}, set sync=false on {}",
+            clock_wait, outcome.clocksync_found, outcome.clocksync_disabled
+        ),
+    ];
+    if !outcome.sessions_watched {
+        out.push(
+            "switch (b)    : NOT AVAILABLE, whepserversink has no consumer-pipeline-created signal"
+                .to_string(),
+        );
+    } else if outcome.clocksync_found == 0 {
+        out.push("switch (b)    : NOT AVAILABLE, no clocksync seen inside webrtcbin".to_string());
+    }
+    out.push(format!("consumer codec: {}", cfg.codec));
+    out.push(format!(
+        "consumers     : {} (RTP buffers received: {:?}, per second in the window: {:?})",
+        cfg.consumers, buffers, outcome.rtp_rates
+    ));
+    out.push(format!(
+        "window        : {} s each, after {} s settle",
+        cfg.window, cfg.settle
+    ));
+    out.push(format!("idle          : {:.1}% of a core", idle));
+    out.push(format!("loaded        : {:.1}% of a core", loaded));
+    out.push(format!(
+        "per consumer  : {:.1}% of a core",
+        (loaded - idle) / n
+    ));
+    for line in &outcome.encoders {
+        out.push(format!("encoder       : {}", line));
+    }
+    for error in &outcome.bus_errors {
+        out.push(format!("server error  : {}", error));
+    }
+
+    let mut groups_of_interest = Vec::new();
+    if outcome.loaded.per_thread_available {
+        out.push(String::new());
+        out.push("CPU by thread group, % of a core (100 = one core)".to_string());
+        table(
+            &mut out,
+            group_threads(outcome),
+            "thread name",
+            "elements",
+            n,
+        );
+        out.push(String::new());
+        out.push("CPU by element in the thread registry".to_string());
+        table(
+            &mut out,
+            group_elements(outcome),
+            "element",
+            "thread names",
+            n,
+        );
+        for needle in ["clocksync", "errorignore"] {
+            let (cost, pairs) = matching_threads(outcome, needle, cfg.consumers);
+            out.push(format!(
+                "{needle} group: {cost:+.1}% per viewer; {}",
+                if pairs.is_empty() {
+                    "no thread or element by that name".to_string()
+                } else {
+                    pairs.into_iter().collect::<Vec<_>>().join(", ")
+                }
+            ));
+            groups_of_interest.push(format!("{needle}={cost:+.1}"));
+        }
+        let unmapped = outcome
+            .loaded
+            .threads
+            .iter()
+            .filter(|t| t.element_name.is_none())
+            .count();
+        out.push(format!(
+            "threads with no element in the registry: {} of {} (loaded)",
+            unmapped,
+            outcome.loaded.threads.len()
+        ));
+    } else {
+        out.push("per thread    : not available on this platform".to_string());
+    }
+    // One line per run with everything a table of runs needs.
+    out.push(format!(
+        "BENCH_RESULT input={} cc={} clocksync={} consumers={} per_viewer={:.1} idle={:.1} loaded={:.1} {} rtp_per_s={:?} rtpgccbwe={} webrtcbin_clocksync_off={}/{} valid={}",
+        cfg.input.name(),
+        outcome.congestion_control,
+        clock_wait,
+        cfg.consumers,
+        (loaded - idle) / n,
+        idle,
+        loaded,
+        groups_of_interest.join(" "),
+        outcome.rtp_rates,
+        outcome.rtpgccbwe,
+        outcome.clocksync_disabled,
+        outcome.clocksync_found,
+        received_all(outcome)
+    ));
+    out.join("\n")
 }
 
 /// A consumer that connected and then received nothing costs the server almost
@@ -498,7 +915,7 @@ fn report(cfg: &Config, outcome: &Outcome) {
 fn assert_consumers_received(outcome: &Outcome) {
     let consumers = &outcome.consumers;
     assert!(
-        consumers.iter().all(|c| c.playing && c.buffers > 0),
+        received_all(outcome),
         "a consumer did not reach PLAYING and receive RTP buffers ({:?}), so the per-consumer figure is not a measurement",
         consumers
     );
@@ -506,10 +923,16 @@ fn assert_consumers_received(outcome: &Outcome) {
 
 #[test]
 #[ignore]
+#[serial_test::serial]
 fn fanout_cpu_per_consumer() {
     common::init_static_plugins();
     strom::gpu::detect_gpu_capabilities();
-    for element in ["whepserversink", "whepclientsrc", "videotestsrc"] {
+    let cfg = Config::from_env();
+    let mut required = vec!["whepserversink", "whepclientsrc", "videotestsrc"];
+    if cfg.input == Input::Encoded {
+        required.extend(["x264enc", "h264parse"]);
+    }
+    for element in required {
         assert!(
             gst::ElementFactory::find(element).is_some(),
             "{} is required for this benchmark",
@@ -517,55 +940,50 @@ fn fanout_cpu_per_consumer() {
         );
     }
 
-    let cfg = Config {
-        format: env_or("STROM_BENCH_FORMAT", "RGBA"),
-        codec: env_or("STROM_BENCH_CODEC", "H264"),
-        consumers: env_or("STROM_BENCH_CONSUMERS", "2").parse().unwrap(),
-        width: 1920,
-        height: 1080,
-        settle: env_or("STROM_BENCH_SETTLE", "10").parse().unwrap(),
-        window: env_or("STROM_BENCH_WINDOW", "15").parse().unwrap(),
-    };
     let outcome = run(&cfg);
-    report(&cfg, &outcome);
+    println!("{}", report(&cfg, &outcome));
     assert_consumers_received(&outcome);
 }
 
 /// One consumer for a few seconds on a small feed. Asserts that the consumer
 /// reached PLAYING and received data, and that the report has a thread with CPU
-/// use above zero, so a session that never connects cannot pass.
-#[test]
-fn whep_smoke() {
+/// use above zero, so a session that never connects cannot pass. `None` if it
+/// skipped.
+fn smoke(input: Input) -> Option<Outcome> {
     // Per-thread numbers, and the CI image that has the encoder, are Linux.
     if !cfg!(target_os = "linux") {
-        eprintln!("SKIP: the WHEP bench smoke test runs on Linux only");
-        return;
+        common::skip_notice("SKIP: the WHEP bench smoke test runs on Linux only");
+        return None;
     }
     let required = [
         "whepserversink",
         "whepclientsrc",
         "videotestsrc",
         "x264enc",
+        "h264parse",
         "nicesrc",
         "nicesink",
     ];
     common::init_static_plugins();
     strom::gpu::detect_gpu_capabilities();
     if !common::plugins_available(&required) {
-        return;
+        return None;
     }
 
     let cfg = Config {
+        input,
         format: "I420".to_string(),
         codec: "H264".to_string(),
         consumers: 1,
         width: 640,
         height: 360,
+        congestion_control: None,
+        webrtcbin_clocksync_off: false,
         settle: 2,
         window: 3,
     };
     let outcome = run(&cfg);
-    report(&cfg, &outcome);
+    println!("{}", report(&cfg, &outcome));
 
     assert_consumers_received(&outcome);
     assert!(
@@ -594,5 +1012,36 @@ fn whep_smoke() {
         with_element,
         "no thread sampled under load has an element from the thread registry; groups: {:?}, threads: {:?}",
         group_names, outcome.loaded.threads
+    );
+    Some(outcome)
+}
+
+#[test]
+#[serial_test::serial]
+fn whep_smoke() {
+    smoke(Input::Raw);
+}
+
+/// The encoded input reaches a consumer, and nothing encodes it again.
+#[test]
+#[serial_test::serial]
+fn whep_smoke_encoded() {
+    let Some(outcome) = smoke(Input::Encoded) else {
+        return;
+    };
+    assert!(
+        outcome.encoders.is_empty(),
+        "webrtcsink set up an encoder for H.264 input: {:?}",
+        outcome.encoders
+    );
+    // Written past libtest's capture, so the CI log shows that it ran.
+    let _ = writeln!(
+        std::io::stderr(),
+        "whep_smoke_encoded ran: RTP buffers received {:?}",
+        outcome
+            .consumers
+            .iter()
+            .map(|c| c.buffers)
+            .collect::<Vec<_>>()
     );
 }

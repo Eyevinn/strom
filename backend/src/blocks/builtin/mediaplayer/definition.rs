@@ -9,8 +9,8 @@ use strom_types::mediaplayer::{
     READ_AHEAD_PROPERTY, SOURCE_PROPERTY,
 };
 use strom_types::mediaplayer::{
-    AUDIO_PROPERTY, FOLLOW_LIVE_PROPERTY, JOG_GRID_PROPERTY, LAYOUT_CHANGES_PROPERTY,
-    LIVE_MARGIN_PROPERTY, OFFSET_MS_PROPERTY, START_MODE_PROPERTY,
+    AUDIO_OUT_TRACKS_PROPERTY, AUDIO_PROPERTY, FOLLOW_LIVE_PROPERTY, JOG_GRID_PROPERTY,
+    LAYOUT_CHANGES_PROPERTY, LIVE_MARGIN_PROPERTY, OFFSET_MS_PROPERTY, START_MODE_PROPERTY,
 };
 use strom_types::{MediaType, PropertyValue};
 
@@ -248,6 +248,18 @@ pub fn media_player_definition() -> BlockDefinition {
                 property_type: PropertyType::Bool,
                 default_value: Some(PropertyValue::Bool(false)),
                 mapping: block_mapping(AUDIO_PROPERTY),
+                live: false,
+                persist: None,
+                visible_when: in_modes(&[PlayerMode::Timeline]),
+            },
+            ExposedProperty {
+                name: AUDIO_OUT_TRACKS_PROPERTY.to_string(),
+                label: "Audio Track Pads".to_string(),
+                description: "Extra pads audio_out_0, audio_out_1, ...: track k alone on pad k (0..8, 0 = off). Needs Audio on. Not with offline pacing."
+                    .to_string(),
+                property_type: PropertyType::UInt,
+                default_value: Some(PropertyValue::UInt(0)),
+                mapping: block_mapping(AUDIO_OUT_TRACKS_PROPERTY),
                 live: false,
                 persist: None,
                 visible_when: in_modes(&[PlayerMode::Timeline]),
@@ -608,6 +620,7 @@ mod tests {
                 "live_margin_ms",
                 "follow_live",
                 "audio",
+                "audio_out_tracks",
                 "layout_changes",
                 "jog_grid",
                 "start_mode",
