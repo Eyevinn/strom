@@ -1,6 +1,8 @@
 //! WHIP Input inactivity watchdog: reaps a session that stops producing usable media.
 
-use crate::whip_session_manager::{SessionActivity, SessionCleanupRequest, StallSide, DECODE_GRACE};
+use crate::whip_session_manager::{
+    SessionActivity, SessionCleanupRequest, StallSide, DECODE_GRACE,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use strom_types::WhipSessionEndReason;
