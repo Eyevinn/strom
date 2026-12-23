@@ -1094,6 +1094,7 @@ mod tests {
         assert!(REPLAY_FEATURES.contains(&"audio_out_tracks"));
         assert!(REPLAY_FEATURES.contains(&"still"));
         assert!(REPLAY_FEATURES.contains(&"clip_source"));
+        assert!(REPLAY_FEATURES.contains(&"clip_audio_tracks"));
     }
 
     #[test]
