@@ -1646,6 +1646,170 @@ mod tests {
         );
     }
 
+    /// Real-time playback of the source `av` under `root`, in the shape of
+    /// the export test above, lacking the frames `missing` (numbers on the
+    /// axis): play frames 95 to 229 at 1x and check the frame each tick showed.
+    /// A tick is told by its PTS, so a late tick that was skipped changes no
+    /// expectation.
+    fn check_real_time_playback(root: &std::path::Path, missing: &[std::ops::Range<u64>]) {
+        const BASE: u64 = 1_800_000_000_000_000_000;
+        const FRAME: u64 = 20_000_000;
+        const FIRST: u64 = 95;
+        const END: u64 = 230;
+        let flow_id = Uuid::new_v4();
+        let props = props(&[
+            ("_media_path", st(root.to_str().unwrap())),
+            ("_flow_id", st(&flow_id.to_string())),
+            (SOURCE_PROPERTY, st("av")),
+            (GROUP_PROPERTY, st("g")),
+        ]);
+        let built = build("real_time_test", &props, SessionThreadConfig::new()).unwrap();
+        let pipeline = gst::Pipeline::new();
+        let mut elements = HashMap::new();
+        for (id, e) in &built.elements {
+            pipeline.add(e).unwrap();
+            elements.insert(id.clone(), e.clone());
+        }
+        for (a, b) in &built.internal_links {
+            elements[&a.element_id]
+                .link_pads(
+                    a.pad_name.as_deref(),
+                    &elements[&b.element_id],
+                    b.pad_name.as_deref(),
+                )
+                .unwrap();
+        }
+        let sink = gst_app::AppSink::builder()
+            .caps(&gst::Caps::builder("video/x-raw").build())
+            .sync(false)
+            .build();
+        pipeline.add(&sink).unwrap();
+        elements["real_time_test:video_out"].link(&sink).unwrap();
+        let bus = pipeline.bus().unwrap();
+        let handler = (built.bus_message_handler.unwrap())(
+            &bus,
+            flow_id,
+            crate::events::EventBroadcaster::default(),
+        );
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let tl = timeline::get(flow_id, "g").unwrap();
+        let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
+        // (PTS, TAI of the frame shown)
+        let pull = || {
+            let s = sink
+                .try_pull_sample(gst::ClockTime::from_seconds(10))
+                .expect("no picture");
+            let b = s.buffer().unwrap();
+            let tai = b
+                .iter_meta::<gst::ReferenceTimestampMeta>()
+                .find(|m| m.reference().can_intersect(&tai_caps))
+                .map(|m| m.timestamp().nseconds())
+                .unwrap();
+            (b.pts().unwrap().nseconds(), tai)
+        };
+        // Until the picture of `frame` goes out.
+        let wait_for = |frame: u64| {
+            let t0 = std::time::Instant::now();
+            while pull().1 != BASE + frame * FRAME {
+                assert!(t0.elapsed().as_secs() < 20, "frame {} not shown", frame);
+            }
+        };
+        let cmd = |v: serde_json::Value| {
+            tl.apply(timeline::parse_command(v).unwrap()).unwrap();
+        };
+        let t = |frame: u64| (BASE + frame * FRAME).to_string();
+        // A picture first, so the media is there.
+        pull();
+        cmd(serde_json::json!({"cmd": "cue", "in": {"t": t(FIRST)}, "out": {"t": t(END)}}));
+        wait_for(FIRST);
+        // Give the segments ahead time to decode.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        // Start play exactly on an output tick, half a second ahead.
+        let play_rt = timeline::tick_rt(tl.now_rt() / FRAME as i64 + 25, 50, 1);
+        tl.apply_at(
+            timeline::parse_command(serde_json::json!({"cmd": "play"}))
+                .unwrap()
+                .command,
+            play_rt,
+        )
+        .unwrap();
+        assert!(
+            tl.now_rt() < play_rt,
+            "the runner took over 0.5 s to apply play"
+        );
+        let play_rt = play_rt as u64;
+        let end_rt = play_rt + (END - FIRST) * FRAME;
+        let mut ticks = 0;
+        let mut before = BASE + FIRST * FRAME;
+        loop {
+            let (pts, tai) = pull();
+            if pts >= end_rt {
+                break;
+            }
+            if pts >= play_rt {
+                let frame = FIRST + (pts - play_rt) / FRAME;
+                if missing.iter().any(|r| r.contains(&frame)) {
+                    assert_eq!(tai, before, "picture held over missing frame {}", frame);
+                } else {
+                    assert_eq!(tai, BASE + frame * FRAME, "picture at frame {}", frame);
+                }
+                ticks += 1;
+            }
+            before = tai;
+        }
+        assert!(ticks >= 100, "only {} of {} ticks seen", ticks, END - FIRST);
+        // Paused on the two frames that are not there when `tsdemux` moves
+        // the times behind the first hole, so that a skipped tick above
+        // cannot hide that.
+        for frame in [132, 199] {
+            cmd(serde_json::json!({"cmd": "seek", "to": {"t": t(frame)}, "speed": 0}));
+            wait_for(frame);
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        bus.disconnect(handler);
+    }
+
+    /// Real-time playback over segments with missing frames shows each frame
+    /// there is at its own time, after a hole too, and holds the picture over
+    /// the missing ones (#1666).
+    #[test]
+    fn real_time_playback_keeps_frame_times_behind_missing_frames() {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let size = (320, 240);
+        let missing = [(1, 6..30), (2, 5..25)];
+        if write_av_segments_shaped(root.path(), "av", 440, size, (50, 2), &missing).is_none() {
+            skip_for_missing_elements("the AAC elements");
+            return;
+        }
+        // The same frames, counted from the start of the axis.
+        check_real_time_playback(root.path(), &[106..130, 205..225]);
+    }
+
+    /// Segments with no frame missing are demuxed as they are stored, and
+    /// real-time playback shows every frame at its own time.
+    #[test]
+    fn real_time_playback_of_complete_segments_is_unchanged() {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let size = (320, 240);
+        if write_av_segments_shaped(root.path(), "av", 440, size, (50, 2), &[]).is_none() {
+            skip_for_missing_elements("the AAC elements");
+            return;
+        }
+        for i in 0..4 {
+            let path = root.path().join(format!("av/seg_{}.ts", i));
+            let ts = std::sync::Arc::new(std::fs::read(path).unwrap());
+            let read = super::pcr::bridge_pcr_holes(std::sync::Arc::clone(&ts));
+            assert!(
+                std::sync::Arc::ptr_eq(&ts, &read),
+                "segment {} was rewritten",
+                i
+            );
+        }
+        check_real_time_playback(root.path(), &[]);
+    }
+
     /// A clip whose in point is on missing frames, in the middle of a segment
     /// or in its missing tail, shows the first frame that exists for them,
     /// never one from before the clip.

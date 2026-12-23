@@ -372,7 +372,8 @@ workaround can go once we move past that version.
 
 ### `tsdemux`: timestamps move early behind a hole in the PCR
 - **Seen on:** GStreamer 1.22.0 (Debian 12). The same frames came out wrong on Strom's Linux
-  CI (GStreamer 1.28) and on a beta build (1.28.2).
+  CI (GStreamer 1.28). A beta build (1.28.2) showed a matching shift; that this is its cause
+  is a guess, its segments' PCR layout was not read.
 - **Symptom:** MPEG-TS from `appsrc format=bytes` with a continuous PCR that has a step over
   about 500 ms (`mpegtsmux` writes it on the video packets, so missing video leaves one).
   Every stream comes out early behind it. 50 fps H.264 with 24 frames missing (520 ms
