@@ -8,6 +8,7 @@
 //! via a background task that receives cleanup requests through an mpsc channel.
 
 use crate::blocks::DynamicWebrtcbinStore;
+use crate::events::EventBroadcaster;
 use crate::gst::keyframe_request::VideoDamage;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -17,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use strom_types::block::StreamMode;
+use strom_types::{FlowId, StromEvent, WhipSessionEndReason};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
@@ -37,6 +39,9 @@ pub struct SlotDecodebin {
 /// Stores everything needed to create a new whipserversrc for each session,
 /// including per-slot appsrc references for the media bridge.
 pub struct WhipEndpointConfig {
+    /// The flow the endpoint belongs to, set when the endpoint is registered.
+    /// Block ids are unique only within it.
+    pub flow_id: FlowId,
     pub instance_id: String,
     pub endpoint_id: String,
     pub mode: StreamMode,
@@ -129,12 +134,57 @@ const INPUT_RESTART: u8 = 2;
 ///   tokio worker holding the endpoint's slot lock.
 ///
 /// If the pad never goes idle (a chain stalled downstream, #906), the work
-/// waits, as before, and nothing else does.
+/// would wait for ever. A claim's restart is therefore timed: if it has not
+/// run `INPUT_RESTART_BOUND` after the claim, `expire` logs it and flushes the
+/// slot's decoder, contained before the slot's output tee, so the stalled
+/// chain unwinds and the pad goes idle. A consumer stalled past the tee is out
+/// of reach of that flush; there the warning is all that happens.
+///
+/// The flush and the restart never overlap: the flush holds `unstick`, and
+/// `run` takes it, for at most `UNSTICK_WAIT_BOUND`, before it unlinks and
+/// replaces the decodebin. The first
+/// version of this fix let them overlap, and its test failed 4 of 6 runs in CI
+/// (#1515); that overlap is the suspected cause, not a shown one.
 #[derive(Default)]
 pub struct SlotInputWork {
     pending: AtomicU8,
     armed: AtomicBool,
+    /// Counts the claims that queued a restart. A watchdog only acts for the
+    /// claim that started it.
+    claims: AtomicU64,
+    /// Claims whose restart had not run within `INPUT_RESTART_BOUND`.
+    expired: AtomicU64,
+    /// Held for the whole of a decoder flush (`flush_slot_decoder`). The flush
+    /// can wait for a stalled consumer, so a later claim does not start a
+    /// second one behind it (`try_lock`), and `run` takes the lock first, so
+    /// the decoder restart never runs while a flush is still going into the
+    /// decodebin it replaces.
+    unstick: Mutex<()>,
+    /// The bound in milliseconds when it is not `INPUT_RESTART_BOUND`; 0 for
+    /// the default. Set by tests only, so a repeat run needs seconds, not
+    /// minutes.
+    bound_ms: AtomicU64,
 }
+
+/// How long a claim's decoder restart may stay queued before it is logged and
+/// the decoder side is flushed (#906).
+///
+/// The restart runs at the next gap between buffers on the slot's appsrc, so
+/// normally within a frame interval of the claim, and the publisher's ICE and
+/// DTLS setup comes before its first packet. A second is already long for
+/// that; three leaves room for a loaded machine without a false alarm, and is
+/// still short next to a publisher's wait for a first picture, which is what a
+/// stalled slot costs it.
+pub const INPUT_RESTART_BOUND: Duration = Duration::from_secs(3);
+
+/// How long `run` waits, with the pad blocked, for a decoder flush in flight
+/// before it gives up and leaves its work queued (#906). Longer than a flush
+/// normally takes (it ends as soon as the stream lock is free), short enough
+/// that a publisher is not left without a picture behind a stalled consumer.
+const UNSTICK_WAIT_BOUND: Duration = Duration::from_secs(2);
+
+/// How often `lock_unstick` polls the lock.
+const UNSTICK_POLL: Duration = Duration::from_millis(10);
 
 /// A slot's `SlotInputWork`, one per input.
 #[derive(Default)]
@@ -144,6 +194,19 @@ pub struct SlotInputs {
 }
 
 impl SlotInputWork {
+    /// Use `bound` instead of `INPUT_RESTART_BOUND` for later claims. For tests.
+    pub fn set_restart_bound(&self, bound: Duration) {
+        let ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX).max(1);
+        self.bound_ms.store(ms, Ordering::SeqCst);
+    }
+
+    fn restart_bound(&self) -> Duration {
+        match self.bound_ms.load(Ordering::SeqCst) {
+            0 => INPUT_RESTART_BOUND,
+            ms => Duration::from_millis(ms),
+        }
+    }
+
     /// Queue `ops` on the input fed by `appsrc`. `restart` is the slot's
     /// decodebins that `INPUT_RESTART` restarts; it only touches one fed by
     /// this appsrc.
@@ -155,6 +218,9 @@ impl SlotInputWork {
         ops: u8,
     ) {
         self.pending.fetch_or(ops, Ordering::SeqCst);
+        if ops & INPUT_RESTART != 0 {
+            self.watch_restart(appsrc, restart.clone(), slot);
+        }
         if self.armed.swap(true, Ordering::SeqCst) {
             // The installed probe runs it.
             return;
@@ -207,6 +273,107 @@ impl SlotInputWork {
         });
     }
 
+    /// Number of claims whose restart was still queued `INPUT_RESTART_BOUND`
+    /// after the claim.
+    pub fn expired_restarts(&self) -> u64 {
+        self.expired.load(Ordering::SeqCst)
+    }
+
+    /// Start the timer for a claim's restart. A thread of its own that holds
+    /// only weak references: it must not keep the appsrc or a decodebin alive,
+    /// and it never touches the slot lock the claim is made under.
+    fn watch_restart(
+        self: &Arc<Self>,
+        appsrc: &gst_app::AppSrc,
+        restart: Vec<gst::glib::WeakRef<gst::Element>>,
+        slot: usize,
+    ) {
+        let claim = self.claims.fetch_add(1, Ordering::SeqCst) + 1;
+        let work = self.clone();
+        let appsrc_weak = appsrc.downgrade();
+        let bound = self.restart_bound();
+        let spawned = std::thread::Builder::new()
+            .name(format!("whip-slot{}-watch", slot))
+            .spawn(move || {
+                std::thread::sleep(bound);
+                work.expire(claim, &appsrc_weak, &restart, slot);
+            });
+        if let Err(e) = spawned {
+            error!(
+                "WhipEndpointConfig: Cannot start the restart timer for slot {}: {}",
+                slot, e
+            );
+        }
+    }
+
+    /// The timer of `claim` ran out. If the claim's restart is still queued,
+    /// say so and flush the slot's decoder; see `flush_slot_decoder`.
+    fn expire(
+        &self,
+        claim: u64,
+        appsrc: &gst::glib::WeakRef<gst_app::AppSrc>,
+        restart: &[gst::glib::WeakRef<gst::Element>],
+        slot: usize,
+    ) {
+        if self.claims.load(Ordering::SeqCst) != claim
+            || self.pending.load(Ordering::SeqCst) & INPUT_RESTART == 0
+        {
+            // Done, or a later claim has its own timer.
+            return;
+        }
+        let Some(appsrc) = appsrc.upgrade() else {
+            // Pipeline already torn down.
+            return;
+        };
+        self.expired.fetch_add(1, Ordering::SeqCst);
+        // The pipeline is named after its flow; the appsrc after its block and slot.
+        let flow = appsrc
+            .parent()
+            .map(|p| p.name().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        warn!(
+            "WhipEndpointConfig: Decoder restart for slot {} not run {:?} after the claim \
+             (flow pipeline {}, input {}): the slot's video chain is not going idle, \
+             flushing the decoder",
+            slot,
+            self.restart_bound(),
+            flow,
+            appsrc.name()
+        );
+        let _flushing = match self.unstick.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                debug!(
+                    "WhipEndpointConfig: Decoder flush for slot {} a flush or restart is already running, \
+                     not starting another",
+                    slot
+                );
+                return;
+            }
+        };
+        flush_slot_decoder(&appsrc, restart, slot);
+    }
+
+    /// Wait for `unstick` for at most `bound`, polling with `try_lock`. `None`
+    /// if a flush or restart still holds it then.
+    fn lock_unstick(&self, bound: Duration) -> Option<std::sync::MutexGuard<'_, ()>> {
+        use std::sync::TryLockError;
+        let deadline = Instant::now() + bound;
+        loop {
+            match self.unstick.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(UNSTICK_POLL);
+                }
+            }
+        }
+    }
+
     /// Run the queued work, and any queued while it ran, with the input's pad
     /// blocked by the probe `schedule` installed.
     fn run(
@@ -216,6 +383,36 @@ impl SlotInputWork {
         restart: &[gst::glib::WeakRef<gst::Element>],
         slot: usize,
     ) {
+        self.run_within(UNSTICK_WAIT_BOUND, appsrc, src, restart, slot);
+    }
+
+    /// `run`, waiting at most `unstick_bound` for a decoder flush in flight.
+    ///
+    /// The pad is blocked all that time, so the wait is bounded. On giving up
+    /// the work stays queued (`pending` is not touched) and the probe is let
+    /// go: the pad runs again, and the next `schedule`, a new claim or the
+    /// slot's release, arms a new probe that picks the work up. The slot is
+    /// then in the state it would have been in had the pad never gone idle.
+    fn run_within(
+        &self,
+        unstick_bound: Duration,
+        appsrc: Option<&gst_app::AppSrc>,
+        src: &gst::Pad,
+        restart: &[gst::glib::WeakRef<gst::Element>],
+        slot: usize,
+    ) {
+        // A decoder flush from an overdue claim may still be going into the
+        // decodebin that INPUT_RESTART replaces. Wait for it: the restart's
+        // unlink and NULL must not race a flush event travelling through.
+        let Some(_no_flush) = self.lock_unstick(unstick_bound) else {
+            warn!(
+                "WhipEndpointConfig: Slot {} input work not run: a decoder flush was still \
+                 going {:?} after the pad was blocked; leaving it queued and releasing the pad",
+                slot, unstick_bound
+            );
+            self.armed.store(false, Ordering::SeqCst);
+            return;
+        };
         loop {
             let ops = self.pending.swap(0, Ordering::SeqCst);
             if ops & INPUT_FLUSH != 0 {
@@ -276,6 +473,50 @@ fn flush_slot_appsrc(appsrc: &gst_app::AppSrc, src: &gst::Pad, slot: usize) {
         appsrc.name(),
         slot,
         queued
+    );
+}
+
+/// Unstick a slot's decoder chain that keeps the appsrc's pad from going idle.
+///
+/// The flush goes in through the appsrc, as in `flush_slot_appsrc`, but is let
+/// into the decodebin: flush-start sets its pads flushing, which wakes a
+/// streaming thread held in or behind the decoder, and flush-stop makes them
+/// accept data again. A probe on each peer of a decodebin's source pad, the
+/// slot's output tee, drops the flush events there: past the tee they would
+/// flush every consumer of the flow, and a flush on a live consumer is a
+/// glitch in the output. The decoder's sticky events are re-sent on the next
+/// buffer, and the queued restart replaces the decoder when the pad goes idle.
+///
+/// The flush-stop waits for the appsrc's stream lock. A thread stalled in a
+/// consumer past the tee does not release it, so this can wait until that
+/// consumer moves; it runs on the timer's own thread, and takes nothing the
+/// pipeline or the slot lock needs. The probes stay until it returns.
+fn flush_slot_decoder(
+    appsrc: &gst_app::AppSrc,
+    decodebins: &[gst::glib::WeakRef<gst::Element>],
+    slot: usize,
+) {
+    let mut contained: Vec<(gst::Pad, gst::PadProbeId)> = Vec::new();
+    for decodebin in decodebins.iter().filter_map(|d| d.upgrade()) {
+        for out in decodebin.src_pads() {
+            if let Some(peer) = out.peer() {
+                if let Some(id) = peer.add_probe(gst::PadProbeType::EVENT_FLUSH, |_, _| {
+                    gst::PadProbeReturn::Handled
+                }) {
+                    contained.push((peer, id));
+                }
+            }
+        }
+    }
+    appsrc.send_event(gst::event::FlushStart::new());
+    appsrc.send_event(gst::event::FlushStop::new(false));
+    for (peer, id) in contained {
+        peer.remove_probe(id);
+    }
+    debug!(
+        "WhipEndpointConfig: Flushed the decoder of {} for slot {}",
+        appsrc.name(),
+        slot
     );
 }
 
@@ -487,6 +728,7 @@ impl WhipEndpointConfig {
 impl WhipEndpointConfig {
     pub(crate) fn for_tests(endpoint_id: &str, max_sessions: usize) -> Self {
         WhipEndpointConfig {
+            flow_id: FlowId::from_u128(0x1100),
             instance_id: "whip-input".to_string(),
             endpoint_id: endpoint_id.to_string(),
             mode: StreamMode::AudioVideo,
@@ -524,8 +766,10 @@ impl WhipEndpointConfig {
 pub struct SessionCleanupRequest {
     /// The internal port uniquely identifying the session
     pub port: u16,
-    /// Why the session is being cleaned up
+    /// Why the session is being cleaned up, for the log
     pub reason: String,
+    /// Why the session ended, as `WhipSessionEnded` reports it
+    pub end_reason: WhipSessionEndReason,
 }
 
 /// One stream of buffers, reduced to when its first and most recent buffer went
@@ -1034,6 +1278,10 @@ struct WhipSession {
     endpoint_id: String,
     /// The slot index assigned to this session
     slot: usize,
+    /// The flow and block of the endpoint, kept here because the endpoint is
+    /// unregistered before the last sessions of a stopping flow are removed
+    flow_id: FlowId,
+    block_id: String,
     /// Set once the session is finished, by whichever path tears it down.
     /// Stops the session's inactivity watchdog thread and suppresses duplicate
     /// cleanup requests. Shared with the callbacks in `whip.rs`.
@@ -1099,6 +1347,8 @@ pub struct WhipSessionManager {
     /// ephemeral range and are recycled, so a mark that is never claimed must not
     /// poison a later, unrelated session that happens to be given the same port.
     pending_cleanup_ports: Mutex<HashMap<u16, Instant>>,
+    /// Where `WhipSessionStarted` and `WhipSessionEnded` are sent
+    events: EventBroadcaster,
 }
 
 /// How long a pending-cleanup mark stays valid. The window it has to cover is the
@@ -1169,7 +1419,13 @@ struct IdlestSession {
 }
 
 impl WhipSessionManager {
+    /// A manager whose session events nobody listens to.
     pub fn new() -> Self {
+        Self::with_events(EventBroadcaster::default())
+    }
+
+    /// A manager that reports session starts and ends on `events`.
+    pub fn with_events(events: EventBroadcaster) -> Self {
         let (cleanup_tx, cleanup_rx) = mpsc::unbounded_channel();
         Self {
             endpoints: RwLock::new(HashMap::new()),
@@ -1177,6 +1433,7 @@ impl WhipSessionManager {
             cleanup_tx,
             cleanup_rx: Mutex::new(Some(cleanup_rx)),
             pending_cleanup_ports: Mutex::new(HashMap::new()),
+            events,
         }
     }
 
@@ -1217,7 +1474,7 @@ impl WhipSessionManager {
             );
 
             // Try to find and remove the session by port
-            let removed = manager.remove_session_by_port(req.port);
+            let removed = manager.remove_session_by_port(req.port, req.end_reason);
 
             match removed {
                 Some((resource_id, element, session_pipeline, endpoint_id, _port, slot)) => {
@@ -1367,6 +1624,15 @@ impl WhipSessionManager {
             "WhipSessionManager: Registering session '{}' on port {} for endpoint '{}' (slot {})",
             resource_id, port, endpoint_id, slot
         );
+        let flow_id = config.flow_id;
+        let block_id = config.instance_id.clone();
+        let started = StromEvent::WhipSessionStarted {
+            flow_id,
+            block_id: block_id.clone(),
+            endpoint_id: endpoint_id.clone(),
+            session_id: resource_id.clone(),
+            slot,
+        };
         let mut sessions = self.sessions.write().unwrap();
         sessions.insert(
             resource_id,
@@ -1376,10 +1642,15 @@ impl WhipSessionManager {
                 session_pipeline,
                 endpoint_id,
                 slot,
+                flow_id,
+                block_id,
                 cleanup_sent,
                 activity,
             },
         );
+        // Sent under the sessions lock, so it cannot follow this session's
+        // `WhipSessionEnded`. Sending never blocks.
+        self.events.broadcast(started);
         true
     }
 
@@ -1467,6 +1738,7 @@ impl WhipSessionManager {
                     );
                     let _ = self.cleanup_tx.send(SessionCleanupRequest {
                         port: candidate.port,
+                        end_reason: WhipSessionEndReason::Displaced,
                         reason: format!(
                             "displaced by a new client after {} ms without usable media: {}",
                             idle_ms, side
@@ -1595,16 +1867,41 @@ impl WhipSessionManager {
         sessions.get(resource_id).map(|s| s.port)
     }
 
-    /// Remove a session and return (element, session_pipeline, endpoint_id, port, slot) for teardown.
+    /// Take a session out of the map. Every teardown path releases its session
+    /// here and nowhere else, which is what makes `WhipSessionEnded` go out
+    /// exactly once per session. Stops the session's watchdog.
+    fn release_session(
+        &self,
+        sessions: &mut HashMap<String, WhipSession>,
+        resource_id: &str,
+        reason: WhipSessionEndReason,
+    ) -> Option<WhipSession> {
+        let session = sessions.remove(resource_id)?;
+        session.cleanup_sent.store(true, Ordering::SeqCst);
+        self.events.broadcast(StromEvent::WhipSessionEnded {
+            flow_id: session.flow_id,
+            block_id: session.block_id.clone(),
+            endpoint_id: session.endpoint_id.clone(),
+            session_id: resource_id.to_string(),
+            slot: session.slot,
+            reason,
+        });
+        Some(session)
+    }
+
+    /// Remove a session on the client's WHIP DELETE and return
+    /// (element, session_pipeline, endpoint_id, port, slot) for teardown.
     pub fn remove_session(
         &self,
         resource_id: &str,
     ) -> Option<(gst::Element, gst::Pipeline, String, u16, usize)> {
         let mut sessions = self.sessions.write().unwrap();
-        sessions.remove(resource_id).map(|s| {
-            s.cleanup_sent.store(true, Ordering::SeqCst);
-            (s.element, s.session_pipeline, s.endpoint_id, s.port, s.slot)
-        })
+        self.release_session(
+            &mut sessions,
+            resource_id,
+            WhipSessionEndReason::ClientDelete,
+        )
+        .map(|s| (s.element, s.session_pipeline, s.endpoint_id, s.port, s.slot))
     }
 
     /// Remove a session by its internal port (reverse lookup for auto-cleanup).
@@ -1612,28 +1909,22 @@ impl WhipSessionManager {
     fn remove_session_by_port(
         &self,
         port: u16,
+        reason: WhipSessionEndReason,
     ) -> Option<(String, gst::Element, gst::Pipeline, String, u16, usize)> {
         let mut sessions = self.sessions.write().unwrap();
         let resource_id = sessions
             .iter()
             .find(|(_, s)| s.port == port)
-            .map(|(k, _)| k.clone());
-
-        if let Some(rid) = resource_id {
-            sessions.remove(&rid).map(|s| {
-                s.cleanup_sent.store(true, Ordering::SeqCst);
-                (
-                    rid,
-                    s.element,
-                    s.session_pipeline,
-                    s.endpoint_id,
-                    s.port,
-                    s.slot,
-                )
-            })
-        } else {
-            None
-        }
+            .map(|(k, _)| k.clone())?;
+        let s = self.release_session(&mut sessions, &resource_id, reason)?;
+        Some((
+            resource_id,
+            s.element,
+            s.session_pipeline,
+            s.endpoint_id,
+            s.port,
+            s.slot,
+        ))
     }
 
     /// Remove all sessions for a given endpoint (called during pipeline stop).
@@ -1649,12 +1940,15 @@ impl WhipSessionManager {
 
         let mut result = Vec::new();
         for resource_id in &resource_ids {
-            if let Some(session) = sessions.remove(resource_id) {
+            if let Some(session) = self.release_session(
+                &mut sessions,
+                resource_id,
+                WhipSessionEndReason::FlowStopped,
+            ) {
                 info!(
                     "WhipSessionManager: Removing session '{}' for endpoint '{}'",
                     resource_id, endpoint_id
                 );
-                session.cleanup_sent.store(true, Ordering::SeqCst);
                 result.push((session.session_pipeline, session.element));
             }
         }
@@ -1741,6 +2035,60 @@ impl Default for WhipSessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `run_within` with a decoder flush in flight (`unstick` held) waits for
+    /// the bound, then leaves the work queued and the slot's probe disarmed.
+    /// With the flush done, the same call runs the work.
+    #[test]
+    fn run_gives_up_on_a_flush_in_flight_and_keeps_the_work_queued() {
+        let _ = gst::init();
+        let work = SlotInputWork::default();
+        let pad = gst::Pad::builder(gst::PadDirection::Src).build();
+        work.pending.store(INPUT_RESTART, Ordering::SeqCst);
+        work.armed.store(true, Ordering::SeqCst);
+
+        let flushing = work.unstick.lock().unwrap();
+        let started = Instant::now();
+        work.run_within(Duration::from_millis(100), None, &pad, &[], 0);
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(100),
+            "gave up early: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "waited too long: {waited:?}"
+        );
+        assert_eq!(work.pending.load(Ordering::SeqCst), INPUT_RESTART);
+        assert!(!work.armed.load(Ordering::SeqCst));
+        drop(flushing);
+
+        work.armed.store(true, Ordering::SeqCst);
+        work.run_within(Duration::from_millis(100), None, &pad, &[], 0);
+        assert_eq!(work.pending.load(Ordering::SeqCst), 0);
+    }
+
+    /// A flush that ends within the bound is waited for, and the work runs.
+    #[test]
+    fn run_waits_for_a_flush_that_ends_within_the_bound() {
+        let _ = gst::init();
+        let work = Arc::new(SlotInputWork::default());
+        let pad = gst::Pad::builder(gst::PadDirection::Src).build();
+        work.pending.store(INPUT_RESTART, Ordering::SeqCst);
+        work.armed.store(true, Ordering::SeqCst);
+
+        let flusher = work.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let flush = std::thread::spawn(move || {
+            let _flushing = flusher.unstick.lock().unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        held_rx.recv().unwrap();
+        work.run_within(Duration::from_secs(10), None, &pad, &[], 0);
+        flush.join().unwrap();
+        assert_eq!(work.pending.load(Ordering::SeqCst), 0);
+    }
 
     fn dummy_session() -> (gst::Element, gst::Pipeline, Arc<AtomicBool>) {
         let _ = gst::init();
@@ -2002,7 +2350,9 @@ mod tests {
         let manager = WhipSessionManager::new();
         let cleanup_sent = register(&manager, "resource-b", 40002);
 
-        assert!(manager.remove_session_by_port(40002).is_some());
+        assert!(manager
+            .remove_session_by_port(40002, WhipSessionEndReason::IceFailed)
+            .is_some());
 
         assert!(
             cleanup_sent.load(Ordering::SeqCst),
@@ -2021,6 +2371,125 @@ mod tests {
             cleanup_sent.load(Ordering::SeqCst),
             "flow stop must stop the session's watchdog"
         );
+    }
+
+    /// The session events sent since the last call.
+    fn drain(rx: &mut tokio::sync::broadcast::Receiver<StromEvent>) -> Vec<StromEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    /// Assert that `events` is exactly one `WhipSessionEnded` of `session_id`
+    /// on the test endpoint, for `expected`.
+    fn assert_ended(events: &[StromEvent], session_id: &str, expected: WhipSessionEndReason) {
+        match events {
+            [StromEvent::WhipSessionEnded {
+                flow_id,
+                block_id,
+                endpoint_id,
+                session_id: ended,
+                slot,
+                reason,
+            }] => {
+                assert_eq!(*flow_id, FlowId::from_u128(0x1100));
+                assert_eq!(block_id, "whip-input");
+                assert_eq!(endpoint_id, "endpoint");
+                assert_eq!(ended, session_id);
+                assert_eq!(*slot, 0);
+                assert_eq!(*reason, expected);
+            }
+            other => panic!("expected one WhipSessionEnded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_session_reports_its_start_and_its_client_delete_once() {
+        let manager = WhipSessionManager::new();
+        let mut rx = manager.events.subscribe();
+        register(&manager, "resource-a", 40001);
+
+        match drain(&mut rx).as_slice() {
+            [StromEvent::WhipSessionStarted {
+                flow_id,
+                block_id,
+                endpoint_id,
+                session_id,
+                slot,
+            }] => {
+                assert_eq!(*flow_id, FlowId::from_u128(0x1100));
+                assert_eq!(block_id, "whip-input");
+                assert_eq!(endpoint_id, "endpoint");
+                assert_eq!(session_id, "resource-a");
+                assert_eq!(*slot, 0);
+            }
+            other => panic!("expected one WhipSessionStarted, got {other:?}"),
+        }
+
+        assert!(manager.remove_session("resource-a").is_some());
+        assert_ended(
+            &drain(&mut rx),
+            "resource-a",
+            WhipSessionEndReason::ClientDelete,
+        );
+
+        // A second teardown of the same session finds nothing to report.
+        assert!(manager.remove_session("resource-a").is_none());
+        assert!(manager.unregister_endpoint("endpoint").is_empty());
+        assert!(drain(&mut rx).is_empty());
+    }
+
+    #[test]
+    fn unregistering_an_endpoint_ends_its_sessions_as_flow_stopped() {
+        let manager = WhipSessionManager::new();
+        register(&manager, "resource-b", 40002);
+        let mut rx = manager.events.subscribe();
+
+        assert_eq!(manager.unregister_endpoint("endpoint").len(), 1);
+
+        assert_ended(
+            &drain(&mut rx),
+            "resource-b",
+            WhipSessionEndReason::FlowStopped,
+        );
+    }
+
+    #[test]
+    fn a_refused_session_reports_nothing() {
+        let manager = WhipSessionManager::new();
+        let config = registered_endpoint(&manager);
+        manager.unregister_endpoint("endpoint");
+        let mut rx = manager.events.subscribe();
+        let (element, pipeline, cleanup_sent) = dummy_session();
+
+        assert!(!manager.register_session(NewWhipSession {
+            resource_id: "late".to_string(),
+            port: 40003,
+            element,
+            session_pipeline: pipeline,
+            endpoint_id: "endpoint".to_string(),
+            slot: 0,
+            config,
+            cleanup_sent,
+            activity: dead_publisher(Duration::ZERO),
+        }));
+
+        assert!(drain(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_displaced_session_ends_as_displaced() {
+        let (manager, config, _) = full_endpoint(
+            "gone",
+            40004,
+            dead_publisher(TAKEOVER_IDLE_THRESHOLD + Duration::from_secs(1)),
+        );
+        let mut rx = manager.events.subscribe();
+
+        assert_eq!(
+            manager.allocate_slot_or_take_over(&config, "new").await,
+            Some(0)
+        );
+
+        assert_ended(&drain(&mut rx), "gone", WhipSessionEndReason::Displaced);
     }
 
     /// A pending-cleanup mark that is never claimed must not survive: session ports

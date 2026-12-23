@@ -437,10 +437,7 @@ struct Server {
 
 impl Server {
     fn start() -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("free port")
-            .port();
+        let port = common::tcp_listener_port();
         let pipeline = gst::Pipeline::new();
         let src = make("whipserversrc");
         src.set_property("stun-server", None::<&str>);

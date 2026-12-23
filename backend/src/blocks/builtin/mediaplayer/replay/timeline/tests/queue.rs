@@ -2,8 +2,12 @@
 //! the out point is reached, each clip's speed, the end action of the last
 //! clip, clearing and replacing, and the checks of a queued clip.
 
+use super::super::super::audio::{
+    sample_of, AudioClip, AudioOut, AudioStore, TrackMask, Want, CHANNELS,
+};
+use super::super::super::audio_tracks::TrackRouter;
 use super::*;
-use strom_types::replay::{ReplayCause, ReplayEventKind, MAX_QUEUE_LEN};
+use strom_types::replay::{ReplayCause, ReplayEventKind, MAX_AUDIO_TRACKS, MAX_QUEUE_LEN};
 
 const TICK: i64 = 20 * MS;
 
@@ -16,6 +20,7 @@ fn cue_next(start: i64, end: i64, speed: Option<f64>, end_action: Option<EndActi
         source: None,
         block: None,
         replace: None,
+        audio_tracks: None,
     }
 }
 
@@ -514,4 +519,169 @@ fn play_on_a_frozen_clip_starts_the_clip_queued_after_it() {
     let (tl, _p) = playing_a();
     let a = tl.apply_at(play(None, None, None), S).unwrap();
     assert_eq!((a.tai, a.speed), (BASE + 10 * S, 1.0));
+}
+
+// --- audio_tracks per clip (`cue`, `cue_next`) ------------------------------
+
+/// One track's value each, exact in binary, so sums compare exactly.
+const VALUES: [f32; 4] = [0.03125, 0.0625, 0.09375, 0.125];
+
+/// Four constant tracks over the media the clips below use, with room on
+/// both sides of each clip so no edge of the store falls inside a tick.
+fn four_tracks() -> AudioStore {
+    let mut s = AudioStore::default();
+    for (seg, from) in [(1, 9), (2, 29), (3, 39)] {
+        for (track, v) in VALUES.iter().enumerate() {
+            s.insert(AudioClip {
+                track,
+                seg,
+                start: sample_of(BASE + from * S),
+                data: Arc::new(vec![*v; 3 * 48_000 * CHANNELS]),
+            });
+        }
+    }
+    s
+}
+
+fn with_tracks(mut cmd: Command, tracks: Option<Vec<u32>>) -> Command {
+    match &mut cmd {
+        Command::Cue { audio_tracks, .. } | Command::CueNext { audio_tracks, .. } => {
+            *audio_tracks = tracks
+        }
+        _ => unreachable!("cue or cue_next"),
+    }
+    cmd
+}
+
+/// Clip "a" with its own track 1, "b" queued with its own track 2, then a
+/// clip without a choice: each is heard with its own tracks from its first
+/// sample, on the sum and on each track's pad, and the clip before keeps its
+/// own up to the switch. The clip without a choice has the group's.
+#[test]
+fn each_queued_clip_is_heard_with_its_own_tracks_from_its_first_sample() {
+    let (tl, _p) = timeline_with(&[(BASE, BASE + 60 * S)]);
+    tl.apply_at(Command::FollowLive { on: false }, 0).unwrap();
+    tl.apply_at(
+        Command::Audio {
+            on: true,
+            audio_tracks: Some(vec![0, 3]),
+        },
+        0,
+    )
+    .unwrap();
+    let a = cue(BASE + 10 * S, BASE + 10_200 * MS, None);
+    tl.apply_at(with_tracks(a, Some(vec![1])), 0).unwrap();
+    tl.apply_at(play(None, None, None), 0).unwrap();
+    let b = cue_next(BASE + 30 * S, BASE + 30_200 * MS, None, None);
+    tl.apply_at(with_tracks(b, Some(vec![2])), 0).unwrap();
+    let c = cue_next(BASE + 40 * S, BASE + 41 * S, None, None);
+    tl.apply_at(c, 0).unwrap();
+
+    let store = four_tracks();
+    let mut sum = AudioOut::new();
+    let mut pads = TrackRouter::new(4);
+    // A sample past the 5 ms fade, and the group's choice: tracks 0 and 3.
+    const MID: usize = 600;
+    let group = VALUES[0] + VALUES[3];
+    for k in 0..30 {
+        let rt = k * TICK;
+        let (t, _, speed, tracks) = tl.cursor_tick(rt).unwrap();
+        assert_eq!(speed, 1.0);
+        let want = Want {
+            source_ns: Some(t),
+            active: true,
+            tracks,
+        };
+        let heard = sum.chunk(&store, rt, TICK, want).unwrap().samples;
+        let on_pads: Vec<Vec<f32>> = pads
+            .chunks(&store, rt, TICK, want)
+            .into_iter()
+            .map(|c| c.unwrap().samples)
+            .collect();
+        let (value, on): (f32, [bool; 4]) = match k {
+            0..10 => (VALUES[1], [false, true, false, false]),
+            10..20 => (VALUES[2], [false, false, true, false]),
+            _ => (group, [true, false, false, true]),
+        };
+        // From MID on in the first tick of a clip, every sample after it.
+        let from = if k % 10 == 0 { MID } else { 0 };
+        for (i, v) in heard.iter().enumerate().skip(from * CHANNELS) {
+            assert_eq!(*v, value, "tick {} sum sample {}", k, i);
+            for (p, pad) in on_pads.iter().enumerate() {
+                let v = if on[p] { VALUES[p] } else { 0.0 };
+                assert_eq!(pad[i], v, "tick {} pad {} sample {}", k, p, i);
+            }
+        }
+        // The switch: the fade starts on the old clip's own track.
+        if k == 10 {
+            assert!((heard[0] - VALUES[1]).abs() < 0.001, "{}", heard[0]);
+            assert!((on_pads[1][0] - VALUES[1]).abs() < 0.001);
+            assert!(on_pads[2][0] < 0.001, "track 2 fades in");
+        }
+    }
+    // A tick from before the last swap, asking late, has that clip's tracks.
+    let late = tl.cursor_tick(19 * TICK).unwrap().3;
+    assert_eq!(late, TrackMask::of(Some(&[2])));
+}
+
+/// The clip's choice stays with its cue: an `audio` command, a seek inside
+/// it, a play and `play until` keep it; a cue without the field, or leaving
+/// the cue, gives the group's choice.
+#[test]
+fn a_cues_own_tracks_last_as_long_as_the_cue() {
+    let (tl, _p) = timeline_with(&[(BASE, BASE + 60 * S)]);
+    let group = TrackMask::of(Some(&[0]));
+    let own = TrackMask::of(Some(&[2, 3]));
+    let heard = |rt: i64| tl.cursor_tick(rt).unwrap().3;
+    let audio = Command::Audio {
+        on: true,
+        audio_tracks: Some(vec![0]),
+    };
+    let a = cue(BASE + 10 * S, BASE + 20 * S, None);
+    let own_cue = with_tracks(a.clone(), Some(vec![3, 2, 3]));
+    tl.apply_at(own_cue.clone(), 0).unwrap();
+    assert_eq!(heard(0), own);
+    tl.apply_at(audio, 0).unwrap();
+    assert_eq!(heard(0), own, "audio does not undo the clip's own");
+    tl.apply_at(seek_tai(BASE + 15 * S), 0).unwrap();
+    tl.apply_at(play(None, None, None), 0).unwrap();
+    assert_eq!(heard(0), own);
+    tl.apply_at(play(None, Some(BASE + 25 * S), None), 0)
+        .unwrap();
+    assert_eq!(heard(0), own);
+    tl.apply_at(Command::Uncue {}, 0).unwrap();
+    assert_eq!(heard(0), group);
+    tl.apply_at(own_cue.clone(), 0).unwrap();
+    tl.apply_at(a.clone(), 0).unwrap();
+    assert_eq!(heard(0), group, "a cue without the field");
+    tl.apply_at(own_cue, 0).unwrap();
+    tl.apply_at(seek_tai(BASE + 40 * S), 0).unwrap();
+    assert_eq!(heard(0), group, "a seek out of the cue");
+    tl.apply_at(with_tracks(a, Some(vec![])), 0).unwrap();
+    assert_eq!(heard(0), TrackMask::of(Some(&[])), "silence");
+}
+
+/// An index at or above the cap refuses the whole `cue` or `cue_next`.
+#[test]
+fn a_clip_track_index_over_the_cap_is_refused_and_changes_nothing() {
+    let (tl, _p) = playing_a();
+    let queued = cue_next(BASE + 30 * S, BASE + 31 * S, None, None);
+    tl.apply_at(queued.clone(), 0).unwrap();
+    let cue_before = tl.cue();
+    let at = tl.cursor_tick(0).unwrap();
+    let cap = MAX_AUDIO_TRACKS as u32;
+    let new_cue = cue(BASE + 40 * S, BASE + 50 * S, None);
+    let mut replacing = queued.clone();
+    if let Command::CueNext { replace, .. } = &mut replacing {
+        *replace = Some(true);
+    }
+    for cmd in [new_cue, queued, replacing] {
+        let e = tl
+            .apply_at(with_tracks(cmd, Some(vec![0, cap])), 0)
+            .unwrap_err();
+        assert!(matches!(e, CommandError::OutOfRange(_)), "{e:?}");
+        assert_eq!(tl.cue(), cue_before);
+        assert_eq!(tl.cursor_tick(0).unwrap(), at);
+        assert_eq!(tl.queued(), 1);
+    }
 }

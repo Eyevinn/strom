@@ -15,11 +15,12 @@
 //! `player::lane`): a second lane fetched and decoded at the next clip's in
 //! point, shown from the tick on which the queue started that clip.
 
+use super::super::audio::TrackMask;
 use super::super::grid::FrameGrid;
-use super::switch::OpenedSource;
+use super::switch::{OpenedSource, Switch};
 use super::{
-    lock, ramp_view, travel, Anchor, Applied, Bounds, Command, CommandError, EndAction, Region,
-    ReplayTimeline, MAX_SPEED,
+    clip_track_mask, lock, ramp_view, travel, Anchor, Applied, Bounds, Command, CommandError,
+    EndAction, Region, ReplayTimeline, MAX_SPEED,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -39,6 +40,8 @@ pub struct QueueItem {
     pub client_ref: Option<String>,
     /// The angle that shows another source for this clip, and that source.
     pub source: Option<(String, OpenedSource)>,
+    /// The clip's own audio tracks; `None` = the group's choice.
+    pub tracks: Option<TrackMask>,
 }
 
 impl std::fmt::Debug for QueueItem {
@@ -50,6 +53,7 @@ impl std::fmt::Debug for QueueItem {
             .field("speed", &self.speed)
             .field("client_ref", &self.client_ref)
             .field("block", &self.source.as_ref().map(|(b, _)| b))
+            .field("tracks", &self.tracks)
             .finish()
     }
 }
@@ -81,7 +85,7 @@ pub(super) struct Queue {
 
 impl Queue {
     /// The clip playing from the queue, 0 when none.
-    fn current_seq(&self) -> u64 {
+    pub(super) fn current_seq(&self) -> u64 {
         self.current.as_ref().map_or(0, |i| i.seq)
     }
 
@@ -129,18 +133,20 @@ impl ReplayTimeline {
     /// line reaches the cue's out by `rt` and a clip is queued, redraw the
     /// line at that clip from the running time the out was reached. Sends
     /// `ended` (the clip that ended, its ref) and `item_started` (the new
-    /// clip, its ref) for each.
-    pub(super) fn run_queue(&self, a: &mut Anchor, rt: i64, b: &Bounds, growing: bool) {
+    /// clip, its ref) for each. Returns the group's range afterwards: a
+    /// clip with another source brings that source's media with it.
+    pub(super) fn run_queue(&self, a: &mut Anchor, rt: i64, b: &Bounds, growing: bool) -> Bounds {
+        let mut b = *b;
         loop {
             let Some(r) = a.region else {
-                return;
+                return b;
             };
             if rt < a.rt {
-                return;
+                return b;
             }
             let mut q = lock(&self.queue);
             let Some(next) = q.items.front().cloned() else {
-                return;
+                return b;
             };
             // Where the cue's play ends, as `eval` has it: an out past media
             // that no longer grows ends where the media does.
@@ -148,7 +154,7 @@ impl ReplayTimeline {
             let end = if grows { r.end } else { r.end.min(b.end) };
             let from = a.tai.unwrap_or(b.start);
             let Some(at) = crossing(a, rt, from, end.max(r.start.max(b.start) + 1)) else {
-                return;
+                return b;
             };
             q.items.pop_front();
             let previous = q.current_seq();
@@ -156,6 +162,7 @@ impl ReplayTimeline {
             q.current = Some(Arc::clone(&next));
             let waiting = q.items.len();
             drop(q);
+            b = self.enter_clip(&next).unwrap_or(b);
             let start = next.start.clamp(b.start, b.end - 1);
             *a = Anchor {
                 rt: at,
@@ -166,6 +173,7 @@ impl ReplayTimeline {
                     start: next.start.max(b.start),
                     end: next.end,
                     end_action: next.end_action,
+                    tracks: next.tracks,
                 }),
                 live: false,
                 catch_up: false,
@@ -191,6 +199,17 @@ impl ReplayTimeline {
         }
     }
 
+    /// `clip` starts: the group's range from here on, with the media of the
+    /// source it brings. What the clip before brought and no angle came to
+    /// show leaves the range.
+    pub(super) fn enter_clip(&self, clip: &QueueItem) -> Option<Bounds> {
+        self.drop_unshown_clips();
+        if let Some((block, source)) = &clip.source {
+            self.expect_source(block, source, true);
+        }
+        self.extent_bounds()
+    }
+
     /// For a running time before the line of `a` starts: the line before
     /// the last swap, if `a` is the swap's and `rt` is on that line.
     pub(super) fn line_before(&self, a: &Anchor, rt: i64) -> Option<Anchor> {
@@ -203,24 +222,33 @@ impl ReplayTimeline {
     /// that plays then (0: none). A player shows the lane it prepared for a
     /// clip from the first tick that clip plays on.
     pub fn cursor_item(&self, rt: i64) -> Option<(i64, u64)> {
-        self.cursor_item_speed(rt).map(|(t, i, _)| (t, i))
+        self.cursor_tick(rt).map(|(t, i, _, _)| (t, i))
     }
 
-    /// [`Self::cursor_item`], and the speed at `rt` too.
-    pub fn cursor_item_speed(&self, rt: i64) -> Option<(i64, u64, f64)> {
+    /// [`Self::cursor_item`], and the speed and the audio tracks heard at
+    /// `rt` too: those of the clip playing then, else the group's choice.
+    pub fn cursor_tick(&self, rt: i64) -> Option<(i64, u64, f64, TrackMask)> {
         // A follower shows its leader's cursor, and has no queue of its own.
+        // It has no clip either: its own `audio` choice applies.
         if self.following().is_some() {
-            return self.cursor_tai(rt).map(|(t, s)| (t, 0, s));
+            return self
+                .cursor_tai(rt)
+                .map(|(t, s)| (t, 0, s, self.audio_track_mask()));
         }
         let b = self.bounds()?;
         let mut a = lock(&self.anchor);
         let (t, speed) = self.advance(&mut a, rt, &b);
         let q = lock(&self.queue);
-        let seq = match &q.before {
-            Some((prev, seq)) if rt < a.rt && rt >= prev.rt => *seq,
-            _ => q.current_seq(),
+        let (seq, region) = match &q.before {
+            Some((prev, seq)) if rt < a.rt && rt >= prev.rt => (*seq, prev.region),
+            _ => (q.current_seq(), a.region),
         };
-        Some((t, seq, speed))
+        drop(q);
+        drop(a);
+        let tracks = region
+            .and_then(|r| r.tracks)
+            .unwrap_or_else(|| self.audio_track_mask());
+        Some((t, seq, speed, tracks))
     }
 
     /// The cursor now, and the queued clip playing.
@@ -249,9 +277,9 @@ impl ReplayTimeline {
     }
 
     /// Apply `cue_next` or `clear_queue` at running time `now`. The motion
-    /// does not change. A `cue_next` with a source is checked as a switch
-    /// is (`prepare_switch`) and its source opened here; the angle switches
-    /// when the clip starts.
+    /// does not change. `switch` is the source of a `cue_next` with one,
+    /// checked and opened (`prepare_switch`): the range is checked against
+    /// its media, and the angle switches when the clip starts.
     pub(super) fn apply_queue(
         &self,
         cmd: Command,
@@ -259,6 +287,7 @@ impl ReplayTimeline {
         now: i64,
         b: &Bounds,
         output: Option<FrameGrid>,
+        switch: Option<&Switch>,
     ) -> Result<Applied, CommandError> {
         let item = match cmd {
             Command::CueNext {
@@ -266,10 +295,11 @@ impl ReplayTimeline {
                 out,
                 speed,
                 end_action,
-                source,
-                block,
                 replace,
+                audio_tracks,
+                ..
             } => {
+                let tracks = clip_track_mask("cue_next", audio_tracks.as_deref())?;
                 let speed = speed.unwrap_or(1.0);
                 if !speed.is_finite() || speed <= 0.0 || speed > MAX_SPEED {
                     return Err(CommandError::Invalid(format!(
@@ -289,23 +319,25 @@ impl ReplayTimeline {
                         "cue_next: out must be after in".into(),
                     ));
                 }
-                if start >= b.end || end <= b.start {
+                // Without a source, the media of a clip no angle shows does
+                // not count.
+                let shown = self.shown_bounds().unwrap_or(*b);
+                let Some(cb) = self.range_bounds(switch, start, end, shown) else {
                     return Err(CommandError::OutOfRange(
                         "cue_next: the range is outside the media".into(),
                     ));
-                }
-                let source = self
-                    .prepare_switch(source.as_deref(), block.as_deref())?
-                    .map(|s| s.into_parts());
+                };
+                let source = switch.map(Switch::parts);
                 Some((
                     QueueItem {
                         seq: 0,
-                        start: start.max(b.start),
+                        start: start.max(cb.start),
                         end,
                         speed,
                         end_action: end_action.unwrap_or_default(),
                         client_ref: client_ref.clone(),
                         source,
+                        tracks,
                     },
                     replace.unwrap_or(false),
                 ))

@@ -273,6 +273,89 @@ pub fn play_to_eos(pipeline: &gst::Pipeline) {
     }
 }
 
+/// Frames for a recording that `break_ts_midway` breaks: 3 s, a few MB of snow.
+pub const BROKEN_TS_FRAMES: i32 = 90;
+
+/// What `break_ts_midway` saw and let through.
+#[derive(Default)]
+pub struct Fed {
+    /// Every byte passed on, in order.
+    bytes: Vec<u8>,
+    /// Bytes offered so far, the dropped ones included.
+    offered: usize,
+    dropped: usize,
+    resumed: bool,
+}
+
+/// Link an `identity` behind `mux` that breaks the TS partway: it drops the
+/// buffers that start in the 64 KiB after the first 512 KiB, and flags the next
+/// one DISCONT. Returns the identity, for the caller to link on, and what it
+/// passed.
+pub fn break_ts_midway(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+) -> (gst::Element, Arc<Mutex<Fed>>) {
+    const BREAK: std::ops::Range<usize> = 512 * 1024..576 * 1024;
+    let identity = gst::ElementFactory::make("identity")
+        .build()
+        .expect("identity");
+    pipeline.add(&identity).unwrap();
+    mux.link(&identity).unwrap();
+    let fed: Arc<Mutex<Fed>> = Arc::default();
+    let probe_fed = Arc::clone(&fed);
+    identity
+        .static_pad("src")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
+            let Some(buffer) = info.buffer_mut() else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let mut fed = probe_fed.lock().unwrap();
+            let at = fed.offered;
+            fed.offered += buffer.size();
+            if BREAK.contains(&at) {
+                fed.dropped += 1;
+                return gst::PadProbeReturn::Drop;
+            }
+            if fed.dropped > 0 && !fed.resumed {
+                buffer.make_mut().set_flags(gst::BufferFlags::DISCONT);
+                fed.resumed = true;
+            }
+            let map = buffer.map_readable().expect("readable TS buffer");
+            fed.bytes.extend_from_slice(&map);
+            gst::PadProbeReturn::Ok
+        });
+    (identity, fed)
+}
+
+/// `files` is one `.ts` file, numbered, holding exactly the bytes of a broken
+/// recording of `BROKEN_TS_FRAMES` frames, and it demuxes from start to end.
+pub fn assert_one_whole_ts_file(files: &[PathBuf], fed: &Mutex<Fed>) {
+    let fed = fed.lock().unwrap();
+    assert!(fed.dropped > 0 && fed.resumed, "the input was never broken");
+    assert_eq!(
+        files.len(),
+        1,
+        "expected one file, got {}, first: {:?}",
+        files.len(),
+        &files[..files.len().min(3)]
+    );
+    let name = files[0].file_name().unwrap().to_string_lossy();
+    assert!(name.ends_with("_00000.ts"), "unnumbered file name {name}");
+    let written = std::fs::read(&files[0]).expect("read the recording");
+    assert_eq!(written.len(), fed.bytes.len());
+    assert!(written == fed.bytes, "the file differs from the input");
+    let pts = ts_video_pts(&files[0]);
+    let (Some(first), Some(last)) = (pts.first(), pts.last()) else {
+        panic!("{name} has no video");
+    };
+    assert!(
+        *last - *first >= gst::ClockTime::from_mseconds(2500),
+        "{name} covers only {}",
+        *last - *first
+    );
+}
+
 /// The PTS of every video sample in the MPEG-TS file at `path`, sorted.
 fn ts_video_pts(path: &Path) -> Vec<gst::ClockTime> {
     let pipeline = gst::parse::launch(
@@ -309,8 +392,12 @@ fn ts_video_pts(path: &Path) -> Vec<gst::ClockTime> {
         &[gst::MessageType::Eos, gst::MessageType::Error],
     );
     pipeline.set_state(gst::State::Null).unwrap();
-    if let Some(gst::MessageView::Error(err)) = msg.as_ref().map(|m| m.view()) {
-        panic!("{} does not demux: {}", path.display(), err.error());
+    match msg.as_ref().map(|m| m.view()) {
+        Some(gst::MessageView::Eos(_)) => {}
+        Some(gst::MessageView::Error(err)) => {
+            panic!("{} does not demux: {}", path.display(), err.error())
+        }
+        _ => panic!("{} was not demuxed to EOS", path.display()),
     }
     let mut pts = pts.lock().unwrap().clone();
     pts.sort();

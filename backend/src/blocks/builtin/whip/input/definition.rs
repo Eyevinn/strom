@@ -1,5 +1,6 @@
 //! WHIP Input block definition.
 
+use strom_types::whip::WHIP_INPUT_VIDEO_CODECS;
 use strom_types::{block::*, PropertyValue, *};
 
 /// WHIP Input block definition (server mode - hosts WHIP endpoint).
@@ -7,7 +8,10 @@ pub(crate) fn whip_input_definition() -> BlockDefinition {
     BlockDefinition {
         id: "builtin.whip_input".to_string(),
         name: "WHIP Input".to_string(),
-        description: "Hosts a WHIP server endpoint. Clients (browsers, OBS, encoders) connect via WHIP to send media. Access ingest page at /player/whip-ingest".to_string(),
+        description: format!(
+            "Hosts a WHIP server endpoint. Clients (browsers, OBS, encoders) connect via WHIP to send media. Supported video codecs: {}. A publisher whose offer has video in none of them is refused. Access ingest page at /player/whip-ingest",
+            WHIP_INPUT_VIDEO_CODECS.join(", ")
+        ),
         category: "Inputs".to_string(),
         exposed_properties: vec![
             ExposedProperty {

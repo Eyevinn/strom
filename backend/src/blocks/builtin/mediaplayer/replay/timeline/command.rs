@@ -4,9 +4,9 @@
 
 use super::super::grid::FrameGrid;
 use super::{
-    covering_frame_start, eval, frame_centre, frame_in, lock, ms_to_ns, nearest_frame_start,
-    ramp_view, Anchor, Applied, Bounds, Clip, EndAction, Ramp, Region, ReplayTimeline, TimeDomain,
-    MAX_RAMP_MS, MAX_SPEED, MS,
+    clip_track_mask, covering_frame_start, eval, frame_centre, frame_in, lock, ms_to_ns,
+    nearest_frame_start, ramp_view, Anchor, Applied, Bounds, Clip, EndAction, Ramp, Region,
+    ReplayTimeline, Switch, TimeDomain, MAX_RAMP_MS, MAX_SPEED, MS,
 };
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -175,21 +175,49 @@ impl ReplayTimeline {
     /// Apply a command at "now". A source switch (`cue {source}`,
     /// `source`) is checked and its source opened first, and started once
     /// the motion applied: a refused command changes nothing.
+    ///
+    /// The source's media is not read: the range of a command with a source
+    /// is checked against the group's. A client's command goes through
+    /// [`Self::apply_reading`].
     pub fn apply(&self, req: Request) -> Result<Applied, CommandError> {
-        let switch = match &req.command {
-            Command::Cue { source, block, .. } => {
-                self.prepare_switch(source.as_deref(), block.as_deref())?
+        let switch = self.switch_of(&req.command)?;
+        self.apply_switch(req, switch)
+    }
+
+    /// [`Self::apply`], checking the range of a `cue` or `cue_next` with a
+    /// source against the media of that source, which is read from its
+    /// index first.
+    pub async fn apply_reading(&self, req: Request) -> Result<Applied, CommandError> {
+        let mut switch = self.switch_of(&req.command)?;
+        if matches!(req.command, Command::Cue { .. } | Command::CueNext { .. }) {
+            if let Some(s) = switch.as_mut() {
+                s.read_media().await?;
+            }
+        }
+        self.apply_switch(req, switch)
+    }
+
+    /// The switch a command asks for (see [`Self::prepare_switch`]).
+    fn switch_of(&self, cmd: &Command) -> Result<Option<Switch>, CommandError> {
+        match cmd {
+            Command::Cue { source, block, .. } | Command::CueNext { source, block, .. } => {
+                self.prepare_switch(source.as_deref(), block.as_deref())
             }
             Command::Source { source, block } => {
-                self.prepare_switch(Some(source), block.as_deref())?
+                self.prepare_switch(Some(source), block.as_deref())
             }
-            _ => None,
-        };
+            _ => Ok(None),
+        }
+    }
+
+    fn apply_switch(&self, req: Request, switch: Option<Switch>) -> Result<Applied, CommandError> {
         let client_ref = req.client_ref.clone();
+        // A queued clip's switch is the player's, when the clip starts.
+        let queued = matches!(req.command, Command::CueNext { .. });
         // "Now" is read and used under one hold of `clock_source`: a change
         // of time base in between would put the anchor on the old base.
-        let applied = self.at_now(|now| self.apply_req_at(req, now))?;
-        if let Some(s) = switch {
+        let applied = self.at_now(|now| self.apply_with(req, now, switch.as_ref()))?;
+        if let Some(s) = switch.filter(|_| !queued) {
             s.begin(client_ref);
         }
         Ok(applied)
@@ -209,6 +237,20 @@ impl ReplayTimeline {
     /// Apply a command at running time `now`. Fails, changing nothing, on a
     /// target that does not parse or a group that has no media yet.
     pub fn apply_req_at(&self, req: Request, now: i64) -> Result<Applied, CommandError> {
+        let switch = match req.command {
+            Command::CueNext { .. } => self.switch_of(&req.command)?,
+            _ => None,
+        };
+        self.apply_with(req, now, switch.as_ref())
+    }
+
+    /// [`Self::apply_req_at`] with the command's switch, checked and opened.
+    fn apply_with(
+        &self,
+        req: Request,
+        now: i64,
+        switch: Option<&Switch>,
+    ) -> Result<Applied, CommandError> {
         let Request {
             command: cmd,
             client_ref,
@@ -299,7 +341,7 @@ impl ReplayTimeline {
             });
         }
         if let Command::CueNext { .. } | Command::ClearQueue {} = cmd {
-            return self.apply_queue(cmd, client_ref, now, &b, self.output_grid());
+            return self.apply_queue(cmd, client_ref, now, &b, self.output_grid(), switch);
         }
         if let Command::Audio { on, audio_tracks } = &cmd {
             // Not motion: the switch and the track choice are read by the
@@ -334,6 +376,25 @@ impl ReplayTimeline {
         }
         let mut a = lock(&self.anchor);
         let (cur, cur_speed) = self.advance(&mut a, now, &b);
+        // The range without the media of a queued clip that no angle shows.
+        // A command that leaves the clip playing is held to it.
+        let shown = self.shown_bounds().unwrap_or(b);
+        let leaves = matches!(
+            cmd,
+            Command::Cue { .. }
+                | Command::Live { .. }
+                | Command::End {}
+                | Command::Uncue {}
+                | Command::Play { until: Some(_), .. }
+        );
+        let b = if leaves { shown } else { b };
+        // The range the outcome is held to: the group's, or the one a source
+        // the command moves to brings.
+        let mut clamp = if leaves {
+            shown
+        } else {
+            self.extent_bounds().unwrap_or(b)
+        };
         let mut ramp = None;
         // A cue held, at the moment the command arrives.
         let held = a.region;
@@ -409,6 +470,8 @@ impl ReplayTimeline {
                 match until {
                     Some(u) => {
                         let until = resolve(u, "play until")?;
+                        // As the end action, the held clip's tracks stay.
+                        let tracks = held.and_then(|h| h.tracks);
                         let r = if forward {
                             if until <= cur {
                                 return Err(conflict("play: until is not ahead of the cursor"));
@@ -418,6 +481,7 @@ impl ReplayTimeline {
                                 start,
                                 end: until,
                                 end_action: EndAction::Freeze,
+                                tracks,
                             }
                         } else {
                             if until >= cur {
@@ -428,6 +492,7 @@ impl ReplayTimeline {
                                 start: until,
                                 end,
                                 end_action: EndAction::Freeze,
+                                tracks,
                             }
                         };
                         if r.start >= b.end || r.end <= b.start {
@@ -467,12 +532,14 @@ impl ReplayTimeline {
                                 at_end.then(|| self.take_next()).flatten()
                             {
                                 let speed = if speed_given { speed } else { next.speed };
+                                clamp = self.enter_clip(&next).unwrap_or(clamp);
                                 let region = Region {
-                                    start: next.start.max(b.start),
+                                    start: next.start.max(clamp.start),
                                     end: next.end,
                                     end_action: end_action.unwrap_or(next.end_action),
+                                    tracks: next.tracks,
                                 };
-                                let from = next.start.clamp(b.start, b.end - 1);
+                                let from = next.start.clamp(clamp.start, clamp.end - 1);
                                 started = Some((next, waiting));
                                 (from, speed, Cue::Set(region))
                             } else {
@@ -511,20 +578,24 @@ impl ReplayTimeline {
                 in_point,
                 out,
                 end_action,
+                audio_tracks,
                 ..
             } => {
+                let tracks = clip_track_mask("cue", audio_tracks.as_deref())?;
                 let start = resolve(in_point, "cue in")?;
                 let end = resolve(out, "cue out")?;
                 if end <= start {
                     return Err(invalid("cue: out must be after in"));
                 }
-                if start >= b.end || end <= b.start {
+                let Some(cb) = self.range_bounds(switch, start, end, b) else {
                     return Err(out_of_range("cue: the range is outside the media"));
-                }
+                };
+                clamp = cb;
                 let r = Region {
-                    start: start.max(b.start),
+                    start: start.max(cb.start),
                     end,
                     end_action: end_action.unwrap_or_default(),
+                    tracks,
                 };
                 (r.start, 0.0, Cue::Set(r))
             }
@@ -548,7 +619,7 @@ impl ReplayTimeline {
         };
         // Clamp to the media, so later moves start from what is shown, then
         // keep the cue only if it holds the cursor.
-        let tai = tai.clamp(b.start, b.end - 1);
+        let tai = tai.clamp(clamp.start, clamp.end - 1);
         let sets_cue = matches!(cue, Cue::Set(_));
         let region = match cue {
             Cue::Keep => a.region,
@@ -556,6 +627,16 @@ impl ReplayTimeline {
             Cue::Drop => None,
         }
         .filter(|r| r.contains(tai));
+        // Without a cue there is no clip: the cursor is in the media shown.
+        let tai = match region {
+            None if !matches!(cmd, Command::Cue { .. }) => tai.clamp(shown.start, shown.end - 1),
+            _ => tai,
+        };
+        // Before the line is drawn, under the anchor's lock: nothing sees the
+        // new line with the old range.
+        if let (Command::Cue { .. }, Some(s)) = (&cmd, switch) {
+            self.expect_switch(s);
+        }
         *a = Anchor {
             rt: now,
             tai: Some(tai),
@@ -563,7 +644,7 @@ impl ReplayTimeline {
             ramp,
             region,
             live,
-            catch_up: tai < self.live_target(&b, now),
+            catch_up: tai < self.live_target(&clamp, now),
         };
         // The cue's ref: a new cue takes the command's; a play of the held
         // cue with a ref takes that; a queued clip a play starts, the clip's;
@@ -595,6 +676,10 @@ impl ReplayTimeline {
                 Command::Cue { .. } | Command::Play { until: Some(_), .. } => q.commanded(false),
                 _ => q.commanded(region.is_some()),
             }
+        }
+        // The command left the clip playing: what it brought goes with it.
+        if lock(&self.queue).current_seq() == 0 {
+            self.drop_unshown_clips();
         }
         // `follow_live` does not change the motion: the line's ref stays.
         if !matches!(cmd, Command::FollowLive { .. }) {
@@ -659,6 +744,7 @@ impl ReplayTimeline {
                 end_action: Some(EndAction::Freeze),
                 source: None,
                 block: None,
+                audio_tracks: None,
             },
             rt,
         )?;

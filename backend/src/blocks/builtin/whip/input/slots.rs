@@ -557,6 +557,7 @@ pub fn build_whipserversrc(
     ctx.register_whip_endpoint_config(
         endpoint_id,
         WhipEndpointConfig {
+            flow_id: Default::default(), // will be set by the manager
             instance_id: instance_id.to_string(),
             endpoint_id: String::new(), // will be set by the manager
             mode,

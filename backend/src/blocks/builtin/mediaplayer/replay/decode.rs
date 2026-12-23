@@ -28,6 +28,7 @@
 
 use super::audio::TrackPieces;
 use super::grid::FrameGrid;
+use super::pcr::bridge_pcr_holes;
 use super::source::Segment;
 use super::track_ids::{free_index, pid_from_pad_name, TrackIds};
 use crate::gst::SessionThreadConfig;
@@ -785,6 +786,15 @@ fn run_once(
     result
 }
 
+/// `bytes` as `demux` is to read it (see [`bridge_pcr_holes`]).
+fn bridged(demux: &str, bytes: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+    if demux == "tsdemux" {
+        bridge_pcr_holes(bytes)
+    } else {
+        bytes
+    }
+}
+
 /// Demux one object into access units in `sink_caps` (the decoder's).
 pub fn demux_bytes(
     bytes: Arc<Vec<u8>>,
@@ -794,6 +804,7 @@ pub fn demux_bytes(
     threads: &PipelineThreads,
 ) -> Result<Demuxed, DecodeError> {
     let (demux, src_caps) = demux_for(container).map_err(DecodeError::Unsupported)?;
+    let bytes = bridged(demux, bytes);
     let desc = format!(
         "appsrc name=src format=bytes is-live=false caps=\"{}\" ! {} name=demux ! \
          h264parse name=parse ! appsink name=sink sync=false",
@@ -818,6 +829,7 @@ pub fn decode_bytes(
     threads: &PipelineThreads,
 ) -> Result<Decoded, DecodeError> {
     let (demux, src_caps) = demux_for(container).map_err(DecodeError::Unsupported)?;
+    let bytes = bridged(demux, bytes);
     let desc = format!(
         "appsrc name=src format=bytes is-live=false caps=\"{}\" ! {} name=demux ! \
          h264parse name=parse ! {} ! videoconvert ! video/x-raw,format=NV12 ! appsink name=sink sync=false",
@@ -1327,6 +1339,7 @@ pub fn demux_audio(
     ids: Option<Arc<TrackIds>>,
 ) -> Result<DemuxedAudio, DecodeError> {
     let (demux, src_caps) = demux_for(container).map_err(DecodeError::Unsupported)?;
+    let bytes = bridged(demux, bytes);
     let desc = format!(
         "appsrc name=src format=bytes is-live=false caps=\"{}\" ! {} name=demux \
          demux. ! aacparse ! audio/mpeg,mpegversion=(int)4,stream-format=(string)adts ! \
@@ -2383,7 +2396,11 @@ pub(super) mod tests {
     /// As [`av_tracks`]; with `fixed_pids` on `mpegtsmux`, the video is on PID
     /// 0x41 and track `k` on `0x42 + k` (as TAMS Output writes them), not
     /// whatever the muxer picks.
-    fn av_tracks_on(mux: &str, tracks: &[(i32, u32, f32)], fixed_pids: bool) -> Option<Vec<u8>> {
+    pub(crate) fn av_tracks_on(
+        mux: &str,
+        tracks: &[(i32, u32, f32)],
+        fixed_pids: bool,
+    ) -> Option<Vec<u8>> {
         gst::init().unwrap();
         for e in ["x264enc", "h264parse", "avenc_aac", "aacparse"] {
             gst::ElementFactory::find(e)?;

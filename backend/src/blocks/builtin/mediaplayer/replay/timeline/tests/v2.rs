@@ -99,6 +99,7 @@ fn every_command_from_every_state_does_what_the_table_says() {
             source: None,
             block: None,
             replace: None,
+            audio_tracks: None,
         },
         Command::ClearQueue {},
         Command::Audio {

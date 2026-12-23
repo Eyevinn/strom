@@ -143,7 +143,7 @@ pub async fn replay_command(
 ) -> Result<Json<ReplayCommandResult>, ApiError> {
     let tl = group(flow_id, &group_name)?;
     let req = timeline::parse_command(body).map_err(command_error)?;
-    let applied = tl.apply(req).map_err(command_error)?;
+    let applied = tl.apply_reading(req).await.map_err(command_error)?;
     Ok(Json(tl.result(&applied)))
 }
 
@@ -443,7 +443,7 @@ fn current(
 }
 
 /// A command from the socket: the reply to send.
-fn ws_reply(tl: &timeline::ReplayTimeline, text: &str) -> ReplayWsMessage {
+async fn ws_reply(tl: &timeline::ReplayTimeline, text: &str) -> ReplayWsMessage {
     let mut value: serde_json::Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(e) => {
@@ -457,7 +457,10 @@ fn ws_reply(tl: &timeline::ReplayTimeline, text: &str) -> ReplayWsMessage {
     };
     let seq = value.get("seq").cloned().unwrap_or(serde_json::Value::Null);
     let client_ref = timeline::take_client_ref(&mut value.clone()).ok().flatten();
-    let applied = timeline::parse_command(std::mem::take(&mut value)).and_then(|r| tl.apply(r));
+    let applied = match timeline::parse_command(std::mem::take(&mut value)) {
+        Ok(r) => tl.apply_reading(r).await,
+        Err(e) => Err(e),
+    };
     match applied {
         Ok(a) => ReplayWsMessage::Ack(ReplayAck {
             seq,
@@ -558,7 +561,7 @@ async fn run_socket<T, R, E>(
                 let Message::Text(t) = msg else { continue };
                 // The next tick closes the socket if the group is gone.
                 let Some(tl) = current(flow_id, &group, &held) else { continue };
-                let reply = ws_reply(&tl, &t);
+                let reply = ws_reply(&tl, &t).await;
                 drop(tl);
                 if tx.send(text(&reply)).await.is_err() {
                     break;
@@ -678,6 +681,58 @@ mod tests {
         drop(tl);
     }
 
+    /// `cue` and `cue_next` with a source are checked against that source's
+    /// media, over REST and the socket: accepted where it does not overlap
+    /// the source shown, `out_of_range` outside it (#1692).
+    #[tokio::test]
+    async fn a_source_elsewhere_on_the_axis_is_cued() {
+        use timeline::switch_tests::angle;
+        use timeline::TimeDomain;
+        const S: i64 = 1_000_000_000;
+        // The angle shows 60 s from here; the clip is an hour later.
+        const BASE: i64 = 1_800_000_000_000_000_000;
+        const FAR: i64 = BASE + 3600 * S;
+        let flow = uuid::Uuid::new_v4();
+        let tl = timeline::get_or_create(flow, "g");
+        let (_a, ra) = angle(&tl, "a", TimeDomain::Tai);
+        ra.media
+            .lock()
+            .unwrap()
+            .insert("clip".into(), Some((FAR, FAR + 10 * S)));
+        let post = |body: serde_json::Value| async move {
+            replay_command(Path((flow, "g".to_string())), JsonBody(body)).await
+        };
+        let command = |cmd: &str, from: i64| {
+            serde_json::json!({"cmd": cmd, "in": {"t": from.to_string()},
+                "out": {"t": (from + 2 * S).to_string()}, "source": "clip"})
+        };
+        for cmd in ["cue", "cue_next"] {
+            match post(command(cmd, BASE + 10 * S)).await {
+                Err((status, Json(e))) => assert_eq!(
+                    (status, e.error.as_str()),
+                    (StatusCode::CONFLICT, "out_of_range"),
+                    "{}",
+                    cmd
+                ),
+                Ok(_) => panic!("{} outside the source's media was accepted", cmd),
+            }
+        }
+        assert!(tl.cue().is_none());
+        assert_eq!(tl.state().queue.waiting, 0);
+        assert!(ra.begun.lock().unwrap().is_empty());
+
+        let Json(res) = post(command("cue", FAR + S)).await.unwrap();
+        assert_eq!(res.motion.speed, 0.0);
+        assert_eq!(tl.cursor_now(), Some((FAR + S, 0.0)));
+        assert_eq!(ra.begun.lock().unwrap().len(), 1);
+        let _ = post(command("cue_next", FAR + 5 * S)).await.unwrap();
+        assert_eq!(tl.state().queue.waiting, 1);
+        let ack = ws_reply(&tl, &command("cue", FAR + 3 * S).to_string()).await;
+        assert!(matches!(ack, ReplayWsMessage::Ack(_)), "{:?}", ack);
+        assert_eq!(tl.cursor_now(), Some((FAR + 3 * S, 0.0)));
+        drop(tl);
+    }
+
     /// A new run makes a new group: a socket on the old one does not follow
     /// it with the old run's subscription.
     #[test]
@@ -711,18 +766,18 @@ mod tests {
 
     /// A socket's reply is a typed message: `ack` with the motion, `seq` and
     /// `client_ref`, or `error` with its code, `seq` and `client_ref`.
-    #[test]
-    fn ws_replies_echo_seq_and_client_ref() {
+    #[tokio::test]
+    async fn ws_replies_echo_seq_and_client_ref() {
         let flow = uuid::Uuid::new_v4();
         let tl = timeline::get_or_create(flow, "g");
         // No media: a conflict.
-        let r = ws_reply(&tl, r#"{"cmd":"pause","seq":4,"client_ref":"a"}"#);
+        let r = ws_reply(&tl, r#"{"cmd":"pause","seq":4,"client_ref":"a"}"#).await;
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["type"], "error");
         assert_eq!(v["seq"], 4);
         assert_eq!(v["code"], "conflict");
         assert_eq!(v["client_ref"], "a");
-        let r = ws_reply(&tl, "not json");
+        let r = ws_reply(&tl, "not json").await;
         assert!(matches!(
             r,
             ReplayWsMessage::Error(ReplayWsError {

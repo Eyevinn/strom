@@ -194,13 +194,13 @@ impl AppState {
                 thread_cpu_sampler: parking_lot::Mutex::new(ThreadCpuSampler::new()),
                 process_thread_sampler: parking_lot::Mutex::new(ProcessThreadSampler::new()),
                 channel_registry: ChannelRegistry::new(),
-                discovery: DiscoveryService::new(events, sap_multicast_addresses.clone()),
+                discovery: DiscoveryService::new(events.clone(), sap_multicast_addresses.clone()),
                 ptp_monitor: PtpMonitor::new(),
                 media_path: media_path.into(),
                 media_downloads: Arc::new(crate::media_download::MediaDownloads::new()),
                 whep_registry: WhepRegistry::new(),
                 whip_registry: WhipRegistry::new(),
-                whip_session_manager: Arc::new(WhipSessionManager::new()),
+                whip_session_manager: Arc::new(WhipSessionManager::with_events(events)),
                 ice_servers,
                 ice_transport_policy,
                 pending_saves: RwLock::new(HashSet::new()),
@@ -1377,6 +1377,7 @@ impl AppState {
                     for (endpoint_id, mut config) in configs {
                         config.pipeline_weak = manager.pipeline_weak();
                         config.endpoint_id = endpoint_id.clone();
+                        config.flow_id = *id;
                         info!(
                             "Registering WHIP endpoint config '{}' with session manager",
                             endpoint_id
