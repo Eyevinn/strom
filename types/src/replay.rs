@@ -37,6 +37,7 @@ pub const REPLAY_FEATURES: &[&str] = &[
     "audio_out_tracks",
     "still",
     "clip_source",
+    "clip_audio_tracks",
 ];
 
 /// Largest time offset of a source (or a player), ms: 24 h either way.
@@ -253,6 +254,12 @@ pub enum ReplayCommand {
         /// The angle that switches; may be left out when the group has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block: Option<String>,
+        /// The audio tracks that are heard while this clip is held, as on
+        /// the `audio` command, used instead of that command's choice.
+        /// Absent means the group's choice; `[]` means silence. An index of
+        /// 8 or more is refused (`out_of_range`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_tracks: Option<Vec<u32>>,
     },
     /// Switch angle `block` to another source in the same store, without a
     /// rebuild. The angle holds its last picture until the new source has
@@ -291,6 +298,12 @@ pub enum ReplayCommand {
         /// Empty the queue before this clip is added.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replace: Option<bool>,
+        /// The audio tracks that are heard from the start of this clip, as
+        /// on the `audio` command, used instead of that command's choice.
+        /// Absent means the group's choice; `[]` means silence. An index of
+        /// 8 or more is refused (`out_of_range`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_tracks: Option<Vec<u32>>,
     },
     /// Empty the queue. The clip playing goes on to its out point.
     ClearQueue {},
@@ -1036,6 +1049,23 @@ mod tests {
             json!({ "cmd": "jog", "frames": 1, "x": 1 })
         )
         .is_err());
+    }
+
+    #[test]
+    fn audio_tracks_on_cue_and_cue_next_is_optional_and_additive() {
+        for cmd in ["cue", "cue_next"] {
+            let without = json!({"cmd": cmd, "in": {"t": "1"}, "out": {"t": "2"}});
+            let c: ReplayCommand = serde_json::from_value(without.clone()).unwrap();
+            let wire = serde_json::to_value(&c).unwrap();
+            assert!(wire.get("audio_tracks").is_none(), "{}", wire);
+            let mut with = without;
+            with["audio_tracks"] = json!([1, 3]);
+            let c: ReplayCommand = serde_json::from_value(with).unwrap();
+            assert_eq!(
+                serde_json::to_value(&c).unwrap()["audio_tracks"],
+                json!([1, 3])
+            );
+        }
     }
 
     #[test]
