@@ -121,13 +121,10 @@ async fn post_offer(router: &Router, endpoint_id: &str, offer: String) -> (Statu
         .header("content-type", "application/sdp")
         .body(Body::from(offer))
         .expect("request");
-    let response = tokio::time::timeout(
-        Duration::from_secs(60),
-        router.clone().oneshot(request),
-    )
-    .await
-    .expect("the WHIP POST did not answer within 60 s")
-    .expect("router answers");
+    let response = tokio::time::timeout(Duration::from_secs(60), router.clone().oneshot(request))
+        .await
+        .expect("the WHIP POST did not answer within 60 s")
+        .expect("router answers");
     let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
