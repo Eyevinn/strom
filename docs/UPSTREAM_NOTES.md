@@ -76,6 +76,23 @@ workaround can go once we move past that version.
 
 ## Video
 
+### H.264 frames after a PTS gap come out of the decode with PTS two frames early
+- **Seen on:** GStreamer 1.28.2, NVIDIA L4 (`nvh264dec`, the replay player's first choice
+  there). Not checked with `avdec_h264` or other versions.
+- **Symptom:** in a 2 s, 50 fps MPEG-TS segment that lacks the frames at offsets 6 to 29, the
+  70 frames after the gap were placed at offsets 28 to 97 (40 ms early) by the PTS that came
+  out. A second segment in the same export, lacking offsets 5 to 24, was right.
+- **Repro:** untested. Sketch: encode 50 fps H.264 with B-frames, drop a run of frames before
+  the encoder, then compare PTS in front of and behind `nvh264dec`.
+- **Hint:** guess: the decoder, or `GstVideoDecoder` under it, stamps the frames after the gap
+  from a reordered timestamp. It is inferred from where the replay player put the frames;
+  the PTS on the two sides of the decoder were not logged, so `h264parse` is not ruled out.
+- **Tests:** `place_segment`'s tests in `replay/decode.rs` cover the workaround with PTS made
+  up in the same pattern; none runs the real decoder.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1666](https://github.com/Eyevinn/strom/issues/1666). Workaround: a segment
+  that comes out short is placed by the PTS of its coded frames.
+
 ### `videoscale`: borders are pink in YUV formats deeper than 8 bits
 - **Seen on:** GStreamer 1.28.8 (Windows MSI). Not seen on 1.26.10, but the trigger path
   was different there. 1.22 not checked.

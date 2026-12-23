@@ -1425,10 +1425,22 @@ mod tests {
         extra: &[(&str, PropertyValue)],
         missing: &[(usize, std::ops::Range<u64>)],
     ) -> (AvOut, Vec<(String, u64)>) {
+        export_av_shaped(id, dirs, extra, (25, 1), missing)
+    }
+
+    /// The same over sources of `shape` (see `write_av_segments_shaped`).
+    fn export_av_shaped(
+        id: &str,
+        dirs: &[(&str, u32)],
+        extra: &[(&str, PropertyValue)],
+        shape: (u32, u64),
+        missing: &[(usize, std::ops::Range<u64>)],
+    ) -> (AvOut, Vec<(String, u64)>) {
         gst::init().unwrap();
         let root = tempfile::tempdir().unwrap();
         for (dir, hz) in dirs {
-            if write_av_segments_missing(root.path(), dir, *hz, 320, 240, missing).is_none() {
+            let size = (320, 240);
+            if write_av_segments_shaped(root.path(), dir, *hz, size, shape, missing).is_none() {
                 skip_for_missing_elements("the AAC elements");
                 return Default::default();
             }
@@ -1554,6 +1566,87 @@ mod tests {
             "sound {} with frames missing, {} without",
             sound(&audio),
             sound(&full)
+        );
+    }
+
+    /// The shape of the beta's test clip (#1666): 50 fps in two-second
+    /// segments with B-frames, gaps of 24 and 20 frames inside the second and
+    /// third. Every picture of the export comes from the TAI its PTS in the
+    /// segment says, after each gap too, and the sound runs on beside it.
+    ///
+    /// `avdec_h264` is not known to restamp frames after a gap, so this does
+    /// not show the fix by itself (`place_segment`'s tests do). It prints how
+    /// many frames the decoder here stamped otherwise than coded.
+    #[test]
+    fn an_offline_export_keeps_sound_and_picture_in_step_after_a_gap() {
+        use std::io::Write as _;
+        const BASE: u64 = 1_800_000_000_000_000_000;
+        const SHAPE: (u32, u64) = (50, 2);
+        gst::init().unwrap();
+        let missing = [(1, 6..30), (2, 5..25)];
+        let root = tempfile::tempdir().unwrap();
+        let size = (320, 240);
+        if write_av_segments_shaped(root.path(), "av", 440, size, SHAPE, &missing).is_none() {
+            skip_for_missing_elements("the AAC elements");
+            return;
+        }
+        let mut decoder = super::decode::SegmentDecoder::new(super::decode::pick_decoder());
+        for i in [1, 2] {
+            let ts = std::fs::read(root.path().join(format!("av/seg_{}.ts", i))).unwrap();
+            let d = decoder
+                .decode(
+                    std::sync::Arc::new(ts),
+                    None,
+                    std::time::Duration::from_secs(10),
+                )
+                .expect("segment decodes");
+            let mut coded = d.coded_pts.clone();
+            coded.sort_unstable();
+            let other = d.frames.iter().zip(&coded).filter(|(f, p)| f.0 != **p);
+            writeln!(
+                std::io::stderr(),
+                "segment {}: {} decoded, {} coded, {} with other PTS",
+                i,
+                d.frames.len(),
+                coded.len(),
+                other.count()
+            )
+            .unwrap();
+        }
+        let ((frames, audio), report) = export_av_shaped(
+            "beta_gaps",
+            &[("av", 440)],
+            &[(
+                CLIPS_PROPERTY,
+                st(r#"[{"in": "1800000000:0", "out": "1800000007:0"}]"#),
+            )],
+            SHAPE,
+            &missing,
+        );
+        assert_eq!(frames.len(), 350);
+        for (k, (pts, tai)) in frames.iter().enumerate() {
+            let k = k as u64;
+            assert_eq!(*pts, k * 20_000_000, "PTS of frame {}", k);
+            let shown = match k {
+                106..130 => 105,
+                205..225 => 204,
+                _ => k,
+            };
+            assert_eq!(*tai, BASE + shown * 20_000_000, "source frame of {}", k);
+        }
+        assert_eq!(
+            report,
+            vec![
+                ("1800000002120000000".to_string(), 24),
+                ("1800000004100000000".to_string(), 20)
+            ]
+        );
+        let (len, contiguous) = audio_span(&audio);
+        assert!(contiguous, "audio buffers are not back to back");
+        assert!(
+            len.abs_diff(7_000_000_000) <= 1_000_000,
+            "audio is {} ns, the pictures 7 s",
+            len
         );
     }
 
@@ -3047,7 +3140,22 @@ mod tests {
         height: u32,
         missing: &[(usize, std::ops::Range<u64>)],
     ) -> Option<()> {
+        write_av_segments_shaped(root, dir, hz, (width, height), (25, 1), missing)
+    }
+
+    /// The same, in four segments of `secs` seconds at `fps`, given as
+    /// `shape` = (fps, secs).
+    fn write_av_segments_shaped(
+        root: &std::path::Path,
+        dir: &str,
+        hz: u32,
+        (width, height): (u32, u32),
+        (fps, secs): (u32, u64),
+        missing: &[(usize, std::ops::Range<u64>)],
+    ) -> Option<()> {
         const BASE: i64 = 1_800_000_000_000_000_000;
+        let per_segment = u64::from(fps) * secs;
+        let segment_ns = secs as i64 * 1_000_000_000;
         for e in ["avenc_aac", "avdec_aac", "aacparse", "mpegtsmux", "x264enc"] {
             gst::ElementFactory::find(e)?;
         }
@@ -3077,10 +3185,11 @@ mod tests {
         let mut video = Vec::new();
         for i in 0..4usize {
             let p = gst::parse::launch(&format!(
-                "videotestsrc name=src num-buffers=25 ! \
-                 video/x-raw,width={width},height={height},framerate=25/1 ! \
-                 x264enc bframes=2 key-int-max=25 \
-                 option-string=\"keyint=25:min-keyint=25:scenecut=0\" ! h264parse ! \
+                "videotestsrc name=src num-buffers={per_segment} ! \
+                 video/x-raw,width={width},height={height},framerate={fps}/1 ! \
+                 x264enc bframes=2 key-int-max={per_segment} \
+                 option-string=\"keyint={per_segment}:min-keyint={per_segment}:scenecut=0\" ! \
+                 h264parse ! \
                  video/x-h264,stream-format=byte-stream,alignment=au ! \
                  appsink name=sink sync=false"
             ))
@@ -3113,8 +3222,8 @@ mod tests {
                 .downcast::<gst_app::AppSink>()
                 .unwrap();
             p.set_state(gst::State::Playing).unwrap();
-            // Each encode starts at the same PTS: move it to its second.
-            let at = gst::ClockTime::from_seconds(i as u64);
+            // Each encode starts at the same PTS: move it to its segment.
+            let at = gst::ClockTime::from_seconds(i as u64 * secs);
             while let Ok(s) = sink.pull_sample() {
                 let mut b = s.buffer_owned().unwrap();
                 let b_mut = b.make_mut();
@@ -3124,8 +3233,10 @@ mod tests {
             }
             p.set_state(gst::State::Null).unwrap();
         }
+        // A little more than the four segments hold.
+        let aac_frames = (4 * secs * 48_000).div_ceil(1024) + 2;
         let audio = collect(&format!(
-            "audiotestsrc num-buffers=190 samplesperbuffer=1024 wave=sine freq={hz} \
+            "audiotestsrc num-buffers={aac_frames} samplesperbuffer=1024 wave=sine freq={hz} \
                  volume=0.5 ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! \
                  audio/mpeg,mpegversion=4,stream-format=adts ! appsink name=sink sync=false"
         ));
@@ -3140,7 +3251,7 @@ mod tests {
         assert!(gops.len() >= 4, "{} GOPs", gops.len());
         let held = |i: usize| -> u64 {
             let gone = missing.iter().filter(|(s, _)| *s == i);
-            25 - gone.map(|(_, r)| r.end - r.start).sum::<u64>()
+            per_segment - gone.map(|(_, r)| r.end - r.start).sum::<u64>()
         };
         assert!(
             gops.iter()
@@ -3214,14 +3325,14 @@ mod tests {
             std::fs::write(dir.join(&name), ts).unwrap();
             segs.push(serde_json::json!({
                 "object": name,
-                "start_ns": BASE + i as i64 * 1_000_000_000,
-                "end_ns": BASE + (i as i64 + 1) * 1_000_000_000,
+                "start_ns": BASE + i as i64 * segment_ns,
+                "end_ns": BASE + (i as i64 + 1) * segment_ns,
             }));
         }
         let index = serde_json::json!({
             "container": "video/mp2t",
             "codec": "video/h264",
-            "frame_rate": {"numerator": 25, "denominator": 1},
+            "frame_rate": {"numerator": fps, "denominator": 1},
             "absolute_time": true,
             "segments": segs,
         });
