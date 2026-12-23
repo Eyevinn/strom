@@ -6,6 +6,7 @@ use super::builder::{
 };
 use super::BLOCK_ID;
 use strom_types::block::*;
+use strom_types::mediaplayer::AUDIO_OUT_TRACKS_PROPERTY;
 use strom_types::{
     common_video_framerate_enum_values, common_video_resolution_enum_values, MediaType,
     PropertyValue,
@@ -161,6 +162,13 @@ fn definition() -> BlockDefinition {
             "With audio on: sample rate of the audio pads in Hz (8000 to 192000).",
             PropertyType::UInt,
             PropertyValue::UInt(DEFAULT_AUDIO_RATE as u64),
+        ),
+        block_property(
+            AUDIO_OUT_TRACKS_PROPERTY,
+            "Audio track pads",
+            "Needs audio. 0-8 pads audio_in_<i>_<k> and audio_pgm/prv_out_<k>, cut with the video. Unlinked input: gap while on a bus. 0 = off.",
+            PropertyType::UInt,
+            PropertyValue::UInt(0),
         ),
         block_property(
             "buses",

@@ -10,6 +10,77 @@ use strom_types::whip::{
 };
 use tracing::info;
 
+/// Whether an SDP offer publishes video, but in none of the `supported` codecs.
+///
+/// True when the offer has at least one active `m=video` section and no active
+/// one lists a payload whose `a=rtpmap` encoding name is in `supported`. A
+/// section is inactive when it is rejected (port 0 without `a=bundle-only`) or
+/// sends nothing (`a=inactive`, `a=recvonly`). An offer without video is not
+/// judged.
+///
+/// `whipserversrc` does not refuse such an offer itself; see
+/// `docs/UPSTREAM_NOTES.md`.
+pub(crate) fn offers_only_unsupported_video(offer: &str, supported: &[&str]) -> bool {
+    let lines: Vec<&str> = offer.lines().map(str::trim).collect();
+    let mut starts: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("m="))
+        .map(|(index, _)| index)
+        .collect();
+    let session_end = starts.first().copied().unwrap_or(lines.len());
+    let session_direction = sdp_direction(&lines[..session_end]);
+    starts.push(lines.len());
+
+    let mut has_video = false;
+    for bounds in starts.windows(2) {
+        let section = &lines[bounds[0]..bounds[1]];
+        let Some(media) = section[0].strip_prefix("m=video ") else {
+            continue;
+        };
+        // "<port> <proto> <payload type> ..."
+        let mut fields = media.split_whitespace();
+        let port = fields.next();
+        let payloads: Vec<&str> = fields.skip(1).collect();
+        if port == Some("0") && !section.contains(&"a=bundle-only") {
+            continue;
+        }
+        if matches!(
+            sdp_direction(section).or(session_direction),
+            Some("a=inactive" | "a=recvonly")
+        ) {
+            continue;
+        }
+
+        let has_supported_payload = section.iter().any(|line| {
+            line.strip_prefix("a=rtpmap:")
+                .and_then(|rest| rest.split_once(' '))
+                .is_some_and(|(payload, encoding)| {
+                    let name = encoding.split('/').next().unwrap_or_default().trim();
+                    payloads.contains(&payload)
+                        && supported
+                            .iter()
+                            .any(|codec| name.eq_ignore_ascii_case(codec))
+                })
+        });
+        if has_supported_payload {
+            return false;
+        }
+        has_video = true;
+    }
+    has_video
+}
+
+/// The direction attribute among `lines`, if there is one.
+fn sdp_direction<'a>(lines: &[&'a str]) -> Option<&'a str> {
+    lines.iter().copied().find(|line| {
+        matches!(
+            *line,
+            "a=sendrecv" | "a=sendonly" | "a=recvonly" | "a=inactive"
+        )
+    })
+}
+
 /// Add `goog-remb` RTCP feedback to video codecs in the SDP answer.
 ///
 /// REMB (Receiver Estimated Maximum Bitrate) is a fallback bandwidth
@@ -262,6 +333,80 @@ pub(crate) fn strip_cvo_extension(sdp: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ========================================================================
+    // offers_only_unsupported_video tests
+    // ========================================================================
+
+    /// An offer with an Opus section and one video section.
+    fn offer_with_video(video: &str) -> String {
+        format!(
+            "v=0\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+a=sendonly\r\n\
+a=rtpmap:111 opus/48000/2\r\n\
+{video}"
+        )
+    }
+
+    fn refused(offer: &str) -> bool {
+        offers_only_unsupported_video(offer, &["H264"])
+    }
+
+    #[test]
+    fn video_without_a_supported_codec_is_refused() {
+        for codec in ["VP8", "VP9", "H265", "AV1"] {
+            let offer = offer_with_video(&format!(
+                "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n\
+a=sendonly\r\n\
+a=rtpmap:96 {codec}/90000\r\n\
+a=rtpmap:97 rtx/90000\r\n"
+            ));
+            assert!(refused(&offer), "{codec} alone was not refused");
+        }
+    }
+
+    #[test]
+    fn video_with_a_supported_codec_among_others_is_accepted() {
+        let offer = offer_with_video(
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 102\r\n\
+a=rtpmap:96 VP8/90000\r\n\
+a=rtpmap:102 h264/90000\r\n",
+        );
+        assert!(!refused(&offer));
+    }
+
+    #[test]
+    fn a_supported_rtpmap_not_listed_on_the_media_line_does_not_count() {
+        let offer = offer_with_video(
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+a=rtpmap:96 VP8/90000\r\n\
+a=rtpmap:102 H264/90000\r\n",
+        );
+        assert!(refused(&offer));
+    }
+
+    #[test]
+    fn a_bundle_only_video_section_is_judged() {
+        let offer = offer_with_video(
+            "m=video 0 UDP/TLS/RTP/SAVPF 96\r\n\
+a=bundle-only\r\n\
+a=rtpmap:96 VP8/90000\r\n",
+        );
+        assert!(refused(&offer));
+    }
+
+    #[test]
+    fn an_offer_without_active_video_is_not_judged() {
+        assert!(!refused(&offer_with_video("")));
+        for video in [
+            "m=video 0 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=inactive\r\na=rtpmap:96 VP8/90000\r\n",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\na=rtpmap:96 VP8/90000\r\n",
+        ] {
+            assert!(!refused(&offer_with_video(video)), "refused: {video:?}");
+        }
+    }
 
     // ========================================================================
     // add_goog_remb tests

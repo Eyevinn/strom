@@ -583,6 +583,35 @@ pub enum StromEvent {
         /// One entry per audio output, in output order (`audio_out_0` first).
         outputs: Vec<AudioOutputMapping>,
     },
+    /// A WHIP Input session was registered and claimed its slot.
+    WhipSessionStarted {
+        #[cfg_attr(feature = "openapi", schema(value_type = String, format = Uuid))]
+        flow_id: FlowId,
+        /// Block instance ID of the WHIP Input
+        block_id: String,
+        /// Configured WHIP endpoint ID
+        endpoint_id: String,
+        /// WHIP resource ID of the session, as in its `Location` URL
+        session_id: String,
+        /// Slot the session occupies (0-based)
+        slot: usize,
+    },
+    /// A WHIP Input session was released. Sent once per session, whichever way
+    /// it was torn down. A server shutdown releases none and sends nothing.
+    WhipSessionEnded {
+        #[cfg_attr(feature = "openapi", schema(value_type = String, format = Uuid))]
+        flow_id: FlowId,
+        /// Block instance ID of the WHIP Input
+        block_id: String,
+        /// Configured WHIP endpoint ID
+        endpoint_id: String,
+        /// WHIP resource ID of the session, as in its `Location` URL
+        session_id: String,
+        /// Slot the session occupied (0-based)
+        slot: usize,
+        /// Why the session ended
+        reason: WhipSessionEndReason,
+    },
 }
 
 /// What one audio output of an MPEG-TS/SRT input carries, as reported by
@@ -609,6 +638,25 @@ pub struct ContainedFailure {
     /// Absent when the whole block (or its input) is the part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<String>,
+}
+
+/// Why a WHIP Input session ended; see [`StromEvent::WhipSessionEnded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum WhipSessionEndReason {
+    /// The client sent a WHIP DELETE.
+    ClientDelete,
+    /// The session's ICE connection failed, disconnected or closed.
+    IceFailed,
+    /// The session produced no usable media for the inactivity timeout.
+    IdleReaped,
+    /// A new client took the slot of a session without usable media.
+    Displaced,
+    /// The session's flow stopped.
+    FlowStopped,
+    /// The session failed for another reason. Nothing sends this yet.
+    Error,
 }
 
 /// How the write reported by [`StromEvent::TamsWriteFinished`] ended.
@@ -1237,6 +1285,27 @@ impl StromEvent {
                 outputs.len(),
                 outputs.iter().filter(|o| o.fallback).count()
             ),
+            StromEvent::WhipSessionStarted {
+                flow_id,
+                block_id,
+                endpoint_id,
+                session_id,
+                slot,
+            } => format!(
+                "WHIP session {} started on endpoint {} (block {}, slot {}) in flow {}",
+                session_id, endpoint_id, block_id, slot, flow_id
+            ),
+            StromEvent::WhipSessionEnded {
+                flow_id,
+                block_id,
+                endpoint_id,
+                session_id,
+                slot,
+                reason,
+            } => format!(
+                "WHIP session {} ended on endpoint {} (block {}, slot {}) in flow {}: {:?}",
+                session_id, endpoint_id, block_id, slot, flow_id, reason
+            ),
         }
     }
 
@@ -1302,6 +1371,8 @@ impl StromEvent {
             StromEvent::StingerCompleted { .. } => "StingerCompleted",
             StromEvent::StingerFailed { .. } => "StingerFailed",
             StromEvent::MpegTsSrtAudioMap { .. } => "MpegTsSrtAudioMap",
+            StromEvent::WhipSessionStarted { .. } => "WhipSessionStarted",
+            StromEvent::WhipSessionEnded { .. } => "WhipSessionEnded",
         }
     }
 
@@ -1355,7 +1426,9 @@ impl StromEvent {
             | StromEvent::StingerStarted { flow_id, .. }
             | StromEvent::StingerCompleted { flow_id, .. }
             | StromEvent::StingerFailed { flow_id, .. }
-            | StromEvent::MpegTsSrtAudioMap { flow_id, .. } => Some(*flow_id),
+            | StromEvent::MpegTsSrtAudioMap { flow_id, .. }
+            | StromEvent::WhipSessionStarted { flow_id, .. }
+            | StromEvent::WhipSessionEnded { flow_id, .. } => Some(*flow_id),
 
             // These only carry a source-side flow id (the flow publishing the output).
             StromEvent::SourceOutputAvailable { source_flow_id, .. }
@@ -1443,7 +1516,9 @@ impl StromEvent {
             | StromEvent::StingerStarted { .. }
             | StromEvent::StingerCompleted { .. }
             | StromEvent::StingerFailed { .. }
-            | StromEvent::MpegTsSrtAudioMap { .. } => false,
+            | StromEvent::MpegTsSrtAudioMap { .. }
+            | StromEvent::WhipSessionStarted { .. }
+            | StromEvent::WhipSessionEnded { .. } => false,
         }
     }
 }
@@ -1899,6 +1974,21 @@ mod event_accessor_tests {
                     },
                 ],
             },
+            StromEvent::WhipSessionStarted {
+                flow_id: id,
+                block_id: "whip".to_string(),
+                endpoint_id: "whip-0".to_string(),
+                session_id: "session".to_string(),
+                slot: 0,
+            },
+            StromEvent::WhipSessionEnded {
+                flow_id: id,
+                block_id: "whip".to_string(),
+                endpoint_id: "whip-0".to_string(),
+                session_id: "session".to_string(),
+                slot: 0,
+                reason: WhipSessionEndReason::ClientDelete,
+            },
         ]
     }
 
@@ -1920,7 +2010,7 @@ mod event_accessor_tests {
     fn every_variant_event_type_matches_its_serde_wire_tag() {
         let events = one_of_each_variant();
 
-        let variant_count = 53;
+        let variant_count = 55;
         assert_eq!(
             events.len(),
             variant_count,
@@ -1940,6 +2030,21 @@ mod event_accessor_tests {
                 wire_tag,
                 "event_type() disagrees with the serde wire tag for {event:?}"
             );
+        }
+    }
+
+    #[test]
+    fn whip_session_end_reasons_are_snake_case_on_the_wire() {
+        use WhipSessionEndReason::*;
+        for (reason, wire) in [
+            (ClientDelete, "client_delete"),
+            (IceFailed, "ice_failed"),
+            (IdleReaped, "idle_reaped"),
+            (Displaced, "displaced"),
+            (FlowStopped, "flow_stopped"),
+            (Error, "error"),
+        ] {
+            assert_eq!(serde_json::to_value(reason).unwrap(), wire);
         }
     }
 

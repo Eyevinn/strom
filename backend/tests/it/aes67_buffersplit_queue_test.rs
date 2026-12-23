@@ -54,10 +54,7 @@ fn aes67_input_keeps_all_audio_when_downstream_blocks() {
         return;
     }
 
-    let port = std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|s| s.local_addr())
-        .expect("free UDP port")
-        .port();
+    let port = common::listener_port();
     let sdp = format!(
         "v=0\r\n\
          o=- 1 1 IN IP4 127.0.0.1\r\n\

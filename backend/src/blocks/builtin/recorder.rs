@@ -1522,8 +1522,8 @@ pub(crate) fn build_ts_passthrough(
 
     multifilesink.set_property("location", location);
     // `next-file` is an enum: set it by nick, as `set_property` with an integer
-    // panics (#1684). Without a limit it keeps the element's default, `buffer`,
-    // which writes one file per buffer (#1685).
+    // panics (#1684). Its default, `buffer`, writes one file per buffer, so
+    // every case sets it (#1685).
     if max_size_bytes > 0 {
         multifilesink.set_property_from_str("next-file", "max-size");
         multifilesink.set_property("max-file-size", max_size_bytes);
@@ -1531,6 +1531,12 @@ pub(crate) fn build_ts_passthrough(
         let max_ns = max_size_time_secs * 1_000_000_000u64;
         multifilesink.set_property_from_str("next-file", "max-duration");
         multifilesink.set_property("max-file-duration", max_ns);
+    } else {
+        // No limit: `max-size` with a size no recording reaches. It splits on
+        // nothing else, a DISCONT included. Not `filesink`, which truncates
+        // the file on a flush.
+        multifilesink.set_property_from_str("next-file", "max-size");
+        multifilesink.set_property("max-file-size", u64::MAX);
     }
     // sync=false: don't block on clock, write as fast as data arrives
     multifilesink.set_property("sync", false);

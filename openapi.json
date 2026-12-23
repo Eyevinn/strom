@@ -6759,6 +6759,9 @@
           "404": {
             "description": "WHIP endpoint not found"
           },
+          "422": {
+            "description": "The offer has video but no supported video codec; the body names the supported codecs"
+          },
           "502": {
             "description": "Proxy error forwarding to internal WHIP server"
           },
@@ -11702,6 +11705,18 @@
               "cmd"
             ],
             "properties": {
+              "audio_tracks": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The audio tracks that are heard while this clip is held, as on\nthe `audio` command, used instead of that command's choice.\nAbsent means the group's choice; `[]` means silence. An index of\n8 or more is refused (`out_of_range`)."
+              },
               "block": {
                 "type": [
                   "string",
@@ -11777,6 +11792,18 @@
               "cmd"
             ],
             "properties": {
+              "audio_tracks": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The audio tracks that are heard from the start of this clip, as\non the `audio` command, used instead of that command's choice.\nAbsent means the group's choice; `[]` means silence. An index of\n8 or more is refused (`out_of_range`)."
+              },
               "block": {
                 "type": [
                   "string",
@@ -17405,6 +17432,111 @@
                 ]
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "A WHIP Input session was registered and claimed its slot.",
+            "required": [
+              "data",
+              "type"
+            ],
+            "properties": {
+              "data": {
+                "type": "object",
+                "description": "A WHIP Input session was registered and claimed its slot.",
+                "required": [
+                  "flow_id",
+                  "block_id",
+                  "endpoint_id",
+                  "session_id",
+                  "slot"
+                ],
+                "properties": {
+                  "flow_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "block_id": {
+                    "type": "string",
+                    "description": "Block instance ID of the WHIP Input"
+                  },
+                  "endpoint_id": {
+                    "type": "string",
+                    "description": "Configured WHIP endpoint ID"
+                  },
+                  "session_id": {
+                    "type": "string",
+                    "description": "WHIP resource ID of the session, as in its `Location` URL"
+                  },
+                  "slot": {
+                    "type": "integer",
+                    "description": "Slot the session occupies (0-based)",
+                    "minimum": 0
+                  }
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "WhipSessionStarted"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A WHIP Input session was released. Sent once per session, whichever way\nit was torn down. A server shutdown releases none and sends nothing.",
+            "required": [
+              "data",
+              "type"
+            ],
+            "properties": {
+              "data": {
+                "type": "object",
+                "description": "A WHIP Input session was released. Sent once per session, whichever way\nit was torn down. A server shutdown releases none and sends nothing.",
+                "required": [
+                  "flow_id",
+                  "block_id",
+                  "endpoint_id",
+                  "session_id",
+                  "slot",
+                  "reason"
+                ],
+                "properties": {
+                  "flow_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "block_id": {
+                    "type": "string",
+                    "description": "Block instance ID of the WHIP Input"
+                  },
+                  "endpoint_id": {
+                    "type": "string",
+                    "description": "Configured WHIP endpoint ID"
+                  },
+                  "session_id": {
+                    "type": "string",
+                    "description": "WHIP resource ID of the session, as in its `Location` URL"
+                  },
+                  "slot": {
+                    "type": "integer",
+                    "description": "Slot the session occupied (0-based)",
+                    "minimum": 0
+                  },
+                  "reason": {
+                    "$ref": "#/components/schemas/WhipSessionEndReason",
+                    "description": "Why the session ended"
+                  }
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "WhipSessionEnded"
+                ]
+              }
+            }
           }
         ],
         "description": "Event types that can be broadcast to all connected clients.",
@@ -18667,6 +18799,18 @@
             "description": "List of active WHEP streams"
           }
         }
+      },
+      "WhipSessionEndReason": {
+        "type": "string",
+        "description": "Why a WHIP Input session ended; see [`StromEvent::WhipSessionEnded`].",
+        "enum": [
+          "client_delete",
+          "ice_failed",
+          "idle_reaped",
+          "displaced",
+          "flow_stopped",
+          "error"
+        ]
       },
       "WhipStallFault": {
         "type": "string",
