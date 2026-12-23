@@ -2,6 +2,7 @@
 //! the CPU `compositor` or, with `backend` = `gpu` (or `auto` on a host with
 //! hardware GL), by the GL mixer (see `backend`).
 
+use super::audio;
 use super::backend::{self, Backend};
 use super::definition::{
     AUDIO_PROPERTY, AUDIO_RATES, AUDIO_RATE_PROPERTY, DEFAULT_AUDIO_RATE, DEFAULT_COLUMNS,
@@ -11,12 +12,14 @@ use super::definition::{
 use super::gl_bus;
 use super::input_gate::{self, Change, InputGates};
 use super::layout::{self, StripLayout, StripParams};
+use crate::blocks::builtin::inputs::explicit_track_count;
 use crate::blocks::builtin::vision_mixer::properties::{parse_framerate, parse_resolution};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use crate::gst::download_front;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
+use strom_types::mediaplayer::AUDIO_OUT_TRACKS_PROPERTY;
 use strom_types::{
     block::{ExternalPad, ExternalPads},
     element::ElementPadRef,
@@ -81,17 +84,6 @@ pub fn order_patch<V>(properties: &mut [(String, V)]) {
     properties.sort_by(|a, b| (apply_rank(&a.0), &a.0).cmp(&(apply_rank(&b.0), &b.0)));
 }
 
-/// Audio of the inputs is converted to this before the selector, so program
-/// audio is one continuous stream however the program is cut. The rate is the
-/// `audio_rate` property (BLOCK_GUIDELINES: a rate is a property); the format
-/// and the two channels are fixed, as the block selects and does not mix.
-fn audio_caps(rate: u32) -> String {
-    format!(
-        "audio/x-raw,format=F32LE,rate={},channels=2,layout=interleaved",
-        rate
-    )
-}
-
 /// The name `program` has on the selector: not a GStreamer property (the
 /// selector takes a pad), so the pipeline's live-property path hands it to
 /// [`set_program`].
@@ -126,6 +118,9 @@ pub struct Settings {
     pub audio: bool,
     /// The sample rate of the audio, Hz (checked by [`Settings::validate`]).
     pub audio_rate: u32,
+    /// Track pads per input and bus besides the summed audio
+    /// (`audio_out_tracks`, 0..=8; needs `audio`).
+    pub audio_tracks: usize,
     /// What composes the strip (`Unknown` is refused by [`Settings::validate`]).
     pub backend: Backend,
 }
@@ -172,6 +167,7 @@ impl Settings {
                 DEFAULT_AUDIO_RATE as u64,
             ))
             .unwrap_or(u32::MAX),
+            audio_tracks: explicit_track_count(properties, AUDIO_OUT_TRACKS_PROPERTY).unwrap_or(0),
             backend: Backend::parse(properties),
         }
     }
@@ -205,6 +201,12 @@ impl Settings {
                 self.audio_rate,
                 AUDIO_RATES.start(),
                 AUDIO_RATES.end()
+            ));
+        }
+        if self.audio_tracks > 0 && !self.audio {
+            return Err(format!(
+                "{}={} needs {}=true: the track pads come with the program audio",
+                AUDIO_OUT_TRACKS_PROPERTY, self.audio_tracks, AUDIO_PROPERTY
             ));
         }
         if self.strip_sets == 0 {
@@ -283,13 +285,13 @@ pub(super) fn make(factory: &str, name: &str) -> Result<gst::Element, BlockBuild
 /// input's tee waits for that queue, which stalls the input's whole upstream
 /// chain; measured as program audio that stopped for good after the first cut
 /// to a paused player.
-fn decoupling_queue(name: &str) -> Result<gst::Element, BlockBuildError> {
+pub(super) fn decoupling_queue(name: &str) -> Result<gst::Element, BlockBuildError> {
     let queue = make("queue", name)?;
     queue.set_property_from_str("leaky", "downstream");
     Ok(queue)
 }
 
-fn caps_of(s: &str) -> Result<gst::Caps, BlockBuildError> {
+pub(super) fn caps_of(s: &str) -> Result<gst::Caps, BlockBuildError> {
     s.parse::<gst::Caps>()
         .map_err(|_| BlockBuildError::InvalidConfiguration(format!("Invalid caps: {}", s)))
 }
@@ -356,31 +358,7 @@ impl BlockBuilder for StripSwitcherBuilder {
                 internal_pad_name: "src".to_string(),
             });
         }
-        if settings.audio {
-            inputs.extend((0..n).map(|i| ExternalPad {
-                label: Some(format!("A{}", i)),
-                name: format!("audio_in_{}", i),
-                media_type: MediaType::Audio,
-                internal_element_id: format!("audio_queue_{}", i),
-                internal_pad_name: "sink".to_string(),
-            }));
-            outputs.push(ExternalPad {
-                label: Some("PGM Audio".to_string()),
-                name: "audio_pgm_out".to_string(),
-                media_type: MediaType::Audio,
-                internal_element_id: "audio_pgm_out".to_string(),
-                internal_pad_name: "src".to_string(),
-            });
-            if settings.buses == 2 {
-                outputs.push(ExternalPad {
-                    label: Some("PRV Audio".to_string()),
-                    name: "audio_prv_out".to_string(),
-                    media_type: MediaType::Audio,
-                    internal_element_id: "audio_prv_out".to_string(),
-                    internal_pad_name: "src".to_string(),
-                });
-            }
-        }
+        audio::add_external_pads(&settings, &mut inputs, &mut outputs);
         Some(ExternalPads { inputs, outputs })
     }
 
@@ -736,7 +714,7 @@ impl StripSwitcherBuilder {
         elements.push((strip_caps_id, strip_caps));
 
         if settings.audio {
-            build_audio(instance_id, &settings, &mut elements, &mut links)?;
+            audio::build(instance_id, &settings, &mut elements, &mut links)?;
         }
 
         Ok(BlockBuildResult {
@@ -746,138 +724,6 @@ impl StripSwitcherBuilder {
             pad_properties: HashMap::new(),
         })
     }
-}
-
-/// Bus audio: each input's audio (`audio_in_<i>`) is converted to
-/// `audio_rate` stereo F32 and goes to an audio input-selector per bus, which
-/// `program` (and `preview`) cut together with the video selectors. Outputs
-/// `audio_pgm_out` and, with two buses, `audio_prv_out`. With two buses the
-/// converted audio of an input is split by a tee into one queue per bus, so
-/// both selectors are fed directly from the input and neither selector is in
-/// front of the other. An input whose audio is not connected sends no audio:
-/// while it is on a bus, that bus's audio output has a gap (an
-/// `input-selector` emits nothing when its active pad has no data), so connect
-/// every input's audio, or leave `audio` off.
-fn build_audio(
-    instance_id: &str,
-    settings: &Settings,
-    elements: &mut Vec<(String, gst::Element)>,
-    links: &mut Vec<(ElementPadRef, ElementPadRef)>,
-) -> Result<(), BlockBuildError> {
-    let id = |name: &str| format!("{}:{}", instance_id, name);
-    let ids = [AUDIO_SELECTOR_ID, AUDIO_PREVIEW_SELECTOR_ID];
-    let outs = ["audio_pgm_out", "audio_prv_out"];
-    let prefixes = ["pgm", "prv"];
-    let active = [settings.program, settings.preview];
-    let buses = settings.buses;
-    let mut selectors: Vec<(String, gst::Element, Vec<gst::Pad>)> = Vec::new();
-    for bus_id in ids.iter().take(buses) {
-        let selector_id = id(bus_id);
-        let selector = make("input-selector", &selector_id)?;
-        // Always off, as for the video selectors of a block with two buses: with
-        // it on, an active input that has no data holds the other pads' queues,
-        // and a query through the input's tee waits for them.
-        selector.set_property("sync-streams", false);
-        selector.set_property("cache-buffers", false);
-        keep_program_stream_continuous(&selector);
-        selectors.push((
-            selector_id,
-            selector,
-            Vec::with_capacity(settings.num_inputs),
-        ));
-    }
-    for i in 0..settings.num_inputs {
-        let queue_id = id(&format!("audio_queue_{}", i));
-        let convert_id = id(&format!("audio_convert_{}", i));
-        let resample_id = id(&format!("audio_resample_{}", i));
-        let caps_id = id(&format!("audio_caps_{}", i));
-        let caps = gst::ElementFactory::make("capsfilter")
-            .name(&caps_id)
-            .property("caps", caps_of(&audio_caps(settings.audio_rate))?)
-            .build()
-            .map_err(|e| BlockBuildError::ElementCreation(format!("audio_caps_{}: {}", i, e)))?;
-        for (from, to) in [
-            (&queue_id, &convert_id),
-            (&convert_id, &resample_id),
-            (&resample_id, &caps_id),
-        ] {
-            links.push((
-                ElementPadRef::pad(from, "src"),
-                ElementPadRef::pad(to, "sink"),
-            ));
-        }
-        let mut targets: Vec<ElementPadRef> = Vec::new();
-        for (bus, (selector_id, selector, pads)) in selectors.iter_mut().enumerate() {
-            let pad = selector.request_pad_simple("sink_%u").ok_or_else(|| {
-                BlockBuildError::ElementCreation(format!("audio selector sink pad {}", i))
-            })?;
-            let to = ElementPadRef::pad(selector_id.as_str(), pad.name().as_str());
-            pads.push(pad);
-            // An input's audio is paced by the selector: a deselected input's
-            // audio (or an input with none connected, while it is the active
-            // one) must not hold back the tee that feeds the other bus, or the
-            // input's other consumers. The leaky queue in front of the sink pad
-            // does that, with one bus as with two (the CLAUDE.md exception for a
-            // leaky queue in front of a selector sink pad;
-            // docs/UPSTREAM_NOTES.md, Switching). It keeps the queue's default
-            // size: audio dropped on the active path would be heard.
-            let bus_queue_id = id(&format!("audio_{}_queue_{}", prefixes[bus], i));
-            let bus_queue = gst::ElementFactory::make("queue")
-                .name(&bus_queue_id)
-                .build()
-                .map_err(|e| {
-                    BlockBuildError::ElementCreation(format!("{}: {}", bus_queue_id, e))
-                })?;
-            bus_queue.set_property_from_str("leaky", "downstream");
-            links.push((ElementPadRef::pad(&bus_queue_id, "src"), to));
-            targets.push(ElementPadRef::pad(&bus_queue_id, "sink"));
-            elements.push((bus_queue_id, bus_queue));
-        }
-        if buses == 1 {
-            links.push((ElementPadRef::pad(&caps_id, "src"), targets.remove(0)));
-        } else {
-            let tee_id = id(&format!("audio_tee_{}", i));
-            let tee = gst::ElementFactory::make("tee")
-                .name(&tee_id)
-                .property("allow-not-linked", true)
-                .build()
-                .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", tee_id, e)))?;
-            links.push((
-                ElementPadRef::pad(&caps_id, "src"),
-                ElementPadRef::pad(&tee_id, "sink"),
-            ));
-            for (k, to) in targets.into_iter().enumerate() {
-                links.push((ElementPadRef::pad(&tee_id, format!("src_{}", k)), to));
-            }
-            elements.push((tee_id, tee));
-        }
-        elements.push((queue_id.clone(), make("queue", &queue_id)?));
-        elements.push((convert_id.clone(), make("audioconvert", &convert_id)?));
-        elements.push((resample_id.clone(), make("audioresample", &resample_id)?));
-        elements.push((caps_id, caps));
-    }
-    for (bus, (selector_id, selector, pads)) in selectors.into_iter().enumerate() {
-        if let Some(pad) = pads.get(active[bus]) {
-            selector.set_property("active-pad", pad);
-        }
-        let out_id = id(outs[bus]);
-        // A queue behind the selector, with one bus as with two.
-        {
-            let q_id = id(&format!("{}_q", ids[bus]));
-            links.push((
-                ElementPadRef::pad(&selector_id, "src"),
-                ElementPadRef::pad(&q_id, "sink"),
-            ));
-            links.push((
-                ElementPadRef::pad(&q_id, "src"),
-                ElementPadRef::pad(&out_id, "sink"),
-            ));
-            elements.push((q_id.clone(), decoupling_queue(&q_id)?));
-        }
-        elements.push((selector_id, selector));
-        elements.push((out_id.clone(), make("identity", &out_id)?));
-    }
-    Ok(())
 }
 
 /// Whether an element of this factory is the strip's mixer: the CPU
@@ -933,8 +779,9 @@ pub fn set_program(
             let apply = || {
                 element.set_property("active-pad", &pad);
                 remember(element, input);
-                // The audio follows the video cut.
-                if let Some(audio) = audio_selector_of(element) {
+                // The audio follows the video cut: the summed audio and every
+                // track, in this same cut.
+                for audio in audio::selectors_of(element) {
                     if let Some(pad) = audio.static_pad(&format!("sink_{}", input)) {
                         audio.set_property("active-pad", &pad);
                     }
@@ -1003,18 +850,6 @@ fn set_strip_set(strip_mixer: &gst::Element, value: &PropertyValue) -> Result<()
     Ok(())
 }
 
-/// The audio selector beside the video selector `element` (program or
-/// preview), when the block has audio.
-fn audio_selector_of(element: &gst::Element) -> Option<gst::Element> {
-    let name = element.name();
-    let (base, audio_id) = match name.strip_suffix(PREVIEW_SELECTOR_ID) {
-        Some(base) => (base, AUDIO_PREVIEW_SELECTOR_ID),
-        None => (name.strip_suffix(SELECTOR_ID)?, AUDIO_SELECTOR_ID),
-    };
-    let bin = element.parent()?.downcast::<gst::Bin>().ok()?;
-    bin.by_name(&format!("{}{}", base, audio_id))
-}
-
 /// A live property of this block read back: the input on a bus, read from its
 /// selector (`None` until the selector has committed a pad, which it does
 /// when data reaches it), or the strip's set.
@@ -1057,7 +892,7 @@ pub fn program_of(element: &gst::Element, property_name: &str) -> Option<Propert
 /// passes the first `stream-start` and drops the rest, and passes a `segment`
 /// only when it differs from the one before it (position and duration do not
 /// count).
-fn keep_program_stream_continuous(selector: &gst::Element) {
+pub(super) fn keep_program_stream_continuous(selector: &gst::Element) {
     let Some(src) = selector.static_pad("src") else {
         return;
     };

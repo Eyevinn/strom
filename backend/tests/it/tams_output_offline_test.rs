@@ -556,6 +556,10 @@ fn ready() -> bool {
 }
 
 /// Wait until `registered` has held still for 1.5 s, or `timeout` is up.
+///
+/// A pause of the uploader that long ends it early (#1707), so it is only for a
+/// write that sends no `TamsWriteFinished`: a live one, or one stopped before
+/// its end of stream. Any other waits with [`events_until_finished`].
 fn wait_for_registrations(registered: &Registered, timeout: Duration) {
     let started = Instant::now();
     let mut last = (0usize, Instant::now());
@@ -603,7 +607,6 @@ fn tams_flows(registered: &Registered) -> Vec<String> {
 /// layout as a live write: one MPEG-TS `multi` flow with video on PID 0x41 and
 /// audio on PID 0x42, collecting one member flow per track (#1361).
 #[test]
-#[ignore = "flaky, quarantined: first segment sometimes has no audio on Linux CI; digest #1644, fix in #1639"]
 fn offline_file_is_one_continuous_timerange_from_start_tai() {
     if !ready() {
         return;
@@ -630,11 +633,13 @@ fn offline_file_is_one_continuous_timerange_from_start_tai() {
             let _ = arrived.set(wall.elapsed());
             gst::PadProbeReturn::Remove
         });
+    let mut rx = write.events.subscribe();
     write.start(&runtime);
     let eos = write.wait_for_eos(Duration::from_secs(60));
     let eos = eos.expect("the pipeline reached EOS");
+    let events = events_until_finished(&mut rx, 1, Duration::from_secs(30));
+    let parked = write.parked();
     write.stop();
-    wait_for_registrations(&registered, Duration::from_secs(30));
     // Diagnostics for #1639, before any assert so that a passing and a failing
     // run both show them: the first audio buffer, and each segment's PES
     // packets per PID, in the order they were registered.
@@ -657,6 +662,7 @@ fn offline_file_is_one_continuous_timerange_from_start_tai() {
         eos.as_millis(),
         wall.elapsed().as_millis()
     );
+    assert_complete(&events, &parked);
 
     let flows = tams_flows(&registered);
     assert_eq!(flows.len(), 1, "one muxed MPEG-TS flow: {:?}", flows);
@@ -823,11 +829,13 @@ fn offline_write_with_no_start_given_starts_at_host_tai() {
     let write = OfflineWrite::new(&gateway, 500, 75, "");
     let tai = HostTai::new();
     let before = tai.now_ns();
+    let mut rx = write.events.subscribe();
     write.start(&runtime);
     assert!(write.wait_for_eos(Duration::from_secs(60)).is_some());
     let after = tai.now_ns();
+    let events = events_until_finished(&mut rx, 1, Duration::from_secs(30));
+    assert_complete(&events, &write.parked());
     write.stop();
-    wait_for_registrations(&registered, Duration::from_secs(30));
 
     let flows = tams_flows(&registered);
     assert_eq!(flows.len(), 1, "one muxed MPEG-TS flow: {:?}", flows);
@@ -865,13 +873,18 @@ fn two_offline_flows_write_two_sources_and_do_not_mix() {
     let b_start = 1_800_000_000u64 * 1_000_000_000;
     let a = OfflineWrite::new(&gateway, 500, 50, "1700000000:0");
     let b = OfflineWrite::new(&gateway, 500, 50, "1800000000:0");
+    let mut a_rx = a.events.subscribe();
+    let mut b_rx = b.events.subscribe();
     a.start(&runtime);
     b.start(&runtime);
     assert!(a.wait_for_eos(Duration::from_secs(60)).is_some());
     assert!(b.wait_for_eos(Duration::from_secs(60)).is_some());
+    for (write, rx) in [(&a, &mut a_rx), (&b, &mut b_rx)] {
+        let events = events_until_finished(rx, 1, Duration::from_secs(30));
+        assert_complete(&events, &write.parked());
+    }
     a.stop();
     b.stop();
-    wait_for_registrations(&registered, Duration::from_secs(30));
 
     let flows = tams_flows(&registered);
     assert_eq!(flows.len(), 2, "two TAMS flows: {:?}", flows);
@@ -947,7 +960,6 @@ fn a_slow_gateway_holds_the_producer_back_and_parks_nothing() {
         parked.len()
     );
     write.stop();
-    wait_for_registrations(&registered, Duration::from_secs(60));
     let flows = tams_flows(&registered);
     let ranges = flows
         .first()
@@ -1122,6 +1134,23 @@ fn events_until_finished(
         timeout
     );
     seen
+}
+
+/// The events of [`events_until_finished`] end in a complete write, and it has
+/// parked nothing.
+fn assert_complete(events: &[StromEvent], parked: &[std::path::PathBuf]) {
+    assert!(
+        matches!(
+            events.last(),
+            Some(StromEvent::TamsWriteFinished {
+                result: TamsWriteResult::Complete,
+                ..
+            })
+        ),
+        "the write did not end complete: {:?}",
+        events.last()
+    );
+    assert!(parked.is_empty(), "segments parked: {:?}", parked);
 }
 
 /// Everything already sent.

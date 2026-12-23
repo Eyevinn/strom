@@ -28,6 +28,7 @@
 
 use super::super::bridge::NetworkBuffer;
 use super::audio::{self, AudioClip, AudioOut, AudioStore, Want};
+use super::audio_tracks::{self, TrackOutputs};
 use super::backoff::{worth_warning, Backoff};
 #[cfg(test)]
 use super::cache::Hold;
@@ -330,6 +331,8 @@ pub struct ReplayPlayer {
     /// The audio output (`attach_audio`), when the block has one: the
     /// segments' audio is decoded and an audio buffer goes out per tick.
     audio_appsrc: OnceLock<gst::glib::WeakRef<gst_app::AppSrc>>,
+    /// The track pads (`attach_audio_tracks`), pad `k` for track `k`.
+    track_appsrcs: OnceLock<Vec<gst::glib::WeakRef<gst_app::AppSrc>>>,
     caps: Mutex<Option<gst::Caps>>,
     decoder: &'static str,
     /// The memory frames are decoded into, chosen once for all workers.
@@ -424,6 +427,7 @@ impl ReplayPlayer {
             stats,
             appsrc: appsrc.downgrade(),
             audio_appsrc: OnceLock::new(),
+            track_appsrcs: OnceLock::new(),
             caps: Mutex::new(None),
             decoder,
             memory: OnceLock::new(),
@@ -462,6 +466,16 @@ impl ReplayPlayer {
                 "Replay {}: no AAC decoder (avdec_aac, aacparse): the audio output stays silent",
                 self.block_id
             );
+        }
+    }
+
+    /// Give the player its track pads: after `attach_audio`, before `start`.
+    /// Without an audio output there the pads stay silent too.
+    pub fn attach_audio_tracks(&self, appsrcs: &[gst_app::AppSrc]) {
+        if self.audio_appsrc.get().is_some() {
+            let _ = self
+                .track_appsrcs
+                .set(appsrcs.iter().map(|a| a.downgrade()).collect());
         }
     }
 
@@ -919,6 +933,12 @@ impl ReplayPlayer {
             seg.start_ns - BEYOND,
             seg.end_ns + BEYOND,
         );
+        audio_tracks::note_extra_tracks(
+            &self.block_id,
+            &lane.extra_tracks_logged,
+            self.track_appsrcs.get().map_or(0, Vec::len),
+            &clips,
+        );
         for c in &clips {
             debug!(
                 "Replay {}: segment {} audio track {}: {} bytes",
@@ -1124,6 +1144,7 @@ impl ReplayPlayer {
             a.set_caps(Some(&audio_caps()));
             (a.downgrade(), AudioOut::new())
         });
+        let mut track_out = self.track_appsrcs.get().map(|a| TrackOutputs::new(a));
 
         // Output tick period.
         let fd = 1e9 * od_ as f64 / on as f64;
@@ -1189,11 +1210,14 @@ impl ReplayPlayer {
             }
 
             // The group's time at this tick, and this angle's frame for it.
-            // And the queued clip that plays then (0: none).
-            let (want_group, item, speed) = self
+            // And the queued clip that plays then (0: none), and the audio
+            // tracks heard then.
+            let (want_group, item, speed, heard_tracks) = self
                 .timeline
-                .cursor_item_speed(rt)
-                .map_or((None, 0, 0.0), |(t, i, s)| (Some(t), i, s));
+                .cursor_tick(rt)
+                .map_or((None, 0, 0.0, audio::TrackMask::ALL), |(t, i, s, m)| {
+                    (Some(t), i, s, m)
+                });
             if let Some(t) = want_group {
                 self.stats.wanted_tai.store(t, Ordering::Relaxed);
             }
@@ -1274,20 +1298,22 @@ impl ReplayPlayer {
                     && (speed - 1.0).abs() < 1e-9
                     && want.is_some();
                 if let Some(a) = aw.upgrade() {
-                    let chunk = {
+                    let asked = Want {
+                        source_ns: want,
+                        active,
+                        tracks: heard_tracks,
+                    };
+                    let (chunk, track_chunks) = {
                         let cur = self.current();
                         let d = lock(&cur.decoded);
-                        ao.chunk(
-                            &d.audio,
-                            rt,
-                            fd as i64,
-                            Want {
-                                source_ns: want,
-                                active,
-                                tracks: self.timeline.audio_track_mask(),
-                            },
-                        )
+                        let tracks = track_out
+                            .as_mut()
+                            .map(|t| t.router.chunks(&d.audio, rt, fd as i64, asked));
+                        (ao.chunk(&d.audio, rt, fd as i64, asked), tracks)
                     };
+                    if let (Some(t), Some(c)) = (&track_out, track_chunks) {
+                        t.push(&self.block_id, c);
+                    }
                     self.stats
                         .audio_levels
                         .update(chunk.as_ref().map(|c| &c.samples[..]), fd as i64);
@@ -1862,8 +1888,8 @@ impl ReplayPlayer {
     }
 }
 
-/// The caps of the audio output.
-fn audio_caps() -> gst::Caps {
+/// The caps of the audio outputs.
+pub(super) fn audio_caps() -> gst::Caps {
     gst::Caps::builder("audio/x-raw")
         .field("format", "F32LE")
         .field("layout", "interleaved")
@@ -1874,7 +1900,7 @@ fn audio_caps() -> gst::Caps {
 }
 
 /// The buffer for one tick's audio, on running time.
-fn audio_buffer(c: &audio::Chunk) -> gst::Buffer {
+pub(super) fn audio_buffer(c: &audio::Chunk) -> gst::Buffer {
     let bytes: Vec<u8> = c.samples.iter().flat_map(|v| v.to_le_bytes()).collect();
     let mut buf = gst::Buffer::from_mut_slice(bytes);
     if let Some(m) = buf.get_mut() {
@@ -2411,6 +2437,7 @@ mod tests {
                 source: Some(uri.to_string()),
                 ..Default::default()
             },
+            media: Default::default(),
         })
     }
 
@@ -2467,6 +2494,154 @@ mod tests {
         player.prepare_queued();
         assert_eq!(pending_item(), Some((1, Some("cam2".into()))));
         player.shutdown();
+    }
+
+    /// A switch the player gives up takes the other source's media out of
+    /// the group's range again, and the cue that lay in it (#1692).
+    #[tokio::test]
+    async fn a_given_up_switch_returns_the_range_to_the_source_shown() {
+        use super::super::timeline::switch_tests::Media;
+        use super::super::timeline::{get_or_create, parse_command, TimeDomain};
+        const BASE: i64 = 1_800_000_000_000_000_000;
+        const FAR: i64 = BASE + 3600 * S;
+        gst::init().unwrap();
+        let appsrc = gst::ElementFactory::make("appsrc")
+            .build()
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let tl = get_or_create(uuid::Uuid::new_v4(), "g");
+        let open: Arc<OpenSource> = Arc::new(|uri: &str| {
+            opened(uri).map(|o| OpenedSource {
+                index: Arc::new(Media(Some((FAR, FAR + 10 * S)))),
+                ..o
+            })
+        });
+        let player = ReplayPlayer::new(
+            "a",
+            Arc::new(NoIndex),
+            Arc::clone(&tl),
+            &appsrc,
+            2,
+            4,
+            Output {
+                switching: Some(("cam1".into(), open)),
+                ..Default::default()
+            },
+            super::super::decode::PipelineThreads::Outside,
+        );
+        player.stats.start_tai.store(BASE, Ordering::Relaxed);
+        player.stats.end_tai.store(BASE + 60 * S, Ordering::Relaxed);
+        player.stats.init_grid(50, 1, BASE);
+        player.stats.set_time_domain(TimeDomain::Tai);
+        // As built: registered, with the player as its own switch control.
+        player.started.store(true, Ordering::SeqCst);
+        tl.apply_reading(
+            parse_command(serde_json::json!({"cmd": "cue",
+                "in": {"t": (FAR + 2 * S).to_string()},
+                "out": {"t": (FAR + 4 * S).to_string()},
+                "source": "clip"}))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tl.bounds().unwrap().end, FAR + 10 * S);
+        let lane = player.lanes().1.expect("a switch is pending");
+        *lock(&lane.error) = Some("cannot be decoded".into());
+        assert_eq!(
+            player.settle_switch(Some(FAR + 2 * S), 0),
+            lane::Settle::None
+        );
+        assert_eq!(tl.bounds().unwrap().end, BASE + 60 * S);
+        assert!(tl.cue().is_none());
+        player.shutdown();
+    }
+
+    /// A queued clip on a source that does not overlap the one shown, whose
+    /// lane failed before the clip started or was never prepared, still plays
+    /// its time; once it is over the group's range is the shown media again,
+    /// for the cursor and for a `cue` without `source` (#1692).
+    #[tokio::test]
+    async fn a_clip_without_a_lane_leaves_no_range_behind() {
+        use super::super::timeline::switch_tests::Media;
+        use super::super::timeline::{get_or_create, parse_command, CommandError, TimeDomain};
+        const BASE: i64 = 1_800_000_000_000_000_000;
+        const FAR: i64 = BASE + 3600 * S;
+        gst::init().unwrap();
+        for prepared in [true, false] {
+            let appsrc = gst::ElementFactory::make("appsrc")
+                .build()
+                .unwrap()
+                .downcast::<gst_app::AppSrc>()
+                .unwrap();
+            let tl = get_or_create(uuid::Uuid::new_v4(), "g");
+            let open: Arc<OpenSource> = Arc::new(|uri: &str| {
+                opened(uri).map(|o| OpenedSource {
+                    index: Arc::new(Media(Some((FAR, FAR + 10 * S)))),
+                    ..o
+                })
+            });
+            let player = ReplayPlayer::new(
+                "a",
+                Arc::new(NoIndex),
+                Arc::clone(&tl),
+                &appsrc,
+                2,
+                4,
+                Output {
+                    switching: Some(("cam1".into(), open)),
+                    ..Default::default()
+                },
+                super::super::decode::PipelineThreads::Outside,
+            );
+            player.stats.start_tai.store(BASE, Ordering::Relaxed);
+            player.stats.end_tai.store(BASE + 60 * S, Ordering::Relaxed);
+            player.stats.init_grid(50, 1, BASE);
+            player.stats.set_time_domain(TimeDomain::Tai);
+            player.started.store(true, Ordering::SeqCst);
+            let at =
+                |cmd: serde_json::Value, rt: i64| tl.apply_req_at(parse_command(cmd).unwrap(), rt);
+            let cue = |from: i64| {
+                serde_json::json!({"cmd": "cue", "in": {"t": from.to_string()},
+                    "out": {"t": (from + S).to_string()}})
+            };
+            at(cue(BASE + 10 * S), S).unwrap();
+            tl.apply_reading(
+                parse_command(serde_json::json!({"cmd": "cue_next",
+                    "in": {"t": (FAR + 2 * S).to_string()},
+                    "out": {"t": (FAR + 4 * S).to_string()},
+                    "source": "clip"}))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            if prepared {
+                player.prepare_queued();
+                let lane = player.lanes().1.expect("the clip's lane");
+                *lock(&lane.error) = Some("cannot be decoded".into());
+                assert_eq!(
+                    player.settle_switch(Some(BASE + 10 * S), 0),
+                    lane::Settle::None
+                );
+                assert!(player.lanes().1.is_none());
+            }
+            at(serde_json::json!({"cmd": "play"}), 10 * S).unwrap();
+            // The clip plays its time.
+            assert_eq!(tl.cursor_item(12 * S), Some((FAR + 3 * S, 1)));
+            assert_eq!(tl.bounds().unwrap().end, FAR + 10 * S);
+            player.prepare_queued();
+            assert!(player.lanes().1.is_none());
+            // And reaches its out.
+            assert_eq!(tl.cursor_item(20 * S), Some((BASE + 60 * S - 1, 0)));
+            assert_eq!(tl.bounds().unwrap().end, BASE + 60 * S);
+            assert!(tl.cue().is_none());
+            assert!(matches!(
+                at(cue(FAR + 5 * S), 21 * S),
+                Err(CommandError::OutOfRange(_))
+            ));
+            at(cue(BASE + 20 * S), 22 * S).unwrap();
+            player.shutdown();
+        }
     }
 
     #[test]
@@ -2631,6 +2806,7 @@ mod tests {
                         source: Some(uri.to_string()),
                         ..Default::default()
                     },
+                    media: Default::default(),
                 })
             })
         };

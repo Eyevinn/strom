@@ -282,6 +282,14 @@ pub fn listener_port() -> u16 {
         .expect("no free UDP port for a listener")
 }
 
+/// [`listener_port`] for a TCP listener: the port is also free on TCP now.
+pub fn tcp_listener_port() -> u16 {
+    (0..1000)
+        .map(|_| listener_port())
+        .find(|&port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
+        .expect("no free TCP port for a listener")
+}
+
 /// What takes one entry of a GPU Vision Mixer input's answer to a CAPS query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadPath {

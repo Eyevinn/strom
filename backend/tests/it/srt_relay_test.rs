@@ -257,10 +257,7 @@ async fn started_srtsrc_uri(state: &strom::state::AppState, flow: strom_types::F
 
 /// A local UDP address nobody answers on: an SRT caller just keeps retrying.
 fn silent_udp_address() -> String {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|s| s.local_addr())
-        .map(|a| a.to_string())
-        .unwrap()
+    format!("127.0.0.1:{}", common::listener_port())
 }
 
 fn configure(state: &strom::state::AppState, relays: Vec<RelayTarget>) {

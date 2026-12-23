@@ -15,11 +15,13 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use strom_types::whip::WHIP_INPUT_VIDEO_CODECS;
+use strom_types::WhipSessionEndReason;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use super::bridge::install_slot_bridge;
-use super::watchdog::{wait_for_inactivity, INACTIVITY_TIMEOUT};
+use super::watchdog::{watch_session, INACTIVITY_TIMEOUT};
 
 /// Report a mid-session recovery step for `slot` of the WHIP endpoint `endpoint_id`.
 fn log_recovery_step(step: RecoveryStep, endpoint_id: &str, slot: usize) {
@@ -212,7 +214,7 @@ pub fn create_whipserversrc_for_session(
         whipserversrc.set_property("audio-codecs", &empty);
     }
     if config.mode.has_video() {
-        let video_codecs = gst::Array::new(["H264"]);
+        let video_codecs = gst::Array::new(WHIP_INPUT_VIDEO_CODECS);
         whipserversrc.set_property("video-codecs", &video_codecs);
     } else {
         let empty = gst::Array::new(Vec::<&str>::new());
@@ -321,7 +323,11 @@ pub fn create_whipserversrc_for_session(
 
                     if is_dead && !cleanup_sent.swap(true, Ordering::SeqCst) {
                         let reason = format!("ICE {}", state_name);
-                        let _ = cleanup_tx.send(SessionCleanupRequest { port, reason });
+                        let _ = cleanup_tx.send(SessionCleanupRequest {
+                            port,
+                            reason,
+                            end_reason: WhipSessionEndReason::IceFailed,
+                        });
                     }
                 });
             }
@@ -411,25 +417,13 @@ pub fn create_whipserversrc_for_session(
         std::thread::Builder::new()
             .name(format!("whip-watchdog-{}", port))
             .spawn(move || {
-                // Returns None when another path (ICE callback, DELETE, flow stop)
-                // finished with this session first.
-                let Some((idle_ms, side)) = wait_for_inactivity(
+                watch_session(
                     &cleanup_sent_watchdog,
                     &activity_watchdog,
                     INACTIVITY_TIMEOUT,
-                ) else {
-                    return;
-                };
-                if !cleanup_sent_watchdog.swap(true, Ordering::SeqCst) {
-                    info!(
-                        "WHIP Input: Inactivity timeout ({}ms without usable media: {}) on port {}, triggering cleanup",
-                        idle_ms, side, port
-                    );
-                    let _ = cleanup_tx_watchdog.send(SessionCleanupRequest {
-                        port,
-                        reason: format!("inactivity ({}ms without usable media: {})", idle_ms, side),
-                    });
-                }
+                    port,
+                    &cleanup_tx_watchdog,
+                );
             })
             .ok();
     }

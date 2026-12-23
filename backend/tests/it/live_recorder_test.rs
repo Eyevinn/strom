@@ -1143,6 +1143,29 @@ fn record_ts_passthrough(num_buffers: i32, pattern: &str, limit: (&str, u64), ro
 }
 
 #[test]
+fn ts_passthrough_live_recorder_without_a_limit_writes_one_file() {
+    init();
+    let dir = tempfile::tempdir().unwrap();
+    let pipeline = gst::Pipeline::new();
+    let rec = add_live_recorder(
+        &pipeline,
+        "rec",
+        dir.path(),
+        &[
+            ("container", PropertyValue::String("ts_passthrough".into())),
+            ("max_size_time_secs", PropertyValue::UInt(0)),
+            ("max_size_mb", PropertyValue::UInt(0)),
+        ],
+    );
+    let mux = recorder::b_frame_ts_source(&pipeline, recorder::BROKEN_TS_FRAMES, "snow");
+    let (ts, fed) = recorder::break_ts_midway(&pipeline, &mux);
+    ts.link(&rec.input("ts_input"))
+        .expect("link TS into live recorder");
+    recorder::play_to_eos(&pipeline);
+    recorder::assert_one_whole_ts_file(&recorder::recordings(dir.path(), "rec"), &fed);
+}
+
+#[test]
 fn ts_passthrough_live_recorder_splits_by_time() {
     let dir = tempfile::tempdir().unwrap();
     record_ts_passthrough(390, "smpte", ("max_size_time_secs", 4), dir.path());
