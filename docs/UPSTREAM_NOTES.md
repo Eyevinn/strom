@@ -370,6 +370,27 @@ workaround can go once we move past that version.
 
 ## Transport
 
+### `tsdemux`: timestamps move early behind a hole in the PCR
+- **Seen on:** GStreamer 1.22.0 (Debian 12). The same frames came out wrong on Strom's Linux
+  CI (GStreamer 1.28). A beta build (1.28.2) showed a matching shift; that this is its cause
+  is a guess, its segments' PCR layout was not read.
+- **Symptom:** MPEG-TS from `appsrc format=bytes` with a continuous PCR that has a step over
+  about 500 ms (`mpegtsmux` writes it on the video packets, so missing video leaves one).
+  Every stream comes out early behind it. 50 fps H.264 with 24 frames missing (520 ms
+  step): video and audio 20 ms early. More missing frames, a larger shift. A 500 ms step
+  was right.
+- **Repro:** mux 50 fps H.264 that lacks 30 frames in a row with `mpegtsmux`, then compare
+  the PTS out of `tsdemux` with the PTS in the PES headers.
+- **Hint:** guess: `mpegtspacketizer.c` takes a long PCR step for a discontinuity and
+  estimates the time behind it. Source not read. `ignore-pcr=true` is no way out with byte
+  input: every PTS came out empty.
+- **Tests:** `an_offline_export_keeps_sound_and_picture_in_step_after_a_gap` in
+  `replay/mod.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1666](https://github.com/Eyevinn/strom/issues/1666). Workaround
+  (`replay/pcr.rs`): replay clears every PCR but the first in an object whose PCR has a step
+  over 400 ms and is otherwise continuous.
+
 ### `tsdemux`: PTS wrap puts timestamps 26.5 h ahead in `ignore-pcr` mode
 - **Seen on:** GStreamer 1.28.2 (Ubuntu 26.04) and earlier.
 - **Symptom:** after the 33-bit PTS wraps, every timestamp is a whole 26.5 h epoch ahead.

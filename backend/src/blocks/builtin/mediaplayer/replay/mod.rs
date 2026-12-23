@@ -58,6 +58,7 @@ pub mod backoff;
 pub mod cache;
 pub mod decode;
 pub mod grid;
+mod pcr;
 pub mod player;
 pub mod source;
 pub mod source_offsets;
@@ -1425,10 +1426,22 @@ mod tests {
         extra: &[(&str, PropertyValue)],
         missing: &[(usize, std::ops::Range<u64>)],
     ) -> (AvOut, Vec<(String, u64)>) {
+        export_av_shaped(id, dirs, extra, (25, 1), missing)
+    }
+
+    /// The same over sources of `shape` (see `write_av_segments_shaped`).
+    fn export_av_shaped(
+        id: &str,
+        dirs: &[(&str, u32)],
+        extra: &[(&str, PropertyValue)],
+        shape: (u32, u64),
+        missing: &[(usize, std::ops::Range<u64>)],
+    ) -> (AvOut, Vec<(String, u64)>) {
         gst::init().unwrap();
         let root = tempfile::tempdir().unwrap();
         for (dir, hz) in dirs {
-            if write_av_segments_missing(root.path(), dir, *hz, 320, 240, missing).is_none() {
+            let size = (320, 240);
+            if write_av_segments_shaped(root.path(), dir, *hz, size, shape, missing).is_none() {
                 skip_for_missing_elements("the AAC elements");
                 return Default::default();
             }
@@ -1555,6 +1568,246 @@ mod tests {
             sound(&audio),
             sound(&full)
         );
+    }
+
+    /// The shape of the beta's test clip (#1666): 50 fps in two-second
+    /// segments with B-frames, gaps of 24 and 20 frames inside the second and
+    /// third. Every picture of the export comes from the TAI its PTS in the
+    /// segment says, after each gap too, and the sound runs on beside it.
+    ///
+    /// The first gap leaves half a second with no PCR, past which `tsdemux`
+    /// moves everything after it (see `pcr`): its sound is checked on its
+    /// own, frame after frame.
+    #[test]
+    fn an_offline_export_keeps_sound_and_picture_in_step_after_a_gap() {
+        const BASE: u64 = 1_800_000_000_000_000_000;
+        const SHAPE: (u32, u64) = (50, 2);
+        gst::init().unwrap();
+        let missing = [(1, 6..30), (2, 5..25)];
+        let root = tempfile::tempdir().unwrap();
+        let size = (320, 240);
+        if write_av_segments_shaped(root.path(), "av", 440, size, SHAPE, &missing).is_none() {
+            skip_for_missing_elements("the AAC elements");
+            return;
+        }
+        let ts = std::fs::read(root.path().join("av/seg_1.ts")).unwrap();
+        let demuxed = super::decode::demux_audio(
+            std::sync::Arc::new(ts),
+            None,
+            std::time::Duration::from_secs(10),
+            &super::decode::PipelineThreads::Outside,
+            None,
+        )
+        .expect("segment demuxes");
+        for pair in demuxed.tracks[0].windows(2) {
+            // An AAC frame is 1024 samples at 48 kHz.
+            let step = pair[1].pts - pair[0].pts;
+            assert!(
+                step.abs_diff(21_333_333) <= 100_000,
+                "sound at {} ns is {} ns after the frame before it",
+                pair[1].pts,
+                step
+            );
+        }
+        let ((frames, audio), report) = export_av_shaped(
+            "beta_gaps",
+            &[("av", 440)],
+            &[(
+                CLIPS_PROPERTY,
+                st(r#"[{"in": "1800000000:0", "out": "1800000007:0"}]"#),
+            )],
+            SHAPE,
+            &missing,
+        );
+        assert_eq!(frames.len(), 350);
+        for (k, (pts, tai)) in frames.iter().enumerate() {
+            let k = k as u64;
+            assert_eq!(*pts, k * 20_000_000, "PTS of frame {}", k);
+            let shown = match k {
+                106..130 => 105,
+                205..225 => 204,
+                _ => k,
+            };
+            assert_eq!(*tai, BASE + shown * 20_000_000, "source frame of {}", k);
+        }
+        assert_eq!(
+            report,
+            vec![
+                ("1800000002120000000".to_string(), 24),
+                ("1800000004100000000".to_string(), 20)
+            ]
+        );
+        let (len, contiguous) = audio_span(&audio);
+        assert!(contiguous, "audio buffers are not back to back");
+        assert!(
+            len.abs_diff(7_000_000_000) <= 1_000_000,
+            "audio is {} ns, the pictures 7 s",
+            len
+        );
+    }
+
+    /// Real-time playback of the source `av` under `root`, in the shape of
+    /// the export test above, lacking the frames `missing` (numbers on the
+    /// axis): play frames 95 to 229 at 1x and check the frame each tick showed.
+    /// A tick is told by its PTS, so a late tick that was skipped changes no
+    /// expectation.
+    fn check_real_time_playback(root: &std::path::Path, missing: &[std::ops::Range<u64>]) {
+        const BASE: u64 = 1_800_000_000_000_000_000;
+        const FRAME: u64 = 20_000_000;
+        const FIRST: u64 = 95;
+        const END: u64 = 230;
+        let flow_id = Uuid::new_v4();
+        let props = props(&[
+            ("_media_path", st(root.to_str().unwrap())),
+            ("_flow_id", st(&flow_id.to_string())),
+            (SOURCE_PROPERTY, st("av")),
+            (GROUP_PROPERTY, st("g")),
+        ]);
+        let built = build("real_time_test", &props, SessionThreadConfig::new()).unwrap();
+        let pipeline = gst::Pipeline::new();
+        let mut elements = HashMap::new();
+        for (id, e) in &built.elements {
+            pipeline.add(e).unwrap();
+            elements.insert(id.clone(), e.clone());
+        }
+        for (a, b) in &built.internal_links {
+            elements[&a.element_id]
+                .link_pads(
+                    a.pad_name.as_deref(),
+                    &elements[&b.element_id],
+                    b.pad_name.as_deref(),
+                )
+                .unwrap();
+        }
+        let sink = gst_app::AppSink::builder()
+            .caps(&gst::Caps::builder("video/x-raw").build())
+            .sync(false)
+            .build();
+        pipeline.add(&sink).unwrap();
+        elements["real_time_test:video_out"].link(&sink).unwrap();
+        let bus = pipeline.bus().unwrap();
+        let handler = (built.bus_message_handler.unwrap())(
+            &bus,
+            flow_id,
+            crate::events::EventBroadcaster::default(),
+        );
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let tl = timeline::get(flow_id, "g").unwrap();
+        let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
+        // (PTS, TAI of the frame shown)
+        let pull = || {
+            let s = sink
+                .try_pull_sample(gst::ClockTime::from_seconds(10))
+                .expect("no picture");
+            let b = s.buffer().unwrap();
+            let tai = b
+                .iter_meta::<gst::ReferenceTimestampMeta>()
+                .find(|m| m.reference().can_intersect(&tai_caps))
+                .map(|m| m.timestamp().nseconds())
+                .unwrap();
+            (b.pts().unwrap().nseconds(), tai)
+        };
+        // Until the picture of `frame` goes out.
+        let wait_for = |frame: u64| {
+            let t0 = std::time::Instant::now();
+            while pull().1 != BASE + frame * FRAME {
+                assert!(t0.elapsed().as_secs() < 20, "frame {} not shown", frame);
+            }
+        };
+        let cmd = |v: serde_json::Value| {
+            tl.apply(timeline::parse_command(v).unwrap()).unwrap();
+        };
+        let t = |frame: u64| (BASE + frame * FRAME).to_string();
+        // A picture first, so the media is there.
+        pull();
+        cmd(serde_json::json!({"cmd": "cue", "in": {"t": t(FIRST)}, "out": {"t": t(END)}}));
+        wait_for(FIRST);
+        // Give the segments ahead time to decode.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        // Start play exactly on an output tick, half a second ahead.
+        let play_rt = timeline::tick_rt(tl.now_rt() / FRAME as i64 + 25, 50, 1);
+        tl.apply_at(
+            timeline::parse_command(serde_json::json!({"cmd": "play"}))
+                .unwrap()
+                .command,
+            play_rt,
+        )
+        .unwrap();
+        assert!(
+            tl.now_rt() < play_rt,
+            "the runner took over 0.5 s to apply play"
+        );
+        let play_rt = play_rt as u64;
+        let end_rt = play_rt + (END - FIRST) * FRAME;
+        let mut ticks = 0;
+        let mut before = BASE + FIRST * FRAME;
+        loop {
+            let (pts, tai) = pull();
+            if pts >= end_rt {
+                break;
+            }
+            if pts >= play_rt {
+                let frame = FIRST + (pts - play_rt) / FRAME;
+                if missing.iter().any(|r| r.contains(&frame)) {
+                    assert_eq!(tai, before, "picture held over missing frame {}", frame);
+                } else {
+                    assert_eq!(tai, BASE + frame * FRAME, "picture at frame {}", frame);
+                }
+                ticks += 1;
+            }
+            before = tai;
+        }
+        assert!(ticks >= 100, "only {} of {} ticks seen", ticks, END - FIRST);
+        // Paused on the two frames that are not there when `tsdemux` moves
+        // the times behind the first hole, so that a skipped tick above
+        // cannot hide that.
+        for frame in [132, 199] {
+            cmd(serde_json::json!({"cmd": "seek", "to": {"t": t(frame)}, "speed": 0}));
+            wait_for(frame);
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        bus.disconnect(handler);
+    }
+
+    /// Real-time playback over segments with missing frames shows each frame
+    /// there is at its own time, after a hole too, and holds the picture over
+    /// the missing ones (#1666).
+    #[test]
+    fn real_time_playback_keeps_frame_times_behind_missing_frames() {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let size = (320, 240);
+        let missing = [(1, 6..30), (2, 5..25)];
+        if write_av_segments_shaped(root.path(), "av", 440, size, (50, 2), &missing).is_none() {
+            skip_for_missing_elements("the AAC elements");
+            return;
+        }
+        // The same frames, counted from the start of the axis.
+        check_real_time_playback(root.path(), &[106..130, 205..225]);
+    }
+
+    /// Segments with no frame missing are demuxed as they are stored, and
+    /// real-time playback shows every frame at its own time.
+    #[test]
+    fn real_time_playback_of_complete_segments_is_unchanged() {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let size = (320, 240);
+        if write_av_segments_shaped(root.path(), "av", 440, size, (50, 2), &[]).is_none() {
+            skip_for_missing_elements("the AAC elements");
+            return;
+        }
+        for i in 0..4 {
+            let path = root.path().join(format!("av/seg_{}.ts", i));
+            let ts = std::sync::Arc::new(std::fs::read(path).unwrap());
+            let read = super::pcr::bridge_pcr_holes(std::sync::Arc::clone(&ts));
+            assert!(
+                std::sync::Arc::ptr_eq(&ts, &read),
+                "segment {} was rewritten",
+                i
+            );
+        }
+        check_real_time_playback(root.path(), &[]);
     }
 
     /// A clip whose in point is on missing frames, in the middle of a segment
@@ -3047,7 +3300,22 @@ mod tests {
         height: u32,
         missing: &[(usize, std::ops::Range<u64>)],
     ) -> Option<()> {
+        write_av_segments_shaped(root, dir, hz, (width, height), (25, 1), missing)
+    }
+
+    /// The same, in four segments of `secs` seconds at `fps`, given as
+    /// `shape` = (fps, secs).
+    fn write_av_segments_shaped(
+        root: &std::path::Path,
+        dir: &str,
+        hz: u32,
+        (width, height): (u32, u32),
+        (fps, secs): (u32, u64),
+        missing: &[(usize, std::ops::Range<u64>)],
+    ) -> Option<()> {
         const BASE: i64 = 1_800_000_000_000_000_000;
+        let per_segment = u64::from(fps) * secs;
+        let segment_ns = secs as i64 * 1_000_000_000;
         for e in ["avenc_aac", "avdec_aac", "aacparse", "mpegtsmux", "x264enc"] {
             gst::ElementFactory::find(e)?;
         }
@@ -3077,10 +3345,11 @@ mod tests {
         let mut video = Vec::new();
         for i in 0..4usize {
             let p = gst::parse::launch(&format!(
-                "videotestsrc name=src num-buffers=25 ! \
-                 video/x-raw,width={width},height={height},framerate=25/1 ! \
-                 x264enc bframes=2 key-int-max=25 \
-                 option-string=\"keyint=25:min-keyint=25:scenecut=0\" ! h264parse ! \
+                "videotestsrc name=src num-buffers={per_segment} ! \
+                 video/x-raw,width={width},height={height},framerate={fps}/1 ! \
+                 x264enc bframes=2 key-int-max={per_segment} \
+                 option-string=\"keyint={per_segment}:min-keyint={per_segment}:scenecut=0\" ! \
+                 h264parse ! \
                  video/x-h264,stream-format=byte-stream,alignment=au ! \
                  appsink name=sink sync=false"
             ))
@@ -3113,8 +3382,8 @@ mod tests {
                 .downcast::<gst_app::AppSink>()
                 .unwrap();
             p.set_state(gst::State::Playing).unwrap();
-            // Each encode starts at the same PTS: move it to its second.
-            let at = gst::ClockTime::from_seconds(i as u64);
+            // Each encode starts at the same PTS: move it to its segment.
+            let at = gst::ClockTime::from_seconds(i as u64 * secs);
             while let Ok(s) = sink.pull_sample() {
                 let mut b = s.buffer_owned().unwrap();
                 let b_mut = b.make_mut();
@@ -3124,8 +3393,10 @@ mod tests {
             }
             p.set_state(gst::State::Null).unwrap();
         }
+        // A little more than the four segments hold.
+        let aac_frames = (4 * secs * 48_000).div_ceil(1024) + 2;
         let audio = collect(&format!(
-            "audiotestsrc num-buffers=190 samplesperbuffer=1024 wave=sine freq={hz} \
+            "audiotestsrc num-buffers={aac_frames} samplesperbuffer=1024 wave=sine freq={hz} \
                  volume=0.5 ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! \
                  audio/mpeg,mpegversion=4,stream-format=adts ! appsink name=sink sync=false"
         ));
@@ -3140,7 +3411,7 @@ mod tests {
         assert!(gops.len() >= 4, "{} GOPs", gops.len());
         let held = |i: usize| -> u64 {
             let gone = missing.iter().filter(|(s, _)| *s == i);
-            25 - gone.map(|(_, r)| r.end - r.start).sum::<u64>()
+            per_segment - gone.map(|(_, r)| r.end - r.start).sum::<u64>()
         };
         assert!(
             gops.iter()
@@ -3214,14 +3485,14 @@ mod tests {
             std::fs::write(dir.join(&name), ts).unwrap();
             segs.push(serde_json::json!({
                 "object": name,
-                "start_ns": BASE + i as i64 * 1_000_000_000,
-                "end_ns": BASE + (i as i64 + 1) * 1_000_000_000,
+                "start_ns": BASE + i as i64 * segment_ns,
+                "end_ns": BASE + (i as i64 + 1) * segment_ns,
             }));
         }
         let index = serde_json::json!({
             "container": "video/mp2t",
             "codec": "video/h264",
-            "frame_rate": {"numerator": 25, "denominator": 1},
+            "frame_rate": {"numerator": fps, "denominator": 1},
             "absolute_time": true,
             "segments": segs,
         });
