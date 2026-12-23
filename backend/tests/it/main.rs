@@ -153,6 +153,7 @@ pub mod whip_health_wiring_test;
 pub mod whip_idle_slot_test;
 pub mod whip_output_latency_test;
 pub mod whip_output_video_test;
+pub mod whip_session_events_test;
 pub mod whip_session_branch_test;
 pub mod whip_slot_caps_reuse_test;
 pub mod whip_slot_decoder_reuse_test;
