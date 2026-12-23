@@ -15,11 +15,12 @@
 //! `player::lane`): a second lane fetched and decoded at the next clip's in
 //! point, shown from the tick on which the queue started that clip.
 
+use super::super::audio::TrackMask;
 use super::super::grid::FrameGrid;
 use super::switch::{OpenedSource, Switch};
 use super::{
-    lock, ramp_view, travel, Anchor, Applied, Bounds, Command, CommandError, EndAction, Region,
-    ReplayTimeline, MAX_SPEED,
+    clip_track_mask, lock, ramp_view, travel, Anchor, Applied, Bounds, Command, CommandError,
+    EndAction, Region, ReplayTimeline, MAX_SPEED,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -39,6 +40,8 @@ pub struct QueueItem {
     pub client_ref: Option<String>,
     /// The angle that shows another source for this clip, and that source.
     pub source: Option<(String, OpenedSource)>,
+    /// The clip's own audio tracks; `None` = the group's choice.
+    pub tracks: Option<TrackMask>,
 }
 
 impl std::fmt::Debug for QueueItem {
@@ -50,6 +53,7 @@ impl std::fmt::Debug for QueueItem {
             .field("speed", &self.speed)
             .field("client_ref", &self.client_ref)
             .field("block", &self.source.as_ref().map(|(b, _)| b))
+            .field("tracks", &self.tracks)
             .finish()
     }
 }
@@ -169,6 +173,7 @@ impl ReplayTimeline {
                     start: next.start.max(b.start),
                     end: next.end,
                     end_action: next.end_action,
+                    tracks: next.tracks,
                 }),
                 live: false,
                 catch_up: false,
@@ -217,24 +222,33 @@ impl ReplayTimeline {
     /// that plays then (0: none). A player shows the lane it prepared for a
     /// clip from the first tick that clip plays on.
     pub fn cursor_item(&self, rt: i64) -> Option<(i64, u64)> {
-        self.cursor_item_speed(rt).map(|(t, i, _)| (t, i))
+        self.cursor_tick(rt).map(|(t, i, _, _)| (t, i))
     }
 
-    /// [`Self::cursor_item`], and the speed at `rt` too.
-    pub fn cursor_item_speed(&self, rt: i64) -> Option<(i64, u64, f64)> {
+    /// [`Self::cursor_item`], and the speed and the audio tracks heard at
+    /// `rt` too: those of the clip playing then, else the group's choice.
+    pub fn cursor_tick(&self, rt: i64) -> Option<(i64, u64, f64, TrackMask)> {
         // A follower shows its leader's cursor, and has no queue of its own.
+        // It has no clip either: its own `audio` choice applies.
         if self.following().is_some() {
-            return self.cursor_tai(rt).map(|(t, s)| (t, 0, s));
+            return self
+                .cursor_tai(rt)
+                .map(|(t, s)| (t, 0, s, self.audio_track_mask()));
         }
         let b = self.bounds()?;
         let mut a = lock(&self.anchor);
         let (t, speed) = self.advance(&mut a, rt, &b);
         let q = lock(&self.queue);
-        let seq = match &q.before {
-            Some((prev, seq)) if rt < a.rt && rt >= prev.rt => *seq,
-            _ => q.current_seq(),
+        let (seq, region) = match &q.before {
+            Some((prev, seq)) if rt < a.rt && rt >= prev.rt => (*seq, prev.region),
+            _ => (q.current_seq(), a.region),
         };
-        Some((t, seq, speed))
+        drop(q);
+        drop(a);
+        let tracks = region
+            .and_then(|r| r.tracks)
+            .unwrap_or_else(|| self.audio_track_mask());
+        Some((t, seq, speed, tracks))
     }
 
     /// The cursor now, and the queued clip playing.
@@ -282,8 +296,10 @@ impl ReplayTimeline {
                 speed,
                 end_action,
                 replace,
+                audio_tracks,
                 ..
             } => {
+                let tracks = clip_track_mask("cue_next", audio_tracks.as_deref())?;
                 let speed = speed.unwrap_or(1.0);
                 if !speed.is_finite() || speed <= 0.0 || speed > MAX_SPEED {
                     return Err(CommandError::Invalid(format!(
@@ -321,6 +337,7 @@ impl ReplayTimeline {
                         end_action: end_action.unwrap_or_default(),
                         client_ref: client_ref.clone(),
                         source,
+                        tracks,
                     },
                     replace.unwrap_or(false),
                 ))

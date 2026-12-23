@@ -251,6 +251,9 @@ pub struct Region {
     pub start: i64,
     pub end: i64,
     pub end_action: EndAction,
+    /// The clip's own audio tracks (`cue`/`cue_next` with `audio_tracks`);
+    /// `None` = the group's choice.
+    pub tracks: Option<super::audio::TrackMask>,
 }
 
 impl Region {
@@ -593,6 +596,30 @@ pub struct ReplayTimeline {
     events: tokio::sync::broadcast::Sender<ReplayEvent>,
 }
 
+/// Refuse an `audio_tracks` index at or above the cap, for command `cmd`.
+fn check_audio_tracks(cmd: &str, tracks: Option<&[u32]>) -> Result<(), CommandError> {
+    match tracks
+        .into_iter()
+        .flatten()
+        .find(|k| **k as usize >= MAX_AUDIO_TRACKS)
+    {
+        Some(bad) => Err(CommandError::OutOfRange(format!(
+            "{}: audio_tracks index {} is not below {}, the most tracks kept",
+            cmd, bad, MAX_AUDIO_TRACKS
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// A clip's own track choice as `cue` or `cue_next` gave it.
+fn clip_track_mask(
+    cmd: &str,
+    tracks: Option<&[u32]>,
+) -> Result<Option<super::audio::TrackMask>, CommandError> {
+    check_audio_tracks(cmd, tracks)?;
+    Ok(tracks.map(|t| super::audio::TrackMask::of(Some(t))))
+}
+
 /// The element whose clock and base time define the group's "now", and the
 /// base time the group's running times are on.
 struct ClockSource {
@@ -851,21 +878,13 @@ impl ReplayTimeline {
     /// Take an `audio` command's track choice. Refuses, changing nothing,
     /// an index at or above the cap.
     pub(super) fn set_audio_tracks(&self, tracks: &Option<Vec<u32>>) -> Result<(), CommandError> {
-        let sel = match tracks {
-            None => None,
-            Some(t) => {
-                if let Some(bad) = t.iter().find(|k| **k as usize >= MAX_AUDIO_TRACKS) {
-                    return Err(CommandError::OutOfRange(format!(
-                        "audio: audio_tracks index {} is not below {}, the most tracks kept",
-                        bad, MAX_AUDIO_TRACKS
-                    )));
-                }
-                let mut v = t.clone();
-                v.sort_unstable();
-                v.dedup();
-                Some(v)
-            }
-        };
+        check_audio_tracks("audio", tracks.as_deref())?;
+        let sel = tracks.as_ref().map(|t| {
+            let mut v = t.clone();
+            v.sort_unstable();
+            v.dedup();
+            v
+        });
         *lock(&self.audio_tracks) = sel;
         Ok(())
     }

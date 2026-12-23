@@ -13,6 +13,7 @@ fn cue(start: i64, end: i64) -> Command {
         end_action: None,
         source: None,
         block: None,
+        audio_tracks: None,
     }
 }
 

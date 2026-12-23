@@ -1210,11 +1210,14 @@ impl ReplayPlayer {
             }
 
             // The group's time at this tick, and this angle's frame for it.
-            // And the queued clip that plays then (0: none).
-            let (want_group, item, speed) = self
+            // And the queued clip that plays then (0: none), and the audio
+            // tracks heard then.
+            let (want_group, item, speed, heard_tracks) = self
                 .timeline
-                .cursor_item_speed(rt)
-                .map_or((None, 0, 0.0), |(t, i, s)| (Some(t), i, s));
+                .cursor_tick(rt)
+                .map_or((None, 0, 0.0, audio::TrackMask::ALL), |(t, i, s, m)| {
+                    (Some(t), i, s, m)
+                });
             if let Some(t) = want_group {
                 self.stats.wanted_tai.store(t, Ordering::Relaxed);
             }
@@ -1298,7 +1301,7 @@ impl ReplayPlayer {
                     let asked = Want {
                         source_ns: want,
                         active,
-                        tracks: self.timeline.audio_track_mask(),
+                        tracks: heard_tracks,
                     };
                     let (chunk, track_chunks) = {
                         let cur = self.current();
