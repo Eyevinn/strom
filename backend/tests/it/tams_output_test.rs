@@ -2695,9 +2695,11 @@ mod parked_drain {
         }
         gst::init().unwrap();
         let runtime = runtime();
-        // A port nothing listens on while the flow runs. No test beside this
-        // one is handed it before the store binds it (#1711).
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], common::tcp_listener_port()));
+        // A port nothing listens on while the flow runs.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
         let gateway = format!("http://{}", addr);
 
         let pipeline = gst::Pipeline::new();
