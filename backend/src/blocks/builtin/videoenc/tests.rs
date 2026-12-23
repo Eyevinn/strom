@@ -2271,6 +2271,42 @@ fn va_rate_control_follows_the_block() {
     assert_eq!(va_rate_control_nick(RateControl::CQP), "cqp");
 }
 
+/// The qsv encoders register only on a machine with an Intel GPU, so this
+/// skips elsewhere, `STROM_REQUIRE_GST_PLUGINS` or not.
+#[test]
+fn qsv_rate_control_follows_the_block() {
+    init_gst();
+    for name in ["qsvh264enc", "qsvh265enc", "qsvav1enc", "qsvvp9enc"] {
+        let Ok(encoder) = gst::ElementFactory::make(name).build() else {
+            println!("{} not available, skipping", name);
+            continue;
+        };
+        for (mode, nick) in [
+            (RateControl::CBR, "cbr"),
+            (RateControl::VBR, "vbr"),
+            (RateControl::CQP, "cqp"),
+        ] {
+            set_encoder_properties(&encoder, name, 4000, "medium", "zerolatency", mode, 60)
+                .expect("the qsv branch builds");
+            let value = encoder.property_value("rate-control");
+            let (_, set) = gst::glib::EnumValue::from_value(&value).expect("an enum");
+            assert_eq!(set.nick(), nick, "{}", name);
+        }
+    }
+}
+
+/// An element without `rate-control` keeps its default and still builds.
+#[test]
+fn listed_rate_control_skips_an_element_without_it() {
+    init_gst();
+    if !require_element("x264enc") {
+        return;
+    }
+    let encoder = gst::ElementFactory::make("x264enc").build().unwrap();
+    set_listed_rate_control(&encoder, "qsvh264enc", RateControl::CBR)
+        .expect("a missing mode is a warning, not an error");
+}
+
 /// The va encoders take the keyframe interval as `key-int-max`, which the
 /// shared keyframe step sets.
 #[test]
