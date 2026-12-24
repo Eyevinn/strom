@@ -2308,6 +2308,107 @@ fn va_rate_control_follows_the_block() {
     assert_eq!(va_rate_control_nick(RateControl::CQP), "cqp");
 }
 
+/// A stand-in for a QSV encoder, which needs an Intel GPU that CI does not
+/// have: the properties the block's qsv branch writes, with `rate-control`
+/// at VBR until it is set.
+mod qsv_stand_in {
+    use gstreamer as gst;
+    use gstreamer::glib;
+    use gstreamer::prelude::*;
+    use gstreamer::subclass::prelude::*;
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, glib::Enum)]
+    #[enum_type(name = "StromTestQsvRateControl")]
+    pub enum Mode {
+        Cbr,
+        #[default]
+        Vbr,
+        Cqp,
+    }
+
+    mod imp {
+        use super::*;
+        use std::sync::{LazyLock, Mutex};
+
+        #[derive(Default)]
+        pub struct QsvStandIn {
+            bitrate: Mutex<u32>,
+            target_usage: Mutex<u32>,
+            rate_control: Mutex<Mode>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for QsvStandIn {
+            const NAME: &'static str = "StromTestQsvStandIn";
+            type Type = super::QsvStandIn;
+            type ParentType = gst::Element;
+        }
+
+        impl ObjectImpl for QsvStandIn {
+            fn properties() -> &'static [glib::ParamSpec] {
+                static PROPS: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
+                    vec![
+                        glib::ParamSpecUInt::builder("bitrate").build(),
+                        glib::ParamSpecUInt::builder("target-usage").build(),
+                        glib::ParamSpecEnum::builder_with_default("rate-control", Mode::Vbr)
+                            .build(),
+                    ]
+                });
+                PROPS.as_ref()
+            }
+
+            fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
+                match pspec.name() {
+                    "bitrate" => *self.bitrate.lock().unwrap() = value.get().unwrap(),
+                    "target-usage" => *self.target_usage.lock().unwrap() = value.get().unwrap(),
+                    _ => *self.rate_control.lock().unwrap() = value.get().unwrap(),
+                }
+            }
+
+            fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
+                match pspec.name() {
+                    "bitrate" => self.bitrate.lock().unwrap().to_value(),
+                    "target-usage" => self.target_usage.lock().unwrap().to_value(),
+                    _ => self.rate_control.lock().unwrap().to_value(),
+                }
+            }
+        }
+
+        impl GstObjectImpl for QsvStandIn {}
+        impl ElementImpl for QsvStandIn {}
+    }
+
+    glib::wrapper! {
+        pub struct QsvStandIn(ObjectSubclass<imp::QsvStandIn>)
+            @extends gst::Element, gst::Object;
+    }
+
+    pub fn new() -> gst::Element {
+        glib::Object::new::<QsvStandIn>().upcast()
+    }
+}
+
+/// The qsv branch applies the block's rate control, as the va branch does.
+/// Without it a CBR or CQP flow runs at the element's default (#1719).
+#[test]
+fn qsv_rate_control_follows_the_block() {
+    init_gst();
+    for (mode, expected) in [
+        (RateControl::CBR, qsv_stand_in::Mode::Cbr),
+        (RateControl::VBR, qsv_stand_in::Mode::Vbr),
+        (RateControl::CQP, qsv_stand_in::Mode::Cqp),
+    ] {
+        let encoder = qsv_stand_in::new();
+        set_encoder_properties(&encoder, "qsvh264enc", 4000, "medium", "zerolatency", mode, 0)
+            .expect("configure the encoder");
+        assert_eq!(
+            encoder.property::<qsv_stand_in::Mode>("rate-control"),
+            expected,
+            "{mode:?}"
+        );
+    }
+}
+
 /// The va encoders take the keyframe interval as `key-int-max`, which the
 /// shared keyframe step sets.
 #[test]
