@@ -7289,7 +7289,7 @@
         "oneOf": [
           {
             "type": "object",
-            "description": "One medium of a WHIP Input slot has stopped producing usable media.\n\nSent only for a session that has carried audio, and never for a\nmedium the publisher stopped sending on purpose. It goes away when the\nmedium produces again or the session ends.",
+            "description": "One medium of a WHIP Input slot has stopped producing usable media.\n\nSent only for a session that has carried audio. Video the publisher\nstopped sending is not reported, since a camera turned off looks like\nthat. Audio that stops arriving is, even while video still arrives. It\ngoes away when the medium produces again or the session ends.",
             "required": [
               "slot",
               "medium",
