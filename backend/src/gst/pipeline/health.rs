@@ -783,6 +783,11 @@ mod tests {
             "the first unformed link must name the block: {}",
             detail
         );
+        assert!(
+            !detail.contains("mix:mv:src"),
+            "only one link is named: {}",
+            detail
+        );
     }
 
     /// Reporting a pad that has not appeared yet would mark every `decodebin`
