@@ -2109,7 +2109,14 @@ mod tests {
                 &[("is-live", PropertyValue::Bool(true))],
             ),
             element("dec", "decodebin", &[]),
-            element("vsink", "fakesink", &[("sync", PropertyValue::Bool(false))]),
+            element(
+                "vsink",
+                "fakesink",
+                &[
+                    ("sync", PropertyValue::Bool(false)),
+                    ("async", PropertyValue::Bool(false)),
+                ],
+            ),
         ];
         flow.links = vec![link("src", "dec")];
         flow.links
@@ -2119,19 +2126,22 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_late_pad_link_spelled_two_ways_is_healthy_when_it_formed() {
-        let flow = dec_flow(&[("dec:src", "vsink:sink"), ("dec:src_0", "vsink:sink")]);
-        let health = health_after_playing(&flow, |manager| {
-            let sink = manager.elements.get("vsink").unwrap();
-            assert!(sink.static_pad("sink").unwrap().is_linked());
-        });
-        assert_eq!(failed_blocks(&health), Vec::<&str>::new(), "{:?}", health);
+        // Whichever spelling comes second is the one refused.
+        for spellings in [["dec:src", "dec:src_0"], ["dec:src_0", "dec:src"]] {
+            let flow = dec_flow(&spellings.map(|from| (from, "vsink:sink")));
+            let health = health_after_playing(&flow, |manager| {
+                let sink = manager.elements.get("vsink").unwrap();
+                assert!(sink.static_pad("sink").unwrap().is_linked());
+            });
+            assert_eq!(failed_blocks(&health), Vec::<&str>::new(), "{:?}", health);
+        }
     }
 
     /// The tee construction puts on a late pad is not a name the operator knows.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_late_pad_fan_out_does_not_name_the_tee() {
-        let mut flow = dec_flow(&[("dec:src", "aconv:sink"), ("dec:src", "aconv:sink")]);
-        flow.elements.retain(|e| e.id != "vsink");
+        // The audio consumer leaves the tee unable to take decoded video.
+        let mut flow = dec_flow(&[("dec:src", "vsink:sink"), ("dec:src", "aconv:sink")]);
         flow.elements.extend([
             element("aconv", "audioconvert", &[]),
             element(
