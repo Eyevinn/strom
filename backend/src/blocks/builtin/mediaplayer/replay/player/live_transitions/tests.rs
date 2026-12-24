@@ -4,12 +4,27 @@
 //! store of the clip playing.
 
 use super::*;
-use crate::blocks::builtin::mediaplayer::replay::audio::{AudioClip, AudioOut, Want, RATE};
+use crate::blocks::builtin::mediaplayer::replay::audio::{AudioClip, AudioOut, Want};
+use crate::blocks::builtin::mediaplayer::replay::audio_tracks::tests::{
+    drain, write_source, Heard, BASE as SOURCE_BASE,
+};
 use crate::blocks::builtin::mediaplayer::replay::audio_tracks::TrackRouter;
+use crate::blocks::builtin::mediaplayer::replay::decode::audio_available;
 use crate::blocks::builtin::mediaplayer::replay::timeline::{
     parse_command, PlayerConfig, PlayerStats, ReplayTimeline,
 };
+use crate::blocks::builtin::mediaplayer::replay::{build, skip_for_missing_elements};
+use crate::gst::SessionThreadConfig;
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use strom_types::mediaplayer::{
+    AUDIO_OUT_TRACKS_PROPERTY, AUDIO_PROPERTY, GROUP_PROPERTY, SOURCE_PROPERTY,
+};
+use strom_types::PropertyValue;
 
 const BASE: i64 = 1_800_000_000_000_000_000;
 const S: i64 = 1_000_000_000;
@@ -19,18 +34,25 @@ const N: usize = 960;
 
 /// Both sources: 60 s of constant tracks, track `k` at `values[k]`.
 fn source(values: &[f32]) -> EdgeAudio {
+    source_until(values, 30_000)
+}
+
+/// [`source`] recorded up to `ms` after [`BASE`] only.
+fn source_until(values: &[f32], ms: i64) -> EdgeAudio {
+    let end = audio::sample_of(BASE + ms * 1_000_000);
+    let frames = (end - audio::sample_of(BASE)) as usize;
     let mut store = AudioStore::default();
     for (track, v) in values.iter().enumerate() {
         store.insert(AudioClip {
             track,
             seg: 1,
             start: audio::sample_of(BASE),
-            data: Arc::new(vec![*v; 30 * RATE as usize * CHANNELS]),
+            data: Arc::new(vec![*v; frames * CHANNELS]),
         });
     }
     EdgeAudio {
         store: Arc::new(store),
-        recorded: vec![(audio::sample_of(BASE), audio::sample_of(BASE + 30 * S))],
+        recorded: vec![(audio::sample_of(BASE), end)],
         offset_ns: 0,
     }
 }
@@ -44,6 +66,12 @@ struct Rig {
     /// The first clip's source (in 2 s), and the second's (in 20 s).
     a: EdgeAudio,
     b: EdgeAudio,
+    /// The third clip's source, where it is not the second's.
+    c: Option<EdgeAudio>,
+    /// What the reads for a transition get, where it is not what plays.
+    read: Option<(EdgeAudio, EdgeAudio)>,
+    /// No audio is read once the second clip plays.
+    no_later_reads: bool,
     k: i64,
 }
 
@@ -66,6 +94,9 @@ impl Rig {
             pads: TrackRouter::new(2),
             a: source(a),
             b: source(b),
+            c: None,
+            read: None,
+            no_later_reads: false,
             k: 0,
         }
     }
@@ -116,10 +147,18 @@ impl Rig {
             line,
         };
         self.shaper.tick(&t);
-        if self.shaper.need(&t).is_some() {
-            self.shaper.plan(&t, Some(&self.a), Some(&self.b));
+        if self.shaper.need(&t).is_some() && !(self.no_later_reads && seq > 0) {
+            let (a, b) = self
+                .read
+                .as_ref()
+                .map_or((&self.a, &self.b), |(a, b)| (a, b));
+            self.shaper.plan(&t, Some(a), Some(b));
         }
-        let shown = if seq == 0 { &self.a } else { &self.b };
+        let shown = match (seq, &self.c) {
+            (0, _) => &self.a,
+            (2, Some(c)) => c,
+            _ => &self.b,
+        };
         let want = Want {
             source_ns: Some(tai),
             active: heard(speed),
@@ -340,4 +379,348 @@ fn values_outside_the_limits_are_refused() {
             .expect_err("refused");
         assert!(e.message().contains("cue_next"), "{}", e);
     }
+}
+
+/// Play the two clips with a 200 ms mix, the reads getting `read`.
+fn run_with_read(
+    read: Option<(EdgeAudio, EdgeAudio)>,
+    queued: serde_json::Value,
+) -> [Vec<f32>; 3] {
+    let mut rig = Rig::new(&[0.5], &[0.25]);
+    rig.read = read;
+    rig.cue_and_play(serde_json::json!({}));
+    rig.queue(queued);
+    let mut out: [Vec<f32>; 3] = Default::default();
+    rig.run(70, &mut out);
+    out
+}
+
+#[test]
+fn a_read_that_ends_before_the_out_replaces_nothing() {
+    // The recording had reached 100 ms short of the out when it was read.
+    let stale = (source_until(&[0.5], 2_900), source(&[0.25]));
+    let plain = run_with_read(None, serde_json::json!({}));
+    assert_eq!(run_with_read(Some(stale), mix(200)), plain);
+}
+
+#[test]
+fn a_read_that_ends_just_after_the_in_replaces_nothing() {
+    // 50 ms after the in: the mix would go on for 100 ms.
+    let stale = (source(&[0.5]), source_until(&[0.25], 20_050));
+    let plain = run_with_read(None, serde_json::json!({}));
+    assert_eq!(run_with_read(Some(stale), mix(200)), plain);
+}
+
+#[test]
+fn a_mix_with_50_ms_of_media_after_the_out_is_shortened() {
+    let mut rig = Rig::new(&[0.5], &[0.25]);
+    rig.a = source_until(&[0.5], 3_050);
+    rig.cue_and_play(serde_json::json!({}));
+    rig.queue(mix(200));
+    let mut out: [Vec<f32>; 3] = Default::default();
+    rig.run(70, &mut out);
+    let sum = &out[0];
+    for (ms, want) in [(850, 0.5), (975, 0.375), (1060, 0.25), (1150, 0.25)] {
+        assert!(
+            (sum[at(ms)] - want).abs() < 0.01,
+            "{} ms: {}",
+            ms,
+            sum[at(ms)]
+        );
+    }
+    assert!(step(sum) < NO_CLICK, "{}", step(sum));
+}
+
+#[test]
+fn each_clip_keeps_its_own_tracks_during_a_mix() {
+    let mut rig = Rig::new(&[0.5, 0.25], &[0.125, 0.0625]);
+    rig.cue_and_play(serde_json::json!({"audio_tracks": [0]}));
+    let mut next = mix(200);
+    next["audio_tracks"] = serde_json::json!([1]);
+    rig.queue(next);
+    let mut out: [Vec<f32>; 3] = Default::default();
+    rig.run(70, &mut out);
+    let [sum, first, second] = out;
+    let near = |v: f32, want: f32| (v - want).abs() < 0.005;
+    for (ms, old, new) in [
+        (850, 0.5, 0.0),
+        (950, 0.375, 0.015625),
+        (1000, 0.25, 0.03125),
+        (1150, 0.0, 0.0625),
+    ] {
+        assert!(near(sum[at(ms)], old + new), "{} ms: {}", ms, sum[at(ms)]);
+        assert!(near(first[at(ms)], old), "{} ms: {}", ms, first[at(ms)]);
+        assert!(near(second[at(ms)], new), "{} ms: {}", ms, second[at(ms)]);
+    }
+}
+
+#[test]
+fn a_mix_from_1x_to_half_speed_fades_out_over_its_duration() {
+    let mut rig = Rig::new(&[0.5], &[0.25]);
+    rig.cue_and_play(serde_json::json!({}));
+    let mut next = mix(200);
+    next["speed"] = serde_json::json!(0.5);
+    rig.queue(next);
+    let mut out: [Vec<f32>; 3] = Default::default();
+    rig.run(70, &mut out);
+    for o in &out[..2] {
+        for (ms, want) in [
+            (850, 0.5),
+            (950, 0.375),
+            (1000, 0.25),
+            (1050, 0.125),
+            (1150, 0.0),
+        ] {
+            assert!((o[at(ms)] - want).abs() < 0.01, "{} ms: {}", ms, o[at(ms)]);
+        }
+        assert!(step(o) < NO_CLICK, "{}", step(o));
+    }
+}
+
+/// Queue a clip of 100 ms and one after it, both with a 400 ms mix.
+fn queue_a_short_clip_and_another(rig: &Rig) {
+    let mut short = mix(400);
+    short["out"] = serde_json::json!({"t": (BASE + 20 * S + S / 10).to_string()});
+    rig.queue(short);
+    let mut after = mix(400);
+    after["in"] = serde_json::json!({"t": (BASE + 25 * S).to_string()});
+    after["out"] = serde_json::json!({"t": (BASE + 26 * S).to_string()});
+    rig.queue(after);
+}
+
+#[test]
+fn a_clip_shorter_than_its_transitions_has_them_one_after_the_other() {
+    let mut rig = Rig::new(&[0.5], &[0.25]);
+    rig.c = Some(source(&[0.125]));
+    rig.cue_and_play(serde_json::json!({}));
+    queue_a_short_clip_and_another(&rig);
+    // The reads of the third clip's transition get its own source.
+    let mut out: [Vec<f32>; 3] = Default::default();
+    rig.run(50, &mut out);
+    rig.read = Some((source(&[0.25]), source(&[0.125])));
+    rig.run(90, &mut out);
+    let sum = &out[0];
+    for (ms, want) in [(700, 0.5), (1000, 0.375), (1250, 0.1875), (1500, 0.125)] {
+        assert!(
+            (sum[at(ms)] - want).abs() < 0.01,
+            "{} ms: {}",
+            ms,
+            sum[at(ms)]
+        );
+    }
+    assert!(step(sum) < NO_CLICK, "{}", step(sum));
+}
+
+#[test]
+fn a_transition_past_a_clip_whose_own_was_not_read_ends_without_a_click() {
+    let mut rig = Rig::new(&[0.5], &[0.25]);
+    rig.c = Some(source(&[0.125]));
+    rig.no_later_reads = true;
+    rig.cue_and_play(serde_json::json!({}));
+    queue_a_short_clip_and_another(&rig);
+    let mut out: [Vec<f32>; 3] = Default::default();
+    rig.run(90, &mut out);
+    let sum = &out[0];
+    assert!((sum[at(1120)] - 0.125).abs() < 0.01, "{}", sum[at(1120)]);
+    assert!(step(sum) < NO_CLICK, "{}", step(sum));
+}
+
+#[test]
+fn a_read_given_up_does_not_replace_a_newer_one() {
+    let need = |seq: u64, start: i64| Need {
+        out_tai: BASE + 3 * S,
+        next: Arc::new(QueueItem {
+            seq,
+            start,
+            end: start + S,
+            speed: 1.0,
+            end_action: Default::default(),
+            client_ref: None,
+            source: None,
+            tracks: None,
+            transition: None,
+            fade_out_ms: 0,
+        }),
+    };
+    let mut live = LiveTransitions::default();
+    assert!(live.want(&need(1, BASE + 20 * S), "a", 0));
+    let (release, held_back) = std::sync::mpsc::channel::<()>();
+    let old = live
+        .request
+        .as_mut()
+        .unwrap()
+        .ask(0, move || {
+            let _ = held_back.recv();
+            Some((source(&[0.1]), source(&[0.1])))
+        })
+        .unwrap();
+    // The queued clip is replaced while its audio is read.
+    assert!(live.want(&need(2, BASE + 25 * S), "a", 0));
+    let newer = source(&[0.2]);
+    let store = Arc::clone(&newer.store);
+    live.request
+        .as_mut()
+        .unwrap()
+        .ask(0, move || Some((newer.clone(), newer)))
+        .unwrap()
+        .join()
+        .unwrap();
+    live.collect();
+    // The old read finishes last.
+    release.send(()).unwrap();
+    old.join().unwrap();
+    live.collect();
+    let held = live.request.as_ref().unwrap().held.as_ref().expect("read");
+    assert!(Arc::ptr_eq(&held.1.store, &store));
+}
+
+/// The amplitude of `hz` on the left channel, per block of 100 ms.
+fn blocks(heard: &Heard, hz: u32) -> Vec<f64> {
+    let x: Vec<f32> = heard
+        .iter()
+        .flat_map(|(_, s)| s.iter().step_by(CHANNELS).copied())
+        .collect();
+    let (whole, _) = x.as_chunks::<4_800>();
+    whole
+        .iter()
+        .map(|block| {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (n, v) in block.iter().enumerate() {
+                let w = std::f64::consts::TAU * hz as f64 * n as f64 / 48_000.0;
+                re += *v as f64 * w.cos();
+                im += *v as f64 * w.sin();
+            }
+            2.0 * re.hypot(im) / block.len() as f64
+        })
+        .collect()
+}
+
+/// The blocks in which both tones are heard.
+fn both(a: &[f64], b: &[f64]) -> usize {
+    a.iter()
+        .zip(b)
+        .filter(|(a, b)| **a > 0.04 && **b > 0.04)
+        .count()
+}
+
+/// The real player, its tick loop and reads: a mix from a clip of one source
+/// into a queued clip of another, each with a track of its own.
+#[test]
+fn a_player_mixes_two_sources_each_with_its_own_tracks() {
+    gst::init().unwrap();
+    // Tracks 0 and 1 of the two sources.
+    const A: [u32; 2] = [500, 900];
+    const B: [u32; 2] = [2100, 2500];
+    let root = tempfile::tempdir().unwrap();
+    if !audio_available()
+        || write_source(root.path(), "a", &[(2, A[0]), (2, A[1])]).is_none()
+        || write_source(root.path(), "b", &[(2, B[0]), (2, B[1])]).is_none()
+    {
+        skip_for_missing_elements("the AAC, x264 and TS elements");
+        return;
+    }
+    let flow_id = uuid::Uuid::new_v4();
+    let st = |s: &str| PropertyValue::String(s.to_string());
+    let properties: HashMap<String, PropertyValue> = [
+        ("_media_path", st(root.path().to_str().unwrap())),
+        ("_flow_id", st(&flow_id.to_string())),
+        (SOURCE_PROPERTY, st("a")),
+        (GROUP_PROPERTY, st("g")),
+        (AUDIO_PROPERTY, PropertyValue::Bool(true)),
+        (AUDIO_OUT_TRACKS_PROPERTY, PropertyValue::UInt(2)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let threads = SessionThreadConfig::new();
+    let built = build("mix", &properties, threads).unwrap();
+    let pipeline = gst::Pipeline::new();
+    let mut elements = HashMap::new();
+    for (id, e) in &built.elements {
+        pipeline.add(e).unwrap();
+        elements.insert(id.clone(), e.clone());
+    }
+    for (a, b) in &built.internal_links {
+        elements[&a.element_id]
+            .link_pads(
+                a.pad_name.as_deref(),
+                &elements[&b.element_id],
+                b.pad_name.as_deref(),
+            )
+            .unwrap();
+    }
+    let vsink = gst_app::AppSink::builder()
+        .sync(false)
+        .max_buffers(2)
+        .drop(true)
+        .build();
+    pipeline.add(&vsink).unwrap();
+    elements["mix:video_out"].link(&vsink).unwrap();
+    // `audio_out`, then the track pads.
+    let sinks: Vec<gst_app::AppSink> = ["audio_out", "audio_out_0", "audio_out_1"]
+        .into_iter()
+        .map(|pad| {
+            let sink = gst_app::AppSink::builder().sync(false).build();
+            pipeline.add(&sink).unwrap();
+            elements[&format!("mix:{}", pad)].link(&sink).unwrap();
+            sink
+        })
+        .collect();
+    let bus = pipeline.bus().unwrap();
+    let handler = (built.bus_message_handler.unwrap())(
+        &bus,
+        flow_id,
+        crate::events::EventBroadcaster::default(),
+    );
+    pipeline.set_state(gst::State::Playing).unwrap();
+    vsink
+        .try_pull_sample(gst::ClockTime::from_seconds(20))
+        .expect("a first picture");
+
+    let tl = crate::blocks::builtin::mediaplayer::replay::timeline::get_or_create(flow_id, "g");
+    let t = |s: i64| serde_json::json!({"t": (SOURCE_BASE + s * S).to_string()});
+    let command = |json: serde_json::Value| parse_command(json).expect("parses");
+    tl.apply(command(serde_json::json!({"cmd": "cue",
+        "in": t(5), "out": t(10), "audio_tracks": [0]})))
+        .expect("cue");
+    let queued = command(serde_json::json!({"cmd": "cue_next",
+        "in": t(20), "out": t(30), "source": "b", "block": "mix", "audio_tracks": [1],
+        "transition": {"type": "mix", "duration_ms": 1600, "curve": "linear"}}));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(tl.apply_reading(queued))
+        .expect("cue_next");
+    tl.apply(command(serde_json::json!({"cmd": "play"})))
+        .expect("play");
+
+    let started = Instant::now();
+    while tl.cursor_item_now().map(|(_, seq)| seq) != Some(1) {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the queued clip did not start"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let heard: Vec<Heard> = sinks.iter().map(drain).collect();
+    pipeline.set_state(gst::State::Null).unwrap();
+    bus.disconnect(handler);
+
+    let [sum, first, second] = &heard[..] else {
+        panic!("three outputs");
+    };
+    // About 1 s of the 1.6 s mix has both above a fifth of their level; a cut
+    // has both in one block at most.
+    let (old, new) = (blocks(sum, A[0]), blocks(sum, B[1]));
+    assert!(both(&old, &new) >= 5, "{:?} {:?}", old, new);
+    for hz in [A[1], B[0]] {
+        let levels = blocks(sum, hz);
+        assert!(levels.iter().all(|v| *v < 0.03), "{} Hz: {:?}", hz, levels);
+    }
+    let (old, new) = (blocks(first, A[0]), blocks(second, B[1]));
+    assert!(both(&old, &new) >= 5, "{:?} {:?}", old, new);
+    assert!(blocks(first, B[1]).iter().all(|v| *v < 0.03));
+    assert!(blocks(second, A[0]).iter().all(|v| *v < 0.03));
 }

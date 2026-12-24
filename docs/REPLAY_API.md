@@ -213,8 +213,9 @@ With the feature `audio_transitions`, `cue_next` takes a `transition` (the audio
 - `fade_in_ms` and `fade_out_ms` are 0–2000. A value outside a limit is 400 `invalid`.
 - The fade-in starts at the clip's `in`. The fade-out ends at its `out` and is used only when nothing is queued behind the clip; a looping clip has none.
 - A clip heard only in part (media missing after the outgoing `out` or before the incoming `in`) gets a shortened transition, as does one queued after its transition should have started. A transition does not start before the one before it has ended.
+- In real time the audio around a boundary is read ahead of it. If by the boundary the recording has not reached the outgoing clip's `out`, or has too little after the incoming `in`, the change is a cut.
 - A clip that does not play at 1x is silent: the other one fades to or from silence.
-- A pause, a seek, a new cue, a speed change, the `audio` command or removing the queued clip end a transition with a 5 ms fade. Replacing the queued clip with the same clip and transition does not.
+- A pause, a seek, a new cue, a speed change, removing the queued clip, or an `audio` command that changes what is heard (the switch, or the tracks of a clip without its own `audio_tracks`) ends a transition with a 5 ms fade. Replacing the queued clip with the same clip and transition does not.
 - `audio_out` and every `audio_out_<k>` get the same transition, and stay within full scale while mixing.
 - A group that follows another has no transitions.
 
@@ -347,7 +348,7 @@ The Strip Switcher block (`builtin.strip_switcher`), with `audio` on, has the sa
 
 ## Offline export: audio transitions
 
-With `pacing=offline` and `audio` on, an item of the `clips` property can say how the audio goes from the clip before it into this one. Real-time play (`cue`, `cue_next`) does not take these fields yet.
+With `pacing=offline` and `audio` on, an item of the `clips` property can say how the audio goes from the clip before it into this one. Real-time play (`cue`, `cue_next`) takes them too, see [Audio transitions](#audio-transitions).
 
 ```json
 [
