@@ -427,7 +427,10 @@ mod tests {
     fn watchdog_no_media_bound_does_not_apply_once_media_has_arrived() {
         let activity = silent_session(NO_MEDIA_TIMEOUT * 2);
         activity.touch_ingress(false);
-        assert!(activity.idle().is_none(), "premise: inside the decode grace");
+        assert!(
+            activity.idle().is_none(),
+            "premise: inside the decode grace"
+        );
         assert!(activity.no_media_for().is_none());
 
         let reaped = reaped_within(activity, std::time::Duration::from_millis(1500));
