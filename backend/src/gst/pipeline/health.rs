@@ -383,7 +383,9 @@ fn health_of(faults: &BTreeMap<String, Faults>) -> Vec<BlockHealth> {
 /// the slot as a whole (`Ingress`, `Output`) are the audio that gates it.
 fn whip_cause(slot: usize, side: StallSide) -> BlockHealthCause {
     let (medium, fault) = match side {
-        StallSide::Ingress => (WhipStallMedium::Audio, WhipStallFault::PublisherStopped),
+        StallSide::Ingress | StallSide::AudioIngress => {
+            (WhipStallMedium::Audio, WhipStallFault::PublisherStopped)
+        }
         StallSide::Output => (WhipStallMedium::Audio, WhipStallFault::FlowStalled),
         StallSide::MediumOutput("video") => (WhipStallMedium::Video, WhipStallFault::FlowStalled),
         StallSide::MediumOutput(_) => (WhipStallMedium::Audio, WhipStallFault::FlowStalled),
@@ -1087,6 +1089,76 @@ mod tests {
         assert!(health.causes.is_empty());
         let (_, next) = poll(&mut announced, &[(0, &healthy)]);
         assert_eq!(next, None);
+    }
+
+    /// A microphone that dies while the camera keeps sending. The seat stays
+    /// usable to takeover and the watchdog, and health reports the audio.
+    #[test]
+    fn audio_that_stops_while_video_arrives_is_reported_without_costing_the_seat() {
+        let mut announced = HashMap::new();
+        let now = Duration::ZERO;
+        let lost = session(QUIET, QUIET, Some((now, now)));
+
+        let (idle, _) = lost.idle().expect("past the decode grace");
+        assert!(
+            idle < QUIET,
+            "takeover must not see the seat as idle: {idle:?}"
+        );
+
+        let (health, next) = poll(&mut announced, &[(0, &lost)]);
+        assert_eq!(next, Some(Transition::Failed));
+        assert_eq!(
+            health.causes,
+            vec![whip(
+                0,
+                WhipStallMedium::Audio,
+                WhipStallFault::PublisherStopped
+            )]
+        );
+        assert!(health.detail.unwrap().contains("while its video does"));
+
+        let back = session(now, now, Some((now, now)));
+        let (_, next) = poll(&mut announced, &[(0, &back)]);
+        assert_eq!(next, Some(Transition::Recovered));
+    }
+
+    #[test]
+    fn a_poll_announces_audio_that_stopped_while_video_arrives() {
+        gst::init().unwrap();
+        let manager = WhipSessionManager::new();
+        let now = Duration::ZERO;
+        let lost = Arc::new(session(QUIET, QUIET, Some((now, now))));
+        manager.register_stalled_session_for_tests("lost-mic", lost, gst::Pipeline::new());
+
+        let (_, announced) = poll_block_health(
+            &HashMap::new(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &[("whip".to_string(), "lost-mic".to_string())],
+            Some(&manager),
+            uuid::Uuid::new_v4(),
+            "test flow",
+        );
+        assert!(
+            matches!(
+                announced.as_slice(),
+                [strom_types::StromEvent::BlockHealthChanged { causes, .. }]
+                    if *causes == vec![whip(
+                        0,
+                        WhipStallMedium::Audio,
+                        WhipStallFault::PublisherStopped
+                    )]
+            ),
+            "{announced:?}"
+        );
+    }
+
+    #[test]
+    fn audio_behind_video_by_less_than_the_threshold_is_not_reported() {
+        let now = Duration::ZERO;
+        let late = Duration::from_millis(1500);
+        let s = session(late, late, Some((now, now)));
+        assert_eq!(s.reported_stall(), None);
     }
 
     #[test]
