@@ -605,11 +605,16 @@ fn run(backend: Option<&str>) {
     // to a shown input about 150 ms and one to a hidden input about 195 ms
     // (CI run 50830028421 on #1605, 43 ms apart; 100.9 ms against 37.8 ms
     // before the selectors carried GL memory, #1485). A hidden input pays its
-    // first upload at the cut, and that is slow there. The floor is relaxed to
-    // three frames on that platform only; the check that no frame was made
-    // while the input was hidden above is unchanged.
+    // first upload at the cut, and that is slow there. The allowance is three
+    // frames on macOS. The other platforms get two: CI runs software GL on
+    // Linux too, where a cut to a hidden input took 72.68 ms and one to a
+    // shown input 32.31 ms, 0.37 ms over one frame (CI run 51637077433 on
+    // 334b804b, #1742). The CPU backend keeps one frame. The check above that
+    // no frame was made while the input was hidden is unchanged.
     let allowance = if gpu && cfg!(target_os = "macos") {
         FRAME * 3
+    } else if gpu {
+        FRAME * 2
     } else {
         FRAME
     };
