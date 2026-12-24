@@ -21,6 +21,8 @@ fn cue_next(start: i64, end: i64, speed: Option<f64>, end_action: Option<EndActi
         block: None,
         replace: None,
         audio_tracks: None,
+        transition: None,
+        fade_out_ms: None,
     }
 }
 

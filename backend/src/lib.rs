@@ -51,6 +51,7 @@ pub mod paths;
 pub mod ports;
 pub mod process_threads;
 pub mod ptp_monitor;
+pub mod redact;
 pub mod relay;
 pub mod rtsp_server;
 pub mod server_hardening;

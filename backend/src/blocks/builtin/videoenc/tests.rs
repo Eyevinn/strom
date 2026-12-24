@@ -1237,6 +1237,43 @@ fn disabled_encoders_are_skipped() {
     assert_eq!(choose_h264(&factories).as_deref(), Some("mfh264device1enc"));
 }
 
+/// #1719: GStreamer registers `qsvh264enc` and `vah264enc` at rank NONE on
+/// Linux, and Strom promotes the VA one. On Battlemage the QSV one is raised
+/// too, and the list order picks it. Elsewhere, and when the user or
+/// `STROM_QSV=off` says no, `vah264enc` is picked.
+#[test]
+fn battlemage_on_linux_selects_qsv_over_va_for_h264() {
+    use crate::gst::intel_qsv::QsvMode;
+    use crate::gst::intel_qsv_battlemage::{h264_promotion, promoted_rank};
+
+    let choose = |linux: bool, devices: &[u32], ranks: Option<&str>, mode: QsvMode| {
+        let promotion = h264_promotion(linux, devices, ranks, mode);
+        let qsv = promoted_rank(promotion, gst::Rank::NONE).unwrap_or(gst::Rank::NONE);
+        choose_h264(&[
+            factory("qsvh264enc", "qsv", HW_KLASS, qsv, H264),
+            factory("vah264enc", "va", HW_KLASS, gst::Rank::PRIMARY, H264),
+        ])
+    };
+    let b60: &[u32] = &[0xE211];
+    assert_eq!(
+        choose(true, b60, None, QsvMode::Auto).as_deref(),
+        Some("qsvh264enc")
+    );
+    for (linux, devices, ranks, mode) in [
+        (true, &[0x56A0][..], None, QsvMode::Auto),
+        (true, &[], None, QsvMode::Auto),
+        (true, b60, Some("qsvh264enc:0"), QsvMode::Auto),
+        (true, b60, None, QsvMode::Off),
+        (false, b60, None, QsvMode::Auto),
+    ] {
+        assert_eq!(
+            choose(linux, devices, ranks, mode).as_deref(),
+            Some("vah264enc"),
+            "linux={linux} {devices:X?} {ranks:?} {mode:?}"
+        );
+    }
+}
+
 /// Media Foundation devices are tried by rank (the default device ranks one
 /// above the rest), whatever order the registry lists them in.
 #[test]
@@ -2269,6 +2306,115 @@ fn va_rate_control_follows_the_block() {
     assert_eq!(va_rate_control_nick(RateControl::CBR), "cbr");
     assert_eq!(va_rate_control_nick(RateControl::VBR), "vbr");
     assert_eq!(va_rate_control_nick(RateControl::CQP), "cqp");
+}
+
+/// A stand-in for a QSV encoder, which needs an Intel GPU that CI does not
+/// have: the properties the block's qsv branch writes, with `rate-control`
+/// at VBR until it is set.
+mod qsv_stand_in {
+    use gstreamer as gst;
+    use gstreamer::glib;
+    use gstreamer::prelude::*;
+    use gstreamer::subclass::prelude::*;
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, glib::Enum)]
+    #[enum_type(name = "StromTestQsvRateControl")]
+    pub enum Mode {
+        Cbr,
+        #[default]
+        Vbr,
+        Cqp,
+    }
+
+    mod imp {
+        use super::*;
+        use std::sync::{LazyLock, Mutex};
+
+        #[derive(Default)]
+        pub struct QsvStandIn {
+            bitrate: Mutex<u32>,
+            target_usage: Mutex<u32>,
+            rate_control: Mutex<Mode>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for QsvStandIn {
+            const NAME: &'static str = "StromTestQsvStandIn";
+            type Type = super::QsvStandIn;
+            type ParentType = gst::Element;
+        }
+
+        impl ObjectImpl for QsvStandIn {
+            fn properties() -> &'static [glib::ParamSpec] {
+                static PROPS: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
+                    vec![
+                        glib::ParamSpecUInt::builder("bitrate").build(),
+                        glib::ParamSpecUInt::builder("target-usage").build(),
+                        glib::ParamSpecEnum::builder_with_default("rate-control", Mode::Vbr)
+                            .build(),
+                    ]
+                });
+                PROPS.as_ref()
+            }
+
+            fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
+                match pspec.name() {
+                    "bitrate" => *self.bitrate.lock().unwrap() = value.get().unwrap(),
+                    "target-usage" => *self.target_usage.lock().unwrap() = value.get().unwrap(),
+                    _ => *self.rate_control.lock().unwrap() = value.get().unwrap(),
+                }
+            }
+
+            fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
+                match pspec.name() {
+                    "bitrate" => self.bitrate.lock().unwrap().to_value(),
+                    "target-usage" => self.target_usage.lock().unwrap().to_value(),
+                    _ => self.rate_control.lock().unwrap().to_value(),
+                }
+            }
+        }
+
+        impl GstObjectImpl for QsvStandIn {}
+        impl ElementImpl for QsvStandIn {}
+    }
+
+    glib::wrapper! {
+        pub struct QsvStandIn(ObjectSubclass<imp::QsvStandIn>)
+            @extends gst::Element, gst::Object;
+    }
+
+    pub fn new() -> gst::Element {
+        glib::Object::new::<QsvStandIn>().upcast()
+    }
+}
+
+/// The qsv branch applies the block's rate control, as the va branch does.
+/// Without it a CBR or CQP flow runs at the element's default (#1719).
+#[test]
+fn qsv_rate_control_follows_the_block() {
+    init_gst();
+    for (mode, expected) in [
+        (RateControl::CBR, qsv_stand_in::Mode::Cbr),
+        (RateControl::VBR, qsv_stand_in::Mode::Vbr),
+        (RateControl::CQP, qsv_stand_in::Mode::Cqp),
+    ] {
+        let encoder = qsv_stand_in::new();
+        set_encoder_properties(
+            &encoder,
+            "qsvh264enc",
+            4000,
+            "medium",
+            "zerolatency",
+            mode,
+            0,
+        )
+        .expect("configure the encoder");
+        assert_eq!(
+            encoder.property::<qsv_stand_in::Mode>("rate-control"),
+            expected,
+            "{mode:?}"
+        );
+    }
 }
 
 /// The va encoders take the keyframe interval as `key-int-max`, which the

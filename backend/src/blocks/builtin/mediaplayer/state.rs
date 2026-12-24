@@ -672,7 +672,7 @@ impl MediaPlayerState {
             crate::blocks::builtin::srt_uri_check::check_srt_uri_query("playlist", &uri)
                 .map_err(|e| e.to_string())?;
         }
-        info!("Loading file: {}", uri);
+        info!("Loading file: {}", crate::redact::url(&uri));
 
         let pipeline_guard = self
             .internal_pipeline

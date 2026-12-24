@@ -241,7 +241,7 @@ pub(super) fn build_whepclientsrc(
 
     debug!(
         "WHEP Input (whepclientsrc) configured: endpoint={}, stun={:?}, has_turn={}, ice_transport_policy={}",
-        crate::client_auth::redact_url(&config.whep_endpoint),
+        crate::redact::origin(&config.whep_endpoint),
         config.stun_server,
         config.turn_server.is_some(),
         config.ice_transport_policy

@@ -222,7 +222,7 @@ fn start_gateway_with(
     (base, registered, segments, recorded)
 }
 
-fn runtime() -> tokio::runtime::Runtime {
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -282,7 +282,7 @@ fn apart(a: u64, b: u64) -> u64 {
 
 /// H.264 with B-frames (the segmenter reorders by PTS, see the repo rule on
 /// tests of timestamp code), GOP 25.
-fn x264_with_bframes() -> gst::Element {
+pub(crate) fn x264_with_bframes() -> gst::Element {
     gst::ElementFactory::make("x264enc")
         .property("key-int-max", 25u32)
         .property("bframes", 2u32)
@@ -297,14 +297,25 @@ fn x264_with_bframes() -> gst::Element {
 }
 
 /// One offline write: a TAMS Output in a pipeline fed from a file-like source.
-struct OfflineWrite {
-    pipeline: gst::Pipeline,
+pub(crate) struct OfflineWrite {
+    pub(crate) pipeline: gst::Pipeline,
     ctx: BlockBuildContext,
-    instance_id: String,
+    pub(crate) instance_id: String,
     gateway: String,
     flow_id: uuid::Uuid,
     /// Where the block's events go. Subscribe before [`OfflineWrite::start`].
-    events: EventBroadcaster,
+    pub(crate) events: EventBroadcaster,
+}
+
+/// What feeds the audio track of an [`OfflineWrite`].
+#[derive(Clone, Copy, PartialEq)]
+enum AudioFeed {
+    /// No audio track.
+    None,
+    /// `audiotestsrc` for the length of the video.
+    Tone,
+    /// The track is there; the caller links `audio_input_0`.
+    Caller,
 }
 
 impl OfflineWrite {
@@ -313,7 +324,34 @@ impl OfflineWrite {
     /// `start_tai` (a TAMS timestamp; empty = host TAI at the first buffer).
     fn new(gateway: &str, segment_ms: u64, frames: i32, start_tai: &str) -> Self {
         Self::build(
-            gateway, segment_ms, frames, start_tai, true, "mpegts", true, 0,
+            gateway,
+            segment_ms,
+            frames,
+            start_tai,
+            true,
+            "mpegts",
+            AudioFeed::Tone,
+            0,
+        )
+    }
+
+    /// [`OfflineWrite::new`] with nothing linked to the audio track: the caller
+    /// feeds `audio_input_0`.
+    pub(crate) fn new_with_audio_input(
+        gateway: &str,
+        segment_ms: u64,
+        frames: i32,
+        start_tai: &str,
+    ) -> Self {
+        Self::build(
+            gateway,
+            segment_ms,
+            frames,
+            start_tai,
+            true,
+            "mpegts",
+            AudioFeed::Caller,
+            0,
         )
     }
 
@@ -332,7 +370,7 @@ impl OfflineWrite {
             start_tai,
             true,
             "mpegts",
-            true,
+            AudioFeed::Tone,
             retention_s,
         )
     }
@@ -340,6 +378,11 @@ impl OfflineWrite {
     /// [`OfflineWrite::new`] in MP4: one TAMS flow per essence. Without
     /// `audio` the block has the video track only.
     fn new_mp4(gateway: &str, segment_ms: u64, frames: i32, start_tai: &str, audio: bool) -> Self {
+        let audio = if audio {
+            AudioFeed::Tone
+        } else {
+            AudioFeed::None
+        };
         Self::build(
             gateway, segment_ms, frames, start_tai, true, "mp4", audio, 0,
         )
@@ -347,7 +390,16 @@ impl OfflineWrite {
 
     /// The same pipeline with offline mode off and live sources.
     fn new_live(gateway: &str, segment_ms: u64, frames: i32) -> Self {
-        Self::build(gateway, segment_ms, frames, "", false, "mpegts", true, 0)
+        Self::build(
+            gateway,
+            segment_ms,
+            frames,
+            "",
+            false,
+            "mpegts",
+            AudioFeed::Tone,
+            0,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -358,7 +410,7 @@ impl OfflineWrite {
         start_tai: &str,
         offline: bool,
         container: &str,
-        with_audio: bool,
+        audio_feed: AudioFeed,
         retention_s: u64,
     ) -> Self {
         let pipeline = gst::Pipeline::new();
@@ -370,7 +422,7 @@ impl OfflineWrite {
             ("num_video_tracks", PropertyValue::UInt(1)),
             (
                 "num_audio_tracks",
-                PropertyValue::UInt(u64::from(with_audio)),
+                PropertyValue::UInt(u64::from(audio_feed != AudioFeed::None)),
             ),
             ("offline", PropertyValue::Bool(offline)),
             ("offline_start_tai", PropertyValue::String(start_tai.into())),
@@ -422,7 +474,7 @@ impl OfflineWrite {
         gst::Element::link_many([&video, &video_caps, &enc]).unwrap();
         enc.link(&input("video_input_0")).unwrap();
 
-        if with_audio {
+        if audio_feed == AudioFeed::Tone {
             // 1024 samples per buffer at 48 kHz; pinned, see #1579.
             let audio_buffers = (frames as i64 * 48_000 / 25 / 1024) as i32;
             let audio = gst::ElementFactory::make("audiotestsrc")
@@ -461,7 +513,7 @@ impl OfflineWrite {
         }
     }
 
-    fn start(&self, runtime: &tokio::runtime::Runtime) {
+    pub(crate) fn start(&self, runtime: &tokio::runtime::Runtime) {
         let _guard = runtime.enter();
         for setup in self.ctx.take_element_setups() {
             setup(self.flow_id, self.events.clone());
@@ -472,7 +524,7 @@ impl OfflineWrite {
     }
 
     /// Wait for EOS; the time it took, or `None` when `timeout` ran out.
-    fn wait_for_eos(&self, timeout: Duration) -> Option<Duration> {
+    pub(crate) fn wait_for_eos(&self, timeout: Duration) -> Option<Duration> {
         let started = Instant::now();
         let bus = self.pipeline.bus().unwrap();
         while started.elapsed() < timeout {
@@ -491,7 +543,7 @@ impl OfflineWrite {
     }
 
     /// Run the stop drains and bring the pipeline down, as a flow stop does.
-    fn stop(&self) {
+    pub(crate) fn stop(&self) {
         for drain in self.ctx.take_stop_drains() {
             drain();
         }
@@ -528,7 +580,7 @@ impl OfflineWrite {
 
     /// The segments parked for the drainer so far, from the server's parking
     /// index: what the write gave up on, not what waits for its upload.
-    fn parked(&self) -> Vec<std::path::PathBuf> {
+    pub(crate) fn parked(&self) -> Vec<std::path::PathBuf> {
         let segments = self.parked_segments();
         segments.into_iter().map(|p| p.path).collect()
     }
@@ -1110,7 +1162,7 @@ fn a_teardown_with_no_stop_drain_ends_the_wait() {
 }
 
 /// Events until `count` `TamsWriteFinished` have come, or `timeout` is up.
-fn events_until_finished(
+pub(crate) fn events_until_finished(
     rx: &mut Receiver<StromEvent>,
     count: usize,
     timeout: Duration,
@@ -1138,7 +1190,7 @@ fn events_until_finished(
 
 /// The events of [`events_until_finished`] end in a complete write, and it has
 /// parked nothing.
-fn assert_complete(events: &[StromEvent], parked: &[std::path::PathBuf]) {
+pub(crate) fn assert_complete(events: &[StromEvent], parked: &[std::path::PathBuf]) {
     assert!(
         matches!(
             events.last(),
