@@ -325,6 +325,38 @@ The Strip Switcher block (`builtin.strip_switcher`), with `audio` on, has the sa
 - The track pads are stereo F32 at the block's `audio_rate` (48 kHz by default), and their caps do not change on a cut.
 - An unlinked `audio_in_<i>_<k>` is like an unlinked `audio_in_<i>`: while input `i` is on a bus, that output has a gap.
 
+## Offline export: audio transitions
+
+With `pacing=offline` and `audio` on, an item of the `clips` property can say how the audio goes from the clip before it into this one. Real-time play (`cue`, `cue_next`) does not take these fields yet.
+
+```json
+[
+  {"in": "1800000001:0", "out": "1800000005:0", "fade_in_ms": 500},
+  {"in": "1800000010:0", "out": "1800000014:0", "source": "cam_b",
+   "transition": {"type": "mix", "duration_ms": 200}, "fade_out_ms": 500}
+]
+```
+
+| `transition` field | Default | Values |
+|---|---|---|
+| `type` | required | `cut`: the sound switches at once. `mix`: both clips fade over the whole duration. `fade_in`: the outgoing clip stops at the start, the incoming one fades in. `fade_out`: the outgoing clip fades out, the incoming one starts at the end. `v_fade`: out to silence in the first half, in during the second. |
+| `duration_ms` | `0` | 0 to 2000. `0` is a cut. Not used by `cut`. |
+| `alignment` | `centred` | `centred` on the boundary (the moment the picture changes), `start` at it, or `end` at it. Not used by `cut`. |
+| `offset_ms` | `0` | -2000 to 2000: moves the transition earlier (negative) or later (positive). |
+| `curve` | `equal_power` | `equal_power` or `linear`, for `mix`; the other types fade linearly. |
+
+`fade_in_ms` and `fade_out_ms` are 0 to 2000, linear. A value outside the limits, or an unknown field, refuses the flow when it is built.
+
+- Durations and offsets are in output time, whatever the clips' speeds.
+- A cut keeps the 5 ms fade, so it does not click. A clip without `transition` is joined as before.
+- The outgoing clip's audio goes on past its `out`, and the incoming clip's starts before its `in`, when the transition needs it. Where the recording has less, the transition is shortened.
+- A transition never starts before the one before it has ended, or before its outgoing clip starts: the later one is shortened.
+- The last item's fade-out is shortened the same way, but keeps at least 5 ms (or `fade_out_ms`, if that is less), so the export ends in silence.
+- A clip not at 1x is silent: the other clip fades to or from silence.
+- Each clip keeps its own `source` and `audio_tracks` during a mix. The mix goes through the peak limiter of `audio_out`, so it stays within full scale.
+- A `transition` on the first item is not used. `fade_in_ms` is used on the first item only and `fade_out_ms` on the last only.
+- The pictures, the clips' start times and the length of the export do not change.
+
 ## Examples
 
 ```sh
