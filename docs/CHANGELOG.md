@@ -5,6 +5,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 ## [Unreleased]
 
 ### Added
+- Block health: a link that never formed, so that media cannot flow although every block reports healthy, now fails the block that owns its source and names both ends.
 - Media Player, offline export: audio transitions between `clips` items. An item takes an optional `transition` (`cut`, `mix`, `fade_in`, `fade_out`, `v_fade`, with duration, alignment, offset and curve), the first item a `fade_in_ms` and the last a `fade_out_ms`. Left out, the audio is as before. Offline only; real time follows (#1708). Additive: `clips` is a JSON string property, so no REST or schema change (#1709)
 - Replay: `cue` and `cue_next` take an optional `audio_tracks`, the clip's own choice of audio tracks, used instead of the group's `audio` choice from the first sample of the clip, in `audio_out` and on every `audio_out_<k>`. Left out, nothing changes. An older Strom refuses the field, so clients check for the `clip_audio_tracks` replay feature. Additive: optional fields, no `api_version` change (#1710)
 - WHIP Input: `WhipSessionStarted` and `WhipSessionEnded` events on `/api/ws`, one each per publisher session, with the flow, block, endpoint id, session id and slot. `WhipSessionEnded` carries a `reason`: `client_delete`, `ice_failed`, `idle_reaped`, `displaced`, `flow_stopped` or `error` (reserved, nothing sends it yet). Additive: no existing event changes (#1100).
