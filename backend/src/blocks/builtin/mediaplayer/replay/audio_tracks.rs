@@ -204,7 +204,7 @@ pub fn note_extra_tracks(block_id: &str, logged: &AtomicBool, pads: usize, clips
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::super::audio::{ns_of, TrackMask, CHANNELS};
     use super::super::decode::tests::av_tracks_on;
     use super::super::timeline;
