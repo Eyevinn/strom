@@ -446,7 +446,13 @@ impl LiveShaper {
             }
             // Something plays on: it fades in.
             Some(true) => {
-                for (i, frame) in buf.as_chunks_mut::<CHANNELS>().0.iter_mut().take(FADE).enumerate() {
+                for (i, frame) in buf
+                    .as_chunks_mut::<CHANNELS>()
+                    .0
+                    .iter_mut()
+                    .take(FADE)
+                    .enumerate()
+                {
                     let r = (i + 1) as f32 / FADE as f32;
                     frame.iter_mut().for_each(|v| *v *= r);
                 }

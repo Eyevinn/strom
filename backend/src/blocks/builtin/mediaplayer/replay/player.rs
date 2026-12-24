@@ -1340,13 +1340,10 @@ impl ReplayPlayer {
                                 |k, first, samples| shaper.apply_track(k, first, samples),
                             )
                         });
-                        let sum = ao.chunk_shaped(
-                            &d.audio,
-                            rt,
-                            fd as i64,
-                            asked,
-                            |first, samples| shaper.apply(first, samples),
-                        );
+                        let sum =
+                            ao.chunk_shaped(&d.audio, rt, fd as i64, asked, |first, samples| {
+                                shaper.apply(first, samples)
+                            });
                         (sum, tracks)
                     };
                     if let (Some(t), Some(c)) = (&track_out, track_chunks) {

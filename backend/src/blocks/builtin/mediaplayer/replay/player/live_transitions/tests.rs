@@ -126,13 +126,11 @@ impl Rig {
             tracks,
         };
         let shaper = &mut self.shaper;
-        let pads = self.pads.chunks_shaped(
-            &shown.store,
-            rt,
-            PERIOD_NS,
-            want,
-            |k, first, samples| shaper.apply_track(k, first, samples),
-        );
+        let pads =
+            self.pads
+                .chunks_shaped(&shown.store, rt, PERIOD_NS, want, |k, first, samples| {
+                    shaper.apply_track(k, first, samples)
+                });
         let sum = self
             .sum
             .chunk_shaped(&shown.store, rt, PERIOD_NS, want, |first, samples| {
