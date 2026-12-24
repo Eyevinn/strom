@@ -855,6 +855,26 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** [#786](https://github.com/Eyevinn/strom/pull/786).
 
+### AAC encoders do not signal their delay, and `avenc_aac` has rank NONE
+- **Seen on:** beta build `c596c417` (Linux, Docker image): sound 33 ms late against the
+  picture after one AAC encode (Strom #1701). Source read on the GStreamer 1.28 branch.
+- **Symptom:** an AAC encoder puts priming samples before the audio and gives the first
+  packet the PTS of the first input sample. Without an edit list (MPEG-TS) the decoded sound
+  is late by the delay. `gstavaudenc.c` registers `avenc_aac` with `GST_RANK_NONE`, so
+  choosing an encoder by rank skips it, and without `fdkaacenc` the Audio Encoder block gets
+  `voaacenc`.
+- **Repro:** `backend/tests/it/audioenc_delay_test.rs`.
+- **Hint:** `gstfdkaacenc.c` lists "Signal encoder delay" as not done; `gstvoaacenc.c` does
+  nothing about it. 1600 samples for `voaacenc` matches the 33 ms measured at 48 kHz, and
+  2048 is libfdk-aac's AAC-LC delay (not measured here). That the beta image picked
+  `voaacenc` is inferred from the ranks and the figure, not read from its log.
+- **Tests:** `aac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay`,
+  `beep_stays_with_the_picture_in_the_segment_tams_output_stores` and
+  `beep_stays_with_the_picture_in_the_mp4_the_recorder_writes`.
+- **Upstream:** not searched.
+- **Found in:** [#1701](https://github.com/Eyevinn/strom/issues/1701). Workaround: the Audio
+  Encoder block shifts its output by the delay with a pad offset.
+
 ## Muxing
 
 ### `isofmp4mux` (gst-plugin-isobmff): `add_elst_info` subtracts with overflow on a clipped AAC buffer

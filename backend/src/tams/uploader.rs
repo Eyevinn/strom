@@ -155,13 +155,15 @@ impl Default for PadMediaEnd {
 
 impl PadMediaEnd {
     /// A new segment event on the pad. Running time of a buffer in a forward,
-    /// rate 1.0 segment is `pts - start + base`; any other segment is not tracked.
+    /// rate 1.0 segment is `pts - start - offset + base` (a negative pad offset
+    /// arrives as the segment's `offset`); any other segment is not tracked.
     pub fn set_segment(&self, segment: &gst::Segment) {
         let ok = segment
             .downcast_ref::<gst::format::Time>()
             .filter(|seg| seg.rate() == 1.0)
             .map(|seg| {
-                let start = seg.start().map_or(0, |t| t.nseconds());
+                let start = seg.start().map_or(0, |t| t.nseconds())
+                    + seg.offset().map_or(0, |t| t.nseconds());
                 let base = seg.base().map_or(0, |t| t.nseconds());
                 self.seg_start_ns.store(start, Ordering::Relaxed);
                 self.seg_base_ns.store(base, Ordering::Relaxed);
@@ -2088,6 +2090,27 @@ mod tests {
         assert_eq!(
             tail_end_ns(&tail, rt, 1_000_000_000),
             tail.start_ns + 7 * FRAME
+        );
+    }
+
+    /// A negative pad offset upstream (the Audio Encoder block's delay
+    /// compensation, #1701) reaches the segment as `offset`, which moves the
+    /// running time of every buffer earlier.
+    #[test]
+    fn media_end_counts_the_segment_offset() {
+        gst::init().unwrap();
+        const FRAME: u64 = 21_000_000;
+        const OFFSET: u64 = 33_000_000;
+        let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
+        segment.set_start(gst::ClockTime::from_nseconds(1_000_000_000));
+        segment.set_offset(gst::ClockTime::from_nseconds(OFFSET));
+        let pad = Arc::new(PadMediaEnd::default());
+        pad.set_segment(&segment.upcast());
+        pad.add_buffer(Some(2_000_000_000), FRAME);
+        let end: MediaEnd = Arc::new(Mutex::new(vec![pad]));
+        assert_eq!(
+            media_end_running_time_ns(&end),
+            Some(1_000_000_000 - OFFSET + FRAME)
         );
     }
 

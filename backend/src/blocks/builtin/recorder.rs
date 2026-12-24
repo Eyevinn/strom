@@ -248,9 +248,10 @@ fn add_muxer_intake_probe(pad: &gst::Pad, activity: &Arc<TrackActivity>, epoch: 
         if let Some(segment) = segment.segment().downcast_ref::<gst::ClockTime>() {
             let base = segment.base().unwrap_or(gst::ClockTime::ZERO).nseconds() as i64;
             let start = segment.start().unwrap_or(gst::ClockTime::ZERO).nseconds() as i64;
+            let offset = segment.offset().unwrap_or(gst::ClockTime::ZERO).nseconds() as i64;
             segment_activity
                 .running_time_offset_ns
-                .store(base - start, Ordering::Relaxed);
+                .store(base - start - offset, Ordering::Relaxed);
         }
         gst::PadProbeReturn::Ok
     });
