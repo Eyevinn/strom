@@ -2227,14 +2227,19 @@ mod file_start_time {
     fn flash_file_times(file: &Path) -> Vec<i64> {
         let origin = origin(file, &demux(file));
         let pipeline = gst::parse::launch(&format!(
-            "filesrc location=\"{}\" ! {} ! h264parse ! avdec_h264 ! videoconvert ! \
+            "filesrc name=src ! {} ! h264parse ! avdec_h264 ! videoconvert ! \
              video/x-raw,format=GRAY8 ! appsink name=out sync=false",
-            file.display(),
             demuxer(file)
         ))
         .unwrap()
         .downcast::<gst::Pipeline>()
         .unwrap();
+        // A property, not the launch string: a Windows path does not survive
+        // the parser.
+        pipeline
+            .by_name("src")
+            .unwrap()
+            .set_property("location", file.to_str().unwrap());
         let sink = pipeline
             .by_name("out")
             .unwrap()
