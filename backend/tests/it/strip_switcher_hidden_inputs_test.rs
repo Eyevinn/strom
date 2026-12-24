@@ -15,7 +15,9 @@
 //!   input that was already shown has frames in flight, so one made just
 //!   before the cut may legitimately reach the output (#1485).
 //! * Criterion 5: a cut to a hidden input takes no longer than a cut to a
-//!   shown one, within one frame interval, compared over the same run.
+//!   shown one, plus an allowance, compared over the same run: one frame
+//!   interval on the CPU backend; on the GPU backend two, three on macOS
+//!   (see the comment at the assertion).
 //!
 //! The same run is made with `backend` = `gpu` (`..._on_the_gpu_backend`, which
 //! needs the GL elements and runs on software GL in CI, see
