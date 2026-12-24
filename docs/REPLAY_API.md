@@ -35,7 +35,7 @@ The schema is in the OpenAPI spec under the `replay` tag. Every WebSocket messag
 ```json
 {
   "api_version": 2,
-  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels", "audio_tracks", "audio_out_tracks", "still", "clip_source", "clip_audio_tracks"],
+  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels", "audio_tracks", "audio_out_tracks", "still", "clip_source", "clip_audio_tracks", "audio_transitions"],
   "groups": [
     {
       "flow_id": "...", "group": "r1", "time_domain": "tai", "ready": "ready",
@@ -120,7 +120,7 @@ Every command may carry `client_ref` (a string of at most 64 characters). It is 
 | `play` | `speed?` (default 1), `until?`, `end_action?` | Play. With a cue: within half a frame of the end play runs to, play starts again from the other end. `until` sets a new cue `[min(cue.in, cursor), until)`. `end_action` without `until` and without a cue is 400. |
 | `pause` | | Speed 0 where the cursor is. |
 | `ramp` | `to`, `duration_ms` (0–60000) | Change the speed linearly from the speed now to `to`; the server runs the ramp. |
-| `cue` | `in`, `out`, `end_action?`, `source?`, `block?`, `audio_tracks?` | Hold `[in, out)` and park, paused, on `in`. With `source`, angle `block` also switches to that source (see below). `audio_tracks` is the clip's own choice of audio tracks (see "The clip queue" below). |
+| `cue` | `in`, `out`, `end_action?`, `source?`, `block?`, `audio_tracks?`, `fade_in_ms?`, `fade_out_ms?` | Hold `[in, out)` and park, paused, on `in`. With `source`, angle `block` also switches to that source (see below). `audio_tracks` is the clip's own choice of audio tracks (see "The clip queue" below). |
 | `uncue` | | Drop the cue and empty the queue. The cursor, the speed and a running ramp stay. |
 | `live` | `margin_ms?` (0–60000) | Play at 1x from the live edge minus the margin. `margin_ms` sets the margin for the whole group for the rest of the run; leave it out to keep the group's margin. |
 | `end` | | Go to the last frame every angle has, pause, drop the cue. |
@@ -128,7 +128,7 @@ Every command may carry `client_ref` (a string of at most 64 characters). It is 
 | `follow_live` | `on` | Whether the group goes live by itself (`false`: review mode). |
 | `audio` | `on`, `audio_tracks?` | The audio switch, default `true` (state field `audio`). Audio is heard only when it is on and the group plays forward at exactly 1x; at any other speed, in reverse or paused the audio outputs are silent. The motion does not change. `audio_tracks` chooses which audio tracks are heard, a list of 0-based indices (the k-th audio track of the source's segments), for every player of the group (state field `audio_tracks`). Absent means all tracks, so a command without it also undoes an earlier choice; `[]` is silence. The chosen tracks are summed. A player that lacks an index plays nothing for it, which is not an error (the angles of a group may have different track counts; see `audio_track_info`). An index of 8 or more, the most tracks a source keeps, is refused with 409 `out_of_range` and changes nothing. A track that joins or leaves the choice gets a short crossfade (about 5 ms), as any other edge. Additive: older clients do not send it, and the field is the only change to the command. |
 | `source` | `source`, `block?` | Switch angle `block` to another source. The motion does not change. |
-| `cue_next` | `in`, `out`, `speed?` (0–8, not 0; default 1), `end_action?`, `source?`, `block?`, `replace?`, `audio_tracks?` | Queue a clip to play when the clip playing reaches its out point (see below). The motion does not change. |
+| `cue_next` | `in`, `out`, `speed?` (0–8, not 0; default 1), `end_action?`, `source?`, `block?`, `replace?`, `audio_tracks?`, `transition?`, `fade_out_ms?` | Queue a clip to play when the clip playing reaches its out point (see below). The motion does not change. |
 | `clear_queue` | | Empty the queue. The clip playing goes on to its out point and its end action. |
 | `follow` | `group`, `offset_ms?` | Take this group's cursor and speed from another group of the same flow, `offset_ms` later (default 0). The group's own motion and queue are replaced. Every other command is refused (409) until `unfollow`, except `audio` (not motion: the group takes it and answers with the leader's cursor). |
 | `unfollow` | | Stop following. The cursor and speed go on from where the group is, with no cue, not live. |
@@ -197,6 +197,27 @@ A group that follows has the leader's cursor and speed at the same running time,
 - `replace: true` empties the queue before the clip is added. `clear_queue` empties it. `live` and `end` leave clip play and empty it too, and so does any command that drops the cue: `uncue`, or a `seek` or `jog` out of the cue (a queue without a clip to follow means nothing); other commands keep it (pause a clip, play on, and the queue goes on at its out).
 - Events: `ended` with the ref of the clip that ended, then `item_started` with the ref of the clip that started, both with cause `cue_end`. The state's `queue` has the clip's ref (`clip_ref`) and how many clips wait (`waiting`).
 - `play {speed}` changes the clip playing only; the next clip plays at its own `speed`. Transitions other than a cut (a mix, a wipe) take two clip groups, A/B, through the mixer.
+
+### Audio transitions
+
+With the feature `audio_transitions`, `cue_next` takes a `transition` (the audio into that clip from the one before it), `cue` a `fade_in_ms`, and both a `fade_out_ms`. The offline `clips` items take the same and give the same levels. Left out, the audio is as without this feature. The picture, the clips' times and the events never change.
+
+| `transition` field | Values | Default |
+|---|---|---|
+| `type` | `cut`, `mix` (crossfade), `fade_in`, `fade_out`, `v_fade` | required |
+| `duration_ms` | 0–2000, playback time | 0, which is a cut |
+| `alignment` | `centred`, `start`, `end`: where it sits at the boundary, the moment the picture changes | `centred` |
+| `offset_ms` | −2000–2000: earlier (negative) or later, also for a cut | 0 |
+| `curve` | `equal_power`, `linear`; only for `mix` | `equal_power` |
+
+- `fade_in_ms` and `fade_out_ms` are 0–2000. A value outside a limit is 400 `invalid`.
+- The fade-in starts at the clip's `in`. The fade-out ends at its `out` and is used only when nothing is queued behind the clip; a looping clip has none.
+- A clip heard only in part (media missing after the outgoing `out` or before the incoming `in`) gets a shortened transition, as does one queued after its transition should have started. A transition does not start before the one before it has ended.
+- In real time the audio around a boundary is read ahead of it. If by the boundary the recording has not reached the outgoing clip's `out`, or has too little after the incoming `in`, the change is a cut.
+- A clip that does not play at 1x is silent: the other one fades to or from silence.
+- A pause, a seek, a new cue, a speed change, removing the queued clip, or an `audio` command that changes what is heard (the switch, or the tracks of a clip without its own `audio_tracks`) ends a transition with a 5 ms fade. Replacing the queued clip with the same clip and transition does not.
+- `audio_out` and every `audio_out_<k>` get the same transition, and stay within full scale while mixing.
+- A group that follows another has no transitions.
 
 ### Source offsets
 
@@ -327,7 +348,7 @@ The Strip Switcher block (`builtin.strip_switcher`), with `audio` on, has the sa
 
 ## Offline export: audio transitions
 
-With `pacing=offline` and `audio` on, an item of the `clips` property can say how the audio goes from the clip before it into this one. Real-time play (`cue`, `cue_next`) does not take these fields yet.
+With `pacing=offline` and `audio` on, an item of the `clips` property can say how the audio goes from the clip before it into this one. Real-time play (`cue`, `cue_next`) takes them too, see [Audio transitions](#audio-transitions).
 
 ```json
 [

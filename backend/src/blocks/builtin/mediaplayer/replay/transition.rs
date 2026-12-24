@@ -225,6 +225,21 @@ impl Join {
         self.until
     }
 
+    /// The same join with track `k` alone on both sides, for its pad.
+    pub fn only(&self, k: usize) -> Self {
+        let narrow = |side: &Option<ClipAudio>| {
+            side.as_ref().map(|c| ClipAudio {
+                mask: c.mask.just(k),
+                ..c.clone()
+            })
+        };
+        Self {
+            outgoing: narrow(&self.outgoing),
+            incoming: narrow(&self.incoming),
+            ..self.clone()
+        }
+    }
+
     /// Replace the samples of `buf` (output samples from `first`) that are
     /// this join's with the mix of its two clips. Whether any were.
     pub fn apply(&self, first: i64, buf: &mut [f32]) -> bool {
@@ -302,20 +317,27 @@ pub fn media_beyond(
     if covered.is_empty() {
         return None;
     }
-    let reach = |spans: &[(i64, i64)]| {
-        spans
-            .iter()
-            .find(|(a, b)| {
-                if after {
-                    *a <= at && at < *b
-                } else {
-                    *a < at && at <= *b
-                }
-            })
-            .map_or(0, |(a, b)| if after { b - at } else { at - a })
-    };
-    let recorded = audio::merge_spans(recorded.to_vec());
-    Some(reach(&covered).min(reach(&recorded)))
+    Some(reach(&covered, at, after).min(recorded_beyond(recorded, at, after)))
+}
+
+/// The samples the recording `recorded` has from `at` on (`after`), else up
+/// to `at`.
+pub fn recorded_beyond(recorded: &[(i64, i64)], at: i64, after: bool) -> i64 {
+    reach(&audio::merge_spans(recorded.to_vec()), at, after)
+}
+
+/// How far the one of `spans` holding `at` goes from there.
+fn reach(spans: &[(i64, i64)], at: i64, after: bool) -> i64 {
+    spans
+        .iter()
+        .find(|(a, b)| {
+            if after {
+                *a <= at && at < *b
+            } else {
+                *a < at && at <= *b
+            }
+        })
+        .map_or(0, |(a, b)| if after { b - at } else { at - a })
 }
 
 #[cfg(test)]

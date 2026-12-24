@@ -7,12 +7,12 @@ use super::*;
 
 const A: &str = r#""in": "1800000001:0", "out": "1800000002:0""#;
 const B: &str = r#""in": "1800000002:0", "out": "1800000003:0", "source": "b""#;
-const HZ_A: f64 = 440.0;
-const HZ_B: f64 = 880.0;
+pub(crate) const HZ_A: f64 = 440.0;
+pub(crate) const HZ_B: f64 = 880.0;
 const HZ_C: f64 = 1320.0;
 
 /// Sources "a", "b" and "c" at `volume`; `None` without the AAC elements.
-fn sources(volume: f64) -> Option<tempfile::TempDir> {
+pub(crate) fn sources(volume: f64) -> Option<tempfile::TempDir> {
     gst::init().unwrap();
     let root = tempfile::tempdir().unwrap();
     for (dir, hz) in [("a", 440), ("b", 880), ("c", 1320)] {
@@ -25,18 +25,18 @@ fn sources(volume: f64) -> Option<tempfile::TempDir> {
     Some(root)
 }
 
-struct Export {
+pub(crate) struct Export {
     /// The pictures' (PTS, source TAI).
-    video: Vec<(u64, u64)>,
+    pub(crate) video: Vec<(u64, u64)>,
     /// The left channel, sample `i` at `i / 48000` s of output.
-    audio: Vec<f32>,
+    pub(crate) audio: Vec<f32>,
     /// The largest sample of either channel.
-    peak: f32,
+    pub(crate) peak: f32,
 }
 
 impl Export {
     /// The amplitude of the `hz` tone in the 20 ms around `ms` of output.
-    fn tone(&self, ms: usize, hz: f64) -> f64 {
+    pub(crate) fn tone(&self, ms: usize, hz: f64) -> f64 {
         const N: usize = 960;
         let window = &self.audio[ms * 48 - N / 2..ms * 48 + N / 2];
         let (mut re, mut im, mut weight) = (0.0f64, 0.0f64, 0.0f64);
@@ -53,7 +53,7 @@ impl Export {
 
     /// Check the gain of a tone at `ms` against `reference`, its amplitude
     /// where its clip plays alone.
-    fn assert_gain(&self, ms: usize, hz: f64, reference: f64, want: f64, what: &str) {
+    pub(crate) fn assert_gain(&self, ms: usize, hz: f64, reference: f64, want: f64, what: &str) {
         let got = self.tone(ms, hz) / reference;
         assert!(
             (got - want).abs() <= 0.08,
@@ -75,7 +75,7 @@ impl Export {
 }
 
 /// Export `clips` from the player's source "a" to end of stream.
-fn run(root: &std::path::Path, clips: &str) -> Export {
+pub(crate) fn run(root: &std::path::Path, clips: &str) -> Export {
     let OfflineRig {
         pipeline,
         video_sink,

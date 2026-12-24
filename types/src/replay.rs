@@ -38,6 +38,7 @@ pub const REPLAY_FEATURES: &[&str] = &[
     "still",
     "clip_source",
     "clip_audio_tracks",
+    "audio_transitions",
 ];
 
 /// Longest audio transition, fade-in or fade-out, ms.
@@ -357,6 +358,14 @@ pub enum ReplayCommand {
         /// 8 or more is refused (`out_of_range`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audio_tracks: Option<Vec<u32>>,
+        /// Fade the audio in over this long from `in`, 0 .. 2000 ms of
+        /// output time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fade_in_ms: Option<i64>,
+        /// Fade the audio out, ending at `out`, 0 .. 2000 ms of output time.
+        /// Used only when no clip is queued behind this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fade_out_ms: Option<i64>,
     },
     /// Switch angle `block` to another source in the same store, without a
     /// rebuild. The angle holds its last picture until the new source has
@@ -401,6 +410,13 @@ pub enum ReplayCommand {
         /// 8 or more is refused (`out_of_range`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audio_tracks: Option<Vec<u32>>,
+        /// The audio transition into this clip from the one before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition: Option<ReplayTransition>,
+        /// Fade the audio out, ending at `out`, 0 .. 2000 ms of output time.
+        /// Used only when no clip is queued behind this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fade_out_ms: Option<i64>,
     },
     /// Empty the queue. The clip playing goes on to its out point.
     ClearQueue {},
