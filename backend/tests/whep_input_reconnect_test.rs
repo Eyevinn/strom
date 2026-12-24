@@ -56,9 +56,25 @@ const RECOVERY_BOUND: Duration = Duration::from_secs(120);
 /// pipeline is observed while it has no session.
 const DOWN_TIME: Duration = Duration::from_secs(3);
 
+/// The process-wide set-up of this binary. Every test calls it, directly or
+/// through [`available`], before it builds any GStreamer object; the others wait
+/// in the `Once` until it is done (#1691).
+///
+/// - The log capture swaps GStreamer's log functions, so it goes in while no
+///   test has an element yet.
+/// - The GPU probe creates an EGL context, so it runs once, as at server
+///   start-up, and not in several tests side by side (#1646).
+fn init_process() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        common::init_static_plugins();
+        capture_gstreamer_debug();
+        strom::gpu::detect_gpu_capabilities();
+    });
+}
+
 fn available() -> bool {
-    common::init_static_plugins();
-    strom::gpu::detect_gpu_capabilities();
+    init_process();
     common::plugins_available(REQUIRED)
 }
 
@@ -235,6 +251,8 @@ static DEBUG_LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 /// activation, and every warning and error of those categories, so a decoder that fails
 /// to start says why (#1603): the bus shows only that it did not get to PAUSED.
 ///
+/// Called from [`init_process`] only, so that no element exists yet.
+///
 /// The thresholds and log functions are process-wide, which this file's own
 /// test target allows. The default log function is removed so the raised
 /// thresholds do not fill the CI log; with `GST_DEBUG` set, nothing is changed.
@@ -322,7 +340,6 @@ fn build_client(url: &str, implementation: &str) -> Client {
         .find(|p| p.name == "audio_out")
         .expect("audio_out is exposed");
 
-    capture_gstreamer_debug();
     let ctx = common::block::context();
     let built = builder
         .build("cli", &props, &ctx)
@@ -779,7 +796,7 @@ fn first_media_timeout_names_the_stage() {
 /// empty pipeline: PLAYING, and no media can come.
 #[test]
 fn media_timeout_names_the_stage() {
-    gst::init().expect("GStreamer initializes");
+    init_process();
     let pipeline = gst::Pipeline::new();
     pipeline
         .set_state(gst::State::Playing)
@@ -824,7 +841,7 @@ fn media_timeout_names_the_stage() {
 /// `capture_gstreamer_debug` captures nothing or the report does not print it.
 #[test]
 fn the_report_carries_decodebin_state_changes() {
-    common::init_static_plugins();
+    init_process();
     common::require_elements(&["decodebin"]);
     if std::env::var_os("GST_DEBUG").is_some() {
         common::skip_notice(
@@ -832,7 +849,6 @@ fn the_report_carries_decodebin_state_changes() {
         );
         return;
     }
-    capture_gstreamer_debug();
     // A name no other test uses: the log is shared by the whole binary.
     let name = "capture_guard_decodebin";
     let decodebin = gst::ElementFactory::make("decodebin")

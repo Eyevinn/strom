@@ -403,7 +403,9 @@ pub fn create_whipserversrc_for_session(
     // has gone INACTIVITY_TIMEOUT without producing usable media — which covers
     // both a transport that went away without the ICE disconnect notification
     // reaching this isolated session pipeline, and a seat that keeps receiving
-    // RTP while nothing decodes out the other end. Neither is worth a slot.
+    // RTP while nothing decodes out the other end. A session that never receives
+    // a buffer at all is reaped on a longer bound counted from its creation.
+    // None of these is worth a slot.
     //
     // The wait is sliced rather than one long sleep so that `cleanup_sent` — set by
     // the ICE callback and by every teardown path in the session manager — ends the

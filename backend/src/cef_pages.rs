@@ -211,7 +211,11 @@ async fn navigate(port: u16, target_id: String, url: String) {
 
     let endpoint = format!("ws://127.0.0.1:{}/devtools/page/{}", port, target_id);
     let Ok((mut socket, _)) = tokio_tungstenite::connect_async(&endpoint).await else {
-        warn!("Could not reach page {} to load {}", target_id, url);
+        warn!(
+            "Could not reach page {} to load {}",
+            target_id,
+            crate::redact::url(&url)
+        );
         return;
     };
     let command =
@@ -845,6 +849,23 @@ mod tests {
             .unwrap()
             .insert(marker.clone(), real.to_string());
         (fake::FakeCefSrc::with_url(&marker), marker)
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_page_is_reported_without_the_secret() {
+        let (logs, _guard) = crate::redact::test_logs::capture();
+
+        // Nothing listens on port 9.
+        navigate(
+            9,
+            "target".to_string(),
+            "https://example.com/?token=hunter2".to_string(),
+        )
+        .await;
+
+        let logs = logs.text();
+        assert!(logs.contains("Could not reach page"), "{logs}");
+        crate::redact::test_logs::assert_no_secret(&logs);
     }
 
     #[test]

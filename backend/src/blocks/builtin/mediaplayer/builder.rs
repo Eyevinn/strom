@@ -421,7 +421,11 @@ fn build_media_player(
         if crate::blocks::builtin::srt_uri_check::is_srt_uri(uri) {
             crate::blocks::builtin::srt_uri_check::check_srt_uri_query("playlist", uri)?;
         }
-        info!("Media Player {}: Initial URI: {}", instance_id, uri);
+        info!(
+            "Media Player {}: Initial URI: {}",
+            instance_id,
+            crate::redact::url(uri)
+        );
     }
     *state
         .stinger

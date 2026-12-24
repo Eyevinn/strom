@@ -12,7 +12,10 @@
 //!
 //! Decoded video has stopped after a few frames in CI (#1730), so each cycle
 //! counts the buffers at every stage from the publisher to the flow's sink, and
-//! a cycle that falls short of its frames says where they stopped.
+//! a cycle that falls short of its frames says where they stopped. It also
+//! counts the packets the publisher hands its network sink, those the session
+//! takes off the network and those on both sides of its jitterbuffer, and
+//! prints the jitterbuffer's statistics and both `webrtcbin`s' states.
 
 use crate::common;
 use crate::common::bounded::{run_within, Progress};
@@ -210,6 +213,8 @@ struct Stage {
     buffers: AtomicU64,
     first_ms: AtomicU64,
     last_ms: AtomicU64,
+    /// The probes that count, to remove them again.
+    probes: Mutex<Vec<(gst::glib::WeakRef<gst::Pad>, gst::PadProbeId)>>,
 }
 
 impl Stage {
@@ -220,6 +225,7 @@ impl Stage {
             buffers: AtomicU64::new(0),
             first_ms: AtomicU64::new(u64::MAX),
             last_ms: AtomicU64::new(0),
+            probes: Mutex::new(Vec::new()),
         })
     }
 
@@ -232,9 +238,16 @@ impl Stage {
         self.last_ms.store(now, Ordering::Relaxed);
     }
 
-    /// Count every buffer that passes `pad`. The probe holds the counter and
-    /// nothing of GStreamer's, and goes away with its pad.
+    /// Count every buffer that passes `pad`, once however often the pad is
+    /// given. The probe holds the counter and nothing of GStreamer's.
     fn watch(self: &Arc<Self>, epoch: Instant, pad: &gst::Pad) {
+        let mut probes = self.probes.lock().unwrap();
+        if probes
+            .iter()
+            .any(|(watched, _)| watched.upgrade().as_ref() == Some(pad))
+        {
+            return;
+        }
         let stage = self.clone();
         let probe = pad.add_probe(
             gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
@@ -247,8 +260,18 @@ impl Stage {
                 gst::PadProbeReturn::Ok
             },
         );
-        if probe.is_some() {
+        if let Some(probe) = probe {
+            probes.push((pad.downgrade(), probe));
             self.attached.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Remove the probes from the pads that are still there.
+    fn unwatch(&self) {
+        for (pad, probe) in self.probes.lock().unwrap().drain(..) {
+            if let Some(pad) = pad.upgrade() {
+                pad.remove_probe(probe);
+            }
         }
     }
 
@@ -275,11 +298,74 @@ impl Stage {
     }
 }
 
+/// Elements a failing cycle reads properties from, held weakly.
+#[derive(Clone, Default)]
+struct Elements(Arc<Mutex<Vec<gst::glib::WeakRef<gst::Element>>>>);
+
+impl Elements {
+    fn add(&self, element: &gst::Element) {
+        let mut elements = self.0.lock().unwrap();
+        if !elements
+            .iter()
+            .any(|known| known.upgrade().as_ref() == Some(element))
+        {
+            elements.push(element.downgrade());
+        }
+    }
+
+    /// Those that are still there.
+    fn live(&self) -> Vec<gst::Element> {
+        let elements = self.0.lock().unwrap();
+        elements
+            .iter()
+            .filter_map(|known| known.upgrade())
+            .collect()
+    }
+}
+
+/// Call `f` on every element in `root`, now and as it grows. An element added
+/// may be a bin that already holds its children, so those are walked too. `f`
+/// may see an element more than once.
+fn for_each_element(root: &gst::Bin, f: impl Fn(&gst::Element) + Send + Sync + 'static) {
+    fn walk(bin: &gst::Bin, f: &impl Fn(&gst::Element)) {
+        let mut iter = bin.iterate_recurse();
+        while let Err(gst::IteratorError::Resync) = iter.foreach(|element| f(&element)) {
+            iter.resync();
+        }
+    }
+    let f = Arc::new(f);
+    let added = f.clone();
+    root.connect("deep-element-added", false, move |values| {
+        let element = values.get(2).and_then(|v| v.get::<gst::Element>().ok())?;
+        added(&element);
+        if let Some(bin) = element.downcast_ref::<gst::Bin>() {
+            walk(bin, added.as_ref());
+        }
+        None
+    });
+    walk(root, f.as_ref());
+}
+
+/// The value of the property `name` as text, or that the element has none.
+fn property_text(element: &gst::Element, name: &str) -> String {
+    if element.find_property(name).is_none() {
+        return "absent".to_string();
+    }
+    element
+        .property_value(name)
+        .serialize()
+        .map_or_else(|_| "unreadable".to_string(), |value| value.to_string())
+}
+
 /// One cycle's [`Stage`]s, in the order media passes them.
 struct Stages {
     epoch: Instant,
     encoded: Arc<Stage>,
     publisher_sink: Arc<Stage>,
+    wire_out: Arc<Stage>,
+    wire_in: Arc<Stage>,
+    jitterbuffer_in: Arc<Stage>,
+    jitterbuffer_out: Arc<Stage>,
     webrtcbin: Arc<Stage>,
     appsink: Arc<Stage>,
     appsrc: Arc<Stage>,
@@ -287,6 +373,9 @@ struct Stages {
     decoder_in: Arc<Stage>,
     decoded: Arc<Stage>,
     flow_sink: Arc<Stage>,
+    publisher_webrtcbins: Elements,
+    session_webrtcbins: Elements,
+    session_jitterbuffers: Elements,
 }
 
 impl Stages {
@@ -295,6 +384,10 @@ impl Stages {
             epoch: Instant::now(),
             encoded: Stage::new("publisher: x264enc out (frames)"),
             publisher_sink: Stage::new("publisher: into whipclientsink (frames)"),
+            wire_out: Stage::new("publisher: into nicesink (packets, DTLS and RTCP included)"),
+            wire_in: Stage::new("session: nicesrc out (packets, DTLS and RTCP included)"),
+            jitterbuffer_in: Stage::new("session: into rtpjitterbuffer (RTP packets)"),
+            jitterbuffer_out: Stage::new("session: rtpjitterbuffer out (RTP packets)"),
             webrtcbin: Stage::new("session: webrtcbin out (RTP packets)"),
             appsink: Stage::new("session: into the appsink (RTP packets)"),
             appsrc: Stage::new("slot: appsrc into decodebin (RTP packets)"),
@@ -302,13 +395,20 @@ impl Stages {
             decoder_in: Stage::new("slot: into the video decoder"),
             decoded: Stage::new("slot: decodebin video out (frames)"),
             flow_sink: Stage::new("flow: fakesink (frames)"),
+            publisher_webrtcbins: Elements::default(),
+            session_webrtcbins: Elements::default(),
+            session_jitterbuffers: Elements::default(),
         }
     }
 
-    fn all(&self) -> [&Arc<Stage>; 9] {
+    fn all(&self) -> [&Arc<Stage>; 13] {
         [
             &self.encoded,
             &self.publisher_sink,
+            &self.wire_out,
+            &self.wire_in,
+            &self.jitterbuffer_in,
+            &self.jitterbuffer_out,
             &self.webrtcbin,
             &self.appsink,
             &self.appsrc,
@@ -317,6 +417,30 @@ impl Stages {
             &self.decoded,
             &self.flow_sink,
         ]
+    }
+
+    /// Watch what `whipclientsink` sends. Its `webrtcbin` is in a pipeline of
+    /// the session's own, announced before the `webrtcbin` is added to it.
+    fn watch_publisher(&self, whipclientsink: &gst::Element) {
+        let epoch = self.epoch;
+        let wire_out = self.wire_out.clone();
+        let webrtcbins = self.publisher_webrtcbins.clone();
+        whipclientsink.connect("consumer-pipeline-created", false, move |values| {
+            let pipeline = values.get(2).and_then(|v| v.get::<gst::Pipeline>().ok())?;
+            let wire_out = wire_out.clone();
+            let webrtcbins = webrtcbins.clone();
+            for_each_element(pipeline.upcast_ref(), move |element| {
+                let Some(factory) = element.factory() else {
+                    return;
+                };
+                if factory.name() == "nicesink" {
+                    wire_out.watch_static(epoch, element, "sink");
+                } else if factory.name() == "webrtcbin" {
+                    webrtcbins.add(element);
+                }
+            });
+            None
+        });
     }
 
     /// Watch the slot's chain in the flow pipeline, before anything is in it.
@@ -364,10 +488,29 @@ impl Stages {
             }
         });
 
+        // The jitterbuffer is added when the first RTP packet arrives.
+        let wire_in = self.wire_in.clone();
+        let jitterbuffer_in = self.jitterbuffer_in.clone();
+        let jitterbuffer_out = self.jitterbuffer_out.clone();
+        let jitterbuffers = self.session_jitterbuffers.clone();
+        for_each_element(session.upcast_ref(), move |element| {
+            let Some(factory) = element.factory() else {
+                return;
+            };
+            if factory.name() == "nicesrc" {
+                wire_in.watch_static(epoch, element, "src");
+            } else if factory.name() == "rtpjitterbuffer" {
+                jitterbuffer_in.watch_static(epoch, element, "sink");
+                jitterbuffer_out.watch_static(epoch, element, "src");
+                jitterbuffers.add(element);
+            }
+        });
+
         for element in session.iterate_recurse().into_iter().flatten() {
             if !element.factory().is_some_and(|f| f.name() == "webrtcbin") {
                 continue;
             }
+            self.session_webrtcbins.add(&element);
             let webrtcbin = self.webrtcbin.clone();
             element.connect_pad_added(move |_, pad| {
                 if pad.direction() == gst::PadDirection::Src {
@@ -380,6 +523,52 @@ impl Stages {
             // A webrtcbin with no src pad yet is watched from the first one.
             self.webrtcbin.attached.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Remove every probe, before the pipelines they are on are stopped.
+    fn unwatch(&self) {
+        for stage in self.all() {
+            stage.unwatch();
+        }
+    }
+
+    /// The connection states of both `webrtcbin`s and the statistics of the
+    /// session's jitterbuffer, one line each.
+    fn properties(&self) -> String {
+        let mut lines = String::new();
+        for (side, webrtcbins) in [
+            ("publisher", &self.publisher_webrtcbins),
+            ("session", &self.session_webrtcbins),
+        ] {
+            let webrtcbins = webrtcbins.live();
+            if webrtcbins.is_empty() {
+                let _ = writeln!(lines, "  {side} webrtcbin: none found");
+            }
+            for webrtcbin in webrtcbins {
+                let _ = writeln!(
+                    lines,
+                    "  {side} webrtcbin: ice-connection-state {}, connection-state {}",
+                    property_text(&webrtcbin, "ice-connection-state"),
+                    property_text(&webrtcbin, "connection-state")
+                );
+            }
+        }
+        let jitterbuffers = self.session_jitterbuffers.live();
+        if jitterbuffers.is_empty() {
+            lines.push_str("  session rtpjitterbuffer: none found\n");
+        }
+        for jitterbuffer in jitterbuffers {
+            let name = jitterbuffer.name();
+            let stats = jitterbuffer.find_property("stats").and_then(|_| {
+                let value = jitterbuffer.property_value("stats");
+                value.get::<gst::Structure>().ok()
+            });
+            let _ = match stats {
+                Some(stats) => writeln!(lines, "  session {name}: {stats:?}"),
+                None => writeln!(lines, "  session {name}: stats absent"),
+            };
+        }
+        lines
     }
 
     /// The stages that counted nothing.
@@ -418,6 +607,7 @@ fn stall_report(tap: &Tap, stages: &Stages, publisher: &gst::Pipeline, ended: &[
     for stage in stages.all() {
         let _ = writeln!(report, "  {}", stage.line());
     }
+    report.push_str(&stages.properties());
     let _ = writeln!(
         report,
         "  publisher pipeline: {:?}, pending {:?}",
@@ -573,6 +763,7 @@ fn start_publisher(url: &str, stages: &Stages) -> gst::Pipeline {
     sink.set_property("stun-server", None::<&str>);
     sink.property::<gst::glib::Object>("signaller")
         .set_property("whip-endpoint", url);
+    stages.watch_publisher(&sink);
     let encoder = publisher.by_name("enc").unwrap();
     stages.encoded.watch_static(stages.epoch, &encoder, "src");
     let parser = publisher.by_name("parse").unwrap();
@@ -724,6 +915,7 @@ async fn publish_once(
         "cycle {cycle}: not decoded video: {caps}"
     );
     drop(sink);
+    stages.unwatch();
 
     progress.at(format!("cycle {cycle}: publisher stop"));
     within(
