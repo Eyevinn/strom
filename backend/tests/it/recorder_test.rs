@@ -118,7 +118,10 @@ fn describe_pad(element: &gst::Element, pad: &gst::Pad) -> String {
 fn splitmux_report(pipeline: &gst::Pipeline) -> String {
     let mut report = String::new();
     for element in pipeline.iterate_recurse().into_iter().flatten() {
-        if !element.factory().is_some_and(|f| f.name() == "splitmuxsink") {
+        if !element
+            .factory()
+            .is_some_and(|f| f.name() == "splitmuxsink")
+        {
             continue;
         }
         let Some(bin) = element.downcast_ref::<gst::Bin>() else {
