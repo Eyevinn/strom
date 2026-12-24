@@ -72,10 +72,90 @@ fn describe_message(msg: &gst::Message) -> String {
     }
 }
 
-/// What a stuck pipeline looks like: the state of every element, the last bus
-/// messages, and the graph as dot data (paste it into a Graphviz viewer).
-/// Taken by the caller before the pipeline goes to Null, which erases it.
-fn timeout_report(pipeline: &gst::Pipeline, recent: &VecDeque<String>) -> String {
+/// Keep the last `RECENT_MESSAGES` lines, with a run of identical ones as one
+/// line and a count. A stuck pipeline can repeat one message (`AsyncDone` in
+/// #1749) often enough to push every state change out of the report.
+fn push_recent(recent: &mut VecDeque<(String, usize)>, line: String) {
+    if let Some((last, count)) = recent.back_mut() {
+        if *last == line {
+            *count += 1;
+            return;
+        }
+    }
+    if recent.len() == RECENT_MESSAGES {
+        recent.pop_front();
+    }
+    recent.push_back((line, 1));
+}
+
+/// One line for a pad: whether it is linked, what its flags say, which sticky
+/// events (stream-start, caps, segment, EOS) reached it and the last flow result.
+/// No buffer probe, so it does not say whether a buffer passed.
+fn describe_pad(element: &gst::Element, pad: &gst::Pad) -> String {
+    let mut sticky = Vec::new();
+    pad.sticky_events_foreach(|event| {
+        sticky.push(format!("{:?}", event.type_()));
+        std::ops::ControlFlow::Continue(gst::EventForeachAction::Keep)
+    });
+    format!(
+        "    {}.{}: {:?} linked={} flags={:?} sticky={:?} last_flow={:?} caps={}\n",
+        element.name(),
+        pad.name(),
+        pad.direction(),
+        pad.is_linked(),
+        pad.pad_flags(),
+        sticky,
+        pad.last_flow_result(),
+        pad.current_caps()
+            .and_then(|c| c.structure(0).map(|s| s.name().to_string()))
+            .unwrap_or_else(|| "none".to_string()),
+    )
+}
+
+/// What each `splitmuxsink` is waiting for: the pads of the bin and of every
+/// element in it (the muxer among them), the fill of its queues and how many
+/// buffers its file sink rendered (#1749).
+fn splitmux_report(pipeline: &gst::Pipeline) -> String {
+    let mut report = String::new();
+    for element in pipeline.iterate_recurse().into_iter().flatten() {
+        if !element.factory().is_some_and(|f| f.name() == "splitmuxsink") {
+            continue;
+        }
+        let Some(bin) = element.downcast_ref::<gst::Bin>() else {
+            continue;
+        };
+        report.push_str(&format!("inside {}:\n", element.name()));
+        let children = bin.iterate_recurse().into_iter().flatten();
+        for child in std::iter::once(element.clone()).chain(children) {
+            for pad in child.pads() {
+                report.push_str(&describe_pad(&child, &pad));
+            }
+            let Some(factory) = child.factory() else {
+                continue;
+            };
+            if factory.name() == "queue" {
+                report.push_str(&format!(
+                    "    {}: current-level-buffers={}\n",
+                    child.name(),
+                    child.property::<u32>("current-level-buffers")
+                ));
+            } else if factory.name() == "filesink" {
+                report.push_str(&format!(
+                    "    {}: stats={:?}\n",
+                    child.name(),
+                    child.property::<gst::Structure>("stats")
+                ));
+            }
+        }
+    }
+    report
+}
+
+/// What a stuck pipeline looks like: the state of every element, the pads inside
+/// each `splitmuxsink`, the last bus messages, and the graph as dot data (paste
+/// it into a Graphviz viewer). Taken by the caller before the pipeline goes to
+/// Null, which erases it.
+fn timeout_report(pipeline: &gst::Pipeline, recent: &VecDeque<(String, usize)>) -> String {
     let mut report = String::new();
     let (_, current, pending) = pipeline.state(gst::ClockTime::ZERO);
     report.push_str(&format!(
@@ -83,18 +163,20 @@ fn timeout_report(pipeline: &gst::Pipeline, recent: &VecDeque<String>) -> String
         pipeline.name()
     ));
     for element in pipeline.iterate_recurse().into_iter().flatten() {
-        let (_, current, pending) = element.state(gst::ClockTime::ZERO);
+        let (result, current, pending) = element.state(gst::ClockTime::ZERO);
         report.push_str(&format!(
-            "  {}: {current:?} (pending {pending:?})\n",
-            element.name()
+            "  {}: {current:?} (pending {pending:?}) result={result:?} locked={}\n",
+            element.name(),
+            element.is_locked_state()
         ));
     }
+    report.push_str(&splitmux_report(pipeline));
     report.push_str(&format!(
         "last {} bus messages, oldest first:\n",
         recent.len()
     ));
-    for line in recent {
-        report.push_str(&format!("  {line}\n"));
+    for (line, count) in recent {
+        report.push_str(&format!("  {line} (x{count})\n"));
     }
     report.push_str("pipeline graph (dot):\n");
     report.push_str(&pipeline.debug_to_dot_data(gst::DebugGraphDetails::all()));
@@ -107,7 +189,7 @@ fn timeout_report(pipeline: &gst::Pipeline, recent: &VecDeque<String>) -> String
 fn wait_for_eos_report(pipeline: &gst::Pipeline, timeout: Duration) -> Result<(), String> {
     let bus = pipeline.bus().expect("pipeline has a bus");
     let deadline = Instant::now() + timeout;
-    let mut recent: VecDeque<String> = VecDeque::with_capacity(RECENT_MESSAGES);
+    let mut recent: VecDeque<(String, usize)> = VecDeque::with_capacity(RECENT_MESSAGES);
     while Instant::now() < deadline {
         let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) else {
             continue;
@@ -120,12 +202,7 @@ fn wait_for_eos_report(pipeline: &gst::Pipeline, timeout: Duration) -> Result<()
                 err.error(),
                 err.debug()
             ),
-            _ => {
-                if recent.len() == RECENT_MESSAGES {
-                    recent.pop_front();
-                }
-                recent.push_back(describe_message(&msg));
-            }
+            _ => push_recent(&mut recent, describe_message(&msg)),
         }
     }
     Err(timeout_report(pipeline, &recent))
@@ -187,6 +264,63 @@ mod wait_for_eos_report_test {
                 "report lacks {needle:?}:\n{report}"
             );
         }
+    }
+
+    /// The pads inside `splitmuxsink` are what names the wait (#1749). The
+    /// pipeline is never started: requesting the pad is enough to create the
+    /// muxer and the queue in front of it.
+    #[test]
+    fn a_report_lists_the_pads_inside_splitmuxsink() {
+        gst::init().expect("gst init");
+        if !common::plugins_available(&["splitmuxsink", "matroskamux"]) {
+            return;
+        }
+
+        let pipeline = gst::Pipeline::new();
+        let mux = gst::ElementFactory::make("matroskamux")
+            .name("report_mux")
+            .build()
+            .expect("matroskamux");
+        let sink = gst::ElementFactory::make("splitmuxsink")
+            .name("report_sink")
+            .property("muxer", &mux)
+            .build()
+            .expect("splitmuxsink");
+        pipeline.add(&sink).unwrap();
+        let template = sink.pad_template("audio_%u").expect("audio template");
+        sink.request_pad(&template, Some("audio_0"), None)
+            .expect("audio pad");
+
+        let report = timeout_report(&pipeline, &VecDeque::new());
+
+        for needle in [
+            "inside report_sink:",
+            "report_sink.audio_0: Sink linked=false",
+            "report_mux.audio_0: Sink linked=true",
+            "current-level-buffers=0",
+        ] {
+            assert!(
+                report.contains(needle),
+                "report lacks {needle:?}:\n{report}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_messages_are_counted_and_do_not_push_others_out() {
+        let mut recent = VecDeque::new();
+        push_recent(&mut recent, "state-changed".to_string());
+        for _ in 0..RECENT_MESSAGES * 2 {
+            push_recent(&mut recent, "AsyncDone".to_string());
+        }
+
+        assert_eq!(
+            Vec::from(recent),
+            vec![
+                ("state-changed".to_string(), 1),
+                ("AsyncDone".to_string(), RECENT_MESSAGES * 2),
+            ]
+        );
     }
 }
 
