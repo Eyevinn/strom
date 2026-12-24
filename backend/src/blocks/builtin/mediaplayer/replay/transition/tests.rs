@@ -140,8 +140,8 @@ fn an_equal_power_mix_of_unrelated_signals_keeps_the_level() {
         (power / x.len() as f32).sqrt()
     };
     let level = rms(&a);
-    for (n, window) in mix.chunks_exact(960).enumerate() {
-        let db = 20.0 * (rms(window) / level).log10();
+    for (n, window) in mix.as_chunks::<960>().0.iter().enumerate() {
+        let db = 20.0 * (rms(window.as_slice()) / level).log10();
         assert!(db.abs() <= 1.0, "{} dB in window {}", db, n);
     }
 }

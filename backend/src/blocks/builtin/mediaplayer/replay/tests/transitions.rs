@@ -167,8 +167,9 @@ fn each_type_of_transition_between_two_sources_has_its_levels() {
     let plain = run(root, &format!("[{{{A}}}, {{{B}}}]"));
     assert_eq!(plain.video.len(), 50);
     // (ms of output, gain of the outgoing clip, of the incoming one)
+    type Levels = [(usize, f64, f64); 3];
     #[rustfmt::skip]
-    let types: [(&str, [(usize, f64, f64); 3]); 5] = [
+    let types: [(&str, Levels); 5] = [
         ("mix",      [(920, 0.988, 0.156), (1000, 0.707, 0.707), (1080, 0.156, 0.988)]),
         ("fade_in",  [(920, 0.0, 0.1),     (1000, 0.0, 0.5),     (1080, 0.0, 0.9)]),
         ("fade_out", [(920, 0.9, 0.0),     (1000, 0.5, 0.0),     (1080, 0.1, 0.0)]),

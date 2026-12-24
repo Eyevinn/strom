@@ -14,6 +14,9 @@ use crate::blocks::builtin::mediaplayer::replay::transition::{
     heard, media_beyond, samples_of_ms, ClipAudio, Fade, Join, Plan, Side,
 };
 
+/// Decoded audio, and the `[start, end)` ranges (source time, ns) that are recorded.
+type ReadAudio = (AudioStore, Vec<(i64, i64)>);
+
 /// How much of a source is decoded each side of a boundary: more than a
 /// transition reaches (2 s of offset and 2 s of duration).
 const EDGE_NS: i64 = 4_500_000_000;
@@ -250,7 +253,7 @@ impl ReplayPlayer {
         source: &EdgeSource,
         lo: i64,
         hi: i64,
-    ) -> Result<(AudioStore, Vec<(i64, i64)>), Option<String>> {
+    ) -> Result<ReadAudio, Option<String>> {
         // As the preroll of a lane's decode: a segment that ends where the
         // next one starts.
         const SEAM_NS: i64 = 100_000_000;
