@@ -129,6 +129,7 @@
 use super::inputs::input_is_connected;
 use super::refusal::refuse_input;
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
+#[cfg(test)]
 use crate::redact::rtmp_url;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -238,7 +239,7 @@ fn parse_rtmp_location(raw: &str) -> Result<RtmpLocation, String> {
         return Err(format!(
             "RTMP Output needs a location starting rtmp:// or rtmps://, but got {:?}. \
              Without a scheme the sink cannot tell an encrypted target from a plain one",
-            rtmp_url(trimmed)
+            trimmed
         ));
     };
     let tls = match scheme.to_ascii_lowercase().as_str() {
@@ -269,13 +270,13 @@ fn parse_rtmp_location(raw: &str) -> Result<RtmpLocation, String> {
     if host.is_empty() {
         return Err(format!(
             "RTMP Output needs a host in its location, but got {:?}",
-            rtmp_url(trimmed)
+            trimmed
         ));
     }
     Ok(RtmpLocation {
         tls,
         host,
-        redacted: rtmp_url(trimmed),
+        redacted: trimmed.to_string(),
         location: trimmed.to_string(),
     })
 }

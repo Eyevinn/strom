@@ -214,7 +214,7 @@ async fn navigate(port: u16, target_id: String, url: String) {
         warn!(
             "Could not reach page {} to load {}",
             target_id,
-            crate::redact::url(&url)
+            url
         );
         return;
     };

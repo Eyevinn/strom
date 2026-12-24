@@ -473,7 +473,7 @@ pub fn try_apply_live_url(
     crate::cef_pages::load_url(element, &url);
     info!(
         "Loaded {} into HTML source {}",
-        crate::redact::url(&url),
+        url,
         element_id
     );
     Some(Ok(()))

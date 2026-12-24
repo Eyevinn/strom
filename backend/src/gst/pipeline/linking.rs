@@ -719,7 +719,7 @@ impl PipelineManager {
                             element_id,
                             pad_name,
                             prop_name,
-                            crate::redact::value(prop_name, prop_value)
+                            prop_value
                         );
                     }
                 }

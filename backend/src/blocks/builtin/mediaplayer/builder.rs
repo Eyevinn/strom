@@ -424,7 +424,7 @@ fn build_media_player(
         info!(
             "Media Player {}: Initial URI: {}",
             instance_id,
-            crate::redact::url(uri)
+            uri
         );
     }
     *state

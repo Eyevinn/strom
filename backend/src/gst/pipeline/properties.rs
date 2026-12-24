@@ -96,7 +96,7 @@ impl PipelineManager {
             "Setting property: {}.{} = {:?} (ramp_ms={:?})",
             element_id,
             prop_name,
-            crate::redact::value(prop_name, prop_value),
+            prop_value,
             ramp_ms
         );
 
@@ -190,7 +190,7 @@ impl PipelineManager {
             "Updating property {}.{} to {:?} on running pipeline (ramp_ms={:?})",
             element_id,
             property_name,
-            crate::redact::value(property_name, value),
+            value,
             ramp_ms
         );
 
@@ -297,7 +297,7 @@ impl PipelineManager {
             "Successfully updated element property {}.{} to {:?}",
             element_id,
             property_name,
-            crate::redact::value(property_name, value)
+            value
         );
 
         Ok(())
@@ -406,7 +406,7 @@ impl PipelineManager {
             element_id,
             pad_name,
             property_name,
-            crate::redact::value(property_name, value)
+            value
         );
 
         // Get element reference
@@ -441,7 +441,7 @@ impl PipelineManager {
             element_id,
             pad_name,
             property_name,
-            crate::redact::value(property_name, value)
+            value
         );
 
         Ok(())
@@ -545,7 +545,7 @@ impl PipelineManager {
             element_id,
             pad_name,
             prop_name,
-            crate::redact::value(prop_name, prop_value)
+            prop_value
         );
 
         // Some pad properties are version- or backend-specific. The clearest

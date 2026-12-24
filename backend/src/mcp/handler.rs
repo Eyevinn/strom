@@ -571,7 +571,7 @@ impl McpHandler {
                     "MCP: Updating property {}.{} = {:?} in flow {}",
                     element_id,
                     property_name,
-                    crate::redact::value(property_name, &value),
+                    value,
                     flow_id
                 );
                 state
