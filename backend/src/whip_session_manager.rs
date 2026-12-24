@@ -1142,6 +1142,20 @@ impl SessionActivity {
         self.ingress_audio.last() != 0
     }
 
+    /// How long this session has existed without a single buffer arriving from
+    /// the publisher, `None` once one has.
+    ///
+    /// This is the clock `idle` does not run: `idle` is `None` until the first
+    /// buffer. Counted from session creation (`ingress`'s epoch). Only the
+    /// inactivity watchdog reads it; `allocate_slot_or_take_over` reads `idle`
+    /// alone, so a silent session is never displaced by a new client.
+    pub fn no_media_for(&self) -> Option<Duration> {
+        if self.ingress.last() != 0 {
+            return None;
+        }
+        Some(self.ingress.epoch.elapsed())
+    }
+
     /// The slot's output counter, for comparing two readings a poll apart. A
     /// value that changed is a session that is still producing something;
     /// whether it produces every medium it sends is for `idle` to say.
