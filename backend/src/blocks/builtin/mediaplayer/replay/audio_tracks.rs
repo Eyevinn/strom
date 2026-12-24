@@ -412,7 +412,11 @@ pub(super) mod tests {
 
     /// `root/dir`: [`SEGMENTS`] seconds, each the same TS object with one AAC
     /// track per `(channels, Hz)`. `None` without the elements.
-    pub(crate) fn write_source(root: &std::path::Path, dir: &str, tracks: &[(i32, u32)]) -> Option<()> {
+    pub(crate) fn write_source(
+        root: &std::path::Path,
+        dir: &str,
+        tracks: &[(i32, u32)],
+    ) -> Option<()> {
         let spec: Vec<(i32, u32, f32)> = tracks.iter().map(|(c, hz)| (*c, *hz, 0.2)).collect();
         let object = av_tracks_on("mpegtsmux", &spec, true)?;
         let dir = root.join(dir);

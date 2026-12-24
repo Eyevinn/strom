@@ -382,10 +382,7 @@ fn values_outside_the_limits_are_refused() {
 }
 
 /// Play the two clips with a 200 ms mix, the reads getting `read`.
-fn run_with_read(
-    read: Option<(EdgeAudio, EdgeAudio)>,
-    queued: serde_json::Value,
-) -> [Vec<f32>; 3] {
+fn run_with_read(read: Option<(EdgeAudio, EdgeAudio)>, queued: serde_json::Value) -> [Vec<f32>; 3] {
     let mut rig = Rig::new(&[0.5], &[0.25]);
     rig.read = read;
     rig.cue_and_play(serde_json::json!({}));
