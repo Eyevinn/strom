@@ -67,9 +67,7 @@ impl EdgeSource {
         request: impl std::future::Future<Output = anyhow::Result<T>>,
     ) -> Result<T, Option<String>> {
         self.runtime
-            .block_on(async {
-                tokio::time::timeout(OFFLINE_FRAME_TIMEOUT, request).await
-            })
+            .block_on(async { tokio::time::timeout(OFFLINE_FRAME_TIMEOUT, request).await })
             .map_err(|_| {
                 Some(format!(
                     "no answer from the source within {:?}",
@@ -192,8 +190,7 @@ impl ReplayPlayer {
         clip: &Clip,
         (on, od): (u32, u32),
     ) -> Result<i64, Option<String>> {
-        let mut t = in_point_tai(clip)
-            .ok_or_else(|| Some("no in point".to_string()))?;
+        let mut t = in_point_tai(clip).ok_or_else(|| Some("no in point".to_string()))?;
         let first = source
             .request(source.index.first())?
             .ok_or_else(|| Some("the source has no media".to_string()))?;

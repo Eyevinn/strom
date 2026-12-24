@@ -121,9 +121,7 @@ impl ReplayTransition {
         if !(-MAX_TRANSITION_OFFSET_MS..=MAX_TRANSITION_OFFSET_MS).contains(&self.offset_ms) {
             return Err(format!(
                 "transition offset_ms {} is not in -{}..{}",
-                self.offset_ms,
-                MAX_TRANSITION_OFFSET_MS,
-                MAX_TRANSITION_OFFSET_MS
+                self.offset_ms, MAX_TRANSITION_OFFSET_MS, MAX_TRANSITION_OFFSET_MS
             ));
         }
         Ok(())

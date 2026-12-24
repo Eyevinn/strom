@@ -901,8 +901,7 @@ impl ReplayPlayer {
         // The end of the segment before it: the decoder's overlap.
         let preroll = previous
             .and_then(|b| {
-                super::decode::demux_audio(b, container, timeout, &self.threads, ids.cloned())
-                    .ok()
+                super::decode::demux_audio(b, container, timeout, &self.threads, ids.cloned()).ok()
             })
             .map(|d| {
                 d.tracks

@@ -289,9 +289,13 @@ fn a_mix_of_two_full_scale_clips_stays_within_full_scale() {
             active: false,
             tracks: TrackMask::ALL,
         };
-        out.chunk_shaped(&AudioStore::default(), rt, 100_000_000, want, |first, buf| {
-            join.apply(first, buf)
-        })
+        out.chunk_shaped(
+            &AudioStore::default(),
+            rt,
+            100_000_000,
+            want,
+            |first, buf| join.apply(first, buf),
+        )
         .expect("a chunk")
         .samples
         .iter()
