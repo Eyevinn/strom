@@ -224,6 +224,13 @@ impl UnformedLinks {
     }
 }
 
+/// Which of the faults the pad scan looks for a block has.
+#[derive(Debug, Default, Clone, Copy)]
+struct Faults {
+    stalled: bool,
+    link_failed: bool,
+}
+
 /// Report health for every block with at least one element in `elements`.
 ///
 /// `unformed_links` are the links the linker gave up on, from
@@ -231,10 +238,13 @@ impl UnformedLinks {
 ///
 /// Call only while the pipeline is playing; a paused task is expected in any
 /// other pipeline state.
-pub(crate) fn scan_block_health(
+///
+/// Returns the health of each block, and the faults of the blocks that have any.
+fn scan_block_faults(
     elements: &HashMap<String, gst::Element>,
     unformed_links: &[UnformedLink],
-) -> Vec<BlockHealth> {
+) -> (Vec<BlockHealth>, HashMap<String, Faults>) {
+    let mut faults: HashMap<String, Faults> = HashMap::new();
     let mut by_block: BTreeMap<&str, BlockHealth> = BTreeMap::new();
 
     for (element_id, element) in elements {
@@ -252,6 +262,7 @@ pub(crate) fn scan_block_health(
             continue;
         }
         if let Some(stalled) = first_stalled_pad(element) {
+            faults.entry(block_id.to_string()).or_default().stalled = true;
             entry.status = BlockHealthStatus::Failed;
             entry.detail = Some(format!(
                 "pad task paused on {}:{} - this branch is not passing data",
@@ -261,9 +272,10 @@ pub(crate) fn scan_block_health(
     }
 
     // Reported against the block owning the source element, which is where the
-    // branch dies, and allowed to overwrite a stall found above: a task parked
-    // behind a link that never formed is the symptom, and the link is the cause.
-    // Where a block has several, the first names it, as in the scan above.
+    // branch dies, and named ahead of a stall found above: a task parked behind
+    // a link that never formed is the symptom, and the link is the cause. The
+    // stall stays in the detail, since it may be on another branch of the block.
+    // Where a block has several links, the first names it, as in the scan above.
     let mut named_by_link: std::collections::HashSet<String> = std::collections::HashSet::new();
     for UnformedLink { link, block } in unformed_links {
         let block_id = block.as_str();
@@ -273,14 +285,19 @@ pub(crate) fn scan_block_health(
         let Some(entry) = by_block.get_mut(block_id) else {
             continue;
         };
+        faults.entry(block_id.to_string()).or_default().link_failed = true;
         entry.status = BlockHealthStatus::Failed;
-        entry.detail = Some(format!(
+        let mut detail = format!(
             "link {} -> {} never formed - this branch is carrying no data",
             link.from, link.to
-        ));
+        );
+        if let Some(stall) = entry.detail.take() {
+            detail = format!("{detail}; {stall}");
+        }
+        entry.detail = Some(detail);
     }
 
-    by_block.into_values().collect()
+    (by_block.into_values().collect(), faults)
 }
 
 /// The cause to report for the session in `slot` whose chain stopped on `side`.
@@ -380,30 +397,68 @@ enum Transition {
     Recovered,
 }
 
-/// What to announce for `health`, given the causes it was last announced as
-/// failed with (`None` if it was not).
-fn transition(
-    health: &BlockHealth,
-    announced: Option<&Vec<BlockHealthCause>>,
-) -> Option<Transition> {
-    match (health.status.is_failed(), announced) {
-        (true, None) => Some(Transition::Failed),
-        (true, Some(causes)) if *causes != health.causes => Some(Transition::CausesChanged),
-        (false, Some(_)) => Some(Transition::Recovered),
-        _ => None,
-    }
+/// What a failed block was last announced with.
+struct Announced {
+    causes: Vec<BlockHealthCause>,
+    faults: Faults,
+    /// Scans in a row that showed a stall not yet announced.
+    stall_strikes: u32,
 }
 
-/// What to announce for `health`, recording the causes it is now announced
-/// with in `failed`, keyed by block id.
+/// What to announce for `health` and `faults`, given what the block was last
+/// announced as failed with (`None` if it was not).
+///
+/// A block with a link that never formed stays failed whatever its pads do, so
+/// there a stall coming or going is a change of its own. A new one is confirmed
+/// over [`CONFIRMATIONS_BEFORE_FAILED`] scans, like the block's first failure.
+fn transition(
+    health: &BlockHealth,
+    faults: Faults,
+    announced: Option<&mut Announced>,
+) -> Option<Transition> {
+    let failed = health.status.is_failed();
+    let Some(announced) = announced else {
+        return failed.then_some(Transition::Failed);
+    };
+    if !failed {
+        return Some(Transition::Recovered);
+    }
+    let new_stall = faults.stalled && !announced.faults.stalled;
+    announced.stall_strikes = if new_stall {
+        announced.stall_strikes + 1
+    } else {
+        0
+    };
+    let stall_changed = if new_stall {
+        announced.stall_strikes >= CONFIRMATIONS_BEFORE_FAILED
+    } else {
+        faults.stalled != announced.faults.stalled
+    };
+    let link_involved = faults.link_failed || announced.faults.link_failed;
+    let changed = announced.causes != health.causes
+        || announced.faults.link_failed != faults.link_failed
+        || (link_involved && stall_changed);
+    changed.then_some(Transition::CausesChanged)
+}
+
+/// What to announce for `health`, recording in `failed`, keyed by block id,
+/// what it is now announced with.
 fn next_transition(
     health: &BlockHealth,
-    failed: &mut HashMap<String, Vec<BlockHealthCause>>,
+    faults: Faults,
+    failed: &mut HashMap<String, Announced>,
 ) -> Option<Transition> {
-    let next = transition(health, failed.get(&health.block_id));
+    let next = transition(health, faults, failed.get_mut(&health.block_id));
     match next {
         Some(Transition::Failed | Transition::CausesChanged) => {
-            failed.insert(health.block_id.clone(), health.causes.clone());
+            failed.insert(
+                health.block_id.clone(),
+                Announced {
+                    causes: health.causes.clone(),
+                    faults,
+                    stall_strikes: 0,
+                },
+            );
         }
         Some(Transition::Recovered) => {
             failed.remove(&health.block_id);
@@ -424,13 +479,13 @@ fn poll_block_health(
     elements: &HashMap<String, gst::Element>,
     unformed_links: &[UnformedLink],
     strikes: &mut HashMap<String, u32>,
-    failed: &mut HashMap<String, Vec<BlockHealthCause>>,
+    failed: &mut HashMap<String, Announced>,
     whip_blocks: &[(String, String)],
     whip_sessions: Option<&WhipSessionManager>,
     flow_id: strom_types::FlowId,
     flow_name: &str,
 ) -> (Vec<BlockHealth>, Vec<strom_types::StromEvent>) {
-    let mut snapshot = scan_block_health(elements, unformed_links);
+    let (mut snapshot, faults) = scan_block_faults(elements, unformed_links);
 
     // Downgrade unconfirmed failures before anything observes the snapshot.
     confirm_failures(&mut snapshot, strikes);
@@ -449,7 +504,8 @@ fn poll_block_health(
 
     let mut announcements = Vec::new();
     for health in &snapshot {
-        match next_transition(health, failed) {
+        let faults = faults.get(&health.block_id).copied().unwrap_or_default();
+        match next_transition(health, faults, failed) {
             Some(Transition::Failed) => {
                 tracing::error!(
                     "Block '{}' in flow '{}' has stopped: {}. The pipeline still reports Playing",
@@ -570,9 +626,8 @@ impl super::PipelineManager {
 
         let task = tokio::spawn(async move {
             let mut interval = health_interval();
-            // Blocks announced as failed, with the causes they were announced
-            // with.
-            let mut failed: HashMap<String, Vec<BlockHealthCause>> = HashMap::new();
+            // Blocks announced as failed, with what they were announced with.
+            let mut failed: HashMap<String, Announced> = HashMap::new();
             let mut strikes: HashMap<String, u32> = HashMap::new();
 
             loop {
@@ -659,6 +714,13 @@ mod tests {
             to: "aconv:sink".to_string(),
         };
         (elements, link)
+    }
+
+    fn scan_block_health(
+        elements: &HashMap<String, gst::Element>,
+        unformed_links: &[UnformedLink],
+    ) -> Vec<BlockHealth> {
+        scan_block_faults(elements, unformed_links).0
     }
 
     fn failure_detail(health: &[BlockHealth], block_id: &str) -> Option<String> {
@@ -792,9 +854,18 @@ mod tests {
             one_seat.clone(),
         );
 
-        assert_eq!(transition(&failed_one, None), Some(Transition::Failed));
+        let next = |health: &BlockHealth, announced: Option<&Vec<BlockHealthCause>>| {
+            let mut announced = announced.map(|causes| Announced {
+                causes: causes.clone(),
+                faults: Faults::default(),
+                stall_strikes: 0,
+            });
+            transition(health, Faults::default(), announced.as_mut())
+        };
+
+        assert_eq!(next(&failed_one, None), Some(Transition::Failed));
         assert_eq!(
-            transition(
+            next(
                 &health(
                     BlockHealthStatus::Failed,
                     "slot 0 for 4.0 s",
@@ -806,7 +877,7 @@ mod tests {
             "the same causes with a newer duration in the detail are not news"
         );
         assert_eq!(
-            transition(
+            next(
                 &health(
                     BlockHealthStatus::Failed,
                     "slots 0 and 1",
@@ -818,7 +889,7 @@ mod tests {
             "a second seat losing its audio has to reach a client"
         );
         assert_eq!(
-            transition(
+            next(
                 &BlockHealth {
                     block_id: "whip".to_string(),
                     status: BlockHealthStatus::Ok,
@@ -891,7 +962,7 @@ mod tests {
     /// One poll of a WHIP Input block that the pad scan found healthy: the
     /// slots' stalls merged in, then the edge logic the health task runs.
     fn poll(
-        announced: &mut HashMap<String, Vec<BlockHealthCause>>,
+        announced: &mut HashMap<String, Announced>,
         sessions: &[(usize, &SessionActivity)],
     ) -> (BlockHealth, Option<Transition>) {
         let mut snapshot = vec![BlockHealth {
@@ -903,7 +974,7 @@ mod tests {
         merge_whip_stalls(&mut snapshot, "whip", &stalls(sessions));
         assert_eq!(snapshot.len(), 1, "one block gives one entry");
         let health = snapshot.remove(0);
-        let next = next_transition(&health, announced);
+        let next = next_transition(&health, Faults::default(), announced);
         (health, next)
     }
 
@@ -1919,6 +1990,152 @@ mod tests {
         assert_eq!(manager.get_state(), strom_types::PipelineState::Playing);
 
         manager.stop().expect("pipeline should stop");
+    }
+
+    /// A link declared twice forms once; the refused repeat is not a failure.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_declared_twice_is_healthy_when_it_formed() {
+        let mut flow = fan_out_flow("aconv:sink");
+        flow.links = vec![
+            link("src", "vconv"),
+            link("vconv:src", "vsink:sink"),
+            link("vconv:src", "vsink:sink"),
+            link("aconv", "asink"),
+        ];
+        let health = health_after_playing(&flow, |manager| {
+            let sink = manager.elements.get("vsink").unwrap();
+            assert!(sink.static_pad("sink").unwrap().is_linked());
+        });
+        assert_eq!(failed_blocks(&health), Vec::<&str>::new(), "{:?}", health);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_declared_twice_is_reported_when_neither_formed() {
+        let mut flow = fan_out_flow("aconv:sink");
+        flow.elements.retain(|e| e.id != "vsink");
+        flow.links = vec![
+            link("src", "vconv"),
+            link("vconv:src", "aconv:sink"),
+            link("vconv:src", "aconv:sink"),
+            link("aconv", "asink"),
+        ];
+        let health = health_after_playing(&flow, |_| {});
+        assert_eq!(failed_blocks(&health), ["vconv"], "{:?}", health);
+    }
+
+    /// Block outputs on a tee are declared as `src_%u`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_link_from_a_tee_template_is_reported() {
+        let mut flow = fan_out_flow("aconv:sink");
+        flow.elements.retain(|e| e.id != "vsink" && e.id != "vconv");
+        flow.elements.push(element(
+            "split",
+            "tee",
+            &[("allow-not-linked", PropertyValue::Bool(true))],
+        ));
+        flow.links = vec![
+            link("src", "split"),
+            link("split:src_%u", "aconv:sink"),
+            link("aconv", "asink"),
+        ];
+        let health = health_after_playing(&flow, |_| {});
+        assert_eq!(failed_blocks(&health), ["split"], "{:?}", health);
+    }
+
+    #[test]
+    fn only_a_request_template_can_be_named_as_a_source_pad() {
+        gst::init().unwrap();
+        let make = |factory: &str| gst::ElementFactory::make(factory).build().unwrap();
+        assert!(PipelineManager::source_pad_is_available(
+            &make("tee"),
+            "src_%u"
+        ));
+        // decodebin adds its `src_%u` pads by itself, later.
+        assert!(!PipelineManager::source_pad_is_available(
+            &make("decodebin"),
+            "src_%u"
+        ));
+    }
+
+    /// A block with a dead link stays failed, so a stall on another of its
+    /// branches has to be announced as a change.
+    #[test]
+    fn a_stall_behind_a_dead_link_is_announced() {
+        gst::init().unwrap();
+        let block = gst::Bin::with_name("vconv:other");
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("async", false)
+            .build()
+            .unwrap();
+        let pad = gst::Pad::builder(gst::PadDirection::Src)
+            .name("src")
+            .build();
+        block.add_pad(&pad).unwrap();
+        pad.link(&sink.static_pad("sink").unwrap()).unwrap();
+        block.set_state(gst::State::Playing).unwrap();
+        pad.set_active(true).unwrap();
+        let elements: HashMap<String, gst::Element> =
+            [("vconv:other".to_string(), block.clone().upcast())].into();
+
+        let dead = [UnformedLink::from(link("vconv:src", "aconv:sink"))];
+        let mut strikes = HashMap::new();
+        let mut failed = HashMap::new();
+        let mut poll = |unformed: &[UnformedLink]| {
+            let (_, announced) = poll_block_health(
+                &elements,
+                unformed,
+                &mut strikes,
+                &mut failed,
+                &[],
+                None,
+                uuid::Uuid::new_v4(),
+                "test flow",
+            );
+            announced
+                .into_iter()
+                .map(|event| match event {
+                    strom_types::StromEvent::BlockHealthChanged { status, detail, .. } => {
+                        (status, detail.unwrap_or_default())
+                    }
+                    other => panic!("unexpected event: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let link_only = |events: &[(BlockHealthStatus, String)]| {
+            matches!(events, [(BlockHealthStatus::Failed, detail)]
+                if detail.contains("never formed") && !detail.contains("pad task paused"))
+        };
+
+        assert!(poll(&dead).is_empty(), "one scan is not yet a failure");
+        let events = poll(&dead);
+        assert!(link_only(&events), "{events:?}");
+
+        // A single stalled scan is not a stall.
+        park_task(&pad);
+        assert!(poll(&dead).is_empty());
+        pad.stop_task().unwrap();
+        assert!(poll(&dead).is_empty());
+
+        park_task(&pad);
+        assert!(poll(&dead).is_empty());
+        let events = poll(&dead);
+        assert!(
+            matches!(events.as_slice(), [(BlockHealthStatus::Failed, detail)]
+                if detail.contains("never formed") && detail.contains("pad task paused")),
+            "{events:?}"
+        );
+        assert!(poll(&dead).is_empty(), "announced once");
+
+        pad.stop_task().unwrap();
+        let events = poll(&dead);
+        assert!(link_only(&events), "{events:?}");
+
+        let events = poll(&[]);
+        assert!(
+            matches!(events.as_slice(), [(BlockHealthStatus::Ok, _)]),
+            "{events:?}"
+        );
+        block.set_state(gst::State::Null).unwrap();
     }
 
     /// Play `flow` until some block is reported failed or the report window

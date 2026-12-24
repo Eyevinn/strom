@@ -890,7 +890,9 @@ impl PipelineManager {
         src.pad_template_list().iter().any(|template| {
             template.direction() == gst::PadDirection::Src
                 && template.presence() == gst::PadPresence::Request
-                && name_fits_template(pad_name, template.name_template())
+                // A block output on a tee is declared as `src_%u` itself.
+                && (pad_name == template.name_template()
+                    || name_fits_template(pad_name, template.name_template()))
         })
     }
 
