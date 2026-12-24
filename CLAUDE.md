@@ -15,7 +15,7 @@
 ## Security
 - Always anonymize sensitive data (IP addresses, hostnames, credentials, internal server names) before including in commits, PRs, or documentation
 - Use `example.com`, `192.0.2.x`, or placeholder values instead of real infrastructure data
-- Never log, or show unasked in the GUI, a URI that can carry a secret as it is. SRT URIs go through `strom_types::srt_relay::redact_srt_uri` (logs) or `mask_srt_uri` / `strip_srt_uri_secrets` (GUI); RTMP locations through the RTMP block's `redact_location`. The SRT blocks once logged the relay passphrase at info level (SRT relay review on `feat/srt-relay`).
+- Never log, or show unasked in the GUI, a URI that can carry a secret as it is. SRT URIs go through `strom_types::srt_relay::redact_srt_uri` (logs) or `mask_srt_uri` / `strip_srt_uri_secrets` (GUI); every other URL, property value or flow through `backend/src/redact/` (`url`, `rtmp_url` for RTMP, `origin` where the path may be a key, `value`, `flow`), which hands SRT URIs to `redact_srt_uri` so that they have one set of rules. The SRT blocks once logged the relay passphrase at info level (SRT relay review on `feat/srt-relay`).
 - A new feature that brings its own credential or listener must be closed and safe with every setting at its default: an opt-in switch, a loopback bind, auth required for that feature. A setting an operator sets on purpose, such as a flag in an extra-flags variable, is theirs: do not add code that refuses it. At most, note the risk in the docs. This does not cover Strom's main API; whether its login is on by default is a separate question. Blocking an operator's flag protects nothing on a default install and only adds code and surprise (CEF debug port review, #879, #1235, #1246). Checked in review.
 
 ## Code Style
