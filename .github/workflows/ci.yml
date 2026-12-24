@@ -193,6 +193,8 @@ jobs:
       github.event_name == 'pull_request'
       && (github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:'))
     runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
     outputs:
       touched: ${{ steps.files.outputs.touched }}
       image: ${{ steps.files.outputs.image }}
@@ -239,6 +241,9 @@ jobs:
                   || needs.cef-changes.outputs.touched == 'true'))
           || (github.event_name == 'workflow_dispatch' && inputs.cef))
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
     container:
       image: ${{ needs.ci-images.outputs.linux }}
       credentials:
@@ -288,7 +293,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ steps.gstcefsrc.outputs.tarball }}
-          key: gstcefsrc-${{ steps.gstcefsrc.outputs.version }}-linux-amd64
+          key: gstcefsrc-${{ steps.gstcefsrc.outputs.version }}-linux-amd64-${{ steps.gstcefsrc.outputs.sha256 }}
 
       - name: Install gstcefsrc
         env:
@@ -313,6 +318,12 @@ jobs:
           gst-inspect-1.0 cefsrc > /dev/null
           . docker/strom-full/cef-env.sh
           cef_start_xvfb
+          # Wait for the X socket, so the first test does not race Xvfb.
+          for _ in $(seq 100); do
+            [ -S /tmp/.X11-unix/X99 ] && break
+            sleep 0.1
+          done
+          [ -S /tmp/.X11-unix/X99 ] || { echo "Xvfb did not start within 10 s" >&2; exit 1; }
           export GST_CEF_CHROME_EXTRA_FLAGS="$CEF_SOFTWARE_FLAGS"
           cef_setup_cache
           cef_preload_mallinfo_shim
@@ -336,6 +347,8 @@ jobs:
     needs: cef-changes
     if: needs.cef-changes.outputs.image == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6

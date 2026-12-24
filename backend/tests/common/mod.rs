@@ -246,7 +246,7 @@ pub fn cef_available() -> bool {
             !required,
             "STROM_REQUIRE_CEF is set, but these tests run on Linux only"
         );
-        eprintln!("SKIP: cefsrc tests run on Linux only");
+        skip_notice("SKIP: cefsrc tests run on Linux only");
         return false;
     }
 
@@ -258,7 +258,7 @@ pub fn cef_available() -> bool {
         "STROM_REQUIRE_CEF is set but the cefsrc element is not installed \
          (check GST_PLUGIN_PATH)"
     );
-    eprintln!("SKIP: cefsrc not installed (set STROM_REQUIRE_CEF=1 to fail instead)");
+    skip_notice("SKIP: cefsrc not installed (set STROM_REQUIRE_CEF=1 to fail instead)");
     false
 }
 
