@@ -53,11 +53,12 @@ pub fn check_page_url(url: &str) -> Result<(), String> {
         Some((_, fragment))
             if !fragment.is_empty() && !fragment.starts_with(TAKE_FRAGMENT_PREFIX) =>
         {
-            Err(format!(
-                "a stinger page's URL cannot have a #fragment ('#{}'): a take sets the \
-                 fragment to trigger the page",
-                fragment
-            ))
+            // The fragment is not named: it can carry a token.
+            Err(
+                "a stinger page's URL cannot have a #fragment: a take sets the fragment \
+                 to trigger the page"
+                    .to_string(),
+            )
         }
         _ => Ok(()),
     }
@@ -575,8 +576,9 @@ mod tests {
 
     #[test]
     fn a_page_url_with_a_fragment_is_refused() {
-        let err = check_page_url("https://example.com/graphics/#/stinger").unwrap_err();
-        assert!(err.contains("#/stinger"), "{err}");
+        let err = check_page_url("https://example.com/graphics/#token=secret").unwrap_err();
+        assert!(err.contains("#fragment"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
         assert!(check_page_url("https://example.com/graphics/").is_ok());
         assert!(check_page_url("https://example.com/graphics/#").is_ok());
         // Trailing space is trimmed before the page loads, so it is not a

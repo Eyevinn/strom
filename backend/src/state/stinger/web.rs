@@ -84,10 +84,11 @@ impl PageContext {
             )));
         }
         match expected_file {
+            // Neither URL is named: a page URL can carry a token.
             Some(want) if want != self.configured_url() => Err(PipelineError::Conflict(format!(
-                "the stinger page is now '{}', not '{}'",
-                self.configured_url(),
-                want
+                "the stinger page of HTML Input {} has changed: reload the stinger state \
+                 and take again",
+                self.source_block_id
             ))),
             _ => Ok(()),
         }
@@ -421,6 +422,8 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     #[test]
@@ -443,5 +446,26 @@ mod tests {
             page_frames_between(first, 16_666_667, 1_033_333_333, 2_033_333_333),
             60
         );
+    }
+
+    #[test]
+    fn a_take_of_a_replaced_page_does_not_echo_either_url() {
+        let page = PageContext {
+            source_block_id: "page-input".to_string(),
+            properties: HashMap::from([(
+                "url".to_string(),
+                PropertyValue::String("https://example.com/new?token=new-secret".to_string()),
+            )]),
+            preroll_ms: 0,
+            matte_supported: false,
+        };
+        let err = page
+            .check_take(None, Some("https://example.com/old?token=old-secret"))
+            .unwrap_err();
+        assert!(matches!(err, PipelineError::Conflict(_)), "{err}");
+        let message = err.to_string();
+        assert!(message.contains("page-input"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+        assert!(!message.contains("example.com"), "{message}");
     }
 }
