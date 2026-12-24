@@ -1132,6 +1132,7 @@ mod tests {
 
         let (_, announced) = poll_block_health(
             &HashMap::new(),
+            &[],
             &mut HashMap::new(),
             &mut HashMap::new(),
             &[("whip".to_string(), "lost-mic".to_string())],
