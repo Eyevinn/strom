@@ -752,6 +752,8 @@ fn cue(start: i64, end: i64, end_action: Option<EndAction>) -> Command {
         source: None,
         block: None,
         audio_tracks: None,
+        fade_in_ms: None,
+        fade_out_ms: None,
     }
 }
 

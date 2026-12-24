@@ -468,6 +468,7 @@ mod tests {
     use super::super::video::make_selector;
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     const REQUIRED: [&str; 7] = [
@@ -769,6 +770,166 @@ mod tests {
         }
     }
 
+    /// Count the buffers and buffer lists that cross `pad`.
+    fn count_buffers(pad: &gst::Pad, counter: &Arc<AtomicUsize>) {
+        let counter = Arc::clone(counter);
+        pad.add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+            move |_, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            },
+        );
+    }
+
+    /// Every pad in `pipeline`: its last flow return and which of the sticky
+    /// events a buffer needs ahead of it the pad holds. A failed push leaves
+    /// its flow return on the source pads it went through, and a sink pad that
+    /// refused an event does not hold it.
+    fn pad_snapshot(pipeline: &gst::Pipeline) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for element in pipeline.iterate_recurse().into_iter().flatten() {
+            for pad in element.pads() {
+                let _ = writeln!(
+                    out,
+                    "  {}: flow {:?}, stream-start {}, caps {}, segment {}, peer {}",
+                    pad.path_string(),
+                    pad.last_flow_result(),
+                    pad.sticky_event::<gst::event::StreamStart>(0).is_some(),
+                    pad.sticky_event::<gst::event::Caps>(0).is_some(),
+                    pad.sticky_event::<gst::event::Segment>(0).is_some(),
+                    pad.peer()
+                        .map_or_else(|| "none".into(), |p| p.path_string()),
+                );
+            }
+        }
+        out
+    }
+
+    /// What happened, and when, around a stream that comes back (diagnostic,
+    /// #1587).
+    struct Trace {
+        started: Instant,
+        timeline: Mutex<Vec<String>>,
+        source_tee_in: Arc<AtomicUsize>,
+        second_pad: Arc<AtomicUsize>,
+        identity_out: Arc<AtomicUsize>,
+        fakesink_in: Arc<AtomicUsize>,
+        decodebin_in: Arc<AtomicUsize>,
+        selector_out: Arc<AtomicUsize>,
+        /// `pad_snapshot` taken on the thread that posted the first error,
+        /// before the slot timeout removes anything.
+        pads_at_error: Mutex<Option<String>>,
+    }
+
+    impl Trace {
+        /// Record the block's elements as they come and go, the buffers of
+        /// stream 1, and the first error. Call before the pipeline starts.
+        fn watch(pipeline: &gst::Pipeline, source_tee: &gst::Element) -> Arc<Self> {
+            let trace = Arc::new(Trace {
+                started: Instant::now(),
+                timeline: Mutex::default(),
+                source_tee_in: Arc::default(),
+                second_pad: Arc::default(),
+                identity_out: Arc::default(),
+                fakesink_in: Arc::default(),
+                decodebin_in: Arc::default(),
+                selector_out: Arc::default(),
+                pads_at_error: Mutex::default(),
+            });
+            let tee_sink = source_tee.static_pad("sink").unwrap();
+            count_buffers(&tee_sink, &trace.source_tee_in);
+            let selector = pipeline.by_name("selector").unwrap();
+            let selector_src = selector.static_pad("src").unwrap();
+            count_buffers(&selector_src, &trace.selector_out);
+
+            // The handlers take the element from the signal and hold none.
+            let added = Arc::clone(&trace);
+            pipeline.connect_element_added(move |_, element| {
+                let name = element.name();
+                added.mark(&format!("added {name}"));
+                let (pad, counter) = if name.starts_with("whep:stream_identity_1") {
+                    ("src", &added.identity_out)
+                } else if name.starts_with("whep:video_fakesink_1_") {
+                    ("sink", &added.fakesink_in)
+                } else if name.starts_with("whep:video_decodebin_1_") {
+                    ("sink", &added.decodebin_in)
+                } else {
+                    return;
+                };
+                if let Some(pad) = element.static_pad(pad) {
+                    count_buffers(&pad, counter);
+                }
+            });
+            let removed = Arc::clone(&trace);
+            pipeline.connect_element_removed(move |_, element| {
+                removed.mark(&format!("removed {}", element.name()));
+            });
+
+            let posted = Arc::clone(&trace);
+            let pipeline_weak = pipeline.downgrade();
+            pipeline.bus().unwrap().set_sync_handler(move |_, msg| {
+                if let gst::MessageView::Error(e) = msg.view() {
+                    let src = msg.src().map(|s| s.name().to_string());
+                    posted.mark(&format!(
+                        "error posted by {}: {:?}",
+                        src.unwrap_or_default(),
+                        e.debug()
+                    ));
+                    if let Some(pipeline) = pipeline_weak.upgrade() {
+                        posted
+                            .pads_at_error
+                            .lock()
+                            .unwrap()
+                            .get_or_insert_with(|| pad_snapshot(&pipeline));
+                    }
+                }
+                gst::BusSyncReply::Pass
+            });
+            trace
+        }
+
+        fn mark(&self, what: &str) {
+            let ms = self.started.elapsed().as_millis();
+            self.timeline
+                .lock()
+                .unwrap()
+                .push(format!("{ms:>6} ms  {what}"));
+        }
+
+        fn counts(&self) -> String {
+            let n = |c: &AtomicUsize| c.load(Ordering::Relaxed);
+            format!(
+                "buffers: source tee in {}, second pad {}, identity_1 out {}, \
+                 fakesink_1 in {}, decodebin_1 in {}, selector out {}",
+                n(&self.source_tee_in),
+                n(&self.second_pad),
+                n(&self.identity_out),
+                n(&self.fakesink_in),
+                n(&self.decodebin_in),
+                n(&self.selector_out),
+            )
+        }
+
+        fn report(&self, pipeline: &gst::Pipeline) -> String {
+            use std::fmt::Write as _;
+            let mut out = String::from("timeline:\n");
+            for line in self.timeline.lock().unwrap().iter() {
+                let _ = writeln!(out, "  {line}");
+            }
+            let _ = writeln!(out, "{}", self.counts());
+            match self.pads_at_error.lock().unwrap().as_deref() {
+                Some(pads) => {
+                    let _ = write!(out, "pads when the first error was posted:\n{pads}");
+                }
+                None => out.push_str("no error was posted\n"),
+            }
+            let _ = write!(out, "pads now:\n{}", pad_snapshot(pipeline));
+            out
+        }
+    }
+
     /// A session that ends and starts again within one run: the new video
     /// stream must decode into the same output, not be discarded because the
     /// slot still counts as taken or the old decoder still feeds it.
@@ -779,6 +940,7 @@ mod tests {
         }
         let out = Output::new(Assignment::Fill, 1000);
         let (bin, source_tee, _valve) = out.add_source(320);
+        let trace = Trace::watch(&out.pipeline, &source_tee);
         out.pipeline.set_state(gst::State::Playing).unwrap();
 
         let first = expose(&bin, &source_tee);
@@ -786,22 +948,28 @@ mod tests {
         out.wait_for_width("the first stream to decode", 320);
 
         // The session ends: its pad goes away, and its decoder with it.
+        trace.mark("unexposing the first pad");
         unexpose(&bin, &source_tee, &first);
+        trace.mark("first pad unexposed");
         wait_until("the old decoder to be removed", || {
             !out.pipeline
                 .children()
                 .iter()
                 .any(|e| e.name().starts_with("whep:video_decodebin_0_"))
         });
+        trace.mark("old decoder gone");
 
         // A new session: a new pad, a new stream.
         let second = expose(&bin, &source_tee);
+        count_buffers(&second, &trace.second_pad);
+        trace.mark(&format!("second pad exposed; {}", trace.counts()));
         out.connect(&bin, &second, 1);
+        trace.mark("second pad connected");
         let before = out.decoded();
         wait_until_or(
             "the second stream to decode into the same slot",
             || out.decoded() >= before + 5,
-            || out.describe(&second, before),
+            || out.describe(&second, before) + &trace.report(&out.pipeline),
         );
     }
 
