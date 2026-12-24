@@ -51,6 +51,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
+/// The PID of the PCR in an MPEG-TS segment. It carries nothing else, and no
+/// track's fixed PID reaches it.
+const TS_PCR_PID: i32 = 0x100;
+
 /// Longest a fragment waits for EOS out of its muxer before it is torn down.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -864,6 +868,19 @@ impl Segmenter {
         if self.mpegts && mux.has_property("alignment") {
             mux.set_property("alignment", 7i32);
         }
+        // The PCR goes on a PID of its own. By default it rides on the video,
+        // so missing video frames leave a hole in it, and `tsdemux` then moves
+        // every stream's timestamps behind the hole: the sound ended up to
+        // 60 ms further behind the picture (#1727, docs/UPSTREAM_NOTES.md).
+        // Read when a pad is requested, so set before that.
+        if self.mpegts {
+            mux.set_property(
+                "prog-map",
+                gst::Structure::builder("program_map")
+                    .field("PCR_1", TS_PCR_PID)
+                    .build(),
+            );
+        }
         let sink = gst::ElementFactory::make("filesink")
             .property("location", location.to_string_lossy().as_ref())
             .property("sync", false)
@@ -875,8 +892,7 @@ impl Segmenter {
             .map_err(|e| e.to_string())?;
         mux.link(&sink).map_err(|e| e.to_string())?;
         let mut srcs = Vec::with_capacity(caps.len());
-        // The reference first, so that it gets the muxer's first pad (its
-        // PCR stream in MPEG-TS).
+        // The reference first, so that it gets the muxer's first pad.
         let mut order: Vec<usize> = (0..caps.len()).collect();
         order.sort_by_key(|&i| i != reference);
         srcs.resize_with(caps.len(), || None);
@@ -1144,6 +1160,17 @@ fn conclude(
     ready: Option<FragmentReady>,
     deliver: &DeliverFn,
 ) {
+    // An MP4 file has no such packet and is left as it is.
+    if ok {
+        if let Err(e) = crate::tams::ts_rebase::name_first_pcr(location, TS_PCR_PID as u16) {
+            warn!(
+                "TAMS {}: cannot fix the first PCR of segment {}: {}",
+                label,
+                location.display(),
+                e
+            );
+        }
+    }
     if let (true, Some(r)) = (ok, rebase) {
         // The file's timestamps become the flow time, which is what its
         // `ts_offset` (registered with it) is relative to. A file that could

@@ -402,12 +402,32 @@ workaround can go once we move past that version.
 - **Hint:** guess: `mpegtspacketizer.c` takes a long PCR step for a discontinuity and
   estimates the time behind it. Source not read. `ignore-pcr=true` is no way out with byte
   input: every PTS came out empty.
+- **Also seen:** TAMS Output segments of a file with 25 video frames (500 ms) missing, on
+  Strom's Linux CI. Counting decoded samples, sound came 20 to 60 ms later behind the gap
+  than the file has it; by `tsdemux` timestamps the offset to the picture was unchanged. That
+  the PCR on the video PID is the cause is inferred from this entry, not measured there.
 - **Tests:** `an_offline_export_keeps_sound_and_picture_in_step_after_a_gap` in
-  `replay/mod.rs`.
+  `replay/mod.rs`, `tams_import_gap_test.rs`.
 - **Upstream:** not searched, not reported.
-- **Found in:** [#1666](https://github.com/Eyevinn/strom/issues/1666). Workaround
-  (`replay/pcr.rs`): replay clears every PCR but the first in an object whose PCR has a step
-  over 400 ms and is otherwise continuous.
+- **Found in:** [#1666](https://github.com/Eyevinn/strom/issues/1666),
+  [#1727](https://github.com/Eyevinn/strom/issues/1727). Workarounds: replay (`replay/pcr.rs`)
+  clears every PCR but the first in an object whose PCR has a step over 400 ms and is
+  otherwise continuous. Live Recorder and TAMS Output give the PCR a PID of its own
+  (`prog-map`), so missing video leaves no hole in the clock of the PID the PMT names.
+
+### `mpegtsmux`: with a `PCR_n` PID in `prog-map`, the first PCR goes on PID 0
+- **Seen on:** Strom's Linux CI, GStreamer 1.28.2 (PR #1735, `Check (Linux)`: every segment carries PCRs on PIDs 0, 65, 66 and 256).
+- **Symptom:** the first PCR-only packet is on PID 0, not on the PCR PID. The video and audio
+  packets carry PCRs too. A file of one video frame then has no PCR on the PID its PMT names,
+  and `tsdemux` got no frame out of it (inferred from the code and a failing test).
+- **Repro:** mux one H.264 frame with `prog-map="program_map,PCR_1=256"` and demux the file.
+- **Hint (UNVERIFIED, from reading `tsmux.c`, not reproduced):** `tsmux_write_stream_packet` may write
+  the header from `program->pi` before setting `program->pi.pid = pcr_pid`.
+- **Tests:** `tams_import_gap_test.rs`, `ts_rebase.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1727](https://github.com/Eyevinn/strom/issues/1727). Workaround: TAMS Output
+  moves that packet to the PCR PID in the finished segment (`ts_rebase::name_first_pcr`). Live
+  Recorder sets `PCR_1` too and has no workaround; very short files from it are not measured.
 
 ### `tsdemux`: PTS wrap puts timestamps 26.5 h ahead in `ignore-pcr` mode
 - **Seen on:** GStreamer 1.28.2 (Ubuntu 26.04) and earlier.

@@ -183,6 +183,41 @@ pub fn rebase(data: &mut [u8], pid_of: Option<u16>, first_pts: u64) -> Result<u6
     Ok(first)
 }
 
+/// How far into a file [`name_first_pcr`] looks: the packet it wants comes
+/// right after the PAT and PMT.
+const HEAD_PACKETS: usize = 64;
+
+/// Move `mpegtsmux`'s first PCR-only packet from PID 0 to `pcr_pid`, in the
+/// file at `path`. With a PCR PID of its own the muxer writes that one packet
+/// before it has set the PID (docs/UPSTREAM_NOTES.md). A segment of a few
+/// frames has no other PCR there, and `tsdemux` then gets no frame out of it.
+/// A file with no such packet is left as it is.
+pub fn name_first_pcr(path: &Path, pcr_pid: u16) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let mut head = Vec::new();
+    (&file)
+        .take((HEAD_PACKETS * PACKET) as u64)
+        .read_to_end(&mut head)?;
+    for (i, p) in head.as_chunks::<PACKET>().0.iter().enumerate() {
+        if p[0] != 0x47 {
+            break;
+        }
+        // PID 0, an adaptation field and no payload, with a PCR.
+        if pid(p) == 0 && p[3] & 0x30 == 0x20 && pcr_at(p).is_some() {
+            let [high, low] = pcr_pid.to_be_bytes();
+            file.seek(SeekFrom::Start((i * PACKET + 1) as u64))?;
+            file.write_all(&[(p[1] & 0xE0) | (high & 0x1F), low])?;
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Rebase the file at `path` so that it starts at the flow time `tai_start_ns`
 /// (see [`rebase`]). The file is replaced whole, or left as it was.
 pub fn rebase_file(path: &Path, pid_of: Option<u16>, tai_start_ns: u64) -> Result<(), RebaseError> {
@@ -393,6 +428,25 @@ mod tests {
         assert_eq!(start_pts(before), MODULUS - 90_000);
         // Before the first rollover there is none to add.
         assert_eq!(ts_offset_ns(10_000_000_000), 0);
+    }
+
+    #[test]
+    fn the_first_pcr_of_pid_0_moves_to_the_pcr_pid_and_nothing_else_changes() {
+        let dir = std::env::temp_dir().join(format!("strom-pcr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seg.ts");
+        let written = file(vec![
+            pes(AUDIO, 1_000, None),
+            pcr(0, 5),
+            pes(VIDEO, 7_200, None),
+        ]);
+        std::fs::write(&path, &written).unwrap();
+        name_first_pcr(&path, 0x100).unwrap();
+        let mut expected = written;
+        expected[PACKET + 1] = 0x01;
+        expected[PACKET + 2] = 0x00;
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
