@@ -317,6 +317,28 @@ fn the_first_clip_fades_in_and_the_last_fades_out() {
     out.assert_gain(1990, HZ_B, b, 0.02, "end of the fade-out");
 }
 
+/// A fade-in that covers the whole of a single clip still leaves the 5 ms
+/// fade-out: the export ends in silence.
+#[test]
+fn a_fade_in_over_the_whole_clip_still_ends_in_silence() {
+    let Some(root) = sources(0.5) else {
+        return;
+    };
+    let out = run(
+        root.path(),
+        r#"[{"in": "1800000001:0", "out": "1800000001:200000000",
+             "fade_in_ms": 500, "fade_out_ms": 500}]"#,
+    );
+    assert_eq!(out.audio.len(), 9_600);
+    let peak = |range: std::ops::Range<usize>| {
+        out.audio[range].iter().fold(0.0f32, |m, x| m.max(x.abs()))
+    };
+    let (before, last) = (peak(6_000..7_000), peak(9_552..9_600));
+    assert!(before > 0.2, "not heard before the fade-out: {before}");
+    assert!(last < 0.2, "still {last} in the last 1 ms");
+    assert_eq!(out.audio[9_599], 0.0, "not silent at the out point");
+}
+
 #[test]
 fn a_mix_of_two_full_scale_sources_stays_within_full_scale() {
     let Some(root) = sources(1.0) else {

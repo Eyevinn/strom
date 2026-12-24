@@ -196,7 +196,8 @@ fn a_late_cut_keeps_the_outgoing_clip_past_the_boundary() {
     let out = render(&join, B, B + 600 * MS);
     assert_eq!(out[0], 0.25);
     assert_eq!(out[500 * MS as usize - 1], 0.25);
-    assert_eq!(out[500 * MS as usize + CUT as usize], 0.5);
+    // The last sample of the cut: the join ends after it.
+    assert_eq!(out[500 * MS as usize + CUT as usize - 1], 0.5);
 }
 
 #[test]
@@ -220,8 +221,14 @@ fn a_transition_is_shortened_to_the_media_there_is() {
     let mix = spec(Mix, 200);
     assert_eq!(span(plan(&mix, short, plenty())), (-100 * MS, 50 * MS));
     assert_eq!(span(plan(&mix, plenty(), short)), (-50 * MS, 100 * MS));
-    let v = spec(VFade, 400);
-    assert_eq!(span(plan(&v, plenty(), short)), (-50 * MS, 200 * MS));
+    // Centred on the boundary, a V fade stays within each clip's own content.
+    let mut v = spec(VFade, 400);
+    assert_eq!(span(plan(&v, plenty(), short)), (-200 * MS, 200 * MS));
+    // Ending or starting there, one side is past its own clip and needs media.
+    v.alignment = ReplayTransitionAlignment::End;
+    assert_eq!(span(plan(&v, plenty(), short)), (-250 * MS, 0));
+    v.alignment = ReplayTransitionAlignment::Start;
+    assert_eq!(span(plan(&v, short, plenty())), (0, 250 * MS));
     let fade_out = spec(FadeOut, 200);
     let shortened = (-100 * MS, 50 * MS + CUT);
     assert_eq!(span(plan(&fade_out, short, plenty())), shortened);

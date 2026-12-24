@@ -351,6 +351,7 @@ With `pacing=offline` and `audio` on, an item of the `clips` property can say ho
 - A cut keeps the 5 ms fade, so it does not click. A clip without `transition` is joined as before.
 - The outgoing clip's audio goes on past its `out`, and the incoming clip's starts before its `in`, when the transition needs it. Where the recording has less, the transition is shortened.
 - A transition never starts before the one before it has ended, or before its outgoing clip starts: the later one is shortened.
+- The last item's fade-out is shortened the same way, but keeps at least 5 ms (or `fade_out_ms`, if that is less), so the export ends in silence.
 - A clip not at 1x is silent: the other clip fades to or from silence.
 - Each clip keeps its own `source` and `audio_tracks` during a mix. The mix goes through the peak limiter of `audio_out`, so it stays within full scale.
 - A `transition` on the first item is not used. `fade_in_ms` is used on the first item only and `fade_out_ms` on the last only.

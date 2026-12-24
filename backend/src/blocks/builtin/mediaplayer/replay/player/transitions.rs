@@ -128,8 +128,11 @@ impl ReplayPlayer {
         let not_before = shaper.done.max(start);
         let Some(next) = self.clips.get(n + 1) else {
             if item.fade_out_ms > 0 {
+                // What runs up to the end still leaves the 5 ms fade, so
+                // that the export ends in silence.
+                let earliest = not_before.min(end - audio::FADE as i64);
                 shaper.fade_out = Some(Fade {
-                    start: (end - samples_of_ms(item.fade_out_ms)).max(not_before),
+                    start: (end - samples_of_ms(item.fade_out_ms)).max(earliest),
                     end,
                     rising: false,
                 });
