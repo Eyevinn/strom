@@ -330,9 +330,8 @@ fn a_fade_in_over_the_whole_clip_still_ends_in_silence() {
              "fade_in_ms": 500, "fade_out_ms": 500}]"#,
     );
     assert_eq!(out.audio.len(), 9_600);
-    let peak = |range: std::ops::Range<usize>| {
-        out.audio[range].iter().fold(0.0f32, |m, x| m.max(x.abs()))
-    };
+    let peak =
+        |range: std::ops::Range<usize>| out.audio[range].iter().fold(0.0f32, |m, x| m.max(x.abs()));
     let (before, last) = (peak(6_000..7_000), peak(9_552..9_600));
     assert!(before > 0.2, "not heard before the fade-out: {before}");
     assert!(last < 0.2, "still {last} in the last 1 ms");
