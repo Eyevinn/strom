@@ -996,6 +996,11 @@ pub enum StallSide {
     /// chain, whatever the other medium does. Named so a reap of a seat whose
     /// audio still played says it was the video.
     MediumOutput(&'static str),
+    /// The publisher's audio stopped arriving while its video did not: a lost
+    /// microphone, or an audio track taken off the connection. Only
+    /// `reported_stall` gives this side, never `idle`, so it costs nobody a
+    /// seat: a reconnect would bring back the same ended track.
+    AudioIngress,
 }
 
 impl std::fmt::Display for StallSide {
@@ -1004,6 +1009,9 @@ impl std::fmt::Display for StallSide {
             StallSide::Ingress => f.write_str("nothing arriving from the publisher"),
             StallSide::Output => {
                 f.write_str("still receiving, nothing usable leaving the slot's chain")
+            }
+            StallSide::AudioIngress => {
+                f.write_str("no audio arriving from the publisher while its video does")
             }
             StallSide::MediumOutput(medium) => write!(
                 f,
@@ -1244,20 +1252,30 @@ impl SessionActivity {
         Some(idle)
     }
 
-    /// The stall the block's health reports, if this session has one: the side
-    /// that stopped, once `idle` is past `TAKEOVER_IDLE_THRESHOLD`.
+    /// The stall the block's health reports, if this session has one. Only a
+    /// session that has delivered audio is judged, as in takeover.
     ///
-    /// The bar is the one that lets a new client displace the session, so
-    /// health says "stalled" for exactly the seats the server would give away.
-    /// Like takeover it judges only a session that has delivered audio, and
-    /// reads `idle`, so a medium the publisher stopped on purpose is no stall.
+    /// Two cases:
+    /// - `idle` is past `TAKEOVER_IDLE_THRESHOLD`: the seats the server would
+    ///   give to a new client.
+    /// - Audio has been silent that much longer than video. The seat is alive,
+    ///   so takeover leaves it, but it is silent on air. A connected publisher
+    ///   sends audio several times a second even when muted or in DTX. Losing
+    ///   the transport stops both media together and is the first case.
+    ///
+    /// Video stopping on its own is not reported: a camera turned off or a
+    /// static screen share does that on purpose.
     pub fn reported_stall(&self) -> Option<StallSide> {
         if !self.has_delivered_audio() {
             return None;
         }
-        self.idle()
-            .filter(|(idle, _)| *idle >= TAKEOVER_IDLE_THRESHOLD)
-            .map(|(_, side)| side)
+        let (idle, side) = self.idle()?;
+        if idle >= TAKEOVER_IDLE_THRESHOLD {
+            return Some(side);
+        }
+        let audio = self.ingress_audio.since_last()?;
+        let video = self.ingress_video.since_last()?;
+        (audio.saturating_sub(video) >= TAKEOVER_IDLE_THRESHOLD).then_some(StallSide::AudioIngress)
     }
 }
 
