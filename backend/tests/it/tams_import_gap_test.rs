@@ -546,6 +546,35 @@ fn pcr_pids(ts: &[u8]) -> BTreeMap<u16, i64> {
     longest
 }
 
+/// The PCR PID that the PMT of `ts` names. PAT and PMT each fit one packet.
+fn pmt_pcr_pid(ts: &[u8]) -> Option<u16> {
+    // The first section that starts on `pid`.
+    let section = |pid: u16| {
+        ts.as_chunks::<188>().0.iter().find_map(|p| {
+            let starts = p[1] & 0x40 != 0 && p[3] & 0x10 != 0;
+            if !starts || u16::from_be_bytes([p[1] & 0x1f, p[2]]) != pid {
+                return None;
+            }
+            let mut at = 4;
+            if p[3] & 0x20 != 0 {
+                at += 1 + usize::from(p[4]);
+            }
+            // The pointer field.
+            at += 1 + usize::from(p[at]);
+            Some(&p[at..])
+        })
+    };
+    let pat = section(0)?;
+    // The header is 8 bytes, the CRC 4; program number 0 is the network PID.
+    let end = 3 + usize::from(u16::from_be_bytes([pat[1] & 0x0f, pat[2]])) - 4;
+    let pmt_pid = pat[8..end]
+        .chunks(4)
+        .find(|e| e[..2] != [0, 0])
+        .map(|e| u16::from_be_bytes([e[2] & 0x1f, e[3]]))?;
+    let pmt = section(pmt_pid)?;
+    Some(u16::from_be_bytes([pmt[8] & 0x1f, pmt[9]]))
+}
+
 /// The first places where two neighbours in `times` are not `usual` apart, in
 /// milliseconds.
 fn uneven(mut times: Vec<i64>, usual: i64) -> Vec<String> {
@@ -733,14 +762,14 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>]) {
     let mut first_frame = 0;
     // `(source time, pair)`.
     let mut pairs = Vec::new();
-    // Each segment's PCR PIDs.
+    // Each segment's PCR PID in the PMT, and the PIDs with a PCR.
     let mut clocks = Vec::new();
     for (i, (timerange, ts)) in segments.iter().enumerate() {
         let pcr = pcr_pids(ts);
         report(format!(
             "{case}: segment {timerange}: longest PCR step in ms, by PID: {pcr:?}"
         ));
-        clocks.push(pcr.into_keys().collect::<Vec<_>>());
+        clocks.push((pmt_pcr_pid(ts), pcr));
         let per_pid = pes_per_pid(ts);
         if !per_pid.contains_key(&VIDEO_PID) || !per_pid.contains_key(&AUDIO_PID) {
             report(format!("{case}: segment {timerange} has only {per_pid:?}"));
@@ -805,9 +834,18 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>]) {
         "{case}: the file has its beep {:.1} ms after the flash, the stored segments: {off:?}",
         ms(file_offset)
     );
+    // `mpegtsmux` also writes PCRs in the video and audio packets, with their
+    // holes; a reader takes the clock from the PID the PMT names.
     assert!(
-        clocks.iter().all(|pids| pids == &[PCR_PID]),
-        "{case}: the PCR is not on a PID of its own in every segment: {clocks:?}"
+        clocks.iter().all(|(named, pcr)| {
+            *named == Some(PCR_PID) && pcr.get(&PCR_PID).is_some_and(|&step| step <= 100)
+        }),
+        "{case}: the PMT does not name a PCR PID of its own with a steady clock: {clocks:?}"
+    );
+    // Its first PCR: left on PID 0, a segment of a few frames does not decode.
+    assert!(
+        clocks.iter().all(|(_, pcr)| !pcr.contains_key(&0)),
+        "{case}: a PCR is on PID 0: {clocks:?}"
     );
     runtime.shutdown_background();
 }

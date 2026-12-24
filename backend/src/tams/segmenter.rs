@@ -1160,6 +1160,17 @@ fn conclude(
     ready: Option<FragmentReady>,
     deliver: &DeliverFn,
 ) {
+    // An MP4 file has no such packet and is left as it is.
+    if ok {
+        if let Err(e) = crate::tams::ts_rebase::name_first_pcr(location, TS_PCR_PID as u16) {
+            warn!(
+                "TAMS {}: cannot fix the first PCR of segment {}: {}",
+                label,
+                location.display(),
+                e
+            );
+        }
+    }
     if let (true, Some(r)) = (ok, rebase) {
         // The file's timestamps become the flow time, which is what its
         // `ts_offset` (registered with it) is relative to. A file that could

@@ -43,6 +43,7 @@ These are rules, not a description of the code. The code is the source of truth 
 
 ## PCR in Stored MPEG-TS
 - **A new block that stores MPEG-TS gives the PCR a PID of its own** (`prog-map`, `PCR_1`), as TAMS Output and Live Recorder do. `mpegtsmux` otherwise writes it on the first track, so frames missing there are a hole in the clock reference, and `tsdemux` then moves the timestamps of every track behind it. This broke Live Recorder's duration and TAMS Output's A/V offset (#1727, `docs/UPSTREAM_NOTES.md`). The Recorder block's `mpegtsmux` does not do this yet; its files with missing frames have not been measured.
+- With `PCR_1`, `mpegtsmux` writes its first PCR on PID 0, so a file of a few frames has none on the PCR PID and does not decode. TAMS Output moves it (`ts_rebase::name_first_pcr`).
 - Guard test: `tams_import_gap_test` imports a file with missing video frames through TAMS Output.
 
 ## Muxed Output With an Empty Reference Track
