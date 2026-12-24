@@ -13,6 +13,17 @@ use tracing::info;
 /// tears it down; see `SessionActivity::idle`.
 pub(super) const INACTIVITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a session may exist without a single buffer arriving before the
+/// watchdog tears it down; see `SessionActivity::no_media_for`.
+///
+/// Counted from session creation, so it has to cover signalling and ICE, which
+/// through a TURN relay can take well over `INACTIVITY_TIMEOUT`: a bound near it
+/// would reap a client that is merely slow to connect. 45 s is the middle of the
+/// 30-60 s range in #1037.
+const NO_MEDIA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+const _: () = assert!(INACTIVITY_TIMEOUT.as_millis() < NO_MEDIA_TIMEOUT.as_millis());
+
 // A session is not judged until `DECODE_GRACE` has passed, so a timeout inside
 // it would never reap a session that decodes nothing.
 const _: () = assert!(DECODE_GRACE.as_millis() < INACTIVITY_TIMEOUT.as_millis());
@@ -51,7 +62,9 @@ fn wait_until_deadline_or_stop(stop: &AtomicBool, deadline: Instant) -> bool {
 /// went away and a seat that keeps receiving RTP while nothing comes out of its
 /// slot's chain. `None` from it means the session must not be judged yet — still
 /// negotiating, or inside the grace a decoder gets before its first frame — and
-/// the clock has not started.
+/// the clock has not started. The one exception is a session that has never
+/// received a buffer: it is reaped once `NO_MEDIA_TIMEOUT` has passed since it
+/// was created, and reported against the publisher.
 ///
 /// Idle is re-evaluated on every `WATCHDOG_POLL` tick. The poll must stay finer than
 /// `timeout`: evaluating once per `timeout` puts detection anywhere between one and
@@ -67,6 +80,12 @@ fn wait_for_inactivity(
             return None;
         }
         let Some((idle, side)) = activity.idle() else {
+            if let Some(waited) = activity
+                .no_media_for()
+                .filter(|waited| *waited >= NO_MEDIA_TIMEOUT)
+            {
+                return Some((waited.as_millis() as u64, StallSide::Ingress));
+            }
             continue;
         };
         if idle >= timeout {
@@ -341,6 +360,82 @@ mod tests {
                 "endpoint-session".to_string(),
                 WhipSessionEndReason::IdleReaped,
             )
+        );
+    }
+
+    /// Run the inactivity wait on its own thread for at most `patience`, then
+    /// stop it. `None` if it had not reaped the session by then. The wait never
+    /// returns for a session it keeps, so a test cannot call it directly.
+    fn reaped_within(
+        activity: Arc<SessionActivity>,
+        patience: std::time::Duration,
+    ) -> Option<(u64, StallSide)> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopper = stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(wait_for_inactivity(&stopper, &activity, INACTIVITY_TIMEOUT));
+        });
+        let reaped = rx.recv_timeout(patience);
+        stop.store(true, Ordering::SeqCst);
+        reaped.ok().flatten()
+    }
+
+    /// A session created `age` ago that has not received a buffer.
+    fn silent_session(age: std::time::Duration) -> Arc<SessionActivity> {
+        Arc::new(SessionActivity::new(
+            Instant::now() - age,
+            Arc::new(SlotOutput::new(Instant::now())),
+        ))
+    }
+
+    /// A session that never sent a buffer has no idle time to judge, so only
+    /// the bound counted from its creation can reap it (#1037).
+    #[test]
+    fn watchdog_reaps_a_session_that_never_sent_media_past_the_bound() {
+        let activity = silent_session(NO_MEDIA_TIMEOUT + std::time::Duration::from_secs(5));
+        assert!(activity.idle().is_none(), "premise: idle must not judge it");
+
+        let reaped = reaped_within(activity, std::time::Duration::from_secs(5));
+
+        assert!(
+            matches!(reaped, Some((ms, StallSide::Ingress)) if ms >= NO_MEDIA_TIMEOUT.as_millis() as u64),
+            "a session with no media past the bound must be reaped: {:?}",
+            reaped
+        );
+    }
+
+    /// Inside the bound the session may still be negotiating and is left alone.
+    #[test]
+    fn watchdog_keeps_a_session_without_media_inside_the_bound() {
+        let activity = silent_session(NO_MEDIA_TIMEOUT - std::time::Duration::from_secs(20));
+
+        // Several polls, well inside the 20 s left. A reap would arrive in one.
+        let reaped = reaped_within(activity, std::time::Duration::from_millis(1500));
+
+        assert!(
+            reaped.is_none(),
+            "a session inside the no-media bound was reaped: {:?}",
+            reaped
+        );
+    }
+
+    /// The bound is only for a session that never sent anything. One whose first
+    /// media arrived late, older than the bound and not yet judged by `idle`,
+    /// keeps the ordinary idle rule.
+    #[test]
+    fn watchdog_no_media_bound_does_not_apply_once_media_has_arrived() {
+        let activity = silent_session(NO_MEDIA_TIMEOUT * 2);
+        activity.touch_ingress(false);
+        assert!(activity.idle().is_none(), "premise: inside the decode grace");
+        assert!(activity.no_media_for().is_none());
+
+        let reaped = reaped_within(activity, std::time::Duration::from_millis(1500));
+
+        assert!(
+            reaped.is_none(),
+            "a session that has sent media was reaped by the no-media bound: {:?}",
+            reaped
         );
     }
 }
