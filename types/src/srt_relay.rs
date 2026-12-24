@@ -243,11 +243,76 @@ fn rewrite_secret_params(uri: &str, keys: &[&str], mask: Option<&str>) -> String
     }
 }
 
-/// An SRT URI fit for a log line: the passphrase and the stream id replaced
-/// with `***`, and so is the id of an `srt+relay://<id>[@<relay>]` address
-/// (the relay name is kept). Use it wherever an SRT URI is logged.
+/// Whether an authority without userinfo is plainly a host: a name with a
+/// dot, `localhost` or a bracketed IPv6 address, with a numeric port if any.
+fn is_plain_host(authority: &str) -> bool {
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => (host, port),
+        _ => (authority, ""),
+    };
+    let named = host.contains('.')
+        || host.eq_ignore_ascii_case("localhost")
+        || (host.starts_with('[') && host.ends_with(']'));
+    named && port.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// For what follows `scheme://` when its last `@` is in the path, behind a
+/// plain host: where that host starts (`0` without userinfo). `None` when the
+/// `@` may end a userinfo, such as a password with a raw `/`.
+pub fn host_start_before_path_at(rest: &str) -> Option<usize> {
+    let at = rest.rfind('@')?;
+    let before = &rest[..at];
+    if before.contains(['?', '#']) {
+        return None;
+    }
+    let (authority, _) = before.split_once('/')?;
+    let start = authority.rfind('@').map_or(0, |at| at + 1);
+    is_plain_host(&authority[start..]).then_some(start)
+}
+
+/// Replace the userinfo of an `srt://` URI with `***`. SRT takes no
+/// credentials there, but people write them. It runs to the last `@` before
+/// the query, unless that `@` is in a path behind a plain host
+/// ([`host_start_before_path_at`]). An `@` in the query of a URI whose address
+/// is not a plain `host[:port]` means a password with a raw `?`: then nothing
+/// but the scheme is kept. An `srt+relay://` URI is left alone: its `@` names
+/// the relay.
+fn redact_srt_userinfo(uri: &str) -> String {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return uri.to_string();
+    };
+    if !scheme.trim_start().eq_ignore_ascii_case("srt") {
+        return uri.to_string();
+    }
+    let (address, query) = rest.split_at(rest.find('?').unwrap_or(rest.len()));
+    match host_start_before_path_at(address) {
+        Some(0) => return uri.to_string(),
+        Some(host) => return format!("{scheme}://***@{}{query}", &address[host..]),
+        None => {}
+    }
+    match address.rfind('@') {
+        Some(0) => uri.to_string(),
+        Some(at) => format!("{scheme}://***{}{query}", &address[at..]),
+        None => {
+            let port = address
+                .trim_end_matches('/')
+                .rsplit_once(':')
+                .map_or("", |(_, port)| port);
+            if query.contains('@') && !port.bytes().all(|b| b.is_ascii_digit()) {
+                format!("{scheme}://***")
+            } else {
+                uri.to_string()
+            }
+        }
+    }
+}
+
+/// An SRT URI fit for a log line: userinfo, the passphrase and the stream id
+/// replaced with `***`, and so is the id of an `srt+relay://<id>[@<relay>]`
+/// address (the relay name is kept). Use it wherever an SRT URI is logged.
 pub fn redact_srt_uri(uri: &str) -> String {
-    let redacted = rewrite_secret_params(uri, LOG_HIDDEN_PARAMS, Some("***"));
+    let uri = redact_srt_userinfo(uri);
+    let redacted = rewrite_secret_params(&uri, LOG_HIDDEN_PARAMS, Some("***"));
     redact_relay_uri_id(SRT, &redacted)
 }
 
@@ -783,6 +848,31 @@ mod tests {
         assert_eq!(srt_relay_role("builtin.mpegtssrt_output"), Some(Publish));
         assert_eq!(srt_relay_role("builtin.efpsrt_output"), Some(Publish));
         assert_eq!(srt_relay_role("builtin.whep_output"), None);
+    }
+
+    #[test]
+    fn redaction_hides_userinfo() {
+        for (uri, expected) in [
+            (
+                "srt://user:hunter2@192.0.2.1:9000?mode=caller",
+                "srt://***@192.0.2.1:9000?mode=caller",
+            ),
+            ("SRT://user:p@ss/w@example.com:1", "SRT://***@example.com:1"),
+            ("srt://user:pa?ss@example.com:9000", "srt://***"),
+            (
+                "srt://user:hunter2@example.com:9000/a@2x",
+                "srt://***@example.com:9000/a@2x",
+            ),
+            // Not userinfo.
+            ("srt://192.0.2.1:9000/a@2x", "srt://192.0.2.1:9000/a@2x"),
+            ("srt://@:9000", "srt://@:9000"),
+            (
+                "srt://example.com:9000?mode=caller",
+                "srt://example.com:9000?mode=caller",
+            ),
+        ] {
+            assert_eq!(redact_srt_uri(uri), expected);
+        }
     }
 
     #[test]
