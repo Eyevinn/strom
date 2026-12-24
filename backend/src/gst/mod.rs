@@ -14,6 +14,7 @@ pub mod gl_input_front;
 pub mod gl_link;
 pub mod ice_preflight;
 pub mod intel_qsv;
+pub mod intel_qsv_battlemage;
 pub mod keyframe_request;
 pub mod latency;
 pub mod latency_diagnosis;
@@ -109,6 +110,7 @@ pub fn start_glib_main_loop() {
 
 pub use discovery::ElementDiscovery;
 pub use intel_qsv::{demote_qsv_plugin, qsv_refusal, QSV_ENCODERS};
+pub use intel_qsv_battlemage::promote_qsv_h264_on_battlemage;
 pub use pipeline::{PipelineError, PipelineManager};
 pub use thread_priority::{
     setup_thread_priority_handler, SessionThreadConfig, ThreadPriorityState,

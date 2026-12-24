@@ -14,6 +14,8 @@ fn cue(start: i64, end: i64) -> Command {
         source: None,
         block: None,
         audio_tracks: None,
+        fade_in_ms: None,
+        fade_out_ms: None,
     }
 }
 

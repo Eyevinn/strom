@@ -11740,6 +11740,22 @@
                   }
                 ]
               },
+              "fade_in_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "Fade the audio in over this long from `in`, 0 .. 2000 ms of\noutput time."
+              },
+              "fade_out_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "Fade the audio out, ending at `out`, 0 .. 2000 ms of output time.\nUsed only when no clip is queued behind this one."
+              },
               "in": {
                 "$ref": "#/components/schemas/ReplayTarget"
               },
@@ -11827,6 +11843,14 @@
                   }
                 ]
               },
+              "fade_out_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "Fade the audio out, ending at `out`, 0 .. 2000 ms of output time.\nUsed only when no clip is queued behind this one."
+              },
               "in": {
                 "$ref": "#/components/schemas/ReplayTarget"
               },
@@ -11855,6 +11879,17 @@
                 ],
                 "format": "double",
                 "description": "Forward, 0 .. 8 (not 0); default 1."
+              },
+              "transition": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ReplayTransition",
+                    "description": "The audio transition into this clip from the one before it."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             }
           },
@@ -13160,6 +13195,63 @@
           "unknown",
           "tai",
           "unanchored"
+        ]
+      },
+      "ReplayTransition": {
+        "type": "object",
+        "description": "The audio transition into a clip from the one before it. Durations and\noffsets are in output (playback) time, whatever the clips' speeds.",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "alignment": {
+            "$ref": "#/components/schemas/ReplayTransitionAlignment"
+          },
+          "curve": {
+            "$ref": "#/components/schemas/ReplayTransitionCurve"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "0 .. 2000 ms; 0 (the default) is a cut."
+          },
+          "offset_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "-2000 .. 2000 ms: moves the transition earlier (negative) or later."
+          },
+          "type": {
+            "$ref": "#/components/schemas/ReplayTransitionType"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReplayTransitionAlignment": {
+        "type": "string",
+        "description": "Where a transition sits relative to the clip boundary (the moment the\npicture changes).",
+        "enum": [
+          "centred",
+          "start",
+          "end"
+        ]
+      },
+      "ReplayTransitionCurve": {
+        "type": "string",
+        "description": "The gain curve of a `mix`; the other types fade linearly.",
+        "enum": [
+          "equal_power",
+          "linear"
+        ]
+      },
+      "ReplayTransitionType": {
+        "type": "string",
+        "description": "How the audio goes from one clip to the next.",
+        "enum": [
+          "cut",
+          "mix",
+          "fade_in",
+          "fade_out",
+          "v_fade"
         ]
       },
       "ReplayWsError": {
