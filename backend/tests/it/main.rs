@@ -119,6 +119,7 @@ pub mod strip_switcher_audio_tracks_test;
 pub mod strip_switcher_gl_selector_test;
 pub mod strip_switcher_gpu_test;
 pub mod strip_switcher_hidden_inputs_test;
+pub mod tams_import_gap_test;
 pub mod tams_output_offline_test;
 pub mod tams_output_test;
 pub mod test_layout_test;
