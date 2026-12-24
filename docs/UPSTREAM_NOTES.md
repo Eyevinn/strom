@@ -868,7 +868,9 @@ workaround can go once we move past that version.
   nothing about it. 1600 samples for `voaacenc` matches the 33 ms measured at 48 kHz, and
   2048 is libfdk-aac's AAC-LC delay (not measured here). That the beta image picked
   `voaacenc` is inferred from the ranks and the figure, not read from its log.
-- **Tests:** `aac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay`.
+- **Tests:** `aac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay`,
+  `beep_stays_with_the_picture_in_the_segment_tams_output_stores` and
+  `beep_stays_with_the_picture_in_the_mp4_the_recorder_writes`.
 - **Upstream:** not searched.
 - **Found in:** [#1701](https://github.com/Eyevinn/strom/issues/1701). Workaround: the Audio
   Encoder block shifts its output by the delay with a pad offset.
