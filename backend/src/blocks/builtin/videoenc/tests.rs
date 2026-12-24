@@ -1237,6 +1237,43 @@ fn disabled_encoders_are_skipped() {
     assert_eq!(choose_h264(&factories).as_deref(), Some("mfh264device1enc"));
 }
 
+/// #1719: GStreamer registers `qsvh264enc` and `vah264enc` at rank NONE on
+/// Linux, and Strom promotes the VA one. On Battlemage the QSV one is raised
+/// too, and the list order picks it. Elsewhere, and when the user or
+/// `STROM_QSV=off` says no, `vah264enc` is picked.
+#[test]
+fn battlemage_on_linux_selects_qsv_over_va_for_h264() {
+    use crate::gst::intel_qsv::QsvMode;
+    use crate::gst::intel_qsv_battlemage::{h264_promotion, promoted_rank};
+
+    let choose = |linux: bool, devices: &[u32], ranks: Option<&str>, mode: QsvMode| {
+        let promotion = h264_promotion(linux, devices, ranks, mode);
+        let qsv = promoted_rank(promotion, gst::Rank::NONE).unwrap_or(gst::Rank::NONE);
+        choose_h264(&[
+            factory("qsvh264enc", "qsv", HW_KLASS, qsv, H264),
+            factory("vah264enc", "va", HW_KLASS, gst::Rank::PRIMARY, H264),
+        ])
+    };
+    let b60: &[u32] = &[0xE211];
+    assert_eq!(
+        choose(true, b60, None, QsvMode::Auto).as_deref(),
+        Some("qsvh264enc")
+    );
+    for (linux, devices, ranks, mode) in [
+        (true, &[0x56A0][..], None, QsvMode::Auto),
+        (true, &[], None, QsvMode::Auto),
+        (true, b60, Some("qsvh264enc:0"), QsvMode::Auto),
+        (true, b60, None, QsvMode::Off),
+        (false, b60, None, QsvMode::Auto),
+    ] {
+        assert_eq!(
+            choose(linux, devices, ranks, mode).as_deref(),
+            Some("vah264enc"),
+            "linux={linux} {devices:X?} {ranks:?} {mode:?}"
+        );
+    }
+}
+
 /// Media Foundation devices are tried by rank (the default device ranks one
 /// above the rest), whatever order the registry lists them in.
 #[test]

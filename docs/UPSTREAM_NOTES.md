@@ -76,6 +76,24 @@ workaround can go once we move past that version.
 
 ## Video
 
+### iHD `vah264enc` on Battlemage: wrong colours when the height is not a multiple of 32
+- **Seen on:** GStreamer 1.28.2, iHD 26.4.4, kernel 7.3.10 (`xe`), Ubuntu 26.04 container, on
+  Arc Pro B60 and B50 SR-IOV virtual functions. Other Battlemage cards, a whole GPU, other
+  Intel GPUs, H.265 and AV1 not checked.
+- **Symptom:** at 1280x720 the chroma sits 32 lines too high, with a green band at the bottom.
+  Mean error per chroma byte against the source (colour bars, decoded in software): 11.72,
+  against 0.01 for `x264enc` and `qsvh264enc`. 1920x1080 is correct. Nothing is logged.
+- **Repro:** `gst-launch-1.0 videotestsrc num-buffers=60 ! video/x-raw,format=NV12,width=1280,height=720 ! vah264enc ! h264parse ! avdec_h264 ! videoconvert ! pngenc snapshot=true ! filesink location=out.png`
+- **Hint:** a guess: it matches intel/media-driver#2120, a wrong chroma offset in the iHD
+  driver where the height aligned to 16 and to 32 differ.
+- **Tests:** none runs the driver; CI has no Intel GPU.
+  `videoenc::tests::battlemage_on_linux_selects_qsv_over_va_for_h264` covers the workaround's
+  choice (`backend/src/gst/intel_qsv_battlemage.rs`; remove it, or gate it on the driver
+  version, once fixed).
+- **Upstream:** [intel/media-driver#2120](https://github.com/intel/media-driver/issues/2120).
+  No fixed release known.
+- **Found in:** [#1719](https://github.com/Eyevinn/strom/issues/1719)
+
 ### `videoscale`: borders are pink in YUV formats deeper than 8 bits
 - **Seen on:** GStreamer 1.28.8 (Windows MSI). Not seen on 1.26.10, but the trigger path
   was different there. 1.22 not checked.
