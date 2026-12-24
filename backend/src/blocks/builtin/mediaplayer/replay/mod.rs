@@ -813,8 +813,8 @@ pub(crate) fn skip_for_missing_elements(what: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    mod transitions;
+pub(crate) mod tests {
+    pub(crate) mod transitions;
 
     use super::*;
 

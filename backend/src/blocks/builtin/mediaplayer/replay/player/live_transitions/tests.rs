@@ -10,20 +10,25 @@ use crate::blocks::builtin::mediaplayer::replay::audio_tracks::tests::{
 };
 use crate::blocks::builtin::mediaplayer::replay::audio_tracks::TrackRouter;
 use crate::blocks::builtin::mediaplayer::replay::decode::audio_available;
+use crate::blocks::builtin::mediaplayer::replay::tests::transitions::{
+    run as export, sources, Export, HZ_A, HZ_B,
+};
 use crate::blocks::builtin::mediaplayer::replay::timeline::{
-    parse_command, PlayerConfig, PlayerStats, ReplayTimeline,
+    parse_command, tick_rt, PlayerConfig, PlayerStats, ReplayTimeline,
 };
 use crate::blocks::builtin::mediaplayer::replay::{build, skip_for_missing_elements};
 use crate::gst::SessionThreadConfig;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use strom_types::mediaplayer::{
     AUDIO_OUT_TRACKS_PROPERTY, AUDIO_PROPERTY, GROUP_PROPERTY, SOURCE_PROPERTY,
 };
+use strom_types::replay::{ReplayEventKind, ReplayInstant};
 use strom_types::PropertyValue;
 
 const BASE: i64 = 1_800_000_000_000_000_000;
@@ -357,6 +362,43 @@ fn a_fade_out_with_a_clip_queued_behind_is_not_heard() {
     let mut out: [Vec<f32>; 3] = Default::default();
     rig.run(70, &mut out);
     assert!((out[0][at(900)] - 0.5).abs() < 0.01, "{}", out[0][at(900)]);
+}
+
+/// The fade-out of a queued clip, `end` ms after the start of the run: full
+/// level before it, half in its middle, silent at the out and after it.
+fn assert_fades_out_to(out: &[Vec<f32>; 3], end: i64) {
+    for o in &out[..2] {
+        for (ms, want) in [(end - 750, 0.25), (end - 250, 0.125)] {
+            assert!((o[at(ms)] - want).abs() < 0.005, "{} ms: {}", ms, o[at(ms)]);
+        }
+        assert!(o[at(end) - 1].abs() < 0.001, "{}", o[at(end) - 1]);
+        assert!(o[at(end)..].iter().all(|v| *v == 0.0), "nothing after out");
+    }
+}
+
+#[test]
+fn a_queued_clips_fade_out_reaches_silence_at_its_out() {
+    let mut rig = Rig::new(&[0.5], &[0.25]);
+    rig.cue_and_play(serde_json::json!({}));
+    rig.queue(serde_json::json!({"fade_out_ms": 500}));
+    let mut out: [Vec<f32>; 3] = Default::default();
+    // The queued clip is [1000, 2000) ms.
+    rig.run(110, &mut out);
+    assert_fades_out_to(&out, 2000);
+}
+
+/// The clip queued after the cue froze at its out: `play` starts it.
+#[test]
+fn a_queued_clip_started_by_play_fades_out_too() {
+    let mut rig = Rig::new(&[0.5], &[0.25]);
+    rig.cue_and_play(serde_json::json!({}));
+    let mut out: [Vec<f32>; 3] = Default::default();
+    rig.run(60, &mut out);
+    rig.queue(serde_json::json!({"fade_out_ms": 500}));
+    rig.command(serde_json::json!({"cmd": "play"}));
+    // The queued clip is [1200, 2200) ms.
+    rig.run(120, &mut out);
+    assert_fades_out_to(&out, 2200);
 }
 
 #[test]
@@ -720,4 +762,317 @@ fn a_player_mixes_two_sources_each_with_its_own_tracks() {
     assert!(both(&old, &new) >= 5, "{:?} {:?}", old, new);
     assert!(blocks(first, B[1]).iter().all(|v| *v < 0.03));
     assert!(blocks(second, A[0]).iter().all(|v| *v < 0.03));
+}
+
+/// How much of the two clips is taken from the real player: 2 s of the cue,
+/// then 1 s of the queued clip.
+const PLAYED_NS: i64 = 3 * S;
+
+/// What the real player gave from the tick play started on.
+struct Played {
+    /// `audio_out` and the pictures on an export's layout: sample 0 and
+    /// PTS 0 are that tick. A sample no buffer brought is NaN.
+    out: Export,
+    /// `item_started` and `ended`: the event, its ref and its `at`.
+    events: Vec<(&'static str, Option<String>, ReplayInstant)>,
+    /// Late ticks and missed pictures while playing.
+    behind: u64,
+}
+
+impl Played {
+    /// Whether all the audio [`Export::tone`] reads at `ms` came.
+    fn has_audio_at(&self, ms: usize) -> bool {
+        self.out.audio[(ms - 10) * 48..(ms + 10) * 48]
+            .iter()
+            .all(|v| v.is_finite())
+    }
+}
+
+/// The real player, its tick loop and reads: cue [1 s, 3 s) of source "a",
+/// queue [1 s, 2 s) of source "b" with `extra` in the `cue_next`, and play
+/// from a tick, so that the boundary is 2 s after it.
+fn play_once(root: &Path, extra: &serde_json::Value) -> Played {
+    let flow_id = uuid::Uuid::new_v4();
+    let st = |s: &str| PropertyValue::String(s.to_string());
+    let properties: HashMap<String, PropertyValue> = [
+        ("_media_path", st(root.to_str().unwrap())),
+        ("_flow_id", st(&flow_id.to_string())),
+        (SOURCE_PROPERTY, st("a")),
+        (GROUP_PROPERTY, st("g")),
+        (AUDIO_PROPERTY, PropertyValue::Bool(true)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let built = build("levels", &properties, SessionThreadConfig::new()).unwrap();
+    let pipeline = gst::Pipeline::new();
+    let mut elements = HashMap::new();
+    for (id, e) in &built.elements {
+        pipeline.add(e).unwrap();
+        elements.insert(id.clone(), e.clone());
+    }
+    for (a, b) in &built.internal_links {
+        elements[&a.element_id]
+            .link_pads(
+                a.pad_name.as_deref(),
+                &elements[&b.element_id],
+                b.pad_name.as_deref(),
+            )
+            .unwrap();
+    }
+    let vsink = gst_app::AppSink::builder().sync(false).build();
+    let asink = gst_app::AppSink::builder().sync(false).build();
+    pipeline.add(&vsink).unwrap();
+    pipeline.add(&asink).unwrap();
+    elements["levels:video_out"].link(&vsink).unwrap();
+    elements["levels:audio_out"].link(&asink).unwrap();
+    let bus = pipeline.bus().unwrap();
+    let handler = (built.bus_message_handler.unwrap())(
+        &bus,
+        flow_id,
+        crate::events::EventBroadcaster::default(),
+    );
+    pipeline.set_state(gst::State::Playing).unwrap();
+
+    let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
+    // A picture's (PTS, source TAI).
+    let picture = |wait: gst::ClockTime| {
+        vsink.try_pull_sample(wait).map(|s| {
+            let b = s.buffer().unwrap();
+            let tai = b
+                .iter_meta::<gst::ReferenceTimestampMeta>()
+                .find(|m| m.reference().can_intersect(&tai_caps))
+                .map(|m| m.timestamp().nseconds())
+                .unwrap();
+            (b.pts().unwrap().nseconds() as i64, tai)
+        })
+    };
+    picture(gst::ClockTime::from_seconds(20)).expect("a first picture");
+    let tl = crate::blocks::builtin::mediaplayer::replay::timeline::get_or_create(flow_id, "g");
+    let mut events = tl.subscribe();
+    let t = |s: i64| serde_json::json!({"t": (SOURCE_BASE + s * S).to_string()});
+    let command = |json: serde_json::Value| parse_command(json).expect("parses");
+    tl.apply(command(serde_json::json!({"cmd": "cue",
+        "in": t(1), "out": t(3), "client_ref": "a"})))
+        .expect("cue");
+    let started = Instant::now();
+    loop {
+        let shown = picture(gst::ClockTime::from_seconds(5));
+        if shown.is_some_and(|(_, tai)| tai == (SOURCE_BASE + S) as u64) {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the cue's in point was not shown"
+        );
+    }
+    let mut next = serde_json::json!({"cmd": "cue_next",
+        "in": t(1), "out": t(2), "source": "b", "client_ref": "b"});
+    for (k, v) in extra.as_object().expect("an object") {
+        next[k] = v.clone();
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(tl.apply_reading(command(next)))
+        .expect("cue_next");
+    let behind = || -> u64 {
+        tl.diagnostics()
+            .angles
+            .iter()
+            .map(|a| a.late_ticks + a.misses)
+            .sum()
+    };
+    let behind_before = behind();
+    let tick = 40_000_000;
+    let play_rt = tick_rt(tl.now_rt() / tick + 10, 25, 1);
+    tl.apply_at(command(serde_json::json!({"cmd": "play"})).command, play_rt)
+        .expect("play");
+    assert!(
+        tl.now_rt() < play_rt,
+        "the runner took over 0.4 s to apply play"
+    );
+
+    let end = play_rt + PLAYED_NS;
+    let first = audio::sample_of(play_rt);
+    let mut heard = vec![f32::NAN; audio::sample_of(PLAYED_NS) as usize];
+    let mut peak = 0.0f32;
+    let mut pictures = Vec::new();
+    let mut seen = Vec::new();
+    let (mut video_done, mut audio_done) = (false, false);
+    let started = Instant::now();
+    // Until both outputs are past the end and all three events are here.
+    while !(video_done && audio_done && seen.len() >= 3) {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "not played out: video {}, audio {}, events {:?}",
+            video_done,
+            audio_done,
+            seen
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        while let Some((pts, tai)) = picture(gst::ClockTime::ZERO) {
+            video_done |= pts >= end;
+            if (play_rt..end).contains(&pts) {
+                pictures.push(((pts - play_rt) as u64, tai));
+            }
+        }
+        for (pts, samples) in drain(&asink) {
+            audio_done |= pts as i64 >= end;
+            let at = audio::sample_of(pts as i64) - first;
+            for (i, frame) in samples.as_chunks::<CHANNELS>().0.iter().enumerate() {
+                let slot = usize::try_from(at + i as i64)
+                    .ok()
+                    .and_then(|n| heard.get_mut(n));
+                if let Some(slot) = slot {
+                    *slot = frame[0];
+                    peak = peak.max(frame[0].abs()).max(frame[1].abs());
+                }
+            }
+        }
+        while let Ok(ev) = events.try_recv() {
+            match ev.kind {
+                ReplayEventKind::ItemStarted { at, .. } => {
+                    seen.push(("item_started", ev.client_ref, at));
+                }
+                ReplayEventKind::Ended { at } => seen.push(("ended", ev.client_ref, at)),
+                ReplayEventKind::SourceFailed { error, .. } => panic!("switch failed: {}", error),
+                _ => {}
+            }
+        }
+    }
+    let behind = behind() - behind_before;
+    pipeline.set_state(gst::State::Null).unwrap();
+    bus.disconnect(handler);
+    Played {
+        out: Export {
+            video: pictures,
+            audio: heard,
+            peak,
+        },
+        events: seen,
+        behind,
+    }
+}
+
+/// [`play_once`], again while the runner fell behind or the audio read at
+/// `points` has a gap, three times at most.
+fn play(root: &Path, extra: &serde_json::Value, points: &[usize]) -> Played {
+    let whole = |p: &Played| points.iter().all(|ms| p.has_audio_at(*ms));
+    let mut played = play_once(root, extra);
+    for _ in 0..2 {
+        if played.behind == 0 && whole(&played) {
+            break;
+        }
+        played = play_once(root, extra);
+    }
+    assert!(whole(&played), "audio is missing at {:?} ms", points);
+    played
+}
+
+/// The same two clips of two sources give the same levels played and
+/// exported. Both are laid out from the start of the first clip (the export's
+/// sample 0, the tick `play` was applied on), so the boundary is at 2000 ms in
+/// both. Tolerance: each clip's gain within 0.08 of the export's, which is
+/// what the export's own levels are checked to.
+#[test]
+fn a_player_and_an_export_give_the_same_levels() {
+    let Some(root) = sources(0.5) else {
+        return;
+    };
+    let root = root.path();
+    // (ms, gain of the outgoing clip, of the incoming one)
+    type Levels = [(usize, f64, f64); 3];
+    #[rustfmt::skip]
+    let cases: [(&str, i64, Levels); 5] = [
+        ("mix",      0,   [(1920, 0.988, 0.156), (2000, 0.707, 0.707), (2080, 0.156, 0.988)]),
+        ("fade_in",  0,   [(1920, 0.0, 0.1),     (2000, 0.0, 0.5),     (2080, 0.0, 0.9)]),
+        ("fade_out", 0,   [(1920, 0.9, 0.0),     (2000, 0.5, 0.0),     (2080, 0.1, 0.0)]),
+        ("v_fade",   0,   [(1920, 0.8, 0.0),     (2000, 0.0, 0.0),     (2080, 0.0, 0.8)]),
+        ("mix",      150, [(2070, 0.988, 0.156), (2150, 0.707, 0.707), (2230, 0.156, 0.988)]),
+    ];
+    for (kind, offset_ms, levels) in cases {
+        let what = format!("{} at offset {} ms", kind, offset_ms);
+        let transition = serde_json::json!({"type": kind, "duration_ms": 200,
+            "offset_ms": offset_ms, "curve": "equal_power"});
+        let exported = export(
+            root,
+            &format!(
+                r#"[{{"in": "1800000001:0", "out": "1800000003:0"}},
+                    {{"in": "1800000001:0", "out": "1800000002:0", "source": "b",
+                      "transition": {transition}}}]"#
+            ),
+        );
+        // Where each clip plays alone, then the transition.
+        let points = [1500, 2500, levels[0].0, levels[1].0, levels[2].0];
+        let extra = serde_json::json!({ "transition": transition });
+        let played = play(root, &extra, &points);
+        let (a, b) = (exported.tone(1500, HZ_A), exported.tone(2500, HZ_B));
+        assert!(a > 0.3 && b > 0.3, "{what}: tones {a} and {b}");
+        for (ms, old, new) in levels {
+            exported.assert_gain(ms, HZ_A, a, old, &what);
+            exported.assert_gain(ms, HZ_B, b, new, &what);
+        }
+        for ms in points {
+            for (hz, reference) in [(HZ_A, a), (HZ_B, b)] {
+                let got = played.out.tone(ms, hz) / reference;
+                let want = exported.tone(ms, hz) / reference;
+                assert!(
+                    (got - want).abs() <= 0.08,
+                    "{}: {} Hz at {} ms has gain {:.3} played, {:.3} exported",
+                    what,
+                    hz,
+                    ms,
+                    got,
+                    want
+                );
+            }
+        }
+    }
+}
+
+/// A transition changes the audio only: the pictures shown on each tick and
+/// the times of `item_started` and `ended` are those without one. The sources
+/// have B-frames.
+#[test]
+fn a_transition_leaves_the_pictures_and_the_events_as_they_are() {
+    let Some(root) = sources(0.5) else {
+        return;
+    };
+    let root = root.path();
+    let points = [1950];
+    let plain = play(root, &serde_json::json!({}), &points);
+    let extra = serde_json::json!({"transition":
+        {"type": "mix", "duration_ms": 200, "curve": "equal_power"}});
+    let mixed = play(root, &extra, &points);
+    // The second run did have the transition.
+    let (without, with) = (plain.out.tone(1950, HZ_B), mixed.out.tone(1950, HZ_B));
+    assert!(without < 0.03 && with > 0.1, "{} and {}", without, with);
+
+    // 75 ticks; one a late runner skipped is in neither comparison.
+    let pictures: BTreeMap<u64, u64> = plain.out.video.iter().copied().collect();
+    let mut common = 0;
+    for (pts, tai) in &mixed.out.video {
+        if let Some(want) = pictures.get(pts) {
+            common += 1;
+            assert_eq!(tai, want, "the picture {} ns after play", pts);
+        }
+    }
+    assert!(common >= 65, "only {} pictures to compare", common);
+
+    assert_eq!(mixed.events, plain.events);
+    let what: Vec<(&str, Option<&str>)> = plain
+        .events
+        .iter()
+        .map(|(event, client_ref, _)| (*event, client_ref.as_deref()))
+        .collect();
+    assert_eq!(
+        what,
+        [
+            ("ended", Some("a")),
+            ("item_started", Some("b")),
+            ("ended", Some("b")),
+        ]
+    );
 }
