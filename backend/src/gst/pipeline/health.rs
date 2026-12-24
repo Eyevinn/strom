@@ -283,7 +283,9 @@ fn is_joined(elements: &HashMap<String, gst::Element>, link: &Link) -> bool {
                     return false;
                 };
                 if &element == source {
-                    return pad_fits(&pad.name(), from.pad_name.as_deref());
+                    // Every output of a tee carries the same data.
+                    return element.factory().is_some_and(|f| f.name() == "tee")
+                        || pad_fits(&pad.name(), from.pad_name.as_deref());
                 }
                 if !is_inserted(&element) {
                     return false;
@@ -2146,6 +2148,28 @@ mod tests {
         let detail = failure_detail(&health, "dec").expect("dec must be reported");
         assert!(detail.contains("dec:src"), "{detail}");
         assert!(!detail.contains("auto_tee"), "{detail}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_tee_outputs_into_one_sink_are_one_connection() {
+        let mut flow = fan_out_flow("aconv:sink");
+        flow.elements.retain(|e| e.id != "vconv");
+        flow.elements.push(element(
+            "split",
+            "tee",
+            &[("allow-not-linked", PropertyValue::Bool(true))],
+        ));
+        flow.links = vec![
+            link("src", "split"),
+            link("split:src_%u", "vsink:sink"),
+            link("split:src_1", "vsink:sink"),
+            link("aconv", "asink"),
+        ];
+        let health = health_after_playing(&flow, |manager| {
+            let sink = manager.elements.get("vsink").unwrap();
+            assert!(sink.static_pad("sink").unwrap().is_linked());
+        });
+        assert_eq!(failed_blocks(&health), Vec::<&str>::new(), "{:?}", health);
     }
 
     #[tokio::test(flavor = "multi_thread")]
