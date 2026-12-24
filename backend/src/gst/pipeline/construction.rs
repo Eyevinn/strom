@@ -294,9 +294,6 @@ impl PipelineManager {
 
         // Link elements according to processed links
         debug!("Linking {} elements...", processed_links.links.len());
-        // The declared links that formed, and the ones nothing will retry.
-        let mut formed = std::collections::HashSet::new();
-        let mut refused = Vec::new();
         for (idx, link) in processed_links.links.iter().enumerate() {
             debug!(
                 "Linking {}/{}: {} -> {}",
@@ -324,29 +321,17 @@ impl PipelineManager {
                     // link the flow declares.
                     let block = super::health::owning_block(&declared.to_pad_refs().0.element_id)
                         .to_string();
-                    let declared = Self::unguarded_link(declared, &guarded.guards, &all_links);
-                    refused.push((block, declared, pad_name.to_string()));
+                    manager.unformed_links.record_for_block(
+                        &block,
+                        &Self::unguarded_link(declared, &guarded.guards, &all_links),
+                        pad_name,
+                        false,
+                    );
                 }
                 // Store as pending link
                 manager.pending_links.push(link.clone());
             } else {
                 info!("Successfully linked: {} -> {}", link.from, link.to);
-                // A hop into a mixer guard does not reach the consumer.
-                let to_element = link.to_pad_refs().1.element_id;
-                if !guarded.guards.contains(&to_element) {
-                    let declared = Self::declared_link(link, &processed_links.tees);
-                    let declared = Self::unguarded_link(declared, &guarded.guards, &all_links);
-                    formed.insert((declared.from, declared.to));
-                }
-            }
-        }
-        // A link declared twice forms once and is refused the second time.
-        // That link is carrying data, so it is not reported.
-        for (block, link, pad_name) in refused {
-            if !formed.contains(&(link.from.clone(), link.to.clone())) {
-                manager
-                    .unformed_links
-                    .record_for_block(&block, &link, &pad_name, false);
             }
         }
         debug!(

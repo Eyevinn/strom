@@ -72,7 +72,7 @@ fn mixer_output_specs(block: &BlockInstance) -> Vec<String> {
 }
 
 /// Whether `name` is one a pad template such as `src_%u` would produce.
-fn name_fits_template(name: &str, template: &str) -> bool {
+pub(super) fn name_fits_template(name: &str, template: &str) -> bool {
     let Some((prefix, conversion)) = template.split_once('%') else {
         return name == template;
     };
