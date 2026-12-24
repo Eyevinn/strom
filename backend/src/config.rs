@@ -1,6 +1,7 @@
 //! Configuration management.
 
 use crate::paths::{DataPaths, PathConfig};
+use crate::turn_credentials::{self, TurnAuth};
 use figment::{
     providers::{Format, Serialized, Toml},
     Figment,
@@ -99,6 +100,16 @@ struct ServerConfig {
     ice_servers: Vec<String>,
     #[serde(default = "default_ice_transport_policy")]
     ice_transport_policy: String,
+    /// Secret shared with the TURN server, for time-limited credentials.
+    /// Several may be given, separated by whitespace; the first one is used.
+    #[serde(default)]
+    turn_auth_secret: Option<String>,
+    /// Lifetime of a credential handed to API clients.
+    #[serde(default)]
+    turn_credential_ttl_seconds: Option<u64>,
+    /// Lifetime of a credential used by Strom's own pipelines.
+    #[serde(default)]
+    turn_server_credential_ttl_seconds: Option<u64>,
     /// CORS allowed origins. If empty, allows any origin.
     #[serde(default)]
     cors_allowed_origins: Vec<String>,
@@ -242,6 +253,7 @@ const SCALAR_ENV_VARS: &[(&str, &str)] = &[
         "STROM_SERVER_ICE_TRANSPORT_POLICY",
         "server.ice_transport_policy",
     ),
+    ("STROM_TURN_AUTH_SECRET", "server.turn_auth_secret"),
     ("STROM_TLS_CERT", "server.tls_cert"),
     ("STROM_TLS_KEY", "server.tls_key"),
     ("STROM_STORAGE_DATABASE_URL", "storage.database_url"),
@@ -319,6 +331,8 @@ pub struct Config {
     /// "all" (default) = use all candidate types (host, srflx, relay)
     /// "relay" = only use TURN relay candidates
     pub ice_transport_policy: String,
+    /// Mints credentials for TURN URLs that have none. `None` without a secret.
+    pub turn_auth: Option<TurnAuth>,
     /// SAP multicast addresses to listen on and announce to.
     /// Default: ["239.255.255.255", "224.2.127.254"] (AES67 + global scope)
     pub sap_multicast_addresses: Vec<String>,
@@ -452,6 +466,9 @@ impl Config {
                 port: strom_types::DEFAULT_PORT,
                 ice_servers: default_ice_servers(),
                 ice_transport_policy: default_ice_transport_policy(),
+                turn_auth_secret: None,
+                turn_credential_ttl_seconds: None,
+                turn_server_credential_ttl_seconds: None,
                 cors_allowed_origins: Vec::new(),
                 tls_cert: None,
                 tls_key: None,
@@ -619,6 +636,26 @@ impl Config {
             figment = figment.merge(Serialized::default("debug.fault_injection", enabled));
         }
 
+        // 4i. TURN credential lifetimes, named explicitly for the same reason.
+        for (var, key) in [
+            (
+                "STROM_TURN_CREDENTIAL_TTL",
+                "server.turn_credential_ttl_seconds",
+            ),
+            (
+                "STROM_TURN_SERVER_CREDENTIAL_TTL",
+                "server.turn_server_credential_ttl_seconds",
+            ),
+        ] {
+            if let Some(value) = strom_types::env::var_opt(var) {
+                let secs: u64 = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("{var} is not a number: {value}"))?;
+                figment = figment.merge(Serialized::default(key, secs));
+            }
+        }
+
         // 5. Merge CLI arguments (highest priority)
         if let Some(ref cert) = tls_cert {
             figment = figment.merge(Serialized::default("server.tls_cert", cert));
@@ -678,6 +715,19 @@ impl Config {
             include_high_frequency_events: config_file.logging.include_high_frequency_events,
             ice_servers: normalize_ice_servers(config_file.server.ice_servers),
             ice_transport_policy: config_file.server.ice_transport_policy,
+            turn_auth: TurnAuth::from_settings(
+                config_file.server.turn_auth_secret.as_deref(),
+                positive(
+                    "server.turn_credential_ttl_seconds",
+                    config_file.server.turn_credential_ttl_seconds,
+                    turn_credentials::DEFAULT_CLIENT_TTL_SECS,
+                )?,
+                positive(
+                    "server.turn_server_credential_ttl_seconds",
+                    config_file.server.turn_server_credential_ttl_seconds,
+                    turn_credentials::DEFAULT_SERVER_TTL_SECS,
+                )?,
+            ),
             sap_multicast_addresses: config_file.discovery.sap_multicast_addresses,
             cors_allowed_origins: config_file.server.cors_allowed_origins,
             tls_cert: non_blank_path(config_file.server.tls_cert),
@@ -1211,6 +1261,64 @@ data_dir = "{}"
             config.ice_servers[1],
             "turn:user:pass@turn.example.com:3478"
         );
+    }
+
+    /// Clears the TURN credential variables for the duration of a test.
+    fn clear_turn_env() -> [EnvGuard; 3] {
+        [
+            EnvGuard::remove("STROM_TURN_AUTH_SECRET"),
+            EnvGuard::remove("STROM_TURN_CREDENTIAL_TTL"),
+            EnvGuard::remove("STROM_TURN_SERVER_CREDENTIAL_TTL"),
+        ]
+    }
+
+    /// The expiry, in seconds from now, of what `auth` hands to a client and
+    /// to a pipeline.
+    fn turn_lifetimes(auth: &TurnAuth) -> (u64, u64) {
+        let epoch = std::time::UNIX_EPOCH;
+        let client = auth
+            .client_ice_server("turn:turn.example.com:3478", epoch)
+            .and_then(|s| s.username)
+            .expect("minted");
+        let server = auth
+            .pipeline_ice_servers(&["turn:turn.example.com:3478".to_string()], epoch)
+            .remove(0);
+        let client = client.split_once(':').expect("expiry:id").0;
+        let server = server
+            .strip_prefix("turn:")
+            .and_then(|s| s.split_once("%3A"))
+            .expect("expiry%3Aid")
+            .0;
+        (client.parse().unwrap(), server.parse().unwrap())
+    }
+
+    #[test]
+    #[serial]
+    fn test_turn_auth_env_vars() {
+        let _clear = clear_turn_env();
+        assert!(config_from_env().turn_auth.is_none());
+
+        let _secret = EnvGuard::set("STROM_TURN_AUTH_SECRET", "north south");
+        let auth = config_from_env().turn_auth.expect("secret is set");
+        assert_eq!(turn_lifetimes(&auth), (3600, 30 * 24 * 3600));
+
+        let _client = EnvGuard::set("STROM_TURN_CREDENTIAL_TTL", "120");
+        let _server = EnvGuard::set("STROM_TURN_SERVER_CREDENTIAL_TTL", "240");
+        let auth = config_from_env().turn_auth.expect("secret is set");
+        assert_eq!(turn_lifetimes(&auth), (120, 240));
+    }
+
+    #[test]
+    #[serial]
+    fn test_turn_credential_ttl_zero_is_rejected() {
+        let _clear = clear_turn_env();
+        let _ttl = EnvGuard::set("STROM_TURN_CREDENTIAL_TTL", "0");
+        let temp_dir = TempDir::new().unwrap();
+        let original_dir = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&temp_dir).unwrap();
+        let config = Config::from_figment(None, None, None, None, None, None, None, None, None);
+        let _ = std::env::set_current_dir(original_dir);
+        assert!(config.is_err());
     }
 
     /// Restores an environment variable on drop so a failing assertion cannot

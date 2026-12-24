@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- Strom replay diagnostics page, version 3 (replay API v2) -->
+<!-- Strom replay diagnostics page, version 4 (replay API v2) -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -555,17 +555,14 @@ document.addEventListener('keydown', e => {
 
 // ---- WHEP (jitter buffer target 0) and the mixer's PGM source
 // ICE and TURN servers from Strom's config (STROM_SERVER_ICE_SERVERS), the
-// same /api/ice-servers the WHEP player page uses. Fetched once; if that
-// fails, the connection goes ahead without them (and the next one asks again).
-let iceConfigP = null;
+// same /api/ice-servers the WHEP player page uses. Asked for on every
+// connection, since TURN credentials may expire; if that fails, the connection
+// goes ahead without them.
 function iceConfig() {
-  if (!iceConfigP) {
-    iceConfigP = fetch('/api/ice-servers')
-      .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
-      .then(c => ({ iceServers: Array.isArray(c.ice_servers) ? c.ice_servers : [], iceTransportPolicy: c.ice_transport_policy === 'relay' ? 'relay' : 'all' }))
-      .catch(err => { console.warn('ICE servers unavailable:', err.message); iceConfigP = null; return { iceServers: [], iceTransportPolicy: 'all' }; });
-  }
-  return iceConfigP;
+  return fetch('/api/ice-servers')
+    .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+    .then(c => ({ iceServers: Array.isArray(c.ice_servers) ? c.ice_servers : [], iceTransportPolicy: c.ice_transport_policy === 'relay' ? 'relay' : 'all' }))
+    .catch(err => { console.warn('ICE servers unavailable:', err.message); return { iceServers: [], iceTransportPolicy: 'all' }; });
 }
 async function whep(video, endpointId, nAudio) {
   const pc = new RTCPeerConnection(await iceConfig());
