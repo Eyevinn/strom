@@ -297,10 +297,10 @@ async fn flow_requests_and_pad_properties_are_logged_without_secrets() {
 
     // Stored, never started.
     let stored = flow_with_secrets();
-    create_flow(State(state.clone()), JsonBody(stored.clone()))
+    let _ = create_flow(State(state.clone()), JsonBody(stored.clone()))
         .await
         .expect("create");
-    update_flow(
+    let _ = update_flow(
         State(state.clone()),
         Path(stored.id),
         JsonBody(stored.clone()),
@@ -309,7 +309,7 @@ async fn flow_requests_and_pad_properties_are_logged_without_secrets() {
     .expect("update");
     let mut flow_properties = stored.properties.clone();
     flow_properties.description = Some("https://example.com/?token=hunter2-desc".to_string());
-    update_flow_properties(
+    let _ = update_flow_properties(
         State(state.clone()),
         Path(stored.id),
         JsonBody(UpdateFlowPropertiesRequest {
@@ -335,7 +335,7 @@ async fn flow_requests_and_pad_properties_are_logged_without_secrets() {
         from: "src:src".to_string(),
         to: "sink:sink".to_string(),
     }];
-    create_flow(State(state.clone()), JsonBody(running.clone()))
+    let _ = create_flow(State(state.clone()), JsonBody(running.clone()))
         .await
         .expect("create");
     state.start_flow(&running.id).await.expect("start");
@@ -346,7 +346,7 @@ async fn flow_requests_and_pad_properties_are_logged_without_secrets() {
     )
     .await;
     state.stop_flow(&running.id).await.expect("stop");
-    updated.expect("live update");
+    let _ = updated.expect("live update");
 
     let logs = logs.text();
     for line in [
