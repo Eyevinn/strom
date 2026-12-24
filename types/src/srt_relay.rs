@@ -243,11 +243,40 @@ fn rewrite_secret_params(uri: &str, keys: &[&str], mask: Option<&str>) -> String
     }
 }
 
+/// Whether an authority without userinfo is plainly a host: a name with a
+/// dot, `localhost` or a bracketed IPv6 address, with a numeric port if any.
+fn is_plain_host(authority: &str) -> bool {
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => (host, port),
+        _ => (authority, ""),
+    };
+    let named = host.contains('.')
+        || host.eq_ignore_ascii_case("localhost")
+        || (host.starts_with('[') && host.ends_with(']'));
+    named && port.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// For what follows `scheme://` when its last `@` is in the path, behind a
+/// plain host: where that host starts (`0` without userinfo). `None` when the
+/// `@` may end a userinfo, such as a password with a raw `/`.
+pub fn host_start_before_path_at(rest: &str) -> Option<usize> {
+    let at = rest.rfind('@')?;
+    let before = &rest[..at];
+    if before.contains(['?', '#']) {
+        return None;
+    }
+    let (authority, _) = before.split_once('/')?;
+    let start = authority.rfind('@').map_or(0, |at| at + 1);
+    is_plain_host(&authority[start..]).then_some(start)
+}
+
 /// Replace the userinfo of an `srt://` URI with `***`. SRT takes no
 /// credentials there, but people write them. It runs to the last `@` before
-/// the query. An `@` in the query of a URI whose address is not a plain
-/// `host[:port]` means a password with a raw `?`: then nothing but the scheme
-/// is kept. An `srt+relay://` URI is left alone: its `@` names the relay.
+/// the query, unless that `@` is in a path behind a plain host
+/// ([`host_start_before_path_at`]). An `@` in the query of a URI whose address
+/// is not a plain `host[:port]` means a password with a raw `?`: then nothing
+/// but the scheme is kept. An `srt+relay://` URI is left alone: its `@` names
+/// the relay.
 fn redact_srt_userinfo(uri: &str) -> String {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return uri.to_string();
@@ -256,6 +285,11 @@ fn redact_srt_userinfo(uri: &str) -> String {
         return uri.to_string();
     }
     let (address, query) = rest.split_at(rest.find('?').unwrap_or(rest.len()));
+    match host_start_before_path_at(address) {
+        Some(0) => return uri.to_string(),
+        Some(host) => return format!("{scheme}://***@{}{query}", &address[host..]),
+        None => {}
+    }
     match address.rfind('@') {
         Some(0) => uri.to_string(),
         Some(at) => format!("{scheme}://***{}{query}", &address[at..]),
@@ -825,7 +859,12 @@ mod tests {
             ),
             ("SRT://user:p@ss/w@example.com:1", "SRT://***@example.com:1"),
             ("srt://user:pa?ss@example.com:9000", "srt://***"),
+            (
+                "srt://user:hunter2@example.com:9000/a@2x",
+                "srt://***@example.com:9000/a@2x",
+            ),
             // Not userinfo.
+            ("srt://192.0.2.1:9000/a@2x", "srt://192.0.2.1:9000/a@2x"),
             ("srt://@:9000", "srt://@:9000"),
             (
                 "srt://example.com:9000?mode=caller",

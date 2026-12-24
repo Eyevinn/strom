@@ -111,6 +111,10 @@ fn urls_are_masked() {
             "turn://user:hunter2@example.com:3478",
             "turn://***@example.com:3478",
         ),
+        (
+            "https://user:hunter2@example.com/a@2x/b.mp4",
+            "https://***@example.com/a@2x/b.mp4",
+        ),
         ("user:hunter2@example.com", "***"),
         ("example.com/a?token=hunter2", "***"),
     ] {
@@ -168,6 +172,11 @@ fn what_holds_no_secret_is_unchanged() {
         "rtmp://127.0.0.1:1935",
         "srt://192.0.2.1:9000?mode=caller&latency=120",
         "srt+relay://***",
+        // An `@` in the path is not userinfo.
+        "https://example.com/clip@2x.mp4",
+        "http://192.0.2.1/clips/a@2x/b.mp4",
+        "rtsp://localhost:8554/a@2x",
+        "https://[2001:db8::1]:443/a@2x",
     ] {
         assert_eq!(url(plain), plain);
     }
@@ -267,8 +276,10 @@ fn no_input_panics() {
 }
 
 /// The flow handlers, the pad properties a start applies and a live update
-/// of them.
-#[tokio::test]
+/// of them. All of it runs on this thread, where the log lines are captured:
+/// `PipelineManager::new` needs the multi-threaded runtime for its
+/// `block_in_place`, which does not move the test off its thread.
+#[tokio::test(flavor = "multi_thread")]
 async fn flow_requests_and_pad_properties_are_logged_without_secrets() {
     gst::init().unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -352,8 +363,10 @@ async fn flow_requests_and_pad_properties_are_logged_without_secrets() {
     assert!(!logs.contains("hunter2"), "{logs}");
 }
 
-#[test]
-fn element_property_writes_are_logged_without_secrets() {
+// `PipelineManager::new` needs the multi-threaded runtime. The writes are
+// synchronous, so they log on this thread, where the lines are captured.
+#[tokio::test(flavor = "multi_thread")]
+async fn element_property_writes_are_logged_without_secrets() {
     gst::init().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut flow = Flow::new("element");
@@ -500,10 +513,7 @@ async fn media_player_logs_its_uris_without_secrets() {
     ])
     .to_string();
     let flow_id = uuid::Uuid::new_v4();
-    let props = properties(&[
-        ("playlist", &playlist),
-        ("_flow_id", &flow_id.to_string()),
-    ]);
+    let props = properties(&[("playlist", &playlist), ("_flow_id", &flow_id.to_string())]);
     let ctx = BlockBuildContext::new(vec![], "all".to_string());
     let (logs, _guard) = capture();
 

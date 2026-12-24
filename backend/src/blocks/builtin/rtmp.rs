@@ -1164,7 +1164,8 @@ mod tests {
 
     #[test]
     fn a_location_with_no_host_is_refused() {
-        let err = parse_rtmp_location("rtmps:///live/hunter2").expect_err("must be refused");
+        // A path of one segment: the whole of it may be the key.
+        let err = parse_rtmp_location("rtmps:///hunter2").expect_err("must be refused");
         assert!(!err.contains("hunter2"), "{}", err);
     }
 
@@ -1210,10 +1211,7 @@ mod tests {
     /// A bare host has no path, so there is nothing to mask and nothing to invent.
     #[test]
     fn a_location_with_no_path_is_left_alone() {
-        assert_eq!(
-            rtmp_url("rtmps://example.com"),
-            "rtmps://example.com"
-        );
+        assert_eq!(rtmp_url("rtmps://example.com"), "rtmps://example.com");
     }
 
     /// A password containing an `@` would defeat a naive split on the first one.
@@ -1240,11 +1238,7 @@ mod tests {
     #[test]
     fn a_credentialed_url_with_a_mistyped_scheme_is_refused_without_echoing_the_secret() {
         let raw = "rtmp:/user:pass@host/live/key";
-        assert!(
-            !rtmp_url(raw).contains("pass"),
-            "{}",
-            rtmp_url(raw)
-        );
+        assert!(!rtmp_url(raw).contains("pass"), "{}", rtmp_url(raw));
         let err = parse_rtmp_location(raw).expect_err("must be refused");
         assert!(
             !err.contains("pass"),

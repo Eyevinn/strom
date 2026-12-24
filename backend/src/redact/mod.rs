@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 
 use strom_types::flow::FlowProperties;
-use strom_types::srt_relay::redact_srt_uri;
+use strom_types::srt_relay::{host_start_before_path_at, redact_srt_uri};
 use strom_types::{Flow, PropertyValue};
 
 #[cfg(test)]
@@ -124,7 +124,14 @@ pub fn url(raw: &str) -> String {
     if lower == "file" && rest.starts_with('/') {
         return raw.to_string();
     }
-    let Some((user, rest)) = split_userinfo(rest) else {
+    // An `@` in the path behind a plain host is part of the path: userinfo is
+    // then only what the authority holds. Not for RTMP, whose path is a key.
+    let split = match host_start_before_path_at(rest) {
+        Some(0) => Some(("", rest)),
+        Some(host) => Some(("***@", &rest[host..])),
+        None => split_userinfo(rest),
+    };
+    let Some((user, rest)) = split else {
         return format!("{scheme}://{MASK}");
     };
     let end = rest.find(['?', '#']).unwrap_or(rest.len());
