@@ -34,8 +34,8 @@ use super::backoff::{worth_warning, Backoff};
 use super::cache::Hold;
 use super::cache::{by_urgency, within_budget, Fetcher, SegmentStore};
 use super::decode::{
-    caps_frame_rate, choose_memory, decode_timeout, map_to_grid, origin_pts, pick_decoder,
-    DecodeError, FrameMemory, PipelineThreads, SegmentDecoder, AUDIO_PREROLL,
+    caps_frame_rate, choose_memory, decode_timeout, demux_bytes, map_to_grid, origin_pts,
+    pick_decoder, DecodeError, FrameMemory, PipelineThreads, SegmentDecoder, AUDIO_PREROLL,
 };
 use super::source::{Segment, SourceIndex};
 
@@ -65,9 +65,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use strom_types::replay::ReplayTransition;
 use tracing::{debug, info, warn};
 
 mod lane;
+mod transitions;
 
 pub use lane::SWITCH_TIMEOUT;
 use lane::{Lane, Lanes, Settle, SourceFacts};
@@ -292,6 +294,13 @@ pub struct ExportClip {
     /// The clip's own source, in the player's `source` form; `None` = the
     /// player's source.
     pub source: Option<String>,
+    /// The audio transition into this clip from the one before; `None` = a
+    /// cut. Not used on the first clip.
+    pub transition: Option<ReplayTransition>,
+    /// Fade-in from the in point, ms; used on the first clip only.
+    pub fade_in_ms: i64,
+    /// Fade-out to the out point, ms; used on the last clip only.
+    pub fade_out_ms: i64,
 }
 
 /// What a player outputs: at which rate, and paced how.
@@ -789,6 +798,7 @@ impl ReplayPlayer {
                     container.as_deref(),
                     audio_ids.as_ref(),
                     o,
+                    preroll_bytes(lane, seg),
                 );
                 if !clips.is_empty() {
                     let mut store = lock(&lane.decoded);
@@ -831,7 +841,9 @@ impl ReplayPlayer {
     /// The audio of `seg` as one clip per track on the timeline, decoded from
     /// the same bytes as its picture; none when the segment has no audio or it
     /// did not decode (the reason is logged at debug level). `origin` is the
-    /// PTS the segment's picture times start from.
+    /// PTS the segment's picture times start from, `previous` the bytes of
+    /// the segment before it (see [`preroll_bytes`]).
+    #[allow(clippy::too_many_arguments)]
     fn decode_audio_clips(
         &self,
         lane: &Arc<Lane>,
@@ -840,6 +852,7 @@ impl ReplayPlayer {
         container: Option<&str>,
         ids: Option<&Arc<super::track_ids::TrackIds>>,
         origin: u64,
+        previous: Option<Arc<Vec<u8>>>,
     ) -> Vec<AudioClip> {
         let timeout = decode_timeout(seg.duration_ns());
         let fail = |e: DecodeError| {
@@ -885,29 +898,19 @@ impl ReplayPlayer {
             );
         }
         let frames = demuxed.tracks;
-        // The end of the segment before it, when it is at hand and ends
-        // where this one starts: the decoder's overlap.
-        let preroll = {
-            const SLACK: i64 = 100_000_000;
-            let store = lane.store();
-            let prev = store
-                .segments_in(seg.start_ns - SLACK, seg.start_ns)
-                .into_iter()
-                .filter(|s| s.start_ns < seg.start_ns && (s.end_ns - seg.start_ns).abs() <= SLACK)
-                .max_by_key(|s| s.start_ns);
-            prev.and_then(|p| store.bytes(p.start_ns))
-                .and_then(|b| {
-                    super::decode::demux_audio(b, container, timeout, &self.threads, ids.cloned())
-                        .ok()
-                })
-                .map(|d| {
-                    d.tracks
-                        .iter()
-                        .map(|f| f[f.len().saturating_sub(AUDIO_PREROLL)..].to_vec())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
+        // The end of the segment before it: the decoder's overlap.
+        let preroll = previous
+            .and_then(|b| {
+                super::decode::demux_audio(b, container, timeout, &self.threads, ids.cloned())
+                    .ok()
+            })
+            .map(|d| {
+                d.tracks
+                    .iter()
+                    .map(|f| f[f.len().saturating_sub(AUDIO_PREROLL)..].to_vec())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let pieces = match super::decode::decode_audio(&preroll, &frames, timeout, &self.threads) {
             Ok(p) => p,
             Err(e) => {
@@ -1467,6 +1470,8 @@ impl ReplayPlayer {
             a.set_caps(Some(&audio_caps()));
             (a.downgrade(), AudioOut::new())
         });
+        // The clips' transitions and fades.
+        let mut shaper = transitions::Shaper::default();
         let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
         let period_ns = grid.frame_ns().ceil() as i64;
         let mut last_frame: Option<i64> = None;
@@ -1515,6 +1520,9 @@ impl ReplayPlayer {
                 od,
                 caps
             );
+            if audio_out.is_some() {
+                self.plan_clip_audio(&mut shaper, n, &applied, k, (on, od))?;
+            }
             let tracks = audio::TrackMask::of(item.audio_tracks.as_deref());
             // As in playback: heard at exactly 1x, silent at any other speed.
             let heard = (applied.speed - 1.0).abs() < 1e-9;
@@ -1563,7 +1571,7 @@ impl ReplayPlayer {
                     let chunk = {
                         let cur = self.current();
                         let d = lock(&cur.decoded);
-                        ao.chunk(
+                        ao.chunk_shaped(
                             &d.audio,
                             rt,
                             duration,
@@ -1572,6 +1580,7 @@ impl ReplayPlayer {
                                 active: heard,
                                 tracks,
                             },
+                            |first, samples| shaper.apply(first, samples),
                         )
                     };
                     self.stats
@@ -1961,6 +1970,19 @@ fn pick_decodes(
         out.push(Arc::clone(s));
     }
     out
+}
+
+/// The bytes of the segment before `seg` in `lane`, when they are at hand and
+/// it ends where `seg` starts.
+fn preroll_bytes(lane: &Lane, seg: &Segment) -> Option<Arc<Vec<u8>>> {
+    const SLACK: i64 = 100_000_000;
+    let store = lane.store();
+    let previous = store
+        .segments_in(seg.start_ns - SLACK, seg.start_ns)
+        .into_iter()
+        .filter(|s| s.start_ns < seg.start_ns && (s.end_ns - seg.start_ns).abs() <= SLACK)
+        .max_by_key(|s| s.start_ns);
+    previous.and_then(|p| store.bytes(p.start_ns))
 }
 
 /// The TAI (group time) a clip starts at, from its in point as an export
@@ -2824,6 +2846,9 @@ mod tests {
             },
             audio_tracks: None,
             source: source.map(str::to_string),
+            transition: None,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
         };
         // A is the player's, B is named by two clips.
         let timeline = super::super::timeline::get_or_create(uuid::Uuid::new_v4(), "g");

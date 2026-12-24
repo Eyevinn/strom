@@ -40,6 +40,9 @@
 //! one player makes one output, which may mix angles through the per-clip
 //! `source` below; to get every angle as its own file, export each with its
 //! own player over the same clip in and out.
+//! A `clips` item may carry an audio `transition` from the clip before it, the
+//! first one a `fade_in_ms` and the last one a `fade_out_ms` (see
+//! [`transition`]).
 //! A `clips` item may name its own `source` (as the player's `source`, in the
 //! same store: the same TAMS gateway and the block's auth, or a local
 //! directory), so one export can mix cameras. The output rate and grid stay
@@ -65,6 +68,7 @@ pub mod source_offsets;
 pub mod still;
 pub mod timeline;
 pub mod track_ids;
+pub mod transition;
 
 use super::bridge::NetworkBuffer;
 use crate::blocks::{
@@ -87,7 +91,9 @@ use strom_types::mediaplayer::{
     PACING_REALTIME, PRIVATE_GROUP_PREFIX, READ_AHEAD_PROPERTY, SOURCE_PROPERTY,
     START_MODE_PROPERTY,
 };
-use strom_types::replay::{ReplayJogGrid, ReplayTarget, MAX_LIVE_MARGIN_SET_MS};
+use strom_types::replay::{
+    check_transition_ms, ReplayJogGrid, ReplayTarget, ReplayTransition, MAX_LIVE_MARGIN_SET_MS,
+};
 use strom_types::{FlowId, PropertyValue};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -328,6 +334,29 @@ struct ClipItem {
     audio_tracks: Option<Vec<u32>>,
     /// The clip's own source, as the player's `source`; absent = the player's.
     source: Option<String>,
+    /// The audio transition into this clip.
+    transition: Option<ReplayTransition>,
+    /// Audio fade-in, ms (first item).
+    fade_in_ms: Option<i64>,
+    /// Audio fade-out, ms (last item).
+    fade_out_ms: Option<i64>,
+}
+
+/// The transition and fades of a [`ClipItem`], within their limits.
+fn checked_transition(
+    clip: &mut player::ExportClip,
+    transition: Option<ReplayTransition>,
+    fade_in_ms: Option<i64>,
+    fade_out_ms: Option<i64>,
+) -> Result<(), String> {
+    if let Some(t) = &transition {
+        t.validate()?;
+    }
+    clip.transition = transition;
+    clip.fade_in_ms = fade_in_ms.unwrap_or(0);
+    check_transition_ms("fade_in_ms", clip.fade_in_ms)?;
+    clip.fade_out_ms = fade_out_ms.unwrap_or(0);
+    check_transition_ms("fade_out_ms", clip.fade_out_ms)
 }
 
 /// A time reference as an instant, with whether it was given as UTC: two
@@ -391,6 +420,9 @@ fn validated_clip(
         },
         audio_tracks,
         source,
+        transition: None,
+        fade_in_ms: 0,
+        fade_out_ms: 0,
     })
 }
 
@@ -412,6 +444,10 @@ fn clips_from_json(json: &str) -> Result<Vec<player::ExportClip>, String> {
                 i.audio_tracks,
                 i.source,
             )
+            .and_then(|mut clip| {
+                checked_transition(&mut clip, i.transition, i.fade_in_ms, i.fade_out_ms)?;
+                Ok(clip)
+            })
             .map_err(|e| format!("{} item {}: {}", CLIPS_PROPERTY, n, e))
         })
         .collect()
@@ -778,6 +814,8 @@ pub(crate) fn skip_for_missing_elements(what: &str) {
 
 #[cfg(test)]
 mod tests {
+    mod transitions;
+
     use super::*;
 
     #[test]
@@ -3335,6 +3373,20 @@ mod tests {
         (fps, secs): (u32, u64),
         missing: &[(usize, std::ops::Range<u64>)],
     ) -> Option<()> {
+        let size = (width, height);
+        write_av_segments_volume(root, dir, hz, size, (fps, secs), missing, 0.5)
+    }
+
+    /// The same with the sine at `volume`.
+    fn write_av_segments_volume(
+        root: &std::path::Path,
+        dir: &str,
+        hz: u32,
+        (width, height): (u32, u32),
+        (fps, secs): (u32, u64),
+        missing: &[(usize, std::ops::Range<u64>)],
+        volume: f64,
+    ) -> Option<()> {
         const BASE: i64 = 1_800_000_000_000_000_000;
         let per_segment = u64::from(fps) * secs;
         let segment_ns = secs as i64 * 1_000_000_000;
@@ -3419,7 +3471,7 @@ mod tests {
         let aac_frames = (4 * secs * 48_000).div_ceil(1024) + 2;
         let audio = collect(&format!(
             "audiotestsrc num-buffers={aac_frames} samplesperbuffer=1024 wave=sine freq={hz} \
-                 volume=0.5 ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! \
+                 volume={volume} ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! \
                  audio/mpeg,mpegversion=4,stream-format=adts ! appsink name=sink sync=false"
         ));
         // GOPs: from each picture that is not a delta unit.

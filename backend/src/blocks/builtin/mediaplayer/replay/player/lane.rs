@@ -437,7 +437,7 @@ impl ReplayPlayer {
     /// A lane for `source`, not started, reading into stats of its own (so
     /// the group sees the shown source's extent, grid and index until it is
     /// shown). The trim is the new source's (else the player's own).
-    fn new_lane(
+    pub(super) fn new_lane(
         &self,
         source: OpenedSource,
         client_ref: Option<String>,
