@@ -202,6 +202,14 @@ render sizes rather than a bigger GPU.
   only: Intel's hardware Media Foundation encoders (`mfh264enc`, `mfh265enc`, `mfvp9enc`) are
   not affected by it, and were not seen to crash in #1163. To disable them as well, set
   `GST_PLUGIN_FEATURE_RANK=mfh264enc:0,mfh265enc:0,mfvp9enc:0`.
+- **Intel Battlemage on Linux encodes H.264 with Quick Sync, not VA-API.** With `vah264enc`
+  the iHD driver gives wrong colours at 720p and other heights that are not a multiple of 32
+  ([intel/media-driver#2120](https://github.com/intel/media-driver/issues/2120),
+  [issue #1719](https://github.com/Eyevinn/strom/issues/1719)). Strom therefore raises
+  `qsvh264enc` to rank 257 on a Battlemage GPU, which needs GStreamer's `qsv` plugin and the
+  Intel oneVPL GPU runtime; without them `vah264enc` is used as before. A rank you set for
+  `qsvh264enc` in `GST_PLUGIN_FEATURE_RANK` is left alone, and `STROM_QSV=off` disables it.
+  H.265, AV1 and other Intel GPUs are unchanged.
 - **Platforms**: on WSL2 NVENC works but CUDA-GL interop does not (the D3D layer blocks it); on
   macOS there is no NVENC/NVDEC at all, only VideoToolbox.
 - **Encoder/decoder engine utilisation is not reported** by Strom's system monitor, which covers

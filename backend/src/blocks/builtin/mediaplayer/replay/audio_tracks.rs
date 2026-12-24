@@ -130,6 +130,20 @@ impl TrackRouter {
         period_ns: i64,
         want: Want,
     ) -> Vec<Option<Chunk>> {
+        self.chunks_shaped(store, rt_ns, period_ns, want, |_, _, _| false)
+    }
+
+    /// [`Self::chunks`] with `shape` run on each pad's samples: the pad's
+    /// number, the first sample's number and the samples (see
+    /// [`AudioOut::chunk_shaped`]).
+    pub fn chunks_shaped(
+        &mut self,
+        store: &AudioStore,
+        rt_ns: i64,
+        period_ns: i64,
+        want: Want,
+        mut shape: impl FnMut(usize, i64, &mut [f32]) -> bool,
+    ) -> Vec<Option<Chunk>> {
         self.pads
             .iter_mut()
             .enumerate()
@@ -138,7 +152,9 @@ impl TrackRouter {
                     tracks: want.tracks.just(k),
                     ..want
                 };
-                out.chunk(store, rt_ns, period_ns, want)
+                out.chunk_shaped(store, rt_ns, period_ns, want, |first, buf| {
+                    shape(k, first, buf)
+                })
             })
             .collect()
     }
@@ -188,7 +204,7 @@ pub fn note_extra_tracks(block_id: &str, logged: &AtomicBool, pads: usize, clips
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::audio::{ns_of, TrackMask, CHANNELS};
     use super::super::decode::tests::av_tracks_on;
     use super::super::timeline;
@@ -391,12 +407,16 @@ mod tests {
         assert!(e.contains("not supported with pacing=offline"), "{}", e);
     }
 
-    const BASE: i64 = 1_800_000_000_000_000_000;
+    pub(crate) const BASE: i64 = 1_800_000_000_000_000_000;
     const SEGMENTS: i64 = 60;
 
     /// `root/dir`: [`SEGMENTS`] seconds, each the same TS object with one AAC
     /// track per `(channels, Hz)`. `None` without the elements.
-    fn write_source(root: &std::path::Path, dir: &str, tracks: &[(i32, u32)]) -> Option<()> {
+    pub(crate) fn write_source(
+        root: &std::path::Path,
+        dir: &str,
+        tracks: &[(i32, u32)],
+    ) -> Option<()> {
         let spec: Vec<(i32, u32, f32)> = tracks.iter().map(|(c, hz)| (*c, *hz, 0.2)).collect();
         let object = av_tracks_on("mpegtsmux", &spec, true)?;
         let dir = root.join(dir);
@@ -423,9 +443,9 @@ mod tests {
     }
 
     /// What one output gave: each buffer's PTS and interleaved samples.
-    type Heard = Vec<(u64, Vec<f32>)>;
+    pub(crate) type Heard = Vec<(u64, Vec<f32>)>;
 
-    fn drain(sink: &gst_app::AppSink) -> Heard {
+    pub(crate) fn drain(sink: &gst_app::AppSink) -> Heard {
         let mut got = Vec::new();
         while let Some(s) = sink.try_pull_sample(gst::ClockTime::ZERO) {
             // The caps of an audio pad never change.
