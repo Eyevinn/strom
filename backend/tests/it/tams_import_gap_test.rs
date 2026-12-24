@@ -115,6 +115,15 @@ fn write_source(path: &Path, gaps: &[Range<u64>]) {
     let audio_parser = make("aacparse");
     let audio_queue = make("queue");
     let mux = make("mpegtsmux");
+    // The PCR on a PID of its own. On the video, where it goes by default, the
+    // missing frames are a hole in it, and `tsdemux` moves every stream's
+    // timestamps behind the hole (docs/UPSTREAM_NOTES.md).
+    mux.set_property(
+        "prog-map",
+        gst::Structure::builder("program_map")
+            .field("PCR_1", 0x100i32)
+            .build(),
+    );
     let sink = make("filesink");
     // A property, not a launch string (#1434).
     sink.set_property("location", path.to_str().unwrap());
