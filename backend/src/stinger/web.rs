@@ -21,6 +21,7 @@ use strom_types::stinger::{
 use strom_types::PropertyValue;
 
 use super::{ClipPlan, FrameGrid};
+use crate::client_auth::redact_url;
 
 /// How soon after a take a page's first frame must arrive to be trusted as
 /// the start of its animation. See [`web_stinger_start`].
@@ -53,12 +54,12 @@ pub fn check_page_url(url: &str) -> Result<(), String> {
         Some((_, fragment))
             if !fragment.is_empty() && !fragment.starts_with(TAKE_FRAGMENT_PREFIX) =>
         {
-            // The fragment is not named: it can carry a token.
-            Err(
-                "a stinger page's URL cannot have a #fragment: a take sets the fragment \
-                 to trigger the page"
-                    .to_string(),
-            )
+            // The URL can carry a token: scheme, host and path only.
+            Err(format!(
+                "a stinger page's URL cannot have a #fragment ('{}' has one): a take sets \
+                 the fragment to trigger the page",
+                redact_url(url.trim())
+            ))
         }
         _ => Ok(()),
     }
@@ -576,8 +577,9 @@ mod tests {
 
     #[test]
     fn a_page_url_with_a_fragment_is_refused() {
-        let err = check_page_url("https://example.com/graphics/#token=secret").unwrap_err();
-        assert!(err.contains("#fragment"), "{err}");
+        let err =
+            check_page_url("https://example.com/graphics/?key=secret#token=secret").unwrap_err();
+        assert!(err.contains("'https://example.com/graphics/'"), "{err}");
         assert!(!err.contains("secret"), "{err}");
         assert!(check_page_url("https://example.com/graphics/").is_ok());
         assert!(check_page_url("https://example.com/graphics/#").is_ok());

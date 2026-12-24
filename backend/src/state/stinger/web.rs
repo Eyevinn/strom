@@ -20,6 +20,7 @@ use super::{
     err, still_ours, take_on_grid, wait_while_held, AppState, PageContext, Started, RESTARTED,
 };
 use crate::blocks::builtin::html_input;
+use crate::client_auth::redact_url;
 use crate::gst::pipeline::PipelineError;
 use crate::stinger::web::{
     check_page_url, take_fragment, web_first_output_frame, WebAnchor, WebStart, WebStingerSettings,
@@ -84,11 +85,11 @@ impl PageContext {
             )));
         }
         match expected_file {
-            // Neither URL is named: a page URL can carry a token.
+            // A page URL can carry a token: scheme, host and path only.
             Some(want) if want != self.configured_url() => Err(PipelineError::Conflict(format!(
-                "the stinger page of HTML Input {} has changed: reload the stinger state \
-                 and take again",
-                self.source_block_id
+                "the stinger page is now '{}', not '{}' (queries and fragments are not shown)",
+                redact_url(&self.configured_url()),
+                redact_url(want)
             ))),
             _ => Ok(()),
         }
@@ -449,23 +450,28 @@ mod tests {
     }
 
     #[test]
-    fn a_take_of_a_replaced_page_does_not_echo_either_url() {
+    fn a_take_of_a_replaced_page_shows_neither_urls_secrets() {
         let page = PageContext {
             source_block_id: "page-input".to_string(),
             properties: HashMap::from([(
                 "url".to_string(),
-                PropertyValue::String("https://example.com/new?token=new-secret".to_string()),
+                PropertyValue::String(
+                    "https://user:pw-secret@example.com/new?token=new-secret".to_string(),
+                ),
             )]),
             preroll_ms: 0,
             matte_supported: false,
         };
         let err = page
-            .check_take(None, Some("https://example.com/old?token=old-secret"))
+            .check_take(
+                None,
+                Some("https://example.com/old?token=old-secret#frag-secret"),
+            )
             .unwrap_err();
         assert!(matches!(err, PipelineError::Conflict(_)), "{err}");
         let message = err.to_string();
-        assert!(message.contains("page-input"), "{message}");
+        assert!(message.contains("'https://example.com/new'"), "{message}");
+        assert!(message.contains("'https://example.com/old'"), "{message}");
         assert!(!message.contains("secret"), "{message}");
-        assert!(!message.contains("example.com"), "{message}");
     }
 }
