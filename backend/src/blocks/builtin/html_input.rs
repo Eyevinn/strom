@@ -471,7 +471,11 @@ pub fn try_apply_live_url(
         Err(reason) => return Some(Err(reason)),
     };
     crate::cef_pages::load_url(element, &url);
-    info!("Loaded {} into HTML source {}", url, element_id);
+    info!(
+        "Loaded {} into HTML source {}",
+        crate::redact::url(&url),
+        element_id
+    );
     Some(Ok(()))
 }
 
@@ -930,6 +934,7 @@ fn html_input_definition() -> BlockDefinition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gstreamer::glib;
 
     fn props(pairs: &[(&str, PropertyValue)]) -> HashMap<String, PropertyValue> {
         pairs
@@ -1263,6 +1268,67 @@ mod tests {
             .is_none(),
             "an element that is not a block's cefsrc is left to the generic path"
         );
+    }
+
+    /// Stands in for a `cefsrc` element: a live write only touches its `url`.
+    mod url_element {
+        use gstreamer as gst;
+        use gstreamer::glib;
+        use gstreamer::prelude::*;
+        use gstreamer::subclass::prelude::*;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        pub struct Imp {
+            url: Mutex<Option<String>>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for Imp {
+            const NAME: &'static str = "StromRedactUrlElement";
+            type Type = UrlElement;
+            type ParentType = gst::Element;
+        }
+
+        impl ObjectImpl for Imp {
+            fn properties() -> &'static [glib::ParamSpec] {
+                static PROPS: std::sync::OnceLock<Vec<glib::ParamSpec>> =
+                    std::sync::OnceLock::new();
+                PROPS.get_or_init(|| vec![glib::ParamSpecString::builder("url").build()])
+            }
+            fn set_property(&self, _id: usize, value: &glib::Value, _pspec: &glib::ParamSpec) {
+                *self.url.lock().unwrap() = value.get().unwrap();
+            }
+            fn property(&self, _id: usize, _pspec: &glib::ParamSpec) -> glib::Value {
+                self.url.lock().unwrap().to_value()
+            }
+        }
+
+        impl GstObjectImpl for Imp {}
+        impl ElementImpl for Imp {}
+
+        glib::wrapper! {
+            pub struct UrlElement(ObjectSubclass<Imp>) @extends gst::Element, gst::Object;
+        }
+    }
+
+    #[test]
+    fn a_live_url_write_is_logged_without_its_token() {
+        gst::init().unwrap();
+        let element: gst::Element = glib::Object::new::<url_element::UrlElement>().upcast();
+        let (logs, _guard) = crate::redact::test_logs::capture();
+
+        let applied = try_apply_live_url(
+            &element,
+            "html1:cefsrc",
+            URL_PROPERTY,
+            &PropertyValue::String("https://example.com/page?token=hunter2".to_string()),
+        );
+
+        assert_eq!(applied, Some(Ok(())));
+        let logs = logs.text();
+        assert!(logs.contains("into HTML source"), "{logs}");
+        assert!(!logs.contains("hunter2"), "{logs}");
     }
 
     #[test]

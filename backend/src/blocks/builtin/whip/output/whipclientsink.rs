@@ -146,7 +146,7 @@ pub(super) fn build_whipclientsink(
 
     debug!(
         "WHIP Output (whipclientsink) configured: endpoint={}, stun={:?}, has_turn={}, ice_transport_policy={}, receiver_report_timeout={:?}",
-        crate::client_auth::redact_url(&whip_endpoint),
+        crate::redact::origin(&whip_endpoint),
         stun_server,
         turn_server.is_some(),
         ice_transport_policy,
