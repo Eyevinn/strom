@@ -1417,11 +1417,13 @@ impl AppState {
             );
         }
         drop(watch);
+        // Only a page take has no player.
+        let name = web::logged_name(&report.file, player.is_none());
         info!(
             "Stinger on {}: {:?} '{}' done: on air {:.0} ms after the take, {}/{} clip frames, {} late, worst margin {:?} ms",
             mixer,
             report.variant,
-            report.file,
+            name,
             report.take_to_air_ms,
             report.frames_arrived,
             report.frames_expected,
@@ -1429,7 +1431,7 @@ impl AppState {
             report.worst_margin_ms.map(|m| m.round())
         );
         if let Some(warning) = &report.warning {
-            warn!("Stinger on {}: '{}': {}", mixer, report.file, warning);
+            warn!("Stinger on {}: '{}': {}", mixer, name, warning);
         }
 
         // Park the clip again, so the next take is instant.
