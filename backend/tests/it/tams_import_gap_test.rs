@@ -1,0 +1,742 @@
+//! Import into TAMS of a file with missing video frames (#1727): in the stored
+//! segments, sound and picture keep the offset they have in the file.
+//!
+//! The flow is the import flow: Media Player (playlist, `eos_at_end`), Video
+//! Format, Video Encoder, Audio Encoder and TAMS Output in MPEG-TS, both in
+//! real time and with the player's `sync` off into an offline TAMS Output.
+//! The file is generated here: a white flash and a beep start together every
+//! second, the video has B-frames, and video frames are left out in two places.
+//!
+//! The offset is measured as in #1701, from each segment's decoded audio: a
+//! browser's `decodeAudioData` places a sample by counting from the start, so
+//! a jump in the audio timestamps does not move it. The same offset by audio
+//! timestamps, and the offset at the Media Player's outputs, are printed to
+//! say which part of the flow moved it.
+
+use crate::common;
+use crate::common::bounded::{run_bounded, Progress};
+use crate::common::media_player::run_glib_main_loop;
+use crate::tams_output_offline_test::{runtime, start_gateway, x264_with_bframes};
+use crate::tams_output_test::ts_timeline::pes_per_pid;
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use std::collections::HashMap;
+use std::io::Write;
+use std::ops::Range;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use strom::blocks::builtin::mediaplayer::{MediaPlayerKey, MEDIA_PLAYER_REGISTRY};
+use strom_types::events::TamsWriteResult;
+use strom_types::{Flow, Link, PropertyValue, StromEvent};
+use tokio::sync::broadcast::error::TryRecvError;
+
+const REQUIRED: &[&str] = &[
+    "appsrc",
+    "appsink",
+    "filesrc",
+    "filesink",
+    "uridecodebin3",
+    "clocksync",
+    "videoconvert",
+    "videoscale",
+    "x264enc",
+    "h264parse",
+    "avdec_h264",
+    "audioconvert",
+    "audioresample",
+    "avenc_aac",
+    "aacparse",
+    "avdec_aac",
+    "mpegtsmux",
+    "tsdemux",
+];
+
+const WIDTH: usize = 320;
+const HEIGHT: usize = 180;
+const FPS: u64 = 50;
+/// 12 s.
+const FRAMES: u64 = 600;
+/// A flash and a beep last 100 ms.
+const FLASH_FRAMES: u64 = 5;
+const RATE: u64 = 48_000;
+const BEEP_LEN: u64 = RATE / 10;
+/// The frames left out in the gap cases: 25 in each place, clear of a flash.
+const GAPS: [Range<u64>; 2] = [110..135, 360..385];
+const VIDEO_PID: u16 = 0x41;
+const AUDIO_PID: u16 = 0x42;
+const TOLERANCE_NS: i64 = 10_000_000;
+/// A sample louder than this is part of a beep.
+const LOUD: u16 = 8_000;
+/// The quiet that comes before a beep's start: 20 ms.
+const QUIET: usize = 960;
+const DEADLINE: Duration = Duration::from_secs(30);
+
+fn frame_ns(frame: u64) -> u64 {
+    frame * 1_000_000_000 / FPS
+}
+
+fn samples_ns(samples: u64) -> u64 {
+    samples * 1_000_000_000 / RATE
+}
+
+/// Write the MPEG-TS file: `FRAMES` frames of video less those in `gaps`, and
+/// unbroken audio of the same length.
+fn write_source(path: &Path, gaps: &[Range<u64>]) {
+    let video_caps = gst::Caps::builder("video/x-raw")
+        .field("format", "I420")
+        .field("width", WIDTH as i32)
+        .field("height", HEIGHT as i32)
+        .field("framerate", gst::Fraction::new(FPS as i32, 1))
+        .build();
+    let audio_caps = gst::Caps::builder("audio/x-raw")
+        .field("format", "S16LE")
+        .field("layout", "interleaved")
+        .field("rate", RATE as i32)
+        .field("channels", 2i32)
+        .field("channel-mask", gst::Bitmask::new(0x3))
+        .build();
+    let appsrc = |caps: &gst::Caps| {
+        gstreamer_app::AppSrc::builder()
+            .caps(caps)
+            .format(gst::Format::Time)
+            .max_bytes(0)
+            .build()
+    };
+    let make = |factory: &str| gst::ElementFactory::make(factory).build().unwrap();
+    let (video, audio) = (appsrc(&video_caps), appsrc(&audio_caps));
+    let video_encoder = x264_with_bframes();
+    let video_parser = make("h264parse");
+    let video_queue = make("queue");
+    let convert = make("audioconvert");
+    let audio_encoder = make("avenc_aac");
+    let audio_parser = make("aacparse");
+    let audio_queue = make("queue");
+    let mux = make("mpegtsmux");
+    let sink = make("filesink");
+    // A property, not a launch string (#1434).
+    sink.set_property("location", path.to_str().unwrap());
+
+    let pipeline = gst::Pipeline::new();
+    let video_chain = [
+        video.upcast_ref::<gst::Element>(),
+        &video_encoder,
+        &video_parser,
+        &video_queue,
+        &mux,
+    ];
+    let audio_chain = [
+        audio.upcast_ref::<gst::Element>(),
+        &convert,
+        &audio_encoder,
+        &audio_parser,
+        &audio_queue,
+    ];
+    pipeline
+        .add_many(video_chain.iter().chain(audio_chain.iter()).copied())
+        .unwrap();
+    pipeline.add(&sink).unwrap();
+    gst::Element::link_many(video_chain).unwrap();
+    gst::Element::link_many(audio_chain).unwrap();
+    audio_queue.link(&mux).unwrap();
+    mux.link(&sink).unwrap();
+
+    let reordered = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&reordered);
+    video_encoder.static_pad("src").unwrap().add_probe(
+        gst::PadProbeType::BUFFER,
+        move |_, info| {
+            if let Some(gst::PadProbeData::Buffer(b)) = info.data.as_ref() {
+                if b.dts().is_some() && b.dts() != b.pts() {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
+
+    pipeline.set_state(gst::State::Playing).unwrap();
+    for frame in (0..FRAMES).filter(|f| !gaps.iter().any(|g| g.contains(f))) {
+        let luma = if frame % FPS < FLASH_FRAMES { 235 } else { 16 };
+        let mut data = vec![128u8; WIDTH * HEIGHT * 3 / 2];
+        data[..WIDTH * HEIGHT].fill(luma);
+        let mut buffer = gst::Buffer::from_mut_slice(data);
+        {
+            let buffer = buffer.get_mut().unwrap();
+            buffer.set_pts(gst::ClockTime::from_nseconds(frame_ns(frame)));
+            buffer.set_duration(gst::ClockTime::from_nseconds(frame_ns(1)));
+        }
+        video.push_buffer(buffer).expect("video appsrc");
+    }
+    video.end_of_stream().expect("video EOS");
+
+    let total = FRAMES / FPS * RATE;
+    let mut at = 0;
+    while at < total {
+        let len = 1024.min(total - at);
+        let mut data = Vec::with_capacity(len as usize * 4);
+        for n in at..at + len {
+            let into = n % RATE;
+            let value = if into < BEEP_LEN {
+                // Cosine: full level from the first sample.
+                let turns = into as f64 * 1_000.0 / RATE as f64;
+                ((turns * std::f64::consts::TAU).cos() * 26_000.0) as i16
+            } else {
+                0
+            };
+            data.extend_from_slice(&value.to_le_bytes());
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut buffer = gst::Buffer::from_mut_slice(data);
+        {
+            let buffer = buffer.get_mut().unwrap();
+            buffer.set_pts(gst::ClockTime::from_nseconds(samples_ns(at)));
+            buffer.set_duration(gst::ClockTime::from_nseconds(samples_ns(len)));
+        }
+        audio.push_buffer(buffer).expect("audio appsrc");
+        at += len;
+    }
+    audio.end_of_stream().expect("audio EOS");
+
+    let msg = pipeline
+        .bus()
+        .unwrap()
+        .timed_pop_filtered(
+            gst::ClockTime::from_seconds(20),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        )
+        .expect("writing the source file finishes");
+    assert!(matches!(msg.view(), gst::MessageView::Eos(_)), "{msg:?}");
+    pipeline.set_state(gst::State::Null).unwrap();
+    assert!(
+        reordered.load(Ordering::SeqCst) > 0,
+        "the source video has no B-frames"
+    );
+}
+
+/// The picture and sound of one stretch of media, on one timeline.
+#[derive(Default)]
+struct Heard {
+    /// Each frame's time and whether it is white.
+    frames: Vec<(i64, bool)>,
+    /// The first channel of the audio, all buffers one after another.
+    samples: Vec<i16>,
+    /// Where each audio buffer starts in `samples`, and its time.
+    buffers: Vec<(usize, i64)>,
+}
+
+impl Heard {
+    /// Where each flash starts.
+    fn flashes(&mut self) -> Vec<i64> {
+        self.frames.sort_unstable();
+        self.frames
+            .windows(2)
+            .filter(|w| !w[0].1 && w[1].1)
+            .map(|w| w[1].0)
+            .collect()
+    }
+
+    /// Where each beep starts, as `(by sample count, by timestamp)`.
+    fn beeps(&self) -> Vec<(i64, i64)> {
+        let Some(&(_, first)) = self.buffers.first() else {
+            return Vec::new();
+        };
+        let mut quiet = 0;
+        let mut found = Vec::new();
+        for (at, sample) in self.samples.iter().enumerate() {
+            if sample.unsigned_abs() <= LOUD {
+                quiet += 1;
+                continue;
+            }
+            if quiet >= QUIET {
+                let counted = first + samples_ns(at as u64) as i64;
+                let n = self.buffers.partition_point(|&(start, _)| start <= at) - 1;
+                let (start, time) = self.buffers[n];
+                found.push((counted, time + samples_ns((at - start) as u64) as i64));
+            }
+            quiet = 0;
+        }
+        found
+    }
+
+    /// Each flash with the beep nearest to it.
+    fn pairs(&mut self) -> Vec<Pair> {
+        let flashes = self.flashes();
+        let beeps = self.beeps();
+        flashes
+            .into_iter()
+            .filter_map(|flash| {
+                let &(counted, stamped) = beeps.iter().min_by_key(|b| (b.0 - flash).abs())?;
+                ((counted - flash).abs() < 500_000_000).then_some(Pair {
+                    at: flash,
+                    counted: counted - flash,
+                    stamped: stamped - flash,
+                })
+            })
+            .collect()
+    }
+}
+
+/// How long after a flash its beep starts.
+#[derive(Clone, Copy, Debug)]
+struct Pair {
+    /// The flash's time.
+    at: i64,
+    /// By counting samples from the start of the audio, as `decodeAudioData`
+    /// places them.
+    counted: i64,
+    /// By the audio timestamps.
+    stamped: i64,
+}
+
+fn running_ns(sample: &gst::Sample) -> i64 {
+    let segment = sample
+        .segment()
+        .and_then(|s| s.downcast_ref::<gst::ClockTime>())
+        .expect("a time segment");
+    let ns = |t: Option<gst::ClockTime>| t.map_or(0, |t| t.nseconds() as i64);
+    let pts = sample.buffer().and_then(|b| b.pts()).expect("a PTS");
+    pts.nseconds() as i64 - ns(segment.start()) - ns(segment.offset()) + ns(segment.base())
+}
+
+/// Demux and decode the MPEG-TS file at `path`.
+fn decode(path: &Path) -> Heard {
+    let pipeline = gst::parse::launch(
+        "filesrc name=src ! tsdemux name=d \
+         d. ! video/x-h264 ! queue ! h264parse ! avdec_h264 ! videoconvert \
+         ! video/x-raw,format=GRAY8 ! appsink name=v sync=false \
+         d. ! audio/mpeg ! queue ! aacparse ! avdec_aac ! audioconvert \
+         ! audio/x-raw,format=S16LE,layout=interleaved,channels=2 ! appsink name=a sync=false",
+    )
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    // `location` as a property, not in the launch string (#1434).
+    pipeline
+        .by_name("src")
+        .unwrap()
+        .set_property("location", path.to_str().unwrap());
+    let appsink = |name: &str| {
+        pipeline
+            .by_name(name)
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap()
+    };
+    let (video, audio) = (appsink("v"), appsink("a"));
+    pipeline.set_state(gst::State::Playing).unwrap();
+
+    let bus = pipeline.bus().unwrap();
+    let deadline = Instant::now() + DEADLINE;
+    let mut heard = Heard::default();
+    while !(video.is_eos() && audio.is_eos()) {
+        assert!(Instant::now() < deadline, "no end of stream from {path:?}");
+        if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
+            panic!("cannot read {path:?} back: {msg:?}");
+        }
+        if let Some(sample) = video.try_pull_sample(gst::ClockTime::from_mseconds(5)) {
+            let map = sample.buffer().unwrap().map_readable().unwrap();
+            let sum: u64 = map.as_slice().iter().map(|&v| u64::from(v)).sum();
+            let white = sum / map.len().max(1) as u64 > 128;
+            heard.frames.push((running_ns(&sample), white));
+        }
+        if let Some(sample) = audio.try_pull_sample(gst::ClockTime::from_mseconds(5)) {
+            let map = sample.buffer().unwrap().map_readable().unwrap();
+            let (frames, _) = map.as_slice().as_chunks::<4>();
+            heard
+                .buffers
+                .push((heard.samples.len(), running_ns(&sample)));
+            heard
+                .samples
+                .extend(frames.iter().map(|f| i16::from_le_bytes([f[0], f[1]])));
+        }
+    }
+    pipeline.set_state(gst::State::Null).unwrap();
+    heard
+}
+
+/// The running time of a buffer on `pad`.
+fn pad_running_ns(pad: &gst::Pad, buffer: &gst::Buffer) -> Option<i64> {
+    let event = pad.sticky_event::<gst::event::Segment>(0)?;
+    let segment = event.segment().downcast_ref::<gst::ClockTime>()?;
+    Some(segment.to_running_time(buffer.pts()?)?.nseconds() as i64)
+}
+
+/// Record what leaves the Media Player, into `heard`. Test-only probes.
+fn tap_player(video: &gst::Pad, audio: &gst::Pad, heard: &Arc<Mutex<Heard>>) {
+    let seen = Arc::clone(heard);
+    video.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        if let Some(gst::PadProbeData::Buffer(buffer)) = info.data.as_ref() {
+            if let (Some(time), Ok(map)) = (pad_running_ns(pad, buffer), buffer.map_readable()) {
+                // The first plane of the decoder's planar YUV is luma.
+                let luma = &map[..map.len().min(WIDTH * HEIGHT)];
+                let sum: u64 = luma.iter().map(|&v| u64::from(v)).sum();
+                let white = sum / luma.len().max(1) as u64 > 128;
+                seen.lock().unwrap().frames.push((time, white));
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+    let seen = Arc::clone(heard);
+    audio.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        let Some(gst::PadProbeData::Buffer(buffer)) = info.data.as_ref() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let (Some(time), Some(caps), Ok(map)) = (
+            pad_running_ns(pad, buffer),
+            pad.current_caps(),
+            buffer.map_readable(),
+        ) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let structure = caps.structure(0).unwrap();
+        let channels = structure.get::<i32>("channels").unwrap_or(2).max(1) as usize;
+        let planar = matches!(structure.get::<&str>("layout"), Ok("non-interleaved"));
+        let values: Vec<i16> = match structure.get::<&str>("format") {
+            Ok("F32LE") => map
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| (f32::from_le_bytes(*b) * 32_767.0) as i16)
+                .collect(),
+            Ok("S16LE") => map
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b))
+                .collect(),
+            // Not read: the tap then reports no beeps.
+            _ => Vec::new(),
+        };
+        let mut heard = seen.lock().unwrap();
+        let start = heard.samples.len();
+        heard.buffers.push((start, time));
+        if planar {
+            let first = &values[..values.len() / channels];
+            heard.samples.extend_from_slice(first);
+        } else {
+            heard.samples.extend(values.iter().step_by(channels));
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+fn block(
+    id: &str,
+    definition: &str,
+    properties: Vec<(&str, PropertyValue)>,
+) -> strom_types::BlockInstance {
+    strom_types::BlockInstance {
+        id: id.to_string(),
+        block_definition_id: definition.to_string(),
+        name: None,
+        properties: properties
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect::<HashMap<_, _>>(),
+        position: strom_types::block::Position { x: 0.0, y: 0.0 },
+        runtime_data: None,
+        computed_external_pads: None,
+    }
+}
+
+/// The import flow. `offline`: the player unpaced and TAMS Output offline.
+fn import_flow(gateway: &str, offline: bool) -> Flow {
+    let mut flow = Flow::new("tams_import_gap");
+    let mut tams = vec![
+        ("gateway_url", PropertyValue::String(gateway.to_string())),
+        ("container", PropertyValue::String("mpegts".to_string())),
+        ("segment_duration_ms", PropertyValue::UInt(5_000)),
+        ("offline", PropertyValue::Bool(offline)),
+    ];
+    if offline {
+        tams.push((
+            "offline_start_tai",
+            PropertyValue::String("1700000000:0".to_string()),
+        ));
+    }
+    flow.blocks = vec![
+        block(
+            "player",
+            "builtin.media_player",
+            vec![
+                ("decode", PropertyValue::Bool(true)),
+                ("sync", PropertyValue::Bool(!offline)),
+                ("loop_playlist", PropertyValue::Bool(false)),
+                ("eos_at_end", PropertyValue::Bool(true)),
+            ],
+        ),
+        block("format", "builtin.videoformat", vec![]),
+        block("venc", "builtin.videoenc", vec![]),
+        block("aenc", "builtin.audioenc", vec![]),
+        block("tams", "builtin.tams_output", tams),
+    ];
+    flow.links = [
+        ("player:video_out", "format:video_in"),
+        ("format:video_out", "venc:video_in"),
+        ("venc:encoded_out", "tams:video_in_0"),
+        ("player:audio_out", "aenc:audio_in"),
+        ("aenc:encoded_out", "tams:audio_in_0"),
+    ]
+    .into_iter()
+    .map(|(from, to)| Link {
+        from: from.to_string(),
+        to: to.to_string(),
+    })
+    .collect();
+    flow
+}
+
+/// The start of a TAMS timerange `[s:ns_s:ns)`, in nanoseconds.
+fn start_ns(timerange: &str) -> i64 {
+    let start = timerange.trim_start_matches(['[', '(']);
+    let start = start.split('_').next().unwrap();
+    let (s, ns) = start.split_once(':').expect("a start in the timerange");
+    s.parse::<i64>().unwrap() * 1_000_000_000 + ns.parse::<i64>().unwrap()
+}
+
+fn ms(ns: i64) -> f64 {
+    ns as f64 / 1e6
+}
+
+fn report(line: String) {
+    // Not `println!`: libtest captures that for a passing test (#1528).
+    let _ = writeln!(std::io::stderr(), "tams_import_gap: {line}");
+}
+
+/// Import a file with the video frames in `gaps` left out and compare the
+/// offset in the stored segments with the file's.
+fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>]) {
+    let case = format!("offline={offline} gaps={}", gaps.len());
+    progress.at("writing the source file");
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.ts");
+    write_source(&source, gaps);
+    let frames_in_file = FRAMES - gaps.iter().map(|g| g.end - g.start).sum::<u64>();
+
+    let file = decode(&source).pairs();
+    assert!(file.len() >= 8, "{case}: flashes in the file: {file:?}");
+    let file_offset = file[0].counted;
+    for pair in &file {
+        assert!(
+            (pair.counted - file_offset).abs() <= TOLERANCE_NS,
+            "{case}: the generated file has no steady offset: {file:?}"
+        );
+    }
+
+    progress.at("starting the flow");
+    run_glib_main_loop();
+    let runtime = runtime();
+    let (gateway, _registered, segments, _recorded) = start_gateway(&runtime, Duration::ZERO);
+    let flow = import_flow(&gateway, offline);
+    let flow_id = flow.id;
+    let guard = runtime.enter();
+    let state = common::state::with_media(dir.path());
+    let mut events = state.events().subscribe();
+    runtime.block_on(async {
+        tokio::time::timeout(DEADLINE, state.upsert_flow(flow))
+            .await
+            .expect("upsert_flow did not answer")
+            .expect("upsert_flow failed");
+        tokio::time::timeout(DEADLINE, state.start_flow(&flow_id))
+            .await
+            .expect("start_flow did not answer")
+            .expect("start_flow failed");
+    });
+    // Until the flow plays, the player has no clock.
+    std::thread::sleep(Duration::from_secs(1));
+    let player = MEDIA_PLAYER_REGISTRY
+        .get(&MediaPlayerKey {
+            flow_id,
+            block_id: "player".to_string(),
+        })
+        .expect("the Media Player registered");
+    let at_player = Arc::new(Mutex::new(Heard::default()));
+    tap_player(
+        &player.video_appsrcs[0].static_pad("src").unwrap(),
+        &player.audio_appsrcs[0].static_pad("src").unwrap(),
+        &at_player,
+    );
+
+    progress.at("playing the file");
+    let uri = gst::glib::filename_to_uri(&source, None)
+        .unwrap()
+        .to_string();
+    player.set_playlist(vec![uri]);
+    player.goto(0).expect("goto failed");
+
+    // Offline reports the end of the write; live only the end of stream.
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        assert!(Instant::now() < deadline, "{case}: the import did not end");
+        match events.try_recv() {
+            Ok(StromEvent::PipelineEos { flow_id: f }) if f == flow_id && !offline => break,
+            Ok(StromEvent::TamsWriteFinished {
+                flow_id: f,
+                result,
+                reason,
+                ..
+            }) if f == flow_id => {
+                assert_eq!(result, TamsWriteResult::Complete, "{case}: {reason:?}");
+                break;
+            }
+            Ok(StromEvent::PipelineError { error, .. }) => panic!("{case}: {error}"),
+            Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(20)),
+            Err(TryRecvError::Closed) => panic!("{case}: event channel closed"),
+        }
+    }
+
+    progress.at("stopping the flow");
+    runtime.block_on(async {
+        tokio::time::timeout(DEADLINE, state.stop_flow(&flow_id))
+            .await
+            .expect("stop_flow did not answer")
+            .expect("stop_flow failed");
+    });
+    drop(guard);
+
+    // Every segment: until each frame of the file is stored. A paced player
+    // may drop a frame or two on a loaded machine, so after a quiet spell a
+    // few short are accepted.
+    progress.at("waiting for every segment");
+    let stored_frames = || -> usize {
+        segments
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, ts)| pes_per_pid(ts).get(&VIDEO_PID).copied().unwrap_or(0))
+            .sum()
+    };
+    let started = Instant::now();
+    let mut last = (0, Instant::now());
+    while stored_frames() < frames_in_file as usize {
+        let n = stored_frames();
+        if n != last.0 {
+            last = (n, Instant::now());
+        }
+        if last.1.elapsed() > Duration::from_secs(5) || started.elapsed() > Duration::from_secs(15)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stored = stored_frames();
+    assert!(
+        stored + 5 >= frames_in_file as usize,
+        "{case}: {stored} of {frames_in_file} frames stored"
+    );
+
+    for pair in at_player.lock().unwrap().pairs() {
+        report(format!(
+            "{case}: player output, flash at {:.0} ms: beep {:.1} ms after (by timestamp {:.1})",
+            ms(pair.at),
+            ms(pair.counted),
+            ms(pair.stamped)
+        ));
+    }
+
+    progress.at("reading the stored segments");
+    let mut segments = segments.lock().unwrap().clone();
+    segments.sort_by_key(|(timerange, _)| start_ns(timerange));
+    let first_start = start_ns(&segments[0].0);
+    let mut first_frame = 0;
+    // `(source time, pair)`.
+    let mut pairs = Vec::new();
+    for (i, (timerange, ts)) in segments.iter().enumerate() {
+        let per_pid = pes_per_pid(ts);
+        if !per_pid.contains_key(&VIDEO_PID) || !per_pid.contains_key(&AUDIO_PID) {
+            report(format!("{case}: segment {timerange} has only {per_pid:?}"));
+            continue;
+        }
+        let path = dir.path().join(format!("segment{i}.ts"));
+        std::fs::write(&path, ts).unwrap();
+        let mut heard = decode(&path);
+        let found = heard.pairs();
+        let start = heard.frames.first().expect("video in the segment").0;
+        if i == 0 {
+            first_frame = start;
+        }
+        for pair in found {
+            let at = start_ns(timerange) - first_start + pair.at - start;
+            report(format!(
+                "{case}: segment {timerange}, source {:.0} ms: beep {:.1} ms after the flash \
+                 (by timestamp {:.1}), file {:.1}",
+                ms(at),
+                ms(pair.counted),
+                ms(pair.stamped),
+                ms(file_offset)
+            ));
+            pairs.push((at, pair));
+        }
+    }
+    report(format!(
+        "{case}: first stored frame at {:.1} ms in its segment",
+        ms(first_frame)
+    ));
+
+    // Something was measured before, between and after the gaps.
+    let edges = [
+        0,
+        frame_ns(GAPS[0].end) as i64,
+        frame_ns(GAPS[1].end) as i64,
+        frame_ns(FRAMES) as i64,
+    ];
+    for part in edges.windows(2) {
+        assert!(
+            pairs.iter().any(|(at, _)| (part[0]..part[1]).contains(at)),
+            "{case}: no flash measured between {:.0} and {:.0} ms",
+            ms(part[0]),
+            ms(part[1])
+        );
+    }
+    let off: Vec<String> = pairs
+        .iter()
+        .filter(|(_, p)| (p.counted - file_offset).abs() > TOLERANCE_NS)
+        .map(|(at, p)| {
+            format!(
+                "at {:.0} ms: {:.1} ms (by timestamp {:.1})",
+                ms(*at),
+                ms(p.counted),
+                ms(p.stamped)
+            )
+        })
+        .collect();
+    assert!(
+        off.is_empty(),
+        "{case}: the file has its beep {:.1} ms after the flash, the stored segments: {off:?}",
+        ms(file_offset)
+    );
+    runtime.shutdown_background();
+}
+
+fn check(offline: bool, gaps: &'static [Range<u64>]) {
+    gst::init().unwrap();
+    common::init_static_plugins();
+    if !common::plugins_available(REQUIRED) {
+        return;
+    }
+    run_bounded(move |progress| import(progress, offline, gaps));
+}
+
+#[test]
+fn a_real_time_import_keeps_the_offset_after_missing_video_frames() {
+    check(false, &GAPS);
+}
+
+#[test]
+fn an_offline_import_keeps_the_offset_after_missing_video_frames() {
+    check(true, &GAPS);
+}
+
+#[test]
+fn a_real_time_import_keeps_the_offset_of_a_whole_file() {
+    check(false, &[]);
+}
+
+#[test]
+fn an_offline_import_keeps_the_offset_of_a_whole_file() {
+    check(true, &[]);
+}
