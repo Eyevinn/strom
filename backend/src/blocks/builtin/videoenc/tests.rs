@@ -2399,8 +2399,16 @@ fn qsv_rate_control_follows_the_block() {
         (RateControl::CQP, qsv_stand_in::Mode::Cqp),
     ] {
         let encoder = qsv_stand_in::new();
-        set_encoder_properties(&encoder, "qsvh264enc", 4000, "medium", "zerolatency", mode, 0)
-            .expect("configure the encoder");
+        set_encoder_properties(
+            &encoder,
+            "qsvh264enc",
+            4000,
+            "medium",
+            "zerolatency",
+            mode,
+            0,
+        )
+        .expect("configure the encoder");
         assert_eq!(
             encoder.property::<qsv_stand_in::Mode>("rate-control"),
             expected,
