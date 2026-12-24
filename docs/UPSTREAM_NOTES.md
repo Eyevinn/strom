@@ -402,12 +402,18 @@ workaround can go once we move past that version.
 - **Hint:** guess: `mpegtspacketizer.c` takes a long PCR step for a discontinuity and
   estimates the time behind it. Source not read. `ignore-pcr=true` is no way out with byte
   input: every PTS came out empty.
+- **Also seen:** TAMS Output segments of a file with 25 video frames (500 ms) missing, on
+  Strom's Linux CI. Counting decoded samples, sound came 20 to 60 ms later behind the gap
+  than the file has it; by `tsdemux` timestamps the offset to the picture was unchanged. That
+  the PCR on the video PID is the cause is inferred from this entry, not measured there.
 - **Tests:** `an_offline_export_keeps_sound_and_picture_in_step_after_a_gap` in
-  `replay/mod.rs`.
+  `replay/mod.rs`, `tams_import_gap_test.rs`.
 - **Upstream:** not searched, not reported.
-- **Found in:** [#1666](https://github.com/Eyevinn/strom/issues/1666). Workaround
-  (`replay/pcr.rs`): replay clears every PCR but the first in an object whose PCR has a step
-  over 400 ms and is otherwise continuous.
+- **Found in:** [#1666](https://github.com/Eyevinn/strom/issues/1666),
+  [#1727](https://github.com/Eyevinn/strom/issues/1727). Workarounds: replay (`replay/pcr.rs`)
+  clears every PCR but the first in an object whose PCR has a step over 400 ms and is
+  otherwise continuous. Live Recorder and TAMS Output give the PCR a PID of its own
+  (`prog-map`), so missing video leaves no hole in it.
 
 ### `tsdemux`: PTS wrap puts timestamps 26.5 h ahead in `ignore-pcr` mode
 - **Seen on:** GStreamer 1.28.2 (Ubuntu 26.04) and earlier.
