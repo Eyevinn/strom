@@ -225,6 +225,21 @@ impl Join {
         self.until
     }
 
+    /// The same join with track `k` alone on both sides, for its pad.
+    pub fn only(&self, k: usize) -> Self {
+        let narrow = |side: &Option<ClipAudio>| {
+            side.as_ref().map(|c| ClipAudio {
+                mask: c.mask.just(k),
+                ..c.clone()
+            })
+        };
+        Self {
+            outgoing: narrow(&self.outgoing),
+            incoming: narrow(&self.incoming),
+            ..self.clone()
+        }
+    }
+
     /// Replace the samples of `buf` (output samples from `first`) that are
     /// this join's with the mix of its two clips. Whether any were.
     pub fn apply(&self, first: i64, buf: &mut [f32]) -> bool {

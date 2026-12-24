@@ -130,6 +130,20 @@ impl TrackRouter {
         period_ns: i64,
         want: Want,
     ) -> Vec<Option<Chunk>> {
+        self.chunks_shaped(store, rt_ns, period_ns, want, |_, _, _| false)
+    }
+
+    /// [`Self::chunks`] with `shape` run on each pad's samples: the pad's
+    /// number, the first sample's number and the samples (see
+    /// [`AudioOut::chunk_shaped`]).
+    pub fn chunks_shaped(
+        &mut self,
+        store: &AudioStore,
+        rt_ns: i64,
+        period_ns: i64,
+        want: Want,
+        mut shape: impl FnMut(usize, i64, &mut [f32]) -> bool,
+    ) -> Vec<Option<Chunk>> {
         self.pads
             .iter_mut()
             .enumerate()
@@ -138,7 +152,9 @@ impl TrackRouter {
                     tracks: want.tracks.just(k),
                     ..want
                 };
-                out.chunk(store, rt_ns, period_ns, want)
+                out.chunk_shaped(store, rt_ns, period_ns, want, |first, buf| {
+                    shape(k, first, buf)
+                })
             })
             .collect()
     }

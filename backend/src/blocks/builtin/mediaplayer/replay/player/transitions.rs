@@ -7,6 +7,7 @@
 //! source, apart from the lanes: the incoming clip is not shown yet, and the
 //! outgoing one is gone when its audio is still heard.
 
+use super::live_transitions::EdgeAudio;
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::grid::FrameGrid;
 use crate::blocks::builtin::mediaplayer::replay::timeline::{covering_frame_start, Applied};
@@ -222,16 +223,7 @@ impl ReplayPlayer {
             return Ok((None, i64::MAX));
         };
         let uri = item.source.as_deref().unwrap_or(base);
-        let opened = open(uri).map_err(Some)?;
-        let index = Arc::clone(&opened.index);
-        let source = EdgeSource {
-            lane: self.new_lane(opened, None, 0, false),
-            index,
-            runtime: tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| Some(format!("no runtime: {}", e)))?,
-        };
+        let source = self.edge_source(open.as_ref(), uri)?;
         let at = at(&source)?;
         let at_ns = audio::ns_of(at);
         let (store, recorded) = self.read_audio(&source, at_ns - EDGE_NS, at_ns + EDGE_NS)?;
@@ -246,6 +238,39 @@ impl ReplayPlayer {
                 media,
             ),
             None => (None, i64::MAX),
+        })
+    }
+
+    /// Open `uri` to read the audio around a boundary of it.
+    fn edge_source(&self, open: &OpenSource, uri: &str) -> Result<EdgeSource, Option<String>> {
+        let opened = open(uri).map_err(Some)?;
+        let index = Arc::clone(&opened.index);
+        Ok(EdgeSource {
+            lane: self.new_lane(opened, None, 0, false),
+            index,
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| Some(format!("no runtime: {}", e)))?,
+        })
+    }
+
+    /// The audio of source `uri` around group time `tai`, for a transition of
+    /// playback.
+    pub(super) fn read_edge(
+        &self,
+        open: &OpenSource,
+        uri: &str,
+        tai: i64,
+    ) -> Result<EdgeAudio, Option<String>> {
+        let source = self.edge_source(open, uri)?;
+        let offset_ns = source.offset_ns();
+        let at_ns = tai.saturating_sub(offset_ns);
+        let (store, recorded) = self.read_audio(&source, at_ns - EDGE_NS, at_ns + EDGE_NS)?;
+        Ok(EdgeAudio {
+            store: Arc::new(store),
+            recorded,
+            offset_ns,
         })
     }
 

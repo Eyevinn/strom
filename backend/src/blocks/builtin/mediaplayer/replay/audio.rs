@@ -411,6 +411,11 @@ impl Default for Limiter {
 }
 
 impl Limiter {
+    /// Whether the gain is still coming back from a peak.
+    pub fn is_limiting(&self) -> bool {
+        self.gain < 1.0
+    }
+
     /// Limit interleaved samples in place; the gain carries over to the next
     /// call. A sample that is not finite becomes silence.
     pub fn process(&mut self, buf: &mut [f32]) {

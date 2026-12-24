@@ -69,6 +69,7 @@ use strom_types::replay::ReplayTransition;
 use tracing::{debug, info, warn};
 
 mod lane;
+mod live_transitions;
 mod transitions;
 
 pub use lane::SWITCH_TIMEOUT;
@@ -1147,6 +1148,8 @@ impl ReplayPlayer {
             (a.downgrade(), AudioOut::new())
         });
         let mut track_out = self.track_appsrcs.get().map(|a| TrackOutputs::new(a));
+        // The clips' transitions and fades.
+        let mut transitions = live_transitions::LiveTransitions::default();
 
         // Output tick period.
         let fd = 1e9 * od_ as f64 / on as f64;
@@ -1300,6 +1303,26 @@ impl ReplayPlayer {
                     && (speed - 1.0).abs() < 1e-9
                     && want.is_some();
                 if let Some(a) = aw.upgrade() {
+                    let line = want_group.zip(self.timeline.audio_line(rt));
+                    if let Some((tai, line)) = line {
+                        transitions.tick(
+                            &self,
+                            &live_transitions::Tick {
+                                rt,
+                                rate: (on, od_),
+                                tai,
+                                speed,
+                                seq: item,
+                                tracks: heard_tracks,
+                                group_tracks: self.timeline.audio_track_mask(),
+                                on: self.timeline.audio_on() && !switching,
+                                line,
+                            },
+                        );
+                    } else {
+                        transitions = Default::default();
+                    }
+                    let shaper = &mut transitions.shaper;
                     let asked = Want {
                         source_ns: want,
                         active,
@@ -1308,10 +1331,23 @@ impl ReplayPlayer {
                     let (chunk, track_chunks) = {
                         let cur = self.current();
                         let d = lock(&cur.decoded);
-                        let tracks = track_out
-                            .as_mut()
-                            .map(|t| t.router.chunks(&d.audio, rt, fd as i64, asked));
-                        (ao.chunk(&d.audio, rt, fd as i64, asked), tracks)
+                        let tracks = track_out.as_mut().map(|t| {
+                            t.router.chunks_shaped(
+                                &d.audio,
+                                rt,
+                                fd as i64,
+                                asked,
+                                |k, first, samples| shaper.apply_track(k, first, samples),
+                            )
+                        });
+                        let sum = ao.chunk_shaped(
+                            &d.audio,
+                            rt,
+                            fd as i64,
+                            asked,
+                            |first, samples| shaper.apply(first, samples),
+                        );
+                        (sum, tracks)
                     };
                     if let (Some(t), Some(c)) = (&track_out, track_chunks) {
                         t.push(&self.block_id, c);
