@@ -13,8 +13,7 @@
 use crate::common;
 use crate::recorder;
 use crate::tams_output_offline_test::{
-    assert_complete, events_until_finished, runtime, start_gateway, x264_with_bframes,
-    OfflineWrite,
+    assert_complete, events_until_finished, runtime, start_gateway, x264_with_bframes, OfflineWrite,
 };
 
 use gstreamer as gst;
