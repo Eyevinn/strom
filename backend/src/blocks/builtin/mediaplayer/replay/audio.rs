@@ -86,7 +86,7 @@ impl Default for TrackMask {
     }
 }
 /// Fade at the edges of a span of audio and over a jump: 5 ms.
-const FADE: usize = 240;
+pub(super) const FADE: usize = 240;
 /// Gaps up to this many samples between clips count as no gap.
 const SEAM: i64 = 2;
 /// A source position within this many samples of where the last chunk ended
@@ -247,11 +247,23 @@ impl AudioStore {
         self.tracks.len()
     }
 
+    /// The stretches `[a, b)` (samples) that the tracks in `mask` cover
+    /// together, in order, clips that abut or overlap merged.
+    pub(super) fn coverage(&self, mask: TrackMask) -> Vec<(i64, i64)> {
+        merge_spans(
+            self.tracks
+                .iter()
+                .filter(|(k, _)| mask.has(**k))
+                .flat_map(|(_, t)| t.clips.values().map(|c| (c.start, c.end())))
+                .collect(),
+        )
+    }
+
     /// The sum at unity of the audio of the tracks in `mask` at
     /// `[from, from + out.len()/CHANNELS)`, with the edge fades of each
     /// track; `out` is zeroed by the caller. Whether any of them had audio
     /// there. A track in `mask` that the store lacks adds nothing.
-    fn read_faded(&self, from: i64, mask: TrackMask, out: &mut [f32]) -> bool {
+    pub(super) fn read_faded(&self, from: i64, mask: TrackMask, out: &mut [f32]) -> bool {
         let mut any = false;
         let mut first = true;
         let mut scratch: Vec<f32> = Vec::new();
@@ -304,15 +316,7 @@ impl TrackClips {
                 spans.push((c.start, c.end()));
             }
         }
-        spans.sort_unstable();
-        let mut merged: Vec<(i64, i64)> = Vec::new();
-        for (a, b) in spans {
-            match merged.last_mut() {
-                Some(last) if a <= last.1 + SEAM => last.1 = last.1.max(b),
-                _ => merged.push((a, b)),
-            }
-        }
-        merged
+        merge_spans(spans)
     }
 
     /// Copy the audio at `[from, from + out.len()/CHANNELS)` into `out`
@@ -330,6 +334,19 @@ impl TrackClips {
                 .copy_from_slice(src);
         }
     }
+}
+
+/// Spans `[a, b)` (samples) sorted, with those that abut or overlap merged.
+pub(super) fn merge_spans(mut spans: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    spans.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (a, b) in spans {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 + SEAM => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    merged
 }
 
 /// Multiply a run of interleaved samples (starting at sample frame `at` of
@@ -394,6 +411,11 @@ impl Default for Limiter {
 }
 
 impl Limiter {
+    /// Whether the gain is still coming back from a peak.
+    pub fn is_limiting(&self) -> bool {
+        self.gain < 1.0
+    }
+
     /// Limit interleaved samples in place; the gain carries over to the next
     /// call. A sample that is not finite becomes silence.
     pub fn process(&mut self, buf: &mut [f32]) {
@@ -461,6 +483,20 @@ impl AudioOut {
         rt_ns: i64,
         period_ns: i64,
         want: Want,
+    ) -> Option<Chunk> {
+        self.chunk_shaped(store, rt_ns, period_ns, want, |_, _| false)
+    }
+
+    /// [`Self::chunk`] with `shape` run on the samples before the limiter. It
+    /// gets the running-time sample number of the first one and returns
+    /// whether it changed any (see [`super::transition`]).
+    pub fn chunk_shaped(
+        &mut self,
+        store: &AudioStore,
+        rt_ns: i64,
+        period_ns: i64,
+        want: Want,
+        shape: impl FnOnce(i64, &mut [f32]) -> bool,
     ) -> Option<Chunk> {
         let tick_start = sample_of(rt_ns.max(0));
         let tick_end = sample_of((rt_ns + period_ns).max(0));
@@ -547,8 +583,11 @@ impl AudioOut {
                 }
             }
         }
-        // The sum of the tracks (and of a crossfade) is kept within full
-        // scale.
+        if shape(first, &mut samples) {
+            audible = samples.iter().any(|v| *v != 0.0);
+        }
+        // The sum of the tracks (and of a crossfade or a mix) is kept within
+        // full scale.
         if !self.unlimited {
             self.limiter.process(&mut samples);
         }

@@ -43,7 +43,7 @@ mod switch;
 
 pub use command::{parse_command, take_client_ref, Command, CommandError, Request};
 pub use edge::EdgeTracker;
-pub use queue::QueueItem;
+pub use queue::{AudioLine, QueueItem};
 pub use stats::{
     DecodeRecord, IndexView, PlayerConfig, PlayerStats, SourceIdent, StartMode, READY_TICKS,
 };
@@ -59,8 +59,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Instant;
 use strom_types::replay::{
-    ReplayCause, ReplayEvent, ReplayEventKind, ReplayJogGrid, ReplayLiveMarginSource, ReplayMark,
-    ReplayReady, ReplayTarget, MAX_AUDIO_TRACKS,
+    check_transition_ms, ReplayCause, ReplayEvent, ReplayEventKind, ReplayJogGrid,
+    ReplayLiveMarginSource, ReplayMark, ReplayReady, ReplayTarget, MAX_AUDIO_TRACKS,
 };
 use strom_types::FlowId;
 use tracing::warn;
@@ -254,6 +254,10 @@ pub struct Region {
     /// The clip's own audio tracks (`cue`/`cue_next` with `audio_tracks`);
     /// `None` = the group's choice.
     pub tracks: Option<super::audio::TrackMask>,
+    /// The clip's audio fades, ms of output time; 0 = none. The fade-out is
+    /// used only when nothing is queued behind.
+    pub fade_in_ms: i64,
+    pub fade_out_ms: i64,
 }
 
 impl Region {
@@ -609,6 +613,13 @@ fn check_audio_tracks(cmd: &str, tracks: Option<&[u32]>) -> Result<(), CommandEr
         ))),
         None => Ok(()),
     }
+}
+
+/// A fade of `cue` or `cue_next`, within the limits; absent is none.
+fn clip_fade_ms(cmd: &str, name: &str, ms: Option<i64>) -> Result<i64, CommandError> {
+    let ms = ms.unwrap_or(0);
+    check_transition_ms(&format!("{}: {}", cmd, name), ms).map_err(CommandError::Invalid)?;
+    Ok(ms)
 }
 
 /// A clip's own track choice as `cue` or `cue_next` gave it.

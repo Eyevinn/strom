@@ -76,6 +76,24 @@ workaround can go once we move past that version.
 
 ## Video
 
+### iHD `vah264enc` on Battlemage: wrong colours when the height is not a multiple of 32
+- **Seen on:** GStreamer 1.28.2, iHD 26.4.4, kernel 7.3.10 (`xe`), Ubuntu 26.04 container, on
+  Arc Pro B60 and B50 SR-IOV virtual functions. Other Battlemage cards, a whole GPU, other
+  Intel GPUs, H.265 and AV1 not checked.
+- **Symptom:** at 1280x720 the chroma sits 32 lines too high, with a green band at the bottom.
+  Mean error per chroma byte against the source (colour bars, decoded in software): 11.72,
+  against 0.01 for `x264enc` and `qsvh264enc`. 1920x1080 is correct. Nothing is logged.
+- **Repro:** `gst-launch-1.0 videotestsrc num-buffers=60 ! video/x-raw,format=NV12,width=1280,height=720 ! vah264enc ! h264parse ! avdec_h264 ! videoconvert ! pngenc snapshot=true ! filesink location=out.png`
+- **Hint:** a guess: it matches intel/media-driver#2120, a wrong chroma offset in the iHD
+  driver where the height aligned to 16 and to 32 differ.
+- **Tests:** none runs the driver; CI has no Intel GPU.
+  `videoenc::tests::battlemage_on_linux_selects_qsv_over_va_for_h264` covers the workaround's
+  choice (`backend/src/gst/intel_qsv_battlemage.rs`; remove it, or gate it on the driver
+  version, once fixed).
+- **Upstream:** [intel/media-driver#2120](https://github.com/intel/media-driver/issues/2120).
+  No fixed release known.
+- **Found in:** [#1719](https://github.com/Eyevinn/strom/issues/1719)
+
 ### `videoscale`: borders are pink in YUV formats deeper than 8 bits
 - **Seen on:** GStreamer 1.28.8 (Windows MSI). Not seen on 1.26.10, but the trigger path
   was different there. 1.22 not checked.
@@ -854,6 +872,26 @@ workaround can go once we move past that version.
 - **Tests:** `aggregator_stall_posts_nothing_itself_and_leaves_pipeline_playing`.
 - **Upstream:** not searched.
 - **Found in:** [#786](https://github.com/Eyevinn/strom/pull/786).
+
+### AAC encoders do not signal their delay, and `avenc_aac` has rank NONE
+- **Seen on:** beta build `c596c417` (Linux, Docker image): sound 33 ms late against the
+  picture after one AAC encode (Strom #1701). Source read on the GStreamer 1.28 branch.
+- **Symptom:** an AAC encoder puts priming samples before the audio and gives the first
+  packet the PTS of the first input sample. Without an edit list (MPEG-TS) the decoded sound
+  is late by the delay. `gstavaudenc.c` registers `avenc_aac` with `GST_RANK_NONE`, so
+  choosing an encoder by rank skips it, and without `fdkaacenc` the Audio Encoder block gets
+  `voaacenc`.
+- **Repro:** `backend/tests/it/audioenc_delay_test.rs`.
+- **Hint:** `gstfdkaacenc.c` lists "Signal encoder delay" as not done; `gstvoaacenc.c` does
+  nothing about it. 1600 samples for `voaacenc` matches the 33 ms measured at 48 kHz, and
+  2048 is libfdk-aac's AAC-LC delay (not measured here). That the beta image picked
+  `voaacenc` is inferred from the ranks and the figure, not read from its log.
+- **Tests:** `aac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay`,
+  `beep_stays_with_the_picture_in_the_segment_tams_output_stores` and
+  `beep_stays_with_the_picture_in_the_mp4_the_recorder_writes`.
+- **Upstream:** not searched.
+- **Found in:** [#1701](https://github.com/Eyevinn/strom/issues/1701). Workaround: the Audio
+  Encoder block shifts its output by the delay with a pad offset.
 
 ## Muxing
 

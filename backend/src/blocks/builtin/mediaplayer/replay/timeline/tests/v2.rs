@@ -100,6 +100,8 @@ fn every_command_from_every_state_does_what_the_table_says() {
             block: None,
             replace: None,
             audio_tracks: None,
+            transition: None,
+            fade_out_ms: None,
         },
         Command::ClearQueue {},
         Command::Audio {
