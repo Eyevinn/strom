@@ -1040,12 +1040,25 @@ pub(crate) mod tests {
         bframes: u32,
         base: i64,
     ) {
+        write_segments_sized(root, dir, pattern, absolute, bframes, base, (320, 240));
+    }
+
+    /// The same with pictures of `width` x `height`.
+    fn write_segments_sized(
+        root: &std::path::Path,
+        dir: &str,
+        pattern: &str,
+        absolute: bool,
+        bframes: u32,
+        base: i64,
+        (width, height): (u32, u32),
+    ) {
         let p = gst::parse::launch(&format!(
             "videotestsrc num-buffers=25 pattern={} ! \
-             video/x-raw,width=320,height=240,framerate=25/1 ! \
+             video/x-raw,width={},height={},framerate=25/1 ! \
              x264enc bframes={} key-int-max=25 ! h264parse ! mpegtsmux ! \
              appsink name=sink sync=false",
-            pattern, bframes
+            pattern, width, height, bframes
         ))
         .unwrap()
         .downcast::<gst::Pipeline>()

@@ -212,8 +212,8 @@ mod tests {
         played && message.is_some_and(|m| m.type_() == gst::MessageType::Eos)
     }
 
-    /// The GL blend gives the CPU blend's picture, within rounding, for a
-    /// mix, both wipes and two tints. Through system memory: the GL and CUDA
+    /// The GL blend gives the CPU blend's picture, luma and chroma, within
+    /// rounding, for a mix, both wipes and the tints. Through system memory: the GL and CUDA
     /// inputs of an export need a decoder CI does not have.
     #[test]
     #[serial_test::serial(gl)]
@@ -237,12 +237,13 @@ mod tests {
             .build()
             .unwrap();
         let caps = info.to_caps().unwrap();
-        let flat = |y: u8| {
-            let mut data = vec![128u8; info.size()];
-            data[..64 * 32].fill(y);
+        // Colours inside the RGB gamut, which GL blends in.
+        let flat = |y: u8, u: u8, v: u8| {
+            let mut data = vec![y; info.size()];
+            data[64 * 32..].as_chunks_mut::<2>().0.fill([u, v]);
             gst::Buffer::from_mut_slice(data)
         };
-        let (a, b) = (flat(60), flat(180));
+        let (a, b) = (flat(60, 110, 170), flat(180, 150, 100));
         let threads = PipelineThreads::Outside;
         let gl = GlBlender::new(&caps, FrameMemory::System, None, &threads);
         let mut gl = gl.unwrap();
@@ -261,6 +262,10 @@ mod tests {
                 tints: [Some(([255, 255, 255], 0.5)), Some(([0, 0, 0], 0.5))],
                 ..Default::default()
             },
+            Composite {
+                tints: [Some(([0, 255, 0], 0.75)), None],
+                ..Default::default()
+            },
             Composite::default(),
         ];
         for op in ops {
@@ -268,13 +273,16 @@ mod tests {
             let want = video_blend::blend(&a, &b, &info, &op).unwrap();
             let (got, want) = (got.map_readable().unwrap(), want.map_readable().unwrap());
             for x in [2usize, 32, 61] {
-                let at = 16 * 64 + x;
-                assert!(
-                    got[at].abs_diff(want[at]) <= 4,
-                    "{op:?} at column {x}: GL {}, CPU {}",
-                    got[at],
-                    want[at]
-                );
+                // Luma on row 16, then U and V of the pair there.
+                let pair = 64 * 32 + 8 * 64 + (x & !1);
+                for (plane, at) in [("Y", 16 * 64 + x), ("U", pair), ("V", pair + 1)] {
+                    assert!(
+                        got[at].abs_diff(want[at]) <= 4,
+                        "{op:?} {plane} at column {x}: GL {}, CPU {}",
+                        got[at],
+                        want[at]
+                    );
+                }
             }
         }
     }

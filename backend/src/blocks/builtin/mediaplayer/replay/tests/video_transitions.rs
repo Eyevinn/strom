@@ -1,9 +1,11 @@
 //! Video transitions through the offline export (#1767).
 //!
 //! Sources of one colour each, so the share of each clip in a picture can be
-//! read from its luma. B-frame H.264, as `write_segments_with` makes it.
+//! read from its levels, and moving ones where which frame shows matters.
+//! B-frame H.264, as `write_segments_with` makes it.
 
 use super::*;
+use strom_types::replay::ReplayEventKind;
 
 const A: &str = r#""in": "1800000001:0", "out": "1800000002:0""#;
 const B: &str = r#""in": "1800000002:0", "out": "1800000003:0", "source": "b""#;
@@ -21,18 +23,63 @@ fn sources() -> tempfile::TempDir {
     root
 }
 
-/// One output picture: its PTS, source TAI, and the luma of a pixel near the
-/// left edge and near the right edge.
+/// One output picture: its PTS, source TAI, the luma of a pixel near the left
+/// edge, in the middle and near the right edge, and the chroma at the left
+/// one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Picture {
     pts: u64,
     tai: u64,
     left: f64,
+    mid: f64,
     right: f64,
+    u: f64,
+    v: f64,
+}
+
+/// One output buffer: its PTS, source TAI and bytes.
+struct Frame {
+    pts: u64,
+    tai: u64,
+    data: Vec<u8>,
+}
+
+/// What an export put out: the pictures, and the `item_started` and `ended`
+/// events of the player's group.
+struct Run {
+    frames: Vec<Frame>,
+    events: Vec<ReplayEventKind>,
+}
+
+/// The pictures of an export of 320x240 sources.
+fn run(root: &std::path::Path, clips: &str, rate: Option<&str>) -> Vec<Picture> {
+    pictures(&play(root, clips, rate, false))
+}
+
+fn pictures(run: &Run) -> Vec<Picture> {
+    run.frames
+        .iter()
+        .map(|f| {
+            // 320x240 NV12: the middle row of the Y plane, and of the chroma
+            // plane behind it.
+            assert_eq!(f.data.len(), 320 * 240 * 3 / 2);
+            let luma = |x: usize| f.data[120 * 320 + x] as f64;
+            let chroma = 320 * 240 + 60 * 320 + 20;
+            Picture {
+                pts: f.pts,
+                tai: f.tai,
+                left: luma(20),
+                mid: luma(160),
+                right: luma(300),
+                u: f.data[chroma] as f64,
+                v: f.data[chroma + 1] as f64,
+            }
+        })
+        .collect()
 }
 
 /// Export `clips` from the player's source "a" to end of stream.
-fn run(root: &std::path::Path, clips: &str, rate: Option<&str>) -> Vec<Picture> {
+fn play(root: &std::path::Path, clips: &str, rate: Option<&str>, layout_changes: bool) -> Run {
     let flow_id = Uuid::new_v4().to_string();
     let mut list = vec![
         ("_flow_id", st(&flow_id)),
@@ -40,6 +87,7 @@ fn run(root: &std::path::Path, clips: &str, rate: Option<&str>) -> Vec<Picture> 
         (SOURCE_PROPERTY, st("a")),
         (PACING_PROPERTY, st("offline")),
         (CLIPS_PROPERTY, st(clips)),
+        (LAYOUT_CHANGES_PROPERTY, PropertyValue::Bool(layout_changes)),
     ];
     if let Some(rate) = rate {
         list.push((OUTPUT_FRAMERATE_PROPERTY, st(rate)));
@@ -57,9 +105,14 @@ fn run(root: &std::path::Path, clips: &str, rate: Option<&str>) -> Vec<Picture> 
         Uuid::nil(),
         crate::events::EventBroadcaster::default(),
     );
+    // An offline player has a group of its own.
+    let flow_uuid = Uuid::parse_str(&flow_id).unwrap();
+    let timeline = timeline::get(flow_uuid, "@video")
+        .expect("the player's group");
+    let mut receiver = timeline.subscribe();
     pipeline.set_state(gst::State::Playing).unwrap();
     let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
-    let mut pictures = Vec::new();
+    let mut frames = Vec::new();
     while let Some(s) = sink.try_pull_sample(gst::ClockTime::from_seconds(20)) {
         let b = s.buffer().unwrap();
         let tai = b
@@ -67,13 +120,10 @@ fn run(root: &std::path::Path, clips: &str, rate: Option<&str>) -> Vec<Picture> 
             .find(|m| m.reference().can_intersect(&tai_caps))
             .map(|m| m.timestamp().nseconds())
             .unwrap();
-        let map = b.map_readable().unwrap();
-        // 320x240 NV12: the middle row of the Y plane.
-        pictures.push(Picture {
+        frames.push(Frame {
             pts: b.pts().unwrap().nseconds(),
             tai,
-            left: map[120 * 320 + 20] as f64,
-            right: map[120 * 320 + 300] as f64,
+            data: b.map_readable().unwrap().to_vec(),
         });
     }
     assert!(
@@ -83,7 +133,22 @@ fn run(root: &std::path::Path, clips: &str, rate: Option<&str>) -> Vec<Picture> 
     );
     pipeline.set_state(gst::State::Null).unwrap();
     bus.disconnect(handler);
-    pictures
+    let mut events = Vec::new();
+    loop {
+        match receiver.try_recv() {
+            Ok(e) => {
+                if matches!(
+                    e.kind,
+                    ReplayEventKind::ItemStarted { .. } | ReplayEventKind::Ended { .. }
+                ) {
+                    events.push(e.kind);
+                }
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+            Err(e) => panic!("events: {e:?}"),
+        }
+    }
+    Run { frames, events }
 }
 
 /// Two 1 s clips, "a" then "b", with `extra` on the second.
@@ -175,13 +240,16 @@ fn both_wipe_directions_move_their_edge() {
                 (p.right, p.left)
             }
         };
-        // Columns 20 and 300 of 320: the edge is at column 58 on frame 21
-        // and at 262 on frame 28, so it has passed the first one only.
-        for k in [21, 28] {
+        // Columns 20 and 300 of 320: the edge is at column 30 on frame 20
+        // and at 290 on frame 29, so it has passed the first one only.
+        for k in [20, 21, 24, 25, 28, 29] {
             let (passed, waiting) = sides(out[k]);
             assert_luma(passed, b, direction);
             assert_luma(waiting, a, direction);
         }
+        // Column 160: the edge is at 146 on frame 24 and at 174 on 25.
+        assert_luma(out[24].mid, a, direction);
+        assert_luma(out[25].mid, b, direction);
         assert_luma(out[19].left, a, direction);
         assert_luma(out[19].right, a, direction);
         assert_luma(out[30].left, b, direction);
@@ -334,6 +402,197 @@ fn the_list_fades_in_and_out_on_its_colour() {
     );
     assert_luma(white_then_black[20].left, WHITE, "white transition");
     assert_luma(white_then_black[49].left, BLACK, "ends on black");
+}
+
+/// A 600 ms clip (15 frames) with two 500 ms (13 frames) fades: the fade-out
+/// waits for the fade-in. Without the wait, frame 2 jumps from nearly the
+/// colour to nearly the picture.
+#[test]
+fn a_short_clip_with_both_fades_does_not_jump() {
+    let root = sources();
+    let root = root.path();
+    let clip = |extra: &str| {
+        format!(r#"[{{"in": "1800000001:0", "out": "1800000001:600000000"{extra}}}]"#)
+    };
+    let plain = run(root, &clip(""), None);
+    let out = run(
+        root,
+        &clip(
+            r#", "video_fade_in": {"duration_ms": 500},
+                "video_fade_out": {"duration_ms": 500}"#,
+        ),
+        None,
+    );
+    assert_eq!(out.len(), 15);
+    assert_timing(&out, &plain);
+    let a = plain[5].left;
+    for (k, p) in out.iter().enumerate() {
+        let want = match k {
+            0..13 => lerp(a, BLACK, 1.0 - k as f64 / 13.0),
+            13 => lerp(a, BLACK, 0.5),
+            _ => BLACK,
+        };
+        assert_luma(p.left, want, &format!("frame {k}"));
+    }
+}
+
+/// A mix of 320 ms (8 frames, [21, 29) around frame 25) from a 1x clip into a
+/// 1x and a 0.5x one, with pictures that change every frame. Each mixed
+/// picture is the mix of the one the outgoing clip shows when exported with a
+/// later out point and the one the incoming clip shows when exported with an
+/// earlier in point: its own frame at its own speed, none black or held.
+#[test]
+fn each_side_of_a_mix_shows_its_own_frames_at_its_own_speed() {
+    gst::init().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    write_segments_with(root, "a", "ball", true, 2);
+    let flipped = "ball ! videoflip method=rotate-180";
+    write_segments_with(root, "b", flipped, true, 2);
+    let frames = |clips: String| play(root, &clips, None, false).frames;
+    let longer = frames(
+        r#"[{"in": "1800000001:0", "out": "1800000002:200000000"}]"#.into(),
+    );
+    for k in 21..29 {
+        assert!(longer[k].data != longer[k - 1].data, "a holds at {k}");
+    }
+    // The in point 4 output frames earlier, and how many output frames the
+    // incoming clip shows one source frame for.
+    for (speed, out, early, held) in [
+        (1.0, "1800000003:0", "1800000001:840000000", 1),
+        (0.5, "1800000002:500000000", "1800000001:920000000", 2),
+    ] {
+        let item = |start: &str, extra: &str| {
+            format!(
+                r#"{{"in": "{start}", "out": "{out}", "source": "b",
+                    "speed": {speed}{extra}}}"#
+            )
+        };
+        let earlier = frames(format!("[{}]", item(early, "")));
+        assert_eq!(earlier.len(), 29);
+        for j in held..8 {
+            assert!(
+                earlier[j].data != earlier[j - held].data,
+                "b at {speed}x holds at {j}"
+            );
+        }
+        let mixed = frames(format!(
+            r#"[{{{A}}}, {}]"#,
+            item(
+                "1800000002:0",
+                r#", "video_transition": {"type": "mix", "duration_ms": 320}"#
+            )
+        ));
+        assert_eq!(mixed.len(), 50);
+        for (k, got) in mixed.iter().enumerate() {
+            let what = format!("frame {k} into {speed}x");
+            if k < 21 {
+                assert!(got.data == longer[k].data, "{what}: not a alone");
+            } else if k >= 29 {
+                assert!(got.data == earlier[k - 21].data, "{what}: not b alone");
+            } else {
+                let t = (k - 20) as f32 / 9.0;
+                let (a, b) = (&longer[k].data, &earlier[k - 21].data);
+                assert_eq!(got.data.len(), a.len());
+                let off = got
+                    .data
+                    .iter()
+                    .zip(a.iter().zip(b))
+                    .map(|(g, (a, b))| {
+                        let want = *a as f32 + (*b as f32 - *a as f32) * t;
+                        g.abs_diff(want.round() as u8)
+                    })
+                    .max();
+                assert!(off <= Some(1), "{what}: off by {off:?}");
+            }
+        }
+    }
+}
+
+/// Offline, a clip ends with `ended` (there is no queue, so no
+/// `item_started`): the same events at the same times with every type. A
+/// guard that the pictures stay apart from the timeline; it passes without
+/// the blend.
+#[test]
+fn video_transitions_leave_the_events_alone() {
+    let root = sources();
+    let root = root.path();
+    let clips = |extra: &str| format!("[{{{A}}}, {{{B}{extra}}}]");
+    let plain = play(root, &clips(""), None, false).events;
+    let ended = plain
+        .iter()
+        .filter(|e| matches!(e, ReplayEventKind::Ended { .. }))
+        .count();
+    assert_eq!(ended, 2, "{plain:?}");
+    for kind in ["mix", "wipe", "fade_in", "fade_out", "v_fade"] {
+        let extra =
+            format!(r#", "video_transition": {{"type": "{kind}", "duration_ms": 400}}"#);
+        let events = play(root, &clips(&extra), None, false).events;
+        assert_eq!(events, plain, "{kind}");
+    }
+}
+
+/// The mix and a colour fade, on the chroma planes: from red to blue, and to
+/// a saturated green (BT.601, video range).
+#[test]
+fn the_chroma_is_blended_and_faded() {
+    let root = sources();
+    let root = root.path();
+    let plain = pair(root, r#""speed": 1.0"#);
+    let (a, b) = (plain[10], plain[40]);
+    assert!((a.u - b.u).abs() > 100.0 && (a.v - b.v).abs() > 100.0);
+    let near = |got: f64, want: f64, what: &str| {
+        assert!((got - want).abs() <= 3.0, "{what}: {got}, want {want}");
+    };
+    let mixed = pair(
+        root,
+        r#""video_transition": {"type": "mix", "duration_ms": 400}"#,
+    );
+    // Frame 24 is the fifth of [20, 30).
+    near(mixed[24].u, lerp(a.u, b.u, 5.0 / 11.0), "mixed U");
+    near(mixed[24].v, lerp(a.v, b.v, 5.0 / 11.0), "mixed V");
+    let green = pair(
+        root,
+        r##""video_transition": {"type": "fade_out", "duration_ms": 400, "color": "#00ff00"}"##,
+    );
+    near(green[29].left, 145.0, "green Y");
+    near(green[29].u, 54.0, "green U");
+    near(green[29].v, 34.0, "green V");
+}
+
+/// Clips of two picture sizes (`layout_changes` on) cut: every picture is as
+/// without the mix.
+#[test]
+fn a_mix_between_picture_sizes_is_a_cut() {
+    gst::init().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    const BASE: i64 = 1_800_000_000_000_000_000;
+    write_segments_with(root, "a", "red", true, 2);
+    write_segments_sized(root, "big", "blue", true, 2, BASE, (640, 480));
+    let clips = |extra: &str| {
+        format!(
+            r#"[{{{A}}}, {{"in": "1800000002:0", "out": "1800000003:0",
+                "source": "big"{extra}}}]"#
+        )
+    };
+    let plain = play(root, &clips(""), None, true).frames;
+    let mixed = play(
+        root,
+        &clips(r#", "video_transition": {"type": "mix", "duration_ms": 400}"#),
+        None,
+        true,
+    )
+    .frames;
+    assert_eq!(plain.len(), 50);
+    assert_eq!(mixed.len(), 50);
+    for (k, (got, want)) in mixed.iter().zip(&plain).enumerate() {
+        let size = if k < 25 { (320, 240) } else { (640, 480) };
+        let bytes = size.0 * size.1 * 3 / 2;
+        assert_eq!(got.data.len(), bytes, "size of frame {k}");
+        assert_eq!((got.pts, got.tai), (want.pts, want.tai), "frame {k}");
+        assert!(got.data == want.data, "frame {k} was blended");
+    }
 }
 
 /// The audio and its length are the same with a video transition. It passes
