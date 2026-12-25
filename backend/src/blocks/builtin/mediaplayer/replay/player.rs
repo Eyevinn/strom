@@ -38,6 +38,7 @@ use super::decode::{
     pick_decoder, DecodeError, FrameMemory, PipelineThreads, SegmentDecoder, AUDIO_PREROLL,
 };
 use super::source::{Segment, SourceIndex};
+use super::video_transition::ClipVideo;
 
 /// How much of a looping cue's start stays decoded (source time).
 const LOOP_HEAD_NS: i64 = 2 * S;
@@ -71,6 +72,7 @@ use tracing::{debug, info, warn};
 mod lane;
 mod live_transitions;
 mod transitions;
+mod video;
 
 pub use lane::SWITCH_TIMEOUT;
 use lane::{Lane, Lanes, Settle, SourceFacts};
@@ -302,6 +304,8 @@ pub struct ExportClip {
     pub fade_in_ms: i64,
     /// Fade-out to the out point, ms; used on the last clip only.
     pub fade_out_ms: i64,
+    /// The video transition and fades.
+    pub video: ClipVideo,
 }
 
 /// What a player outputs: at which rate, and paced how.
@@ -1504,6 +1508,7 @@ impl ReplayPlayer {
         });
         // The clips' transitions and fades.
         let mut shaper = transitions::Shaper::default();
+        let mut picture = video::VideoShaper::default();
         let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
         let period_ns = grid.frame_ns().ceil() as i64;
         let mut last_frame: Option<i64> = None;
@@ -1555,6 +1560,7 @@ impl ReplayPlayer {
             if audio_out.is_some() {
                 self.plan_clip_audio(&mut shaper, n, &applied, k, (on, od))?;
             }
+            self.plan_clip_video(&mut picture, n, &applied, k, (on, od))?;
             let tracks = audio::TrackMask::of(item.audio_tracks.as_deref());
             // As in playback: heard at exactly 1x, silent at any other speed.
             let heard = (applied.speed - 1.0).abs() < 1e-9;
@@ -1650,6 +1656,8 @@ impl ReplayPlayer {
                     out_caps = next.clone();
                     changed = Some(next);
                 }
+                // The transition or fade of this output frame, if any.
+                let b = picture.apply(self, k, &b, &out_caps)?;
                 let out = out_buffer(&b, rt, duration, ft, &grid, &tai_caps);
                 // Blocks while downstream is full: the backpressure that
                 // paces the export. The new caps travel with the first
@@ -2878,6 +2886,7 @@ mod tests {
             },
             audio_tracks: None,
             source: source.map(str::to_string),
+            video: Default::default(),
             transition: None,
             fade_in_ms: 0,
             fade_out_ms: 0,
