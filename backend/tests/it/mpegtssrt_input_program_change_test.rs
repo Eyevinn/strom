@@ -200,7 +200,21 @@ fn assert_survives_pid_change(decode: bool) {
 #[test]
 #[serial_test::serial(srt)]
 fn passthrough_input_survives_a_caller_with_a_different_audio_pid() {
-    assert_survives_pid_change(false);
+    // TEMPORARY (#1523), reverted before review: loop until the hang shows.
+    use std::io::Write as _;
+    let runs = if cfg!(target_os = "linux") { 50 } else { 1 };
+    for run in 1..=runs {
+        let _ = writeln!(std::io::stderr(), "#1523 loop: run {run} of {runs}");
+        if let Err(panic) = std::panic::catch_unwind(|| assert_survives_pid_change(false)) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "#1523 loop: run {run} of {runs} failed, the {} before it passed",
+                run - 1
+            );
+            std::panic::resume_unwind(panic);
+        }
+    }
+    let _ = writeln!(std::io::stderr(), "#1523 loop: all {runs} runs passed");
 }
 
 #[test]
