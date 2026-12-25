@@ -114,7 +114,8 @@ impl VideoShaper {
         }
         if self.gl.as_ref().is_none_or(|g| !g.takes(caps)) {
             let anchor = player.appsrc.upgrade().ok_or(None)?;
-            self.gl = Some(GlBlender::new(caps, memory, Some(anchor.upcast_ref())).map_err(Some)?);
+            let blender = GlBlender::new(caps, memory, Some(anchor.upcast_ref()), &player.threads);
+            self.gl = Some(blender.map_err(Some)?);
         }
         let gl = self.gl.as_mut().ok_or(None)?;
         gl.blend(&first, &second, &op).map_err(Some)

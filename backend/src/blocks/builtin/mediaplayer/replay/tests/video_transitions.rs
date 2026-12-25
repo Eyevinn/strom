@@ -46,6 +46,7 @@ fn run(root: &std::path::Path, clips: &str, rate: Option<&str>) -> Vec<Picture> 
     }
     let built = build("video", &props(&list), SessionThreadConfig::new()).unwrap();
     let pipeline = gst::Pipeline::new();
+    crate::gst::thread_priority::reset_streaming_threads(&pipeline);
     let elements = install_block(&pipeline, &built);
     let sink = gst_app::AppSink::builder().sync(false).build();
     pipeline.add(&sink).unwrap();
@@ -166,18 +167,25 @@ fn both_wipe_directions_move_their_edge() {
             ),
         );
         assert_timing(&out, &plain);
-        // Near the start the edge has passed one side only.
-        let (passed, waiting) = if from_left {
-            (out[21].left, out[21].right)
-        } else {
-            (out[21].right, out[21].left)
+        // The pixel on the side the edge starts from, then the far one.
+        let sides = |p: Picture| {
+            if from_left {
+                (p.left, p.right)
+            } else {
+                (p.right, p.left)
+            }
         };
-        assert_luma(passed, b, direction);
-        assert_luma(waiting, a, direction);
-        assert_luma(out[28].left, b, direction);
-        assert_luma(out[28].right, b, direction);
+        // Columns 20 and 300 of 320: the edge is at column 58 on frame 21
+        // and at 262 on frame 28, so it has passed the first one only.
+        for k in [21, 28] {
+            let (passed, waiting) = sides(out[k]);
+            assert_luma(passed, b, direction);
+            assert_luma(waiting, a, direction);
+        }
         assert_luma(out[19].left, a, direction);
+        assert_luma(out[19].right, a, direction);
         assert_luma(out[30].left, b, direction);
+        assert_luma(out[30].right, b, direction);
     }
 }
 

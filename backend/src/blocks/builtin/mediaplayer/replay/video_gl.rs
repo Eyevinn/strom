@@ -8,9 +8,9 @@
 //! One pipeline for the length of an export, fed one pair of pictures at a
 //! time and drained of one picture for each.
 
-use super::decode::FrameMemory;
+use super::decode::{FrameMemory, PipelineThreads};
 use super::video_transition::{Blend, Composite};
-use crate::gst::shaders;
+use crate::gst::{shaders, thread_priority};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -34,11 +34,13 @@ pub struct GlBlender {
 
 impl GlBlender {
     /// A blender for pictures in `caps`, in `memory`. `flow_element` is one
-    /// of the flow's, whose GL context the pipeline shares.
+    /// of the flow's, whose GL context the pipeline shares. Its streaming
+    /// threads are `threads`.
     pub fn new(
         caps: &gst::Caps,
         memory: FrameMemory,
         flow_element: Option<&gst::Element>,
+        threads: &PipelineThreads,
     ) -> Result<Self, String> {
         const GL: &str = "video/x-raw(memory:GLMemory)";
         let (upload, download) = match memory {
@@ -100,6 +102,12 @@ impl GlBlender {
             .map_err(|_| "GL blend: not an appsink".to_string())?;
         if let Some(anchor) = flow_element {
             crate::gst::context_forward::install(&pipeline, anchor);
+        }
+        match threads {
+            PipelineThreads::Outside => thread_priority::reset_streaming_threads(&pipeline),
+            PipelineThreads::Block { config, block_id } => {
+                config.install_on_internal_pipeline(&pipeline, block_id)
+            }
         }
         let blender = Self {
             pipeline,
@@ -235,7 +243,9 @@ mod tests {
             gst::Buffer::from_mut_slice(data)
         };
         let (a, b) = (flat(60), flat(180));
-        let mut gl = GlBlender::new(&caps, FrameMemory::System, None).unwrap();
+        let threads = PipelineThreads::Outside;
+        let gl = GlBlender::new(&caps, FrameMemory::System, None, &threads);
+        let mut gl = gl.unwrap();
         let wipe = |d| Composite {
             blend: Some(Blend::Wipe(0.25, d)),
             ..Default::default()
