@@ -12,6 +12,7 @@ use strom_types::{Element, Link};
 use super::test_logs::{assert_no_secret, capture};
 use crate::api::flows::{create_flow, update_flow, update_flow_properties};
 use crate::api::gst_launch::parse_gst_launch;
+use crate::blocks::builtin::get_builder;
 use crate::blocks::builtin::mediaplayer::{
     MediaPlayerBuilder, MediaPlayerKey, MEDIA_PLAYER_REGISTRY,
 };
@@ -467,17 +468,48 @@ fn srt_blocks_log_no_secrets() {
     assert_no_secret(&logs);
 }
 
-#[tokio::test]
-async fn whip_and_whep_blocks_log_only_the_origin_of_an_endpoint() {
-    gst::init().unwrap();
-    // As `register_static_plugins`, for the plugins these blocks use; another
-    // test of this binary may have registered them already.
+/// As `register_static_plugins`, for the plugins the WHIP and WHEP blocks use;
+/// another test of this binary may have registered them already.
+fn register_webrtc_plugins() {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| {
         let _ = gstrsrtp::plugin_register_static();
         let _ = gstrswebrtc::plugin_register_static();
         let _ = gstwebrtchttp::plugin_register_static();
     });
+}
+
+/// The TURN password, static or minted (#1256), is not in the configuration
+/// lines of the two blocks that log their TURN server.
+#[tokio::test]
+async fn whip_input_and_whep_output_log_the_turn_server_without_its_password() {
+    gst::init().unwrap();
+    register_webrtc_plugins();
+    let ctx = BlockBuildContext::new(
+        vec!["turn:user:hunter2-turn@192.0.2.20:3478".to_string()],
+        "all".to_string(),
+    );
+    let (logs, _guard) = capture();
+
+    for block in ["builtin.whip_input", "builtin.whep_output"] {
+        get_builder(block)
+            .expect("builder")
+            .build("turn_log", &HashMap::new(), &ctx)
+            .unwrap_or_else(|e| panic!("{block}: {e}"));
+    }
+
+    let logs = logs.text();
+    for line in ["WHIP Input configured", "WHEP Output configured"] {
+        assert!(logs.contains(line), "no '{line}' line in:\n{logs}");
+    }
+    assert!(logs.contains("turn://***@192.0.2.20:3478"), "{logs}");
+    assert_no_secret(&logs);
+}
+
+#[tokio::test]
+async fn whip_and_whep_blocks_log_only_the_origin_of_an_endpoint() {
+    gst::init().unwrap();
+    register_webrtc_plugins();
     let ctx = BlockBuildContext::new(vec![], "all".to_string());
     let endpoint = "https://example.com/hunter2/webRTC/publish";
     let builders: [(&dyn BlockBuilder, &str, &str); 4] = [

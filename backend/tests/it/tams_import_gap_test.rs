@@ -29,9 +29,11 @@ use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
-use strom::blocks::builtin::mediaplayer::{MediaPlayerKey, MEDIA_PLAYER_REGISTRY};
+use strom::blocks::builtin::mediaplayer::{
+    MediaPlayerKey, MediaPlayerState, MEDIA_PLAYER_REGISTRY,
+};
 use strom_types::events::TamsWriteResult;
 use strom_types::{Flow, Link, PropertyValue, StromEvent};
 use tokio::sync::broadcast::error::TryRecvError;
@@ -503,6 +505,92 @@ fn import_flow(gateway: &str, offline: bool) -> Flow {
     flow
 }
 
+/// The error lines GStreamer's GL and VideoToolbox categories have logged in
+/// this process, collected by [`collect_gl_errors`].
+static GL_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Start collecting them, once per process. A GL converter posts only "Failed
+/// to convert video buffer"; why is in its log (#1750).
+fn collect_gl_errors() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = gst::log::add_log_function(|category, level, _, _, _, _, message| {
+            let name = category.name();
+            if level != gst::DebugLevel::Error
+                || !(name.starts_with("gl") || name.starts_with("vtdec"))
+            {
+                return;
+            }
+            if let (Some(text), Ok(mut lines)) = (message.get(), GL_ERRORS.lock()) {
+                if lines.len() < 40 {
+                    lines.push(format!("{name}: {text}"));
+                }
+            }
+        });
+        for name in ["gl*", "vtdec*"] {
+            gst::log::set_threshold_for_name(name, gst::DebugLevel::Error);
+        }
+    });
+}
+
+/// One line per element of `bin`: its factory, the caps on its pads, which
+/// name the memory type, and the GL context of an element that has one.
+fn describe_elements(bin: &gst::Bin) -> String {
+    let mut out = String::new();
+    for element in bin.iterate_recurse().into_iter().flatten() {
+        let factory = element.factory().map(|f| f.name().to_string());
+        let pads: Vec<String> = element
+            .pads()
+            .iter()
+            .filter_map(|p| Some(format!("{}={}", p.name(), p.current_caps()?)))
+            .collect();
+        let context = element
+            .find_property("context")
+            .filter(|p| p.flags().contains(gst::glib::ParamFlags::READABLE))
+            .and_then(|_| {
+                element
+                    .property_value("context")
+                    .get::<Option<gst::Object>>()
+                    .ok()
+                    .flatten()
+            })
+            .map(|c| format!(" context={}", c.name()))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "\n  {} [{}]{context} {}",
+            element.name(),
+            factory.as_deref().unwrap_or("-"),
+            pads.join(" ")
+        ));
+    }
+    out
+}
+
+/// What a `PipelineError` leaves out: the element that posted it, the elements
+/// of the flow and of the player's decode pipeline, and the GL errors logged.
+fn failure_report(source: Option<&str>, player: &MediaPlayerState) -> String {
+    let mut flow = player.video_appsrcs[0].clone().upcast::<gst::Object>();
+    while let Some(parent) = flow.parent() {
+        flow = parent;
+    }
+    let flow = flow
+        .downcast_ref::<gst::Bin>()
+        .map(describe_elements)
+        .unwrap_or_default();
+    let decode = player
+        .internal_pipeline
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(|p| describe_elements(p.upcast_ref()))
+        .unwrap_or_default();
+    let logged = GL_ERRORS.lock().map(|l| l.join("\n  ")).unwrap_or_default();
+    format!(
+        "posted by {}\nflow:{flow}\ndecode pipeline:{decode}\nGL errors logged:\n  {logged}",
+        source.unwrap_or("an unnamed element")
+    )
+}
+
 /// The start of a TAMS timerange `[s:ns_s:ns)`, in nanoseconds.
 fn start_ns(timerange: &str) -> i64 {
     let start = timerange.trim_start_matches(['[', '(']);
@@ -632,6 +720,7 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>]) {
     let source = dir.path().join("source.ts");
     write_source(&source, gaps);
     let frames_in_file = FRAMES - gaps.iter().map(|g| g.end - g.start).sum::<u64>();
+    collect_gl_errors();
 
     let file = decode(&source).pairs();
     assert!(file.len() >= 8, "{case}: flashes in the file: {file:?}");
@@ -699,7 +788,10 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>]) {
                 assert_eq!(result, TamsWriteResult::Complete, "{case}: {reason:?}");
                 break;
             }
-            Ok(StromEvent::PipelineError { error, .. }) => panic!("{case}: {error}"),
+            Ok(StromEvent::PipelineError { error, source, .. }) => panic!(
+                "{case}: {error}\n{}",
+                failure_report(source.as_deref(), &player)
+            ),
             Ok(_) | Err(TryRecvError::Lagged(_)) => {}
             Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(20)),
             Err(TryRecvError::Closed) => panic!("{case}: event channel closed"),

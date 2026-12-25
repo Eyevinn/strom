@@ -155,7 +155,8 @@ class WhipClient {
                 const resp = await fetch('/api/ice-servers');
                 if (resp.ok) {
                     const config = await resp.json();
-                    this._logDebug('ICE config response: ' + JSON.stringify(config, null, 2));
+                    this._logDebug('ICE config response: ' + JSON.stringify(config,
+                        (key, value) => key === 'credential' ? '***' : value, 2));
                     if (config.ice_servers && config.ice_servers.length > 0) {
                         iceServers = config.ice_servers;
                     }

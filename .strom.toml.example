@@ -30,6 +30,15 @@ port = 8080
 #     "turn:username:password@turn.example.com:3478"
 # ]
 
+# Time-limited TURN credentials (TURN REST API, coturn use-auth-secret). With a
+# secret set, TURN URLs without user and password get credentials that expire.
+# Lifetimes are in seconds: for API clients, and for Strom's own pipelines.
+# Env: STROM_TURN_AUTH_SECRET, STROM_TURN_CREDENTIAL_TTL,
+#      STROM_TURN_SERVER_CREDENTIAL_TTL
+# turn_auth_secret = "<secret>"
+# turn_credential_ttl_seconds = 3600
+# turn_server_credential_ttl_seconds = 2592000
+
 # ICE transport policy for WebRTC connections
 # "all" (default) = use all candidate types (host, srflx, relay)
 # "relay" = only use TURN relay candidates (forces traffic through TURN server)

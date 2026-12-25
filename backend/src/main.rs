@@ -655,6 +655,7 @@ fn run_with_gui(
             .media_downloads()
             .configure(config.media_download_settings());
         state.configure_relays(config.relays.clone());
+        state.set_turn_auth(config.turn_auth.clone());
         strom::media_download::spawn_temp_file_sweeper(state.media_path().clone());
         strom::tams::park::init(&config.data_dir);
         strom::tams::drain::start(state.events().clone());
@@ -942,6 +943,7 @@ async fn run_headless(
         .media_downloads()
         .configure(config.media_download_settings());
     state.configure_relays(config.relays.clone());
+    state.set_turn_auth(config.turn_auth.clone());
     strom::media_download::spawn_temp_file_sweeper(state.media_path().clone());
     strom::tams::park::init(&config.data_dir);
     strom::tams::drain::start(state.events().clone());
