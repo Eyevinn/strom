@@ -24,11 +24,17 @@
 //! each agent's selected local candidate and what the `Udp:` counters did over
 //! the cycle, to tell whether the packets were sent, and whether a socket was
 //! there to take them.
+//!
+//! The kernel's view has shown the session's socket full and no longer read, so
+//! a failing cycle also counts both sides of every element the packets pass in
+//! the session's `webrtcbin` between `nicesrc` and `rtpjitterbuffer`, with the
+//! level of the queue there, and lists the threads of the process with what each
+//! waits in.
 
 use crate::common;
 use crate::common::bounded::{run_within, Progress};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io::Write as _;
@@ -216,7 +222,7 @@ struct Exchange {
 /// The buffers seen at one point between the publisher and the flow's sink.
 /// Times are milliseconds since the cycle started.
 struct Stage {
-    name: &'static str,
+    name: String,
     attached: AtomicBool,
     buffers: AtomicU64,
     first_ms: AtomicU64,
@@ -226,9 +232,9 @@ struct Stage {
 }
 
 impl Stage {
-    fn new(name: &'static str) -> Arc<Stage> {
+    fn new(name: impl Into<String>) -> Arc<Stage> {
         Arc::new(Stage {
-            name,
+            name: name.into(),
             attached: AtomicBool::new(false),
             buffers: AtomicU64::new(0),
             first_ms: AtomicU64::new(u64::MAX),
@@ -274,6 +280,14 @@ impl Stage {
         }
     }
 
+    /// Whether a probe of this stage is on `pad`.
+    fn watches(&self, pad: &gst::Pad) -> bool {
+        let probes = self.probes.lock().unwrap();
+        probes
+            .iter()
+            .any(|(watched, _)| watched.upgrade().as_ref() == Some(pad))
+    }
+
     /// Remove the probes from the pads that are still there.
     fn unwatch(&self) {
         for (pad, probe) in self.probes.lock().unwrap().drain(..) {
@@ -291,7 +305,7 @@ impl Stage {
     }
 
     fn line(&self) -> String {
-        let name = self.name;
+        let name = &self.name;
         if !self.attached.load(Ordering::Relaxed) {
             return format!("{name}: not watched, no probe was attached");
         }
@@ -302,6 +316,144 @@ impl Stage {
                 self.first_ms.load(Ordering::Relaxed),
                 self.last_ms.load(Ordering::Relaxed)
             ),
+        }
+    }
+}
+
+/// The factories of the elements in the session's `webrtcbin` that packets pass
+/// between `nicesrc` and `rtpjitterbuffer`, in that order. `rtprtxreceive` and
+/// `rtpreddec` are there only with retransmission.
+const CHAIN: [&str; 10] = [
+    "capsfilter",
+    "queue",
+    "dtlssrtpdec",
+    "dtlssrtpdemux",
+    "srtpdec",
+    "rtpsession",
+    "rtprtxreceive",
+    "rtpreddec",
+    "rtpstorage",
+    "rtpssrcdemux",
+];
+
+/// The pads on the way of an RTP packet, as `(factory, pad)`: each is there and
+/// has counted buffers in a cycle that gets video through.
+const CHAIN_RTP_PADS: [(&str, &str); 15] = [
+    ("capsfilter", "sink"),
+    ("capsfilter", "src"),
+    ("queue", "sink"),
+    ("queue", "src"),
+    ("dtlssrtpdec", "sink"),
+    ("dtlssrtpdemux", "sink"),
+    ("dtlssrtpdemux", "rtp_src"),
+    ("srtpdec", "rtp_sink"),
+    ("srtpdec", "rtp_src"),
+    ("dtlssrtpdec", "rtp_src"),
+    ("rtpsession", "recv_rtp_sink"),
+    ("rtpsession", "recv_rtp_src"),
+    ("rtpstorage", "sink"),
+    ("rtpstorage", "src"),
+    ("rtpssrcdemux", "sink"),
+];
+
+/// Whether `element` is in the bin that holds a `nicesrc`: `webrtcbin` has
+/// other `capsfilter`s and `queue`s than those behind its `nicesrc`.
+fn beside_nicesrc(element: &gst::Element) -> bool {
+    element
+        .parent()
+        .and_then(|parent| parent.downcast::<gst::Bin>().ok())
+        .is_some_and(|bin| {
+            bin.children()
+                .iter()
+                .any(|child| child.factory().is_some_and(|f| f.name() == "nicesrc"))
+        })
+}
+
+/// The buffers at one pad of an element of the [`CHAIN`].
+struct ChainPad {
+    factory: &'static str,
+    pad: String,
+    /// The element's place in the [`CHAIN`], then whether this is a source pad.
+    order: (usize, bool),
+    stage: Arc<Stage>,
+}
+
+/// A [`Stage`] for every pad of every element of the [`CHAIN`].
+#[derive(Clone, Default)]
+struct Chain(Arc<Mutex<Vec<ChainPad>>>);
+
+impl Chain {
+    /// Count at every pad of `element`, those it has and those it gets.
+    fn watch_element(&self, epoch: Instant, factory: &'static str, element: &gst::Element) {
+        let chain = self.clone();
+        element.connect_pad_added(move |element, pad| {
+            chain.watch_pad(epoch, factory, element, pad);
+        });
+        for pad in element.pads() {
+            self.watch_pad(epoch, factory, element, &pad);
+        }
+    }
+
+    /// Count at `pad`, once however often it is given.
+    fn watch_pad(
+        &self,
+        epoch: Instant,
+        factory: &'static str,
+        element: &gst::Element,
+        pad: &gst::Pad,
+    ) {
+        let Ok(mut pads) = self.0.lock() else {
+            return;
+        };
+        if pads.iter().any(|known| known.stage.watches(pad)) {
+            return;
+        }
+        let name = pad.name().to_string();
+        let source = pad.direction() == gst::PadDirection::Src;
+        let place = |of: &str| CHAIN.iter().position(|f| *f == of).unwrap_or(CHAIN.len());
+        // What leaves the dtlssrtpdec bin has been through its children.
+        let order = if factory == "dtlssrtpdec" && source {
+            (place("srtpdec"), true)
+        } else {
+            (place(factory), source)
+        };
+        let stage = Stage::new(format!("session: {} {name}", element.name()));
+        stage.watch(epoch, pad);
+        pads.push(ChainPad {
+            factory,
+            pad: name,
+            order,
+            stage,
+        });
+    }
+
+    /// The counts, in the order packets pass the elements.
+    fn lines(&self) -> Vec<String> {
+        let pads = self.0.lock().unwrap();
+        let mut ordered: Vec<&ChainPad> = pads.iter().collect();
+        ordered.sort_by(|a, b| (a.order, &a.pad).cmp(&(b.order, &b.pad)));
+        ordered.iter().map(|pad| pad.stage.line()).collect()
+    }
+
+    /// The [`CHAIN_RTP_PADS`] that are missing or have counted nothing.
+    fn silent(&self) -> Vec<String> {
+        let pads = self.0.lock().unwrap();
+        CHAIN_RTP_PADS
+            .into_iter()
+            .filter(|(factory, name)| {
+                !pads.iter().any(|pad| {
+                    pad.factory == *factory
+                        && pad.pad == *name
+                        && pad.stage.buffers.load(Ordering::Relaxed) > 0
+                })
+            })
+            .map(|(factory, name)| format!("session: {factory} {name}"))
+            .collect()
+    }
+
+    fn unwatch(&self) {
+        for pad in self.0.lock().unwrap().iter() {
+            pad.stage.unwatch();
         }
     }
 }
@@ -723,6 +875,52 @@ fn udp_report(ports: &[(&str, u32)], at_start: Option<&HashMap<String, u64>>) ->
     report
 }
 
+/// The threads of this process with their name, state and the kernel function
+/// each waits in. Those named after one of `nicesrcs`, or with `nice` in the
+/// name, are listed one by one; the rest are counted by what they have in
+/// common. A name is cut at 15 bytes by the kernel.
+fn thread_report(nicesrcs: &[String]) -> String {
+    let mut report = String::from("  threads of this process, the session's first:\n");
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        report.push_str("    /proc/self/task: absent\n");
+        return report;
+    };
+    let mut rest: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    for task in tasks.flatten() {
+        let read = |file: &str| {
+            std::fs::read_to_string(task.path().join(file))
+                .ok()
+                .map(|text| text.trim().to_string())
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| "absent".to_string())
+        };
+        let comm = read("comm");
+        // "<tid> (<comm>) <state> ...", and comm may hold a parenthesis.
+        let stat = read("stat");
+        let state = stat
+            .rsplit_once(") ")
+            .and_then(|(_, after)| after.split_whitespace().next())
+            .unwrap_or("absent")
+            .to_string();
+        let wchan = read("wchan");
+        if comm.contains("nice") || nicesrcs.iter().any(|name| comm.contains(name.as_str())) {
+            let tid = task.file_name();
+            let _ = writeln!(
+                report,
+                "    tid {}: {comm}: state {state}, wchan {wchan}",
+                tid.to_string_lossy()
+            );
+        } else {
+            *rest.entry((comm, state, wchan)).or_default() += 1;
+        }
+    }
+    report.push_str("  the other threads:\n");
+    for ((comm, state, wchan), count) in rest {
+        let _ = writeln!(report, "    {count} x {comm}: state {state}, wchan {wchan}");
+    }
+    report
+}
+
 /// Call `f` on every element in `root`, now and as it grows. An element added
 /// may be a bin that already holds its children, so those are walked too. `f`
 /// may see an element more than once.
@@ -776,6 +974,9 @@ struct Stages {
     publisher_webrtcbins: Elements,
     session_webrtcbins: Elements,
     session_jitterbuffers: Elements,
+    session_nicesrcs: Elements,
+    session_queues: Elements,
+    chain: Chain,
     timeline: Timeline,
     /// [`udp_counters`] when the cycle started.
     udp_at_start: Option<HashMap<String, u64>>,
@@ -801,6 +1002,9 @@ impl Stages {
             publisher_webrtcbins: Elements::default(),
             session_webrtcbins: Elements::default(),
             session_jitterbuffers: Elements::default(),
+            session_nicesrcs: Elements::default(),
+            session_queues: Elements::default(),
+            chain: Chain::default(),
             timeline: Timeline::default(),
             udp_at_start: udp_counters(),
         }
@@ -904,6 +1108,9 @@ impl Stages {
         let jitterbuffer_in = self.jitterbuffer_in.clone();
         let jitterbuffer_out = self.jitterbuffer_out.clone();
         let jitterbuffers = self.session_jitterbuffers.clone();
+        let nicesrcs = self.session_nicesrcs.clone();
+        let queues = self.session_queues.clone();
+        let chain = self.chain.clone();
         let timeline = self.timeline.clone();
         for_each_element(session.upcast_ref(), move |element| {
             let Some(factory) = element.factory() else {
@@ -911,6 +1118,7 @@ impl Stages {
             };
             if factory.name() == "nicesrc" {
                 wire_in.watch_static(epoch, element, "src");
+                nicesrcs.add(element);
                 timeline.watch_agent(epoch, "session", element);
             } else if factory.name() == "nicesink" {
                 timeline.watch_agent(epoch, "session", element);
@@ -918,6 +1126,14 @@ impl Stages {
                 jitterbuffer_in.watch_static(epoch, element, "sink");
                 jitterbuffer_out.watch_static(epoch, element, "src");
                 jitterbuffers.add(element);
+            } else if let Some(&link) = CHAIN.iter().find(|&&f| factory.name() == f) {
+                if (link == "capsfilter" || link == "queue") && !beside_nicesrc(element) {
+                    return;
+                }
+                chain.watch_element(epoch, link, element);
+                if link == "queue" {
+                    queues.add(element);
+                }
             }
         });
 
@@ -947,11 +1163,13 @@ impl Stages {
         for stage in self.all() {
             stage.unwatch();
         }
+        self.chain.unwatch();
         self.timeline.unwatch();
     }
 
-    /// The connection states of both `webrtcbin`s and the statistics of the
-    /// session's jitterbuffer, one line each.
+    /// The connection states of both `webrtcbin`s, the levels of the session's
+    /// queue behind `nicesrc` and the statistics of its jitterbuffer, one line
+    /// each.
     fn properties(&self) -> String {
         let mut lines = String::new();
         for (side, webrtcbins) in [
@@ -970,6 +1188,21 @@ impl Stages {
                     property_text(&webrtcbin, "connection-state")
                 );
             }
+        }
+        let queues = self.session_queues.live();
+        if queues.is_empty() {
+            lines.push_str("  session queue behind nicesrc: none found\n");
+        }
+        for queue in queues {
+            let _ = writeln!(
+                lines,
+                "  session {}: current-level-buffers {}, current-level-bytes {}, \
+                 current-level-time {}",
+                queue.name(),
+                property_text(&queue, "current-level-buffers"),
+                property_text(&queue, "current-level-bytes"),
+                property_text(&queue, "current-level-time")
+            );
         }
         let jitterbuffers = self.session_jitterbuffers.live();
         if jitterbuffers.is_empty() {
@@ -1006,14 +1239,15 @@ impl Stages {
     }
 
     /// The stages that counted nothing, and the ICE events never noted.
-    fn silent(&self) -> Vec<&'static str> {
-        let mut silent: Vec<&'static str> = self
+    fn silent(&self) -> Vec<String> {
+        let mut silent: Vec<String> = self
             .all()
             .into_iter()
             .filter(|stage| stage.buffers.load(Ordering::Relaxed) == 0)
-            .map(|stage| stage.name)
+            .map(|stage| stage.name.clone())
             .collect();
-        silent.extend(self.timeline.silent());
+        silent.extend(self.chain.silent());
+        silent.extend(self.timeline.silent().into_iter().map(String::from));
         silent
     }
 }
@@ -1037,13 +1271,30 @@ fn note_ended_sessions(events: &mut Receiver<StromEvent>, epoch: Instant, ended:
 
 /// Where the cycle's media stopped, and what was still there when it did.
 fn stall_report(tap: &Tap, stages: &Stages, publisher: &gst::Pipeline, ended: &[String]) -> String {
+    // Read before anything below asks GStreamer for something; printed last.
+    let nicesrcs: Vec<String> = stages
+        .session_nicesrcs
+        .live()
+        .iter()
+        .map(|nicesrc| nicesrc.name().to_string())
+        .collect();
+    let threads = thread_report(&nicesrcs);
     let mut report = format!(
         "stages, {} ms into the cycle:\n",
         stages.epoch.elapsed().as_millis()
     );
     for stage in stages.all() {
         let _ = writeln!(report, "  {}", stage.line());
+        if Arc::ptr_eq(stage, &stages.wire_in) {
+            for line in stages.chain.lines() {
+                let _ = writeln!(report, "    {line}");
+            }
+        }
     }
+    report.push_str(
+        "  reading the receive chain (indented): the first element that takes more \
+         than its source pads give out together is where the push stops\n",
+    );
     report.push_str(&stages.properties());
     report.push_str(&stages.timeline.report());
     let (stats, ports) = stages.webrtc_stats();
@@ -1113,6 +1364,7 @@ fn stall_report(tap: &Tap, stages: &Stages, publisher: &gst::Pipeline, ended: &[
         let _ = writeln!(report, "  ended {line}");
     }
     report.push_str(&udp);
+    report.push_str(&threads);
     report
 }
 
