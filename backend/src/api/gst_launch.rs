@@ -116,7 +116,7 @@ fn parse_pipeline(
     let pipeline = match gst::parse::launch(&cleaned_pipeline) {
         Ok(p) => p,
         Err(e) => {
-            warn!("Failed to parse pipeline: {}", redact::text(&e.to_string()));
+            warn!("Failed to parse pipeline: {}", e);
             return Err((
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse::with_details(
