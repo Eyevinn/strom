@@ -4,6 +4,7 @@
 use super::video_transition::{Blend, Composite, Rgb};
 use gstreamer as gst;
 use gstreamer_video as gst_video;
+use gstreamer_video::prelude::*;
 use strom_types::replay::ReplayWipeDirection;
 
 /// `rgb` as the Y, U and V of pictures in `info`'s colorimetry.
