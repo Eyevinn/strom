@@ -29,7 +29,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::mediaplayer::{
     MediaPlayerKey, MediaPlayerState, MEDIA_PLAYER_REGISTRY,
@@ -439,6 +439,53 @@ fn tap_player(video: &gst::Pad, audio: &gst::Pad, heard: &Arc<Mutex<Heard>>) {
     });
 }
 
+/// Where the first buffer of one point of the flow was seen: the time since
+/// the playlist was set, and its running time.
+type Arrival = (&'static str, Arc<OnceLock<(Duration, Option<i64>)>>);
+
+/// Note when the first video and audio buffers leave the Media Player and the
+/// encoders' side of the flow, up to TAMS Output's inputs, to say where the
+/// audio was held back if the first segment lacks it (#1755). Test-only probes
+/// that remove themselves after one buffer.
+fn watch_first_buffers(player: &MediaPlayerState, since: Instant) -> Vec<Arrival> {
+    let video = player.video_appsrcs[0].clone().upcast::<gst::Element>();
+    let audio = player.audio_appsrcs[0].clone().upcast::<gst::Element>();
+    let mut flow = video.clone().upcast::<gst::Object>();
+    while let Some(parent) = flow.parent() {
+        flow = parent;
+    }
+    let by_name = |name: &str| {
+        flow.downcast_ref::<gst::Bin>()
+            .and_then(|bin| bin.by_name(name))
+    };
+    let points = [
+        ("player video", Some(video)),
+        ("TAMS Output video input", by_name("tams:video_input_0")),
+        ("player audio", Some(audio)),
+        ("audio encoder", by_name("aenc:encoder")),
+        ("TAMS Output audio input", by_name("tams:audio_input_0")),
+    ];
+    points
+        .into_iter()
+        .map(|(point, element)| {
+            let first: Arc<OnceLock<(Duration, Option<i64>)>> = Arc::default();
+            match element.and_then(|e| e.static_pad("src")) {
+                Some(pad) => {
+                    let seen = Arc::clone(&first);
+                    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                        if let Some(gst::PadProbeData::Buffer(buffer)) = info.data.as_ref() {
+                            let _ = seen.set((since.elapsed(), pad_running_ns(pad, buffer)));
+                        }
+                        gst::PadProbeReturn::Remove
+                    });
+                }
+                None => report(format!("no pad to watch for {point}")),
+            }
+            (point, first)
+        })
+        .collect()
+}
+
 fn block(
     id: &str,
     definition: &str,
@@ -766,6 +813,8 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>]) {
         &at_player,
     );
 
+    let arrivals = watch_first_buffers(&player, Instant::now());
+
     progress.at("playing the file");
     let uri = gst::glib::filename_to_uri(&source, None)
         .unwrap()
@@ -806,6 +855,17 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>]) {
             .expect("stop_flow failed");
     });
     drop(guard);
+    for (point, first) in &arrivals {
+        let line = match first.get() {
+            Some((after, running)) => format!(
+                "after {:.0} ms, running time {:?} ms",
+                after.as_secs_f64() * 1e3,
+                running.map(ms)
+            ),
+            None => "never".to_string(),
+        };
+        report(format!("{case}: first buffer at {point}: {line}"));
+    }
 
     // Every segment: until each frame of the file is stored. A paced player
     // may drop a frame or two on a loaded machine, so after a quiet spell a
