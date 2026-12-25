@@ -67,6 +67,7 @@ pub mod tams;
 pub mod thread_handle;
 pub mod thread_registry;
 pub mod tls;
+pub mod turn_credentials;
 pub mod version;
 pub mod whep_registry;
 pub mod whip_registry;
