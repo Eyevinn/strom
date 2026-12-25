@@ -410,10 +410,16 @@ impl Timeline {
                 continue;
             }
             let lines = self.lines.clone();
-            handlers.push(webrtcbin.connect_notify(Some(property), move |webrtcbin, _| {
-                let value = property_text(webrtcbin, property);
-                note(&lines, epoch, format!("{side} webrtcbin {property}: {value}"));
-            }));
+            handlers.push(
+                webrtcbin.connect_notify(Some(property), move |webrtcbin, _| {
+                    let value = property_text(webrtcbin, property);
+                    note(
+                        &lines,
+                        epoch,
+                        format!("{side} webrtcbin {property}: {value}"),
+                    );
+                }),
+            );
             // A change made before the handler was there is not reported.
             let value = property_text(webrtcbin, property);
             let text = format!("{side} webrtcbin when watched, {property} is {value}");
