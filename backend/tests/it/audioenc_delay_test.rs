@@ -21,6 +21,7 @@ use gstreamer::prelude::*;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::audioenc::AudioEncBuilder;
 use strom::blocks::BlockBuilder;
@@ -187,13 +188,74 @@ impl Decoded {
     }
 }
 
+/// What passed one pad of the read-back, for the failure that finds no beep.
+#[derive(Default)]
+struct Passed {
+    buffers: usize,
+    bytes: usize,
+    last_pts: Option<gst::ClockTime>,
+    /// Caps, segments, gaps and EOS, each after how many buffers it came.
+    events: Vec<String>,
+}
+
+impl Passed {
+    fn report(&self) -> String {
+        let Self {
+            buffers,
+            bytes,
+            last_pts,
+            events,
+        } = self;
+        format!("{buffers} buffers, {bytes} bytes, last PTS {last_pts:?}, events {events:?}")
+    }
+}
+
+/// Count what passes `pad` of the element named `element`. The probe is a
+/// diagnostic: it places lost audio before or after an element.
+fn watch(pipeline: &gst::Pipeline, element: &str, pad: &str) -> Arc<Mutex<Passed>> {
+    let passed = Arc::new(Mutex::new(Passed::default()));
+    let seen = Arc::clone(&passed);
+    pipeline
+        .by_name(element)
+        .unwrap()
+        .static_pad(pad)
+        .unwrap()
+        .add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |_, info| {
+                let passed: &mut Passed = &mut seen.lock().unwrap();
+                match info.data.as_ref() {
+                    Some(gst::PadProbeData::Buffer(buffer)) => {
+                        passed.buffers += 1;
+                        passed.bytes += buffer.size();
+                        passed.last_pts = buffer.pts();
+                    }
+                    Some(gst::PadProbeData::Event(event)) => {
+                        let what = match event.view() {
+                            gst::EventView::Caps(c) => format!("caps {}", c.caps()),
+                            gst::EventView::Segment(s) => format!("segment {:?}", s.segment()),
+                            gst::EventView::Gap(g) => format!("gap {:?}", g.get()),
+                            gst::EventView::Eos(_) => "eos".to_string(),
+                            _ => return gst::PadProbeReturn::Ok,
+                        };
+                        let at = passed.buffers;
+                        passed.events.push(format!("after {at}: {what}"));
+                    }
+                    _ => {}
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+    passed
+}
+
 /// Demux the file at `path` with `demux`, decode its audio as a player does,
 /// and return how long after the first video frame the beep starts.
 pub(crate) fn beep_after_first_frame_ns(path: &Path, demux: &str) -> i64 {
     let pipeline = gst::parse::launch(&format!(
         "filesrc name=src ! {demux} name=d \
          d. ! video/x-h264 ! queue ! h264parse ! appsink name=v sync=false \
-         d. ! audio/mpeg ! queue ! aacparse ! avdec_aac ! audioconvert \
+         d. ! audio/mpeg ! queue ! aacparse name=parse ! avdec_aac ! audioconvert \
          ! audio/x-raw,format=S16LE,layout=interleaved,channels=2 ! appsink name=a sync=false"
     ))
     .unwrap()
@@ -212,6 +274,10 @@ pub(crate) fn beep_after_first_frame_ns(path: &Path, demux: &str) -> i64 {
             .unwrap()
     };
     let (video, audio) = (appsink("v"), appsink("a"));
+    // What the demuxer handed on, and what the decoder was then given.
+    let demuxed = watch(&pipeline, "parse", "sink");
+    let parsed = watch(&pipeline, "parse", "src");
+    let mut warnings = Vec::new();
     pipeline.set_state(gst::State::Playing).unwrap();
 
     let bus = pipeline.bus().unwrap();
@@ -221,8 +287,16 @@ pub(crate) fn beep_after_first_frame_ns(path: &Path, demux: &str) -> i64 {
     let mut decoded = Decoded::default();
     while !(video.is_eos() && audio.is_eos()) {
         assert!(Instant::now() < deadline, "no end of stream from {demux}");
-        if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
-            panic!("cannot read back through {demux}: {msg:?}");
+        // Popping drops what does not match, so warnings are taken here too.
+        while let Some(msg) =
+            bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Warning])
+        {
+            match msg.view() {
+                gst::MessageView::Warning(w) => {
+                    warnings.push(format!("{} ({:?})", w.error(), w.debug()))
+                }
+                _ => panic!("cannot read back through {demux}: {msg:?}"),
+            }
         }
         if let Some(sample) = video.try_pull_sample(gst::ClockTime::from_mseconds(10)) {
             frames.push(frame_running_ns(&sample));
@@ -232,14 +306,23 @@ pub(crate) fn beep_after_first_frame_ns(path: &Path, demux: &str) -> i64 {
             onset = onset.or_else(|| onset_ns(&sample));
         }
     }
+    // A warning posted just before the end of stream is still on the bus.
+    while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Warning]) {
+        if let gst::MessageView::Warning(w) = msg.view() {
+            warnings.push(format!("{} ({:?})", w.error(), w.debug()));
+        }
+    }
     pipeline.set_state(gst::State::Null).unwrap();
 
     assert_eq!(frames.len(), FRAMES as usize, "video frames read back");
     let first_frame = frames.into_iter().min().unwrap();
     let Some(onset) = onset else {
         let report = format!(
-            "no beep in the audio decoded through {demux}: {}",
-            decoded.report()
+            "no beep in the audio decoded through {demux}: {}\n\
+             into aacparse: {}\nout of aacparse: {}\nwarnings: {warnings:?}",
+            decoded.report(),
+            demuxed.lock().unwrap().report(),
+            parsed.lock().unwrap().report(),
         );
         let _ = writeln!(std::io::stderr(), "{report}");
         panic!("{report}");

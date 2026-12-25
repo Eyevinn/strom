@@ -153,10 +153,13 @@ fn raw_audio_in_a_live_recorder_mpegts_is_not_late_by_the_encoder_delay() {
 
 /// The audio and video tags in `flv`: how many, their payload bytes, and their
 /// timestamps in milliseconds. Tells a muxer that left audio out from a reader
-/// that lost it.
+/// that lost it. Each audio tag is also listed as `ms:size:head`, `head` being
+/// its first two bytes (for AAC the format flags and the packet type, 0 for a
+/// sequence header), with `!` if the size written after it is wrong.
 fn flv_tags(flv: &[u8]) -> String {
     let mut audio = Vec::new();
     let mut video = Vec::new();
+    let mut each = Vec::new();
     let mut bytes = [0usize; 2];
     // The file header (9 bytes) and the first previous-tag size (4).
     let mut at = 13;
@@ -167,6 +170,13 @@ fn flv_tags(flv: &[u8]) -> String {
             8 => {
                 audio.push(ms);
                 bytes[0] += size;
+                let head = flv.get(at + 11..at + 11 + size.min(2)).unwrap_or(&[]);
+                let trailer = flv.get(at + 11 + size..at + 15 + size);
+                let right = trailer == Some(&(11 + size as u32).to_be_bytes()[..]);
+                each.push(format!(
+                    "{ms}:{size}:{head:02x?}{}",
+                    if right { "" } else { "!" }
+                ));
             }
             9 => {
                 video.push(ms);
@@ -179,7 +189,7 @@ fn flv_tags(flv: &[u8]) -> String {
     }
     format!(
         "{} audio tags, {} bytes, first {:?}, last {:?}; {} video tags, {} bytes, \
-         first {:?}, last {:?}",
+         first {:?}, last {:?}; audio tags: {}",
         audio.len(),
         bytes[0],
         &audio[..audio.len().min(4)],
@@ -187,7 +197,8 @@ fn flv_tags(flv: &[u8]) -> String {
         video.len(),
         bytes[1],
         &video[..video.len().min(4)],
-        video.last()
+        video.last(),
+        each.join(" ")
     )
 }
 
