@@ -35,8 +35,7 @@ impl DebugCapture {
     pub fn start() -> Self {
         // The categories exist only once the SRT plugin is loaded, which may
         // not have happened yet in a test that has built no SRT element.
-        let _ = gst::ElementFactory::find("srtsrc")
-            .and_then(|factory| factory.load().ok());
+        let _ = gst::ElementFactory::find("srtsrc").and_then(|factory| factory.load().ok());
 
         let start = Instant::now();
         let lines: Arc<Mutex<VecDeque<(u128, String)>>> = Arc::default();
