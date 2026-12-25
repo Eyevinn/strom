@@ -1077,6 +1077,45 @@ async fn gst_launch_parsing_logs_no_secrets() {
     assert_no_secret(&logs);
 }
 
+/// The parser's error for a URI with no element to read it quotes the URI, so
+/// the line that reports the failed parse has to be masked too.
+#[tokio::test]
+async fn gst_launch_parse_errors_are_logged_without_secrets() {
+    gst::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::with_json_storage(
+        dir.path().join("flows.json"),
+        dir.path().join("blocks.json"),
+        dir.path().join("media"),
+        vec![],
+        "all".to_string(),
+        vec![],
+        false,
+        false,
+    );
+    let (logs, _guard) = capture();
+
+    let pipeline = "nosuchscheme://192.0.2.1:1?passphrase=hunter2 ! fakesink".to_string();
+    let refused = parse_gst_launch(
+        State(state),
+        ValidatedJson(ParseGstLaunchRequest { pipeline }),
+    )
+    .await;
+
+    assert!(refused.is_err());
+    let logs = logs.text();
+    let parse_error = logs
+        .lines()
+        .find(|line| line.contains("Failed to parse pipeline"))
+        .unwrap_or_default();
+    // Without the URI in the error this test would guard nothing.
+    assert!(
+        parse_error.contains("no source element for URI"),
+        "no parse error that quotes the URI in:\n{logs}"
+    );
+    assert_no_secret(&logs);
+}
+
 /// A launch string that parses, so the values of its elements' properties are
 /// read and logged. The `location` is a URI, not a file path.
 #[tokio::test]
