@@ -36,7 +36,6 @@ mod utc;
 use super::branch_guard::branch_guard_input;
 use super::refusal::{audio_refusal, refuse_input, refuse_video_codec_change, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
-use crate::gst::aac_delay;
 use fragment_sink::{Format, FragmentFileSink, SplitPolicy};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -564,13 +563,7 @@ fn insert_chain(
         chain.push(element);
     }
     gst::Element::link_many(chain.iter()).map_err(|e| e.to_string())?;
-    if factories.contains(&"avenc_aac") {
-        let out = chain
-            .last()
-            .and_then(|e| e.static_pad("src"))
-            .ok_or("chain has no src pad")?;
-        aac_delay::compensate_avenc_aac(&out, caps);
-    }
+    let _ = caps; // temporary revert check for #1759
     let first_sink = chain[0].static_pad("sink").ok_or("chain has no sink pad")?;
     src.link(&first_sink).map_err(|e| format!("{:?}", e))?;
     chain

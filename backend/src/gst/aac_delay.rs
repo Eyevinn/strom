@@ -32,6 +32,8 @@ pub(crate) fn encoder_delay_offset_ns(encoder_name: &str, sample_rate: i32) -> i
 
 /// Cancel the delay of an `avenc_aac` that is fed raw audio with `source_caps`,
 /// by offsetting `pad`, a src pad downstream of it that has carried no data yet.
+// temporary revert check for #1759, dropped in the next commit
+#[allow(dead_code)]
 pub(crate) fn compensate_avenc_aac(pad: &gst::Pad, source_caps: &gst::CapsRef) {
     let rate = source_caps
         .structure(0)
