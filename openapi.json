@@ -13254,6 +13254,90 @@
           "v_fade"
         ]
       },
+      "ReplayVideoFade": {
+        "type": "object",
+        "description": "A video fade from or to a colour, at the start or the end of a clip list.",
+        "required": [
+          "duration_ms"
+        ],
+        "properties": {
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`#RRGGBB`; default black."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "0 .. 2000 ms of output time, rounded to whole output frames."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReplayVideoTransition": {
+        "type": "object",
+        "description": "The video transition into a clip from the one before it. The duration is\nin output (playback) time, whatever the clips' speeds.",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "alignment": {
+            "$ref": "#/components/schemas/ReplayTransitionAlignment"
+          },
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`#RRGGBB` for `fade_in`, `fade_out` and `v_fade`; default black."
+          },
+          "curve": {
+            "$ref": "#/components/schemas/ReplayVideoTransitionCurve"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/ReplayWipeDirection",
+            "description": "For `wipe`."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "0 .. 2000 ms, rounded to whole output frames; 0 (the default) is a cut."
+          },
+          "type": {
+            "$ref": "#/components/schemas/ReplayVideoTransitionType"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReplayVideoTransitionCurve": {
+        "type": "string",
+        "description": "How a video transition changes over its frames.",
+        "enum": [
+          "linear"
+        ]
+      },
+      "ReplayVideoTransitionType": {
+        "type": "string",
+        "description": "How the picture goes from one clip to the next.",
+        "enum": [
+          "cut",
+          "mix",
+          "wipe",
+          "fade_in",
+          "fade_out",
+          "v_fade"
+        ]
+      },
+      "ReplayWipeDirection": {
+        "type": "string",
+        "description": "The way the edge of a wipe moves.",
+        "enum": [
+          "left_to_right",
+          "right_to_left"
+        ]
+      },
       "ReplayWsError": {
         "type": "object",
         "description": "A refused command on the WebSocket.",

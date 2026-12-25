@@ -138,6 +138,108 @@ pub fn check_transition_ms(name: &str, ms: i64) -> Result<(), String> {
     }
 }
 
+/// How the picture goes from one clip to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayVideoTransitionType {
+    /// The picture changes at the clip boundary.
+    Cut,
+    /// The incoming picture becomes visible over the whole duration.
+    Mix,
+    /// The incoming picture is revealed behind a moving edge.
+    Wipe,
+    /// The outgoing clip stops at the start; the incoming one fades in from
+    /// the colour.
+    FadeIn,
+    /// The outgoing clip fades to the colour; the incoming one is shown from
+    /// the end.
+    FadeOut,
+    /// To the colour in the first half, from it in the second.
+    VFade,
+}
+
+/// How a video transition changes over its frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayVideoTransitionCurve {
+    /// The same change in every frame.
+    #[default]
+    Linear,
+}
+
+/// The way the edge of a wipe moves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayWipeDirection {
+    #[default]
+    LeftToRight,
+    RightToLeft,
+}
+
+/// The video transition into a clip from the one before it. The duration is
+/// in output (playback) time, whatever the clips' speeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ReplayVideoTransition {
+    #[serde(rename = "type")]
+    pub kind: ReplayVideoTransitionType,
+    /// 0 .. 2000 ms, rounded to whole output frames; 0 (the default) is a cut.
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub alignment: ReplayTransitionAlignment,
+    #[serde(default)]
+    pub curve: ReplayVideoTransitionCurve,
+    /// `#RRGGBB` for `fade_in`, `fade_out` and `v_fade`; default black.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// For `wipe`.
+    #[serde(default)]
+    pub direction: ReplayWipeDirection,
+}
+
+impl ReplayVideoTransition {
+    /// Whether the values are within their limits; else why not.
+    pub fn validate(&self) -> Result<(), String> {
+        check_transition_ms("video_transition duration_ms", self.duration_ms)?;
+        check_color("video_transition color", self.color.as_deref())
+    }
+}
+
+/// A video fade from or to a colour, at the start or the end of a clip list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ReplayVideoFade {
+    /// 0 .. 2000 ms of output time, rounded to whole output frames.
+    pub duration_ms: i64,
+    /// `#RRGGBB`; default black.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+impl ReplayVideoFade {
+    /// Whether the values are within their limits; else why not. `name` is
+    /// the field the fade was given in.
+    pub fn validate(&self, name: &str) -> Result<(), String> {
+        check_transition_ms(&format!("{name} duration_ms"), self.duration_ms)?;
+        check_color(&format!("{name} color"), self.color.as_deref())
+    }
+}
+
+fn check_color(name: &str, color: Option<&str>) -> Result<(), String> {
+    match color {
+        Some(c) if crate::effects::parse_hex_rgb(c).is_none() => {
+            Err(format!("{name} '{c}' is not #RRGGBB"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Largest time offset of a source (or a player), ms: 24 h either way.
 pub const MAX_SOURCE_OFFSET_MS: i64 = 86_400_000;
 
