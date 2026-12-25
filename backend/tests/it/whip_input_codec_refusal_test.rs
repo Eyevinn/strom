@@ -30,6 +30,11 @@
 //! the session's `webrtcbin` between `nicesrc` and `rtpjitterbuffer`, with the
 //! level of the queue there, and lists the threads of the process with what each
 //! waits in.
+//!
+//! The receive chain has stopped with the jitterbuffer's first output, so a
+//! failing cycle also counts the pads of the elements behind the jitterbuffer
+//! in the session's `webrtcbin`, and prints when each source pad appeared there
+//! and when the handlers of its `pad-added` returned.
 
 use crate::common;
 use crate::common::bounded::{run_within, Progress};
@@ -356,6 +361,23 @@ const CHAIN_RTP_PADS: [(&str, &str); 15] = [
     ("rtpssrcdemux", "sink"),
 ];
 
+/// The factories of the elements in the session's `webrtcbin` behind
+/// `rtpjitterbuffer`, on the way to its output pad. Not all of them are there in
+/// every session: the FEC and depayloader ones are looked for in case they are.
+/// `rtprtxreceive` and `rtpreddec` sit before the jitterbuffer, in [`CHAIN`].
+const AFTER_JITTERBUFFER: [&str; 5] = [
+    "rtpptdemux",
+    "rtpulpfecdec",
+    "rtpfecdec",
+    "rtph264depay",
+    "rtpbin",
+];
+
+/// `factory` as it is named in [`AFTER_JITTERBUFFER`], if it is.
+fn behind_jitterbuffer(factory: &str) -> Option<&'static str> {
+    AFTER_JITTERBUFFER.into_iter().find(|&f| f == factory)
+}
+
 /// Whether `element` is in the bin that holds a `nicesrc`: `webrtcbin` has
 /// other `capsfilter`s and `queue`s than those behind its `nicesrc`.
 fn beside_nicesrc(element: &gst::Element) -> bool {
@@ -369,16 +391,33 @@ fn beside_nicesrc(element: &gst::Element) -> bool {
         })
 }
 
-/// The buffers at one pad of an element of the [`CHAIN`].
+/// The buffers at one pad of an element of the [`CHAIN`] or of
+/// [`AFTER_JITTERBUFFER`].
 struct ChainPad {
     factory: &'static str,
     pad: String,
-    /// The element's place in the [`CHAIN`], then whether this is a source pad.
+    /// To read the pad's payload type when the cycle fails.
+    weak: gst::glib::WeakRef<gst::Pad>,
+    /// The element's place in its list, then whether this is a source pad.
     order: (usize, bool),
     stage: Arc<Stage>,
 }
 
-/// A [`Stage`] for every pad of every element of the [`CHAIN`].
+/// The payload type and encoding in the caps of `pad`, as text to put after its
+/// count, or nothing where the caps name no payload type.
+fn payload_text(pad: &gst::Pad) -> String {
+    pad.current_caps()
+        .and_then(|caps| {
+            let structure = caps.structure(0)?;
+            let payload = structure.get::<i32>("payload").ok()?;
+            let encoding = structure.get::<String>("encoding-name");
+            let encoding = encoding.unwrap_or_else(|_| "unnamed".to_string());
+            Some(format!(", payload type {payload} ({encoding})"))
+        })
+        .unwrap_or_default()
+}
+
+/// A [`Stage`] for every pad of every element it is given.
 #[derive(Clone, Default)]
 struct Chain(Arc<Mutex<Vec<ChainPad>>>);
 
@@ -410,7 +449,10 @@ impl Chain {
         }
         let name = pad.name().to_string();
         let source = pad.direction() == gst::PadDirection::Src;
-        let place = |of: &str| CHAIN.iter().position(|f| *f == of).unwrap_or(CHAIN.len());
+        let place = |of: &str| {
+            let mut factories = CHAIN.iter().chain(AFTER_JITTERBUFFER.iter());
+            factories.position(|f| *f == of).unwrap_or(usize::MAX)
+        };
         // What leaves the dtlssrtpdec bin has been through its children.
         let order = if factory == "dtlssrtpdec" && source {
             (place("srtpdec"), true)
@@ -418,10 +460,12 @@ impl Chain {
             (place(factory), source)
         };
         let stage = Stage::new(format!("session: {} {name}", element.name()));
+        // Buffer probe: to see at which pad a failing cycle's packets stop.
         stage.watch(epoch, pad);
         pads.push(ChainPad {
             factory,
             pad: name,
+            weak: pad.downgrade(),
             order,
             stage,
         });
@@ -432,7 +476,15 @@ impl Chain {
         let pads = self.0.lock().unwrap();
         let mut ordered: Vec<&ChainPad> = pads.iter().collect();
         ordered.sort_by(|a, b| (a.order, &a.pad).cmp(&(b.order, &b.pad)));
-        ordered.iter().map(|pad| pad.stage.line()).collect()
+        ordered
+            .iter()
+            .map(|pad| {
+                let behind = AFTER_JITTERBUFFER.contains(&pad.factory) && pad.order.1;
+                let payload = pad.weak.upgrade().filter(|_| behind);
+                let payload = payload.map_or_else(String::new, |pad| payload_text(&pad));
+                format!("{}{payload}", pad.stage.line())
+            })
+            .collect()
     }
 
     /// The [`CHAIN_RTP_PADS`] that are missing or have counted nothing.
@@ -455,6 +507,129 @@ impl Chain {
         for pad in self.0.lock().unwrap().iter() {
             pad.stage.unwatch();
         }
+    }
+}
+
+/// The handler connected for one element, to disconnect it again.
+type PadHandler = (gst::glib::WeakRef<gst::Element>, gst::glib::SignalHandlerId);
+
+/// When source pads appeared in the session's `webrtcbin`, and when the handlers
+/// of `pad-added` connected before the test's had returned. The handlers hold the
+/// text and nothing of GStreamer's.
+#[derive(Clone, Default)]
+struct PadLog {
+    lines: Arc<Mutex<Vec<String>>>,
+    watched: Arc<Mutex<Vec<PadHandler>>>,
+}
+
+/// `pad` of `element`, with the element's factory.
+fn pad_label(element: &gst::Element, pad: &gst::Pad) -> String {
+    let factory = element
+        .factory()
+        .map_or_else(|| "none".to_string(), |f| f.name().to_string());
+    format!("{} ({factory}) {}", element.name(), pad.name())
+}
+
+impl PadLog {
+    /// Note when the `pad-added` handlers connected to `element` before this one
+    /// have returned for a source pad. Handlers run in the order they were
+    /// connected, so a handler that never returns leaves no line here.
+    fn watch_element(&self, epoch: Instant, element: &gst::Element) {
+        let Ok(mut watched) = self.watched.lock() else {
+            return;
+        };
+        if watched
+            .iter()
+            .any(|(known, _)| known.upgrade().as_ref() == Some(element))
+        {
+            return;
+        }
+        let lines = self.lines.clone();
+        let handler = element.connect_pad_added(move |element, pad| {
+            if pad.direction() == gst::PadDirection::Src {
+                let label = pad_label(element, pad);
+                let text = format!("pad-added handlers ahead of the test's returned: {label}");
+                note(&lines, epoch, text);
+            }
+        });
+        watched.push((element.downgrade(), handler));
+    }
+
+    /// Follow every source pad of `webrtcbin` and of the elements in it, as they
+    /// appear. Pads that are there already are not noted.
+    fn watch_webrtcbin(&self, epoch: Instant, webrtcbin: &gst::Element) {
+        let Some(bin) = webrtcbin.downcast_ref::<gst::Bin>() else {
+            let text = "webrtcbin is not a bin, its pads are not followed".to_string();
+            note(&self.lines, epoch, text);
+            return;
+        };
+        // `webrtcbin` itself: its `pad-added` is what hands the media on. First,
+        // because one element is watched once.
+        self.watch_element(epoch, webrtcbin);
+        // `pad-added` handlers connected before the test's run before anything
+        // the test can connect to that signal. A pad gets its parent just
+        // before `pad-added` is emitted for it, and `deep-notify` reports that,
+        // so this is the time of the emission.
+        // Two threads giving pads parents at once can merge their reports
+        // (`deep-notify` does not recurse); the `returned` line is still there.
+        let lines = self.lines.clone();
+        let handler = webrtcbin.connect("deep-notify::parent", false, move |values| {
+            let object = values.get(1).and_then(|v| v.get::<gst::Object>().ok())?;
+            let pad = object.downcast::<gst::Pad>().ok()?;
+            if pad.direction() == gst::PadDirection::Src {
+                // The parent of a ghost pad's inner pad is no element.
+                let parent = pad.parent()?.downcast::<gst::Element>().ok()?;
+                let label = pad_label(&parent, &pad);
+                let text = format!("pad appeared, pad-added next: {label}");
+                note(&lines, epoch, text);
+            }
+            None
+        });
+        if let Ok(mut watched) = self.watched.lock() {
+            watched.push((webrtcbin.downgrade(), handler));
+        }
+        let there_already = Arc::new(AtomicBool::new(true));
+        let adding = there_already.clone();
+        let log = self.clone();
+        for_each_element(bin, move |element| {
+            log.watch_element(epoch, element);
+            if adding.load(Ordering::Relaxed) {
+                return;
+            }
+            // Pads an element has when it is added get their parent before
+            // the element is in the bin, so `deep-notify` misses them.
+            for pad in element.src_pads() {
+                let label = pad_label(element, &pad);
+                let text = format!("element added with pad: {label}");
+                note(&log.lines, epoch, text);
+            }
+        });
+        there_already.store(false, Ordering::Relaxed);
+    }
+
+    /// Disconnect every handler whose element is still there.
+    fn unwatch(&self) {
+        for (element, handler) in self.watched.lock().unwrap().drain(..) {
+            if let Some(element) = element.upgrade() {
+                element.disconnect(handler);
+            }
+        }
+    }
+
+    fn report(&self) -> String {
+        let mut report = String::from("  pads created in the session webrtcbin:\n");
+        let lines = self.lines.lock().unwrap();
+        if lines.is_empty() {
+            report.push_str("    nothing noted\n");
+        }
+        for line in lines.iter() {
+            let _ = writeln!(report, "    {line}");
+        }
+        report.push_str(
+            "  reading it: \"appeared\" with no \"returned\" for the same pad: a pad-added \
+             handler has not returned; whipserversrc's lines cover Strom's handler\n",
+        );
+        report
     }
 }
 
@@ -977,6 +1152,8 @@ struct Stages {
     session_nicesrcs: Elements,
     session_queues: Elements,
     chain: Chain,
+    after_jitterbuffer: Chain,
+    pads: PadLog,
     timeline: Timeline,
     /// [`udp_counters`] when the cycle started.
     udp_at_start: Option<HashMap<String, u64>>,
@@ -1005,6 +1182,8 @@ impl Stages {
             session_nicesrcs: Elements::default(),
             session_queues: Elements::default(),
             chain: Chain::default(),
+            after_jitterbuffer: Chain::default(),
+            pads: PadLog::default(),
             timeline: Timeline::default(),
             udp_at_start: udp_counters(),
         }
@@ -1111,6 +1290,7 @@ impl Stages {
         let nicesrcs = self.session_nicesrcs.clone();
         let queues = self.session_queues.clone();
         let chain = self.chain.clone();
+        let after_jitterbuffer = self.after_jitterbuffer.clone();
         let timeline = self.timeline.clone();
         for_each_element(session.upcast_ref(), move |element| {
             let Some(factory) = element.factory() else {
@@ -1126,6 +1306,8 @@ impl Stages {
                 jitterbuffer_in.watch_static(epoch, element, "sink");
                 jitterbuffer_out.watch_static(epoch, element, "src");
                 jitterbuffers.add(element);
+            } else if let Some(link) = behind_jitterbuffer(&factory.name()) {
+                after_jitterbuffer.watch_element(epoch, link, element);
             } else if let Some(&link) = CHAIN.iter().find(|&&f| factory.name() == f) {
                 if (link == "capsfilter" || link == "queue") && !beside_nicesrc(element) {
                     return;
@@ -1137,12 +1319,22 @@ impl Stages {
             }
         });
 
+        // Strom connected its `pad-added` handler to `whipserversrc` when it
+        // built the session, so the test's runs after Strom's has returned.
+        for element in session.children() {
+            let factory = element.factory().map(|f| f.name());
+            if factory.as_deref() == Some("whipserversrc") {
+                self.pads.watch_element(epoch, &element);
+            }
+        }
+
         for element in session.iterate_recurse().into_iter().flatten() {
             if !element.factory().is_some_and(|f| f.name() == "webrtcbin") {
                 continue;
             }
             self.session_webrtcbins.add(&element);
             self.timeline.watch_webrtcbin(epoch, "session", &element);
+            self.pads.watch_webrtcbin(epoch, &element);
             let webrtcbin = self.webrtcbin.clone();
             element.connect_pad_added(move |_, pad| {
                 if pad.direction() == gst::PadDirection::Src {
@@ -1164,6 +1356,8 @@ impl Stages {
             stage.unwatch();
         }
         self.chain.unwatch();
+        self.after_jitterbuffer.unwatch();
+        self.pads.unwatch();
         self.timeline.unwatch();
     }
 
@@ -1290,12 +1484,22 @@ fn stall_report(tap: &Tap, stages: &Stages, publisher: &gst::Pipeline, ended: &[
                 let _ = writeln!(report, "    {line}");
             }
         }
+        if Arc::ptr_eq(stage, &stages.jitterbuffer_out) {
+            let lines = stages.after_jitterbuffer.lines();
+            if lines.is_empty() {
+                report.push_str("    behind the jitterbuffer: no element found\n");
+            }
+            for line in lines {
+                let _ = writeln!(report, "    {line}");
+            }
+        }
     }
     report.push_str(
         "  reading the receive chain (indented): the first element that takes more \
          than its source pads give out together is where the push stops\n",
     );
     report.push_str(&stages.properties());
+    report.push_str(&stages.pads.report());
     report.push_str(&stages.timeline.report());
     let (stats, ports) = stages.webrtc_stats();
     report.push_str(&stats);
