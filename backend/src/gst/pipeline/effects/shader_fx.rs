@@ -416,14 +416,7 @@ impl PipelineManager {
         let fx = self.fx_element(&format!("{}:fx_pgm_take", block_instance_id))?;
         let start_s = start.nseconds() as f64 / 1e9;
         let dur_s = duration_ms as f64 / 1000.0;
-        let ticket = apply_shader(fx, &kind.fragment(), &kind.run_uniforms(start_s, dur_s));
-        // The envelope is back to zero (identity) once the shader's `time`
-        // (buffer PTS, the timebase `start` is given in) passes the end.
-        passthrough_at_end(
-            fx,
-            ticket,
-            start + gst::ClockTime::from_mseconds(duration_ms),
-        );
+        apply_shader(fx, &kind.fragment(), &kind.run_uniforms(start_s, dur_s));
         Ok(())
     }
 
