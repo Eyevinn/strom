@@ -36,8 +36,11 @@
 //! frame. A muxer built then would have no pad for it, so it is not built
 //! until every essence has caps or has ended, and what is written meanwhile is
 //! kept. At about real time the wait ends once the reference is
-//! [`MAX_LAG_NS`] into the fragment; an essence with no caps by then starts in
-//! the next one (#1755).
+//! [`MAX_LAG_NS`] into the fragment. A split does not end it: a fragment split
+//! off while still waiting stays open for an essence that has delivered
+//! nothing, until the reference is [`MAX_LAG_NS`] past the split or the next
+//! split comes. An essence with no caps by then starts in a later fragment
+//! (#1755).
 //!
 //! Those bounds are in running time and assume the essences arrive at about
 //! real time. A file written faster than that (offline mode) has no such
@@ -97,7 +100,8 @@ pub struct Skew {
     /// Otherwise at most one waits: the next split closes it, and a buffer
     /// that comes for it later goes into the fragment after it; and the muxer
     /// waits for an essence's caps only until the reference is `max_lag_ns`
-    /// into the fragment.
+    /// into the open fragment, or `max_lag_ns` past the split of a split-off
+    /// one.
     keep_closing: bool,
 }
 
@@ -182,10 +186,11 @@ struct Fragment {
 enum Mux {
     /// Not built yet: an essence has neither caps nor EOS, and a muxer built
     /// now would have no pad for it. It is built when the last essence
-    /// delivers or ends, when the reference reaches `until_ns`, when the
-    /// fragment is finished (a split or the lag limit, a stop, teardown), or
-    /// past [`MAX_HELD`] buffers of one essence, with the essences that have
-    /// caps by then.
+    /// delivers or ends, when the reference reaches `until_ns` while the
+    /// fragment is the open one, when the fragment is finished (the lag limit
+    /// or the next split once split off, a stop, teardown), or past
+    /// [`MAX_HELD`] buffers of one essence, with the essences that have caps
+    /// by then.
     Waiting {
         /// Running time of the reference at which the wait ends
         /// (`u64::MAX` with [`Skew::keep_closing`]).
@@ -683,14 +688,18 @@ impl Segmenter {
     }
 
     /// Close each split-off fragment, oldest first, once every other essence
-    /// has passed its split (or ended, or, unless [`Skew`] keeps it open for
-    /// one, never started), or once the reference at `ref_rt` is the skew's
-    /// lag past it.
+    /// has passed its split (or ended, or never started), or once the
+    /// reference at `ref_rt` is the skew's lag past it. One that never started
+    /// is waited for when [`Skew`] keeps fragments open for it, or while the
+    /// fragment's muxer is still [`Mux::Waiting`] for its caps: finishing the
+    /// fragment would build that muxer without a pad for it (#1755).
     fn check_closing(&self, g: &mut Inner, ref_rt: u64) {
         while let Some(c) = g.closing.front() {
+            let wait_for_first =
+                g.skew.keep_closing || matches!(c.fragment.mux, Mux::Waiting { .. });
             let passed = (0..g.pos.len())
                 .filter(|&i| i != g.reference && !g.eos[i])
-                .all(|i| g.pos[i].map_or(!g.skew.keep_closing, |p| p >= c.split_ns));
+                .all(|i| g.pos[i].map_or(!wait_for_first, |p| p >= c.split_ns));
             if !passed {
                 if ref_rt < c.split_ns.saturating_add(g.skew.max_lag_ns) {
                     return;
@@ -1560,6 +1569,54 @@ mod tests {
         assert!(muxed(&seg, 0).is_empty(), "built without the audio");
         seg.push(0, sample(true, MAX_LAG_NS, false), &el);
         assert_eq!(muxed(&seg, 0).len(), 51);
+        drop(seg);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Live essences: a keyframe just before a grid boundary and the next one
+    /// on it leave a first segment shorter than the audio encoder's delay. The
+    /// split does not end the first segment's wait, so audio that arrives
+    /// after both keyframes still reaches its muxer (#1755).
+    #[test]
+    fn live_audio_after_a_split_is_muxed_into_the_segment_split_off() {
+        if !available() {
+            return;
+        }
+        let (seg, dir) = segmenter();
+        let el = gst::ElementFactory::make("fakesink").build().unwrap();
+        seg.push(0, sample(true, SEG - 20 * MS, true), &el);
+        seg.push(0, sample(true, SEG, true), &el);
+        for rt in [SEG - 20 * MS, SEG, SEG + 20 * MS] {
+            seg.push(1, sample(false, rt, true), &el);
+        }
+        assert_eq!(
+            muxed(&seg, 1),
+            vec![(0, SEG - 20 * MS), (1, SEG), (1, SEG + 20 * MS)]
+        );
+        assert_eq!(muxed(&seg, 0), vec![(0, SEG - 20 * MS), (1, SEG)]);
+        drop(seg);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Live essences: a segment split off while it waits for audio that never
+    /// comes is finished once the video is [`MAX_LAG_NS`] past the split.
+    #[test]
+    fn live_wait_for_audio_after_a_split_ends_at_the_lag_limit() {
+        if !available() {
+            return;
+        }
+        let (seg, dir) = segmenter();
+        let el = gst::ElementFactory::make("fakesink").build().unwrap();
+        let first = SEG - 20 * MS;
+        seg.push(0, sample(true, first, true), &el);
+        seg.push(0, sample(true, SEG, true), &el);
+        // Delta frames up to the limit.
+        for i in 1..50 {
+            seg.push(0, sample(true, SEG + i * 20 * MS, false), &el);
+        }
+        assert!(muxed(&seg, 0).is_empty(), "built without the audio");
+        seg.push(0, sample(true, SEG + MAX_LAG_NS, false), &el);
+        assert!(muxed(&seg, 0).contains(&(0, first)));
         drop(seg);
         let _ = std::fs::remove_dir_all(dir);
     }
