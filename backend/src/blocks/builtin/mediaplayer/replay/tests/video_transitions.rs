@@ -435,6 +435,20 @@ fn a_short_clip_with_both_fades_does_not_jump() {
     }
 }
 
+/// How far `got` is, at most in any byte, from the mix of `a` and `b` with
+/// the share `t` of `b`.
+fn off_the_mix(got: &[u8], a: &[u8], b: &[u8], t: f32) -> u8 {
+    assert_eq!((got.len(), b.len()), (a.len(), a.len()));
+    got.iter()
+        .zip(a.iter().zip(b))
+        .map(|(g, (a, b))| {
+            let want = *a as f32 + (*b as f32 - *a as f32) * t;
+            g.abs_diff(want.round() as u8)
+        })
+        .max()
+        .unwrap()
+}
+
 /// A mix of 320 ms (8 frames, [21, 29) around frame 25) from a 1x clip into a
 /// 1x and a 0.5x one, with pictures that change every frame. Each mixed
 /// picture is the mix of the one the outgoing clip shows when exported with a
@@ -490,18 +504,111 @@ fn each_side_of_a_mix_shows_its_own_frames_at_its_own_speed() {
             } else {
                 let t = (k - 20) as f32 / 9.0;
                 let (a, b) = (&longer[k].data, &earlier[k - 21].data);
-                assert_eq!(got.data.len(), a.len());
-                let off = got
-                    .data
-                    .iter()
-                    .zip(a.iter().zip(b))
-                    .map(|(g, (a, b))| {
-                        let want = *a as f32 + (*b as f32 - *a as f32) * t;
-                        g.abs_diff(want.round() as u8)
-                    })
-                    .max();
-                assert!(off <= Some(1), "{what}: off by {off:?}");
+                let off = off_the_mix(&got.data, a, b, t);
+                assert!(off <= 1, "{what}: off by {off}");
             }
+        }
+    }
+}
+
+/// A 400 ms mix (10 frames) with only 2 frames of media on one side is
+/// shortened to 7: after the Out of the outgoing clip, then before the In of
+/// the incoming one. Every frame of the window is the mix of the frames the
+/// two clips show there, none black, and none with the short side held.
+#[test]
+fn a_shortened_mix_holds_and_blacks_no_frame() {
+    gst::init().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    write_segments_with(root, "a", "ball", true, 2);
+    let flipped = "ball ! videoflip method=rotate-180";
+    write_segments_with(root, "b", flipped, true, 2);
+    // The recording ends 2 frames after the Out of "a": [18, 25).
+    check_shortened_mix(
+        root,
+        [
+            ("1800000003:0", "1800000003:920000000"),
+            ("1800000001:0", "1800000002:0"),
+        ],
+        [
+            ("1800000003:0", "1800000004:0"),
+            ("1800000000:800000000", "1800000002:0"),
+        ],
+        18,
+        false,
+    );
+    // The recording starts 2 frames before the In of "b": [23, 30).
+    check_shortened_mix(
+        root,
+        [
+            ("1800000001:0", "1800000002:0"),
+            ("1800000000:80000000", "1800000001:80000000"),
+        ],
+        [
+            ("1800000001:0", "1800000002:200000000"),
+            ("1800000000:0", "1800000001:80000000"),
+        ],
+        23,
+        true,
+    );
+}
+
+/// Export the mix of the two `clips` ("a", then "b") and compare it with the
+/// exports of `plain`: "a" from the same In to the end of the window or
+/// later, and "b" from the frame the window starts on. The window is the 7
+/// frames from `start`.
+fn check_shortened_mix(
+    root: &std::path::Path,
+    clips: [(&str, &str); 2],
+    plain: [(&str, &str); 2],
+    start: usize,
+    incoming_is_short: bool,
+) {
+    let item = |source: &str, (from, to): (&str, &str), extra: &str| {
+        format!(r#"{{"in": "{from}", "out": "{to}", "source": "{source}"{extra}}}"#)
+    };
+    let frames = |clips: String| play(root, &clips, None, false).frames;
+    let a = frames(format!("[{}]", item("a", plain[0], "")));
+    let b = frames(format!("[{}]", item("b", plain[1], "")));
+    let mix = r#", "video_transition": {"type": "mix", "duration_ms": 400}"#;
+    let first = item("a", clips[0], "");
+    let second = item("b", clips[1], mix);
+    let mixed = frames(format!("[{first}, {second}]"));
+    assert_eq!(mixed.len(), start + b.len());
+    let end = start + 7;
+    for (k, got) in mixed.iter().enumerate() {
+        let what = format!("frame {k}, window from {start}");
+        if k < start {
+            assert!(got.data == a[k].data, "{what}: not a alone");
+            continue;
+        }
+        let j = k - start;
+        if k >= end {
+            assert!(got.data == b[j].data, "{what}: not b alone");
+            continue;
+        }
+        let t = (j + 1) as f32 / 8.0;
+        let off = off_the_mix(&got.data, &a[k].data, &b[j].data, t);
+        assert!(off <= 1, "{what}: off by {off}");
+        // Black with a white ball: the ball of a side is in the picture.
+        let brightest = got.data[..320 * 240].iter().max();
+        assert!(brightest > Some(&100), "{what}: black");
+        assert!(got.data != mixed[k - 1].data, "{what}: repeated");
+        // It is not the mix with the short side one frame early or late.
+        let (i, len) = if incoming_is_short {
+            (j, b.len())
+        } else {
+            (k, a.len())
+        };
+        let neighbours = [i.checked_sub(1), Some(i + 1)];
+        for n in neighbours.into_iter().flatten().filter(|&n| n < len) {
+            let (a_n, b_n) = if incoming_is_short {
+                (&a[k], &b[n])
+            } else {
+                (&a[n], &b[j])
+            };
+            let off = off_the_mix(&got.data, &a_n.data, &b_n.data, t);
+            assert!(off > 1, "{what}: could be the short side's frame {n}");
         }
     }
 }
