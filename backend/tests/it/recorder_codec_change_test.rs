@@ -17,7 +17,8 @@
 //! consumers is wired. Audio goes through its own `tee` the same way.
 //!
 //! After a refusal the flow is stopped and the mp4 read back: buffers reaching
-//! the track queues do not show that the muxer still writes them.
+//! the track queues do not show that the muxer still writes them. The Recorder's
+//! same-codec case reads its file back too, as a control on that read-back.
 //!
 //! The tests need `x264enc` (gst-plugins-ugly) and `x265enc` (gst-plugins-bad).
 //! They fail when an element is missing instead of skipping, so a CI image that
@@ -44,6 +45,11 @@ const MIN_IN_WINDOW: u64 = 20;
 
 /// How long the legs are watched after the switch.
 const WINDOW: Duration = Duration::from_secs(2);
+
+/// Video buffers recorded before the switch: 4 s at 30 fps, several of the Live
+/// Recorder's fragments and two of the Recorder's `moov` updates, so that the
+/// file holds media from before the switch whatever happens after it.
+const BEFORE_SWITCH: u64 = 120;
 
 /// How long a refused recording goes on after the switch before the stop. Well
 /// above `Block::stop_slack`, so audio that ended at the switch cannot pass.
@@ -263,8 +269,9 @@ fn describe(errors: &[BusError]) -> String {
 }
 
 /// What an mp4's own index says, for a failed read-back: per track the handler
-/// type, the sample count in `stsz` and the raw `elst` entries. It tells a track
-/// the muxer never wrote from one that the demuxer does not give out.
+/// type, the sample count and the start of the header, edit list and sample
+/// table boxes. It tells a track the muxer never wrote from one that the demuxer
+/// does not give out.
 fn describe_index(data: &[u8], out: &mut String) {
     let be32 = |b: &[u8], at: usize| {
         b.get(at..at + 4)
@@ -287,29 +294,34 @@ fn describe_index(data: &[u8], out: &mut String) {
                     out.push_str(&format!(" hdlr={}", String::from_utf8_lossy(handler)));
                 }
             }
-            b"stsz" => out.push_str(&format!(" samples={:?}", be32(body, 8))),
-            b"elst" => out.push_str(&format!(" elst={:?}", body.get(4..))),
+            b"mvhd" | b"mdhd" | b"elst" | b"stts" | b"stsc" | b"stco" | b"co64" => {
+                let name = String::from_utf8_lossy(kind);
+                let head = &body[..body.len().min(48)];
+                out.push_str(&format!(" {name}={head:?}"));
+            }
+            b"stsz" => {
+                let head = &body[..body.len().min(32)];
+                out.push_str(&format!(" samples={:?} stsz={head:?}", be32(body, 8)));
+            }
             _ => {}
         }
         pos = end;
     }
 }
 
-/// Read the recording back: audio must go on to the stop, `since_switch` after
-/// the codec change, and video must hold what was recorded before the change.
-fn check_file(
-    block: Block,
+/// Demux the one recording and return the video and audio PTS. Panics with what
+/// the file's index says when either track gives no sample.
+fn read_back(
     media_root: &Path,
     id: &str,
-    since_switch: Duration,
     video_buffers: u64,
-) {
+) -> (Vec<gst::ClockTime>, Vec<gst::ClockTime>) {
     let files = recorder::recordings(media_root, id);
     assert_eq!(files.len(), 1, "expected one recording: {files:?}");
     let samples = crate::live_recorder_test::demux(&files[0]);
     let video = samples.get("video/x-h264").cloned().unwrap_or_default();
     let audio = samples.get("audio/mpeg").cloned().unwrap_or_default();
-    let (Some(video_end), Some(audio_end)) = (video.last(), audio.last()) else {
+    if video.is_empty() || audio.is_empty() {
         let data = std::fs::read(&files[0]).expect("read the recording");
         let mut index = String::new();
         describe_index(&data, &mut index);
@@ -321,7 +333,12 @@ fn check_file(
             audio.len(),
             data.len()
         );
-    };
+    }
+    (video, audio)
+}
+
+/// The file holds the video that reached the track before the switch.
+fn assert_video_holds(video: &[gst::ClockTime], video_buffers: u64) {
     // The count at the queue starts a few frames into the recording, so the
     // file holds at least as many; a few may still be inside the parser.
     assert!(
@@ -329,6 +346,22 @@ fn check_file(
         "the file holds {} video frames, but {video_buffers} reached the track before the switch",
         video.len()
     );
+}
+
+/// Read the recording back: audio must go on to the stop, `since_switch` after
+/// the codec change, and video must hold what was recorded before the change.
+fn check_file(
+    block: Block,
+    media_root: &Path,
+    id: &str,
+    since_switch: Duration,
+    video_buffers: u64,
+) {
+    let (video, audio) = read_back(media_root, id, video_buffers);
+    let video_end = video.last().expect("video samples");
+    let audio_end = audio.last().expect("audio samples");
+    // The audio comes first: a muxer that stopped writing at the switch may also
+    // lack the last video frames, and lost audio is what this guards.
     let audio_past_video = Duration::from_nanos(audio_end.saturating_sub(*video_end).nseconds());
     let least = since_switch.saturating_sub(block.stop_slack());
     assert!(
@@ -336,6 +369,7 @@ fn check_file(
         "audio ends at {audio_end} and video at {video_end}: {audio_past_video:?} of audio after \
          the switch, but the flow was stopped {since_switch:?} after it"
     );
+    assert_video_holds(&video, video_buffers);
 }
 
 /// Record H.264 from `x264enc`, switch the video to `second` (an encoder, a
@@ -399,7 +433,8 @@ fn run(block: Block, id: &str, second: (&str, i32, i32), refused: bool) {
     let video_branch = count_at_queue(&pipeline, &video_queue);
     let audio_branch = count_at_queue(&pipeline, &audio_queue);
     wait_until("both tracks to be recorded", || {
-        video_branch.load(Ordering::Relaxed) >= 15 && audio_branch.load(Ordering::Relaxed) >= 5
+        video_branch.load(Ordering::Relaxed) >= BEFORE_SWITCH
+            && audio_branch.load(Ordering::Relaxed) >= 5
     });
 
     let mut errors = Vec::new();
@@ -410,6 +445,7 @@ fn run(block: Block, id: &str, second: (&str, i32, i32), refused: bool) {
         describe(&errors)
     );
 
+    let video_before_switch = video_branch.load(Ordering::Relaxed);
     selector.set_property("active-pad", &second_pad);
     let switched = Instant::now();
 
@@ -496,6 +532,16 @@ fn run(block: Block, id: &str, second: (&str, i32, i32), refused: bool) {
             "the video branch received {video_branch_in} buffers in {WINDOW:?} after the \
              resolution change; the track should have kept recording"
         );
+        // A control on the read-back the refused case relies on: the Recorder's
+        // file, stopped the same way, gives both tracks.
+        if matches!(block, Block::Recorder) {
+            std::thread::sleep(AFTER_SWITCH.saturating_sub(switched.elapsed()));
+            pipeline
+                .set_state(gst::State::Null)
+                .expect("pipeline stops");
+            let (video, _audio) = read_back(tmp.path(), id, video_before_switch);
+            assert_video_holds(&video, video_before_switch);
+        }
     }
     drop(running);
 }
