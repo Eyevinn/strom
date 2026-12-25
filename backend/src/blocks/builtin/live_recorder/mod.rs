@@ -36,6 +36,7 @@ mod utc;
 use super::branch_guard::branch_guard_input;
 use super::refusal::{audio_refusal, refuse_input, refuse_video_codec_change, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
+use crate::gst::aac_delay;
 use fragment_sink::{Format, FragmentFileSink, SplitPolicy};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -451,7 +452,9 @@ fn build_track(
         }
         match chain_for(&caps, container, probe_track.kind) {
             Ok(factories) => {
-                if let Err(e) = insert_chain(pad, &queue, &block_id, &probe_track.label, &factories) {
+                if let Err(e) =
+                    insert_chain(pad, &caps, &queue, &block_id, &probe_track.label, &factories)
+                {
                     error!("Live Recorder {}: {} could not be linked: {}", block_id, probe_track.label, e);
                     if let Some(mux) = mux_weak.upgrade() {
                         probe_track.release_from_muxer(&mux);
@@ -525,9 +528,11 @@ fn chain_for(
     }
 }
 
-/// Put `factories` between the input's src pad and the queue.
+/// Put `factories` between the input's src pad, which carries `caps`, and the
+/// queue.
 fn insert_chain(
     src: &gst::Pad,
+    caps: &gst::CapsRef,
     queue: &gst::Element,
     block_id: &str,
     label: &str,
@@ -559,6 +564,13 @@ fn insert_chain(
         chain.push(element);
     }
     gst::Element::link_many(chain.iter()).map_err(|e| e.to_string())?;
+    if factories.contains(&"avenc_aac") {
+        let out = chain
+            .last()
+            .and_then(|e| e.static_pad("src"))
+            .ok_or("chain has no src pad")?;
+        aac_delay::compensate_avenc_aac(&out, caps);
+    }
     let first_sink = chain[0].static_pad("sink").ok_or("chain has no sink pad")?;
     src.link(&first_sink).map_err(|e| format!("{:?}", e))?;
     chain
