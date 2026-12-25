@@ -269,7 +269,7 @@ impl PipelineManager {
             let contain_flushing = guarded.contain_flushing.contains(guard_id);
             manager.add_mixer_output_guard(guard_id, contain_flushing)?;
         }
-        let all_links = guarded.links.clone();
+        let all_links = manager.drop_repeated_links(&guarded.links);
         debug!("Analyzing links and inserting tee elements if needed...");
         let processed_links = Self::insert_tees_if_needed(&all_links);
         info!(

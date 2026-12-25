@@ -2210,6 +2210,42 @@ mod tests {
         }
     }
 
+    /// A link declared twice must not leave a refusal behind to be reported
+    /// once the stream it did carry is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_declared_twice_is_not_reported_after_its_stream_leaves() {
+        let flow = dec_flow(&[("dec:src", "vsink:sink"); 2]);
+        health_after_playing(&flow, |manager| {
+            let sink = manager.elements["vsink"].static_pad("sink").unwrap();
+            let source = sink.peer().expect("the late pad should be linked");
+            source.unlink(&sink).unwrap();
+            std::thread::sleep(HEALTH_POLL_INTERVAL * (CONFIRMATIONS_BEFORE_FAILED + 1));
+            let health = manager.get_block_health();
+            assert_eq!(failed_blocks(&health), Vec::<&str>::new(), "{:?}", health);
+        });
+    }
+
+    /// Each copy of a link that names no one sink pad gets a request pad.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeated_link_that_gets_its_own_request_pad_is_kept() {
+        for to in ["mix", "mix:sink_%u"] {
+            let mut flow = fan_out_flow("aconv:sink");
+            flow.elements = vec![
+                element(
+                    "src",
+                    "audiotestsrc",
+                    &[("is-live", PropertyValue::Bool(true))],
+                ),
+                element("mix", "audiomixer", &[]),
+            ];
+            flow.links = vec![link("src:src", to), link("src:src", to)];
+            health_after_playing(&flow, |manager| {
+                let pads = manager.elements["mix"].sink_pads();
+                assert_eq!(pads.iter().filter(|p| p.is_linked()).count(), 2, "{to}");
+            });
+        }
+    }
+
     /// The tee construction puts on a late pad is not a name the operator knows.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_late_pad_fan_out_does_not_name_the_tee() {

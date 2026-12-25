@@ -86,6 +86,28 @@ pub(super) fn name_fits_template(name: &str, template: &str) -> bool {
 }
 
 impl PipelineManager {
+    /// `links` without the exact repeats of a link into one named pad. Such
+    /// a repeat can never form, but it puts an auto-tee on the source, and on
+    /// a late pad its refusal is reported once the stream leaves.
+    ///
+    /// A repeat stays where each copy gets a request pad of its own: no sink
+    /// pad named, a `%u` template, or an element whose pad name is not used.
+    pub(super) fn drop_repeated_links(&self, links: &[Link]) -> Vec<Link> {
+        let names_one_pad = |link: &Link| {
+            let (_, to) = link.to_pad_refs();
+            let factory = self.elements.get(&to.element_id).and_then(|e| e.factory());
+            let ignores_name = factory
+                .is_some_and(|f| matches!(f.name().as_str(), "mpegtsmux" | "glvideomixerelement"));
+            to.pad_name.is_some_and(|pad| !pad.contains('%')) && !ignores_name
+        };
+        let mut seen = std::collections::HashSet::new();
+        links
+            .iter()
+            .filter(|l| seen.insert((l.from.as_str(), l.to.as_str())) || !names_one_pad(l))
+            .cloned()
+            .collect()
+    }
+
     /// Try to link two elements according to a link definition.
     /// Returns Ok if successful, Err if pads don't exist yet (dynamic pads).
     pub(super) fn try_link_elements(&self, link: &Link) -> Result<(), PipelineError> {
