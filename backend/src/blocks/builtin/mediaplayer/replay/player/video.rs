@@ -152,11 +152,21 @@ impl ReplayPlayer {
             shaper.done = over;
         }
         let Some(next) = self.clips.get(n + 1) else {
-            shaper.fade_out = item.video.fade_out.as_ref().map(|f| VideoFade {
-                start: end - frames_of_ms(f.duration_ms, on, od).min(ticks),
-                end,
-                rising: false,
-                color: rgb(f.color.as_deref()),
+            shaper.fade_out = item.video.fade_out.as_ref().map(|f| {
+                let len = frames_of_ms(f.duration_ms, on, od).min(ticks);
+                // It waits for a fade-in or transition still running, and
+                // still ends the export on its colour.
+                let start = if len > 0 {
+                    (end - len).max(shaper.done.max(k).min(end - 1))
+                } else {
+                    end
+                };
+                VideoFade {
+                    start,
+                    end,
+                    rising: false,
+                    color: rgb(f.color.as_deref()),
+                }
             });
             return Ok(());
         };
