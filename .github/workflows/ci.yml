@@ -330,7 +330,8 @@ jobs:
           cef_setup_cache
           cef_preload_mallinfo_shim
           cargo test --package strom --test cefsrc_test -- --nocapture 2>&1 | tee cefsrc-test.log
-          cargo test --package strom --test it -- stinger_web_test:: --nocapture --test-threads=1 \
+          # The GPU test must run here, not skip for want of a GL context.
+          STROM_REQUIRE_GL=1 cargo test --package strom --test it -- stinger_web_test:: --nocapture --test-threads=1 \
             2>&1 | tee stinger-web-test.log
           # A filter that matches nothing passes.
           ! grep -q '^running 0 tests' stinger-web-test.log
