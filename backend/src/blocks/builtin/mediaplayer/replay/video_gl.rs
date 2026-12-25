@@ -219,10 +219,7 @@ mod tests {
         }
         gst::init().unwrap();
         if !gl_works() {
-            assert!(
-                std::env::var_os("STROM_REQUIRE_GL").is_none(),
-                "no GL here"
-            );
+            assert!(std::env::var_os("STROM_REQUIRE_GL").is_none(), "no GL here");
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "SKIP: GL environment unavailable");
             return;

@@ -48,8 +48,7 @@ pub fn blend(
             .map_err(|_| "a picture cannot be read".to_string())
     };
     let (a, b) = (map(first)?, map(second)?);
-    let out = gst::Buffer::with_size(info.size())
-        .map_err(|e| e.to_string())?;
+    let out = gst::Buffer::with_size(info.size()).map_err(|e| e.to_string())?;
     let mut out = gst_video::VideoFrame::from_buffer_writable(out, info)
         .map_err(|_| "no picture to write".to_string())?;
     let tints = op.tints.map(|t| t.map(|(c, v)| (yuv(c, info), v)));
