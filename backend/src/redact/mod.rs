@@ -42,6 +42,34 @@ const SECRET_NAME_ENDINGS: &[&str] = &[
     "hmac",
 ];
 
+/// Path segments of a URL that a log line may show, compared ignoring case.
+/// Any other word may be a key.
+const PATH_WORDS: &[&str] = &[
+    "cam",
+    "channels",
+    "hls",
+    "index",
+    "live",
+    "path",
+    "realmonitor",
+    "resource",
+    "segment",
+    "stream",
+    "streaming",
+    "whep",
+    "whip",
+];
+
+/// Media file extensions a shown path segment may end in.
+const PATH_EXTENSIONS: &[&str] = &["m3u8", "m4s", "mp4", "mpd", "ts"];
+
+/// Query parameters shown when their value is a number of up to three digits.
+const SHOWN_QUERY_KEYS: &[&str] = &["channel", "subtype"];
+
+/// RTMP application names, shown when one is the whole path. Any other path of
+/// one segment may be the stream key.
+const RTMP_APPLICATIONS: &[&str] = &["app", "live", "live2"];
+
 /// `name` in lower case, letters and digits only.
 fn plain_name(name: &str) -> String {
     name.chars()
@@ -87,6 +115,79 @@ fn split_userinfo(rest: &str) -> Option<(&'static str, &str)> {
     Some(("***@", &after[1..]))
 }
 
+/// Whether a path segment can be told not to be a key: empty, or a word of
+/// [`PATH_WORDS`] and/or a number (`live`, `101`, `stream0`), also as a media
+/// file (`segment_001.ts`). A number has up to 4 digits, or up to 10 (a
+/// timestamp) behind a word in a file name.
+fn is_plain_segment(segment: &str) -> bool {
+    if segment.is_empty() {
+        return true;
+    }
+    let file = segment.rsplit_once('.').filter(|(_, extension)| {
+        PATH_EXTENSIONS
+            .iter()
+            .any(|e| extension.eq_ignore_ascii_case(e))
+    });
+    let stem = file.map_or(segment, |(stem, _)| stem);
+    let letters = stem
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(stem.len());
+    let (word, number) = stem.split_at(letters);
+    let number = match number.strip_prefix(['-', '_']) {
+        Some(rest) if !word.is_empty() && !rest.is_empty() => rest,
+        _ => number,
+    };
+    let known = word.is_empty() || PATH_WORDS.iter().any(|w| word.eq_ignore_ascii_case(w));
+    let digits = if file.is_some() && !word.is_empty() {
+        10
+    } else {
+        4
+    };
+    !stem.is_empty()
+        && known
+        && number.len() <= digits
+        && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `path` up to its first segment that may be a key, and [`MASK`] for that
+/// segment and all behind it.
+fn masked_path(path: &str) -> Cow<'_, str> {
+    let mut at = 0;
+    for segment in path.split('/') {
+        if !is_plain_segment(segment) {
+            let shown = path.get(..at).unwrap_or_default();
+            return Cow::Owned(format!("{shown}{MASK}"));
+        }
+        at += segment.len() + 1;
+    }
+    Cow::Borrowed(path)
+}
+
+/// Whether `tail` is a query of [`SHOWN_QUERY_KEYS`] with small numbers only.
+fn is_plain_query(tail: &str) -> bool {
+    tail.strip_prefix('?').is_some_and(|query| {
+        query.split('&').all(|param| {
+            param.split_once('=').is_some_and(|(key, value)| {
+                SHOWN_QUERY_KEYS.contains(&key)
+                    && (1..=3).contains(&value.len())
+                    && value.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+    })
+}
+
+/// Whether the last `@` of `rest` may be part of a path, so that what stands
+/// behind it is not a host: there is a `/` in front of it, and no plain host
+/// (a name with a dot, `localhost`, a bracketed address) behind it.
+fn is_ambiguous_at(rest: &str) -> bool {
+    let Some((before, after)) = rest.rsplit_once('@') else {
+        return false;
+    };
+    let host = after.split(['/', '?', '#']).next().unwrap_or_default();
+    let plain = host.contains('.') || host.starts_with('[') || host.starts_with("localhost");
+    before.contains('/') && !plain
+}
+
 /// The query or fragment that `tail` starts with, masked.
 fn masked_tail(tail: &str) -> &'static str {
     match tail.chars().next() {
@@ -99,11 +200,12 @@ fn masked_tail(tail: &str) -> &'static str {
 /// A URL fit for a log line.
 ///
 /// `srt://` and `srt+relay://` URIs are masked by [`redact_srt_uri`], `rtmp*`
-/// URLs by [`rtmp_url`]. Of any other URL, userinfo, the whole query and the
-/// fragment are masked, and the path is kept: use [`origin`] where the path
-/// may be a key. A local `file:///` URL is kept. Text without a scheme is kept
-/// unless it looks like `user:…@…`, holds a `key=value` behind a `?`, or holds
-/// a `://`: then all of it is masked.
+/// URLs by [`rtmp_url`]. Of any other URL, userinfo, the fragment and the
+/// query are masked ([`is_plain_query`] excepted), and so is the path from the
+/// first segment that may be a key ([`is_plain_segment`]); use [`origin`]
+/// where no part of the path may show. A local `file:///` URL is kept. Text
+/// without a scheme is kept unless it looks like `user:…@…`, holds a
+/// `key=value` behind a `?`, or holds a `://`: then all of it is masked.
 pub fn url(raw: &str) -> String {
     let raw = raw.trim();
     let Some((scheme, rest)) = split_scheme(raw) else {
@@ -131,23 +233,30 @@ pub fn url(raw: &str) -> String {
     let split = match host_start_before_path_at(rest) {
         Some(0) => Some(("", rest)),
         Some(host) => Some(("***@", &rest[host..])),
-        None => split_userinfo(rest),
+        None => split_userinfo(rest).filter(|_| !is_ambiguous_at(rest)),
     };
     let Some((user, rest)) = split else {
         return format!("{scheme}://{MASK}");
     };
     let end = rest.find(['?', '#']).unwrap_or(rest.len());
     let (location, tail) = rest.split_at(end);
-    format!("{scheme}://{user}{location}{}", masked_tail(tail))
+    let (host, path) = location.split_at(location.find('/').map_or(location.len(), |i| i + 1));
+    let path = masked_path(path);
+    let tail = if is_plain_query(tail) {
+        tail
+    } else {
+        masked_tail(tail)
+    };
+    format!("{scheme}://{user}{host}{path}{tail}")
 }
 
 /// An RTMP URL fit for a log line.
 ///
 /// The stream key is, for most servers, the whole authorisation. Masked are the
 /// userinfo, everything behind the application (the first path segment), a
-/// path of one segment, and the query. The host and application stay, so that
-/// a line still says which output it is about. Text without a scheme is masked
-/// whole.
+/// path of one segment that is not one of [`RTMP_APPLICATIONS`], and the
+/// query. The host and application stay, so that a line still says which
+/// output it is about. Text without a scheme is masked whole.
 pub fn rtmp_url(raw: &str) -> String {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -166,6 +275,7 @@ pub fn rtmp_url(raw: &str) -> String {
         Some((host, path)) => {
             let path = match path.split_once('/') {
                 Some((app, _key)) => format!("/{app}/{MASK}"),
+                None if RTMP_APPLICATIONS.contains(&path) => format!("/{path}"),
                 None => format!("/{MASK}"),
             };
             (host, path)
@@ -217,7 +327,7 @@ pub fn origin(raw: &str) -> String {
 ///
 /// Not covered, because nothing tells them from prose: a secret behind a name
 /// that is not secret, an unquoted value with a blank in it, and what [`url`]
-/// keeps, such as a key in the path of an HTTP URL.
+/// keeps, such as a key spelled like a path word.
 ///
 /// Never panics: it is called from a GStreamer bus callback, where a panic
 /// aborts the process. A bug that panics masks the whole text.

@@ -307,12 +307,140 @@ fn redact_srt_userinfo(uri: &str) -> String {
     }
 }
 
-/// An SRT URI fit for a log line: userinfo, the passphrase and the stream id
-/// replaced with `***`, and so is the id of an `srt+relay://<id>[@<relay>]`
-/// address (the relay name is kept). Use it wherever an SRT URI is logged.
+/// Words that a setting of an SRT query may have as its value in a log line.
+const LOG_SHOWN_WORDS: &[&str] = &[
+    "caller",
+    "listener",
+    "rendezvous",
+    "localhost",
+    "live",
+    "file",
+    "true",
+    "false",
+    "yes",
+    "no",
+    "on",
+    "off",
+];
+
+/// Whether `key` names a GStreamer SRT setting that is not a secret.
+fn is_log_shown_key(key: &str) -> bool {
+    let is_key = |k: &&str| key.eq_ignore_ascii_case(k);
+    crate::srt_uri::GST_SRT_URI_KEYS.iter().any(is_key) && !LOG_HIDDEN_PARAMS.iter().any(is_key)
+}
+
+/// Whether `value` looks like the value of a setting: empty, a short number,
+/// one of [`LOG_SHOWN_WORDS`] or an IP address.
+fn is_setting_value(value: &str) -> bool {
+    let number = value.strip_prefix('-').unwrap_or(value);
+    value.is_empty()
+        || ((1..=12).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit()))
+        || LOG_SHOWN_WORDS
+            .iter()
+            .any(|w| value.eq_ignore_ascii_case(w))
+        || value.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Whether `text` is `valid`, alone or followed by the rest of a quoted dump
+/// (`caller","latency":120`) that holds only setting names and values.
+fn is_log_shown(text: &str, valid: fn(&str) -> bool) -> bool {
+    let at = text.find(['"', '\'', '`', '\\']).unwrap_or(text.len());
+    let (head, tail) = text.split_at(at);
+    valid(head.trim())
+        && tail
+            .split(|c: char| "\"'`\\,:{}[] ".contains(c))
+            .all(|w| is_setting_value(w) || is_log_shown_key(w))
+}
+
+/// The query of an SRT URI fit for a log line. The values of
+/// [`LOG_HIDDEN_PARAMS`] are masked. A GStreamer setting with a value that
+/// looks like one is kept. Any other parameter is masked whole, key and
+/// value: it may be a token, or the rest of a passphrase with a raw `&`.
+fn redact_log_query(uri: &str) -> String {
+    let Some((head, query)) = uri.split_once('?') else {
+        return uri.to_string();
+    };
+    let params: Vec<String> = query
+        .split('&')
+        .map(|param| {
+            let (key, value) = param.split_once('=').unwrap_or((param, ""));
+            let decoded = percent_decode(key);
+            let name = decoded.trim();
+            if param.is_empty() {
+                String::new()
+            } else if LOG_HIDDEN_PARAMS
+                .iter()
+                .any(|s| name.eq_ignore_ascii_case(s))
+            {
+                if value.is_empty() {
+                    param.to_string()
+                } else {
+                    format!("{key}=***")
+                }
+            } else if is_log_shown_key(name) && is_log_shown(value, is_setting_value) {
+                param.to_string()
+            } else {
+                "***".to_string()
+            }
+        })
+        .collect();
+    format!("{head}?{}", params.join("&"))
+}
+
+/// Whether `s` is `host[:port]`: a name, an IPv4 address or a bracketed IPv6
+/// address, with a numeric port if any.
+fn is_host_port(s: &str) -> bool {
+    let is_name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_');
+    let (host_is_valid, port) = match s.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((host, after)) => {
+                let port = after.strip_prefix(':');
+                let is_host = host.chars().all(|c| is_name(c) || matches!(c, ':' | '%'));
+                (
+                    is_host && (after.is_empty() || port.is_some()),
+                    port.unwrap_or_default(),
+                )
+            }
+            None => (false, ""),
+        },
+        None => {
+            let (host, port) = s.rsplit_once(':').unwrap_or((s, ""));
+            (host.chars().all(is_name), port)
+        }
+    };
+    host_is_valid && port.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Mask what of an `srt://` address is not a host and port: SRT reads no path,
+/// so one is masked, and so is an authority that is not plainly `host[:port]`.
+/// Userinfo is already masked. An `srt+relay://` URI is left alone.
+fn redact_srt_address(uri: &str) -> String {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return uri.to_string();
+    };
+    if !scheme.trim_start().eq_ignore_ascii_case("srt") {
+        return uri.to_string();
+    }
+    let (address, query) = rest.split_at(rest.find('?').unwrap_or(rest.len()));
+    let (authority, path) = address.split_at(address.find('/').unwrap_or(address.len()));
+    let (user, host) = authority.split_at(authority.rfind('@').map_or(0, |at| at + 1));
+    let host = if host == "***" || is_log_shown(host, is_host_port) {
+        host
+    } else {
+        "***"
+    };
+    let path = if path.len() > 1 { "/***" } else { path };
+    format!("{scheme}://{user}{host}{path}{query}")
+}
+
+/// An SRT URI fit for a log line. Replaced with `***` are userinfo, the
+/// passphrase, the stream id, any query parameter that is not a GStreamer
+/// setting with a plain value, a path, an authority that is not
+/// `host[:port]`, and the id of an `srt+relay://<id>[@<relay>]` address (the
+/// relay name is kept). Use it wherever an SRT URI is logged.
 pub fn redact_srt_uri(uri: &str) -> String {
     let uri = redact_srt_userinfo(uri);
-    let redacted = rewrite_secret_params(&uri, LOG_HIDDEN_PARAMS, Some("***"));
+    let redacted = redact_srt_address(&redact_log_query(&uri));
     redact_relay_uri_id(SRT, &redacted)
 }
 
@@ -861,10 +989,10 @@ mod tests {
             ("srt://user:pa?ss@example.com:9000", "srt://***"),
             (
                 "srt://user:hunter2@example.com:9000/a@2x",
-                "srt://***@example.com:9000/a@2x",
+                "srt://***@example.com:9000/***",
             ),
-            // Not userinfo.
-            ("srt://192.0.2.1:9000/a@2x", "srt://192.0.2.1:9000/a@2x"),
+            // Not userinfo. SRT reads no path, so it is masked.
+            ("srt://192.0.2.1:9000/a@2x", "srt://192.0.2.1:9000/***"),
             ("srt://@:9000", "srt://@:9000"),
             (
                 "srt://example.com:9000?mode=caller",
@@ -930,6 +1058,38 @@ mod tests {
             mask_srt_uri("srt+relay://cam1?passphrase=abc&latency=1", "..."),
             "srt+relay://cam1?passphrase=...&latency=1"
         );
+    }
+
+    #[test]
+    fn redaction_shows_only_settings_hosts_and_ports() {
+        for (uri, expected) in [
+            // A token, a second `?`, a raw `&` in a passphrase.
+            ("srt://h?md5=hunter2&latency=1", "srt://h?***&latency=1"),
+            ("srt://h:9000?a=1?passphrase=hunter2", "srt://h:9000?***"),
+            (
+                "srt://h?passphrase=a&hunter2token=hunter2",
+                "srt://h?passphrase=***&***",
+            ),
+            // A setting whose value does not look like one.
+            ("srt://h?latency=hunter2", "srt://h?***"),
+            ("srt://h?mode=caller\",\"x\":hunter2", "srt://h?***"),
+            // Not `host[:port]`.
+            ("srt://us(hunter2)er:9000", "srt://***"),
+            ("srt://user:hunter2", "srt://***"),
+            ("srt://h:9000/hunter2", "srt://h:9000/***"),
+            // Kept.
+            (
+                "srt://[::1]:9000?mode=rendezvous&localaddress=192.0.2.1&maxbw=-1",
+                "srt://[::1]:9000?mode=rendezvous&localaddress=192.0.2.1&maxbw=-1",
+            ),
+            (
+                "srt://h:9000?mode=caller\",\"latency\":120",
+                "srt://h:9000?mode=caller\",\"latency\":120",
+            ),
+            ("srt://h:9000/", "srt://h:9000/"),
+        ] {
+            assert_eq!(redact_srt_uri(uri), expected, "{uri}");
+        }
     }
 
     #[test]
