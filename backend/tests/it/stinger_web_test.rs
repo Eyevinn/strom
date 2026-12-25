@@ -32,6 +32,9 @@ const H: usize = 360;
 const FRAME_NS: u64 = 33_333_333;
 const CUT_MS: u64 = 500;
 const VM: &str = "vm";
+/// Black frames a starting mixer may put out before its first input frame:
+/// half a second, well before a take would cut.
+const MAX_STARTUP_BLACK: usize = 15;
 
 /// Budget for the page's first frame. CEF's first initialisation in a
 /// process takes several seconds.
@@ -621,22 +624,26 @@ async fn a_take_outlived_by_a_restart_leaves_the_new_run_alone() {
             .expect("pgm_tap")
     };
     let tap = r.tap.clone();
-    let programs = tokio::task::spawn_blocking(move || {
-        let mut programs = Vec::new();
+    let holes = tokio::task::spawn_blocking(move || {
+        let mut holes = Vec::new();
         let until = Instant::now() + Duration::from_secs(3);
         while Instant::now() < until {
             if let Some(sample) = tap.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
-                programs.push(program(rgba(&sample, 630, 350)));
+                holes.push(rgba(&sample, 630, 350));
             }
         }
-        programs
+        holes
     })
     .await
     .unwrap();
+    // A starting mixer can put out black before input 0's first frame.
+    let black = holes.iter().take_while(|p| **p == [0, 0, 0, 255]).count();
+    assert!(black <= MAX_STARTUP_BLACK, "{black} black frames at start");
+    let programs: Vec<_> = holes[black..].iter().map(|p| program(*p)).collect();
     assert!(!programs.is_empty(), "the new run sent no program frames");
     assert!(
         programs.iter().all(|p| *p == Some(0)),
-        "the new run's program changed with no take: {:?}",
+        "the new run's program changed with no take ({black} black frames skipped): {:?}",
         histogram(&programs)
     );
 
