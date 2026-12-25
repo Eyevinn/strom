@@ -948,6 +948,15 @@ workaround can go once we move past that version.
 - **Upstream:** not searched, not reported.
 - **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases listed under **Tests** are skipped on macOS and run on Linux. A fix needs a patch to the fork (a decision on the pin) or the first PTS/DTS and the clipping meta logged on the macOS job.
 
+### `isofmp4mux` (gst-plugin-isobmff): releasing a request pad mid-stream stops all output
+- **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin); one beta run of the Live Recorder, GStreamer version not read.
+- **Symptom:** after a video request pad is released while the muxer is running, nothing more is written, the other tracks included. No error reaches the bus. Measured once: video 9.70 s and audio 9.73 s in the file of a flow that ran about 14 s longer.
+- **Repro:** untested. Sketch: a live video and audio into `isofmp4mux`, then unlink and `release_request_pad` the video pad after a few fragments.
+- **Hint:** from reading the source, not traced at run time: `release_pad` (`src/isobmff/fmp4mux/imp.rs`) removes the pad but leaves its stream in `state.streams`. That stream has no buffers and its pad never reports EOS, and video streams sort first, so a timeout drain asks for more data for ever.
+- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the refused Live Recorder case reads the file back.
+- **Upstream:** not searched, not reported.
+- **Found in:** strom#931. Workaround: the Live Recorder keeps the pad and ends the track with EOS.
+
 ### `multifilesink`: `next-file=max-duration` assumes PTS never steps back
 - **Seen on:** read in the 1.22.0 source; not observed or measured.
 - **Symptom (expected):** a buffer with a PTS below that of the file's first buffer starts a
