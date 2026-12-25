@@ -119,7 +119,7 @@ mod stand_in {
 async fn a_clip_its_hardware_decoder_refuses_plays_in_software() {
     if common::skip_known_ci_failure(
         &["macos", "linux"],
-        "the stinger suite fails on the macOS runner; the take drops a frame on the Linux runner",
+        "the stinger suite fails on the macOS runner; the take drops a frame on the Linux runner, #1779, #1783",
     ) {
         return;
     }
