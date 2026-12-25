@@ -353,7 +353,7 @@ fn wait_for_border(
 async fn static_underlays_are_not_reuploaded_gpu() {
     if common::skip_known_ci_failure(
         &["linux"],
-        "the GPU underlay checks fail now and then on the Linux runner",
+        "the GPU underlay checks fail now and then on the Linux runner, #1788",
     ) {
         return;
     }

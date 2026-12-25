@@ -103,7 +103,7 @@ fn whep_output_starts_and_follows_a_size_change_av1() {
          then svt_av1_enc_send_picture or svt_av1_enc_deinit waits forever. Main run \
          42829059439 hung the job; in diag runs 42839687702, 42845199548 and 42849724251 it \
          hung in 11 of 95 loaded runs with hierarchical-levels=2, 0 of 30 with 1; alone it \
-         passed 80 of 80 (42837468782) (#1252)",
+         passed 80 of 80 (42837468782) (#1785)",
     ) {
         return;
     }
