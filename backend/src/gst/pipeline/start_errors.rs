@@ -7,8 +7,13 @@
 //! `connect_message` handler keeps those errors, so `start()` can put them in
 //! the error it returns, which `start_flow` passes on as `ErrorResponse.details`.
 //! The main handler's ERROR arm is not touched.
+//!
+//! Many elements put the cause only in the message's debug string, so its
+//! reason is kept too (#1682). Both texts reach API clients and the log, so
+//! `describe` passes them through [`crate::redact::text`].
 
 use crate::gpu::is_nvcodec_element;
+use crate::redact;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -34,8 +39,10 @@ pub(super) struct StartError {
     /// source itself) whose name is `block_id:element`, else the source's name.
     /// `None` for a message without a source.
     pub owner: Option<String>,
-    /// The error text, as the element posted it.
+    /// The error text, as the element posted it. Not redacted.
     pub text: String,
+    /// The debug string, as the message carries it. Not redacted.
+    pub debug: Option<String>,
     /// The source is an element of the `nvcodec` plugin
     /// ([`crate::gpu::is_nvcodec_element`], the check #1335 added).
     pub nvcodec: bool,
@@ -91,6 +98,7 @@ impl StartErrorLog {
                 log.record(StartError {
                     owner: source.map(owner_name),
                     text: err.error().to_string(),
+                    debug: err.debug().map(|d| d.to_string()),
                     nvcodec,
                 });
             }
@@ -135,9 +143,37 @@ fn owner_name(source: &gst::Object) -> String {
     source.name().to_string()
 }
 
+/// Whether `line` is what GStreamer puts in front of an element's debug text:
+/// `file(line): function (): /GstPipeline:...:`.
+fn is_source_location(line: &str) -> bool {
+    let Some((location, rest)) = line.split_once("): ") else {
+        return false;
+    };
+    let numbered = location.rsplit_once('(').is_some_and(|(file, number)| {
+        !file.is_empty() && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+    });
+    numbered && rest.contains(" (): /")
+}
+
+/// The part of a debug string that says why: what follows the source location
+/// and element path, or all of it when it has no such first line. `None` when
+/// nothing is left.
+fn reason(debug: &str) -> Option<&str> {
+    let (first, rest) = debug.split_once('\n').unwrap_or((debug, ""));
+    let kept = if is_source_location(first) {
+        rest
+    } else {
+        debug
+    };
+    let kept = kept.trim();
+    (!kept.is_empty()).then_some(kept)
+}
+
 /// The text `start()` appends to its error, or `None` when no error was posted.
 /// One entry per distinct error, as `block 'id': text`, `element 'id': text`,
 /// or, for an nvcodec element, `block 'id': could not open a GPU session: text`.
+/// When the debug string has a reason, `: reason` follows the text. Both are
+/// redacted here.
 pub(super) fn describe(errors: &[StartError]) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for error in errors {
@@ -148,10 +184,14 @@ pub(super) fn describe(errors: &[StartError]) -> Option<String> {
             },
             None => "pipeline".to_string(),
         };
+        let mut text = redact::text(&error.text).into_owned();
+        if let Some(reason) = error.debug.as_deref().and_then(reason) {
+            text = format!("{text}: {}", redact::text(reason));
+        }
         let part = if error.nvcodec {
-            format!("{who}: could not open a GPU session: {}", error.text)
+            format!("{who}: could not open a GPU session: {text}")
         } else {
-            format!("{who}: {}", error.text)
+            format!("{who}: {text}")
         };
         if !parts.contains(&part) {
             parts.push(part);
@@ -172,7 +212,45 @@ mod tests {
         StartError {
             owner: owner.map(str::to_string),
             text: text.to_string(),
+            debug: None,
             nvcodec,
+        }
+    }
+
+    /// The text for one element error `boom` with the debug string `debug`.
+    fn described(debug: &str) -> String {
+        let mut e = error(Some("sink1"), "boom", false);
+        e.debug = Some(debug.to_string());
+        describe(&[e]).unwrap()
+    }
+
+    const LOCATION: &str =
+        "../ext/srt/gstsrtobject.c(1707): gst_srt_object_open (): /GstPipeline:flow/GstSRTSrc:src";
+
+    #[test]
+    fn the_source_location_is_cut_from_the_debug_string() {
+        assert_eq!(
+            described(&format!("{LOCATION}:\nfailed to bind")),
+            "element 'sink1': boom: failed to bind"
+        );
+    }
+
+    #[test]
+    fn a_debug_string_without_a_source_location_is_kept_whole() {
+        assert_eq!(
+            described("failed to bind (-5):\naddress in use"),
+            "element 'sink1': boom: failed to bind (-5):\naddress in use"
+        );
+    }
+
+    #[test]
+    fn a_debug_string_without_a_reason_adds_nothing() {
+        for debug in [
+            LOCATION.to_string(),
+            format!("{LOCATION}:\n"),
+            String::new(),
+        ] {
+            assert_eq!(described(&debug), "element 'sink1': boom", "{debug:?}");
         }
     }
 

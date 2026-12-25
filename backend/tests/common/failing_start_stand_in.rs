@@ -1,6 +1,7 @@
 //! A stand-in for an element that cannot start: its NULL to READY transition
 //! posts a `LibraryError::Init` error, as `nvh264enc` does when no NVENC
-//! session opens, and fails. The element has no pads.
+//! session opens, and fails. The element has no pads. The properties
+//! `error-text` and `error-debug` replace the message and add a debug string.
 //!
 //! Include it with `#[path = "..."] mod stand_in;` in the test that needs it,
 //! and register it under the factory name the test wants with
@@ -16,10 +17,13 @@ pub const ERROR_TEXT: &str = "Could not initialize supporting library";
 
 mod imp {
     use super::*;
-    use std::sync::LazyLock;
+    use std::sync::{LazyLock, Mutex};
 
     #[derive(Default)]
-    pub struct FailingStart;
+    pub struct FailingStart {
+        text: Mutex<Option<String>>,
+        debug: Mutex<Option<String>>,
+    }
 
     #[glib::object_subclass]
     impl ObjectSubclass for FailingStart {
@@ -28,7 +32,32 @@ mod imp {
         type ParentType = gst::Element;
     }
 
-    impl ObjectImpl for FailingStart {}
+    impl ObjectImpl for FailingStart {
+        fn properties() -> &'static [glib::ParamSpec] {
+            static PROPERTIES: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
+                vec![
+                    glib::ParamSpecString::builder("error-text").build(),
+                    glib::ParamSpecString::builder("error-debug").build(),
+                ]
+            });
+            PROPERTIES.as_ref()
+        }
+
+        fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
+            let value = value.get::<Option<String>>().expect("a string property");
+            match pspec.name() {
+                "error-text" => *self.text.lock().unwrap() = value,
+                _ => *self.debug.lock().unwrap() = value,
+            }
+        }
+
+        fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
+            match pspec.name() {
+                "error-text" => self.text.lock().unwrap().to_value(),
+                _ => self.debug.lock().unwrap().to_value(),
+            }
+        }
+    }
     impl GstObjectImpl for FailingStart {}
 
     impl ElementImpl for FailingStart {
@@ -49,7 +78,17 @@ mod imp {
             transition: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
             if transition == gst::StateChange::NullToReady {
-                gst::element_imp_error!(self, gst::LibraryError::Init, ("{}", super::ERROR_TEXT));
+                let text = self.text.lock().unwrap().clone();
+                let text = text.as_deref().unwrap_or(super::ERROR_TEXT);
+                match self.debug.lock().unwrap().as_deref() {
+                    Some(debug) => gst::element_imp_error!(
+                        self,
+                        gst::LibraryError::Init,
+                        ("{}", text),
+                        ["{}", debug]
+                    ),
+                    None => gst::element_imp_error!(self, gst::LibraryError::Init, ("{}", text)),
+                }
                 return Err(gst::StateChangeError);
             }
             self.parent_change_state(transition)

@@ -78,6 +78,11 @@ fn no_test_in_the_shared_binary_ends_the_process() {
 /// socket, so they need no `serial(srt)`: `(file, function, why)`. A function
 /// is `"*"` for every test in the file.
 const SRT_WITHOUT_SOCKET: &[(&str, &str, &str)] = &[
+    (
+        "bus_message_redaction_test.rs",
+        "bus_texts_are_sent_without_the_srt_passphrase",
+        "audiotestsrc to fakesink; the srt:// URI is only text in posted bus messages",
+    ),
     ("srt_uri_key_without_value_test.rs", "*", "builds only"),
     ("srt_uri_validation_test.rs", "*", "builds only"),
     (
@@ -139,6 +144,11 @@ const SRT_WITHOUT_SOCKET: &[(&str, &str, &str)] = &[
         "srt_relay_test.rs",
         "*",
         "rewrites the URI at build; the three that start a flow carry the key",
+    ),
+    (
+        "start_error_names_block_test.rs",
+        "*",
+        "the URIs are texts a stand-in posts; no SRT element",
     ),
 ];
 
