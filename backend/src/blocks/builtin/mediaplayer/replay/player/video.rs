@@ -1,0 +1,328 @@
+//! Offline: the video transitions and fades of an export's clips.
+//!
+//! As with the audio ([`super::transitions`]), each join is planned at the
+//! start of its outgoing clip. The pictures the transition needs that the
+//! export does not show by itself (the incoming clip's before its In, the
+//! outgoing one's after its Out) are decoded then, from each clip's own
+//! source and into the memory the player chose. The export then replaces the
+//! picture of each frame in a transition with the blend. No frame is added or
+//! removed, so the timing is as without.
+
+use super::transitions::{clip_ticks, EdgeSource, PREROLL_LIST_NS};
+use super::*;
+use crate::blocks::builtin::mediaplayer::replay::grid::FrameGrid;
+use crate::blocks::builtin::mediaplayer::replay::timeline::Applied;
+use crate::blocks::builtin::mediaplayer::replay::transition::recorded_beyond;
+use crate::blocks::builtin::mediaplayer::replay::video_blend;
+use crate::blocks::builtin::mediaplayer::replay::video_gl::GlBlender;
+use crate::blocks::builtin::mediaplayer::replay::video_transition::{
+    frames_of_ms, rgb, Composite, Room, VideoFade, Window,
+};
+use strom_types::replay::ReplayVideoTransitionType;
+
+/// What an export does to the pictures besides showing each clip.
+#[derive(Default)]
+pub(super) struct VideoShaper {
+    joins: Vec<VideoJoin>,
+    fade_in: Option<VideoFade>,
+    fade_out: Option<VideoFade>,
+    /// The first output frame free of the latest transition or fade-in.
+    done: i64,
+    /// Made on the first blend of pictures in device memory.
+    gl: Option<GlBlender>,
+}
+
+/// One transition: its window and, per output frame, the picture of the clip
+/// the export does not show on that frame.
+struct VideoJoin {
+    window: Window,
+    other: HashMap<i64, gst::Buffer>,
+}
+
+/// The decoded pictures of a source around an instant.
+struct Pictures {
+    /// By source time, ns.
+    frames: BTreeMap<i64, gst::Buffer>,
+    /// The recorded ranges, in audio samples of source time.
+    recorded: Vec<(i64, i64)>,
+    caps: Option<gst::Caps>,
+}
+
+impl Pictures {
+    /// The picture at `t`: the last that has started, else the first.
+    fn at(&self, t: i64) -> Option<gst::Buffer> {
+        self.frames
+            .range(..=t)
+            .next_back()
+            .or_else(|| self.frames.iter().next())
+            .map(|(_, b)| b.clone())
+    }
+
+    /// The whole output frames of `step_ns` of source time there are media
+    /// for, after `at` (`after`) or before it.
+    fn media_frames(&self, at: i64, after: bool, step_ns: f64) -> i64 {
+        let samples = recorded_beyond(&self.recorded, audio::sample_of(at), after);
+        (audio::ns_of(samples) as f64 / step_ns).floor() as i64
+    }
+}
+
+impl VideoShaper {
+    /// The picture of output frame `k`, of which `shown` (in `caps`) is what
+    /// the clip playing has.
+    pub(super) fn apply(
+        &mut self,
+        player: &ReplayPlayer,
+        k: i64,
+        shown: &gst::Buffer,
+        caps: &gst::Caps,
+    ) -> Result<gst::Buffer, Option<String>> {
+        let join = self.joins.iter().find(|j| j.window.composite(k).is_some());
+        let mut op = join.and_then(|j| j.window.composite(k)).unwrap_or_default();
+        // The list's own fade goes on top of a transition's.
+        op.tints[1] = self
+            .fade_out
+            .and_then(|f| f.tint(k))
+            .or_else(|| self.fade_in.and_then(|f| f.tint(k)));
+        if op == Composite::default() {
+            return Ok(shown.clone());
+        }
+        let (mut first, mut second) = (shown.clone(), shown.clone());
+        if let Some(j) = join {
+            let incoming_shown = k >= j.window.boundary;
+            if let Some(other) = j.other.get(&k) {
+                if op.blend.is_some() {
+                    if incoming_shown {
+                        first = other.clone();
+                    } else {
+                        second = other.clone();
+                    }
+                } else {
+                    first = other.clone();
+                    second = other.clone();
+                }
+            }
+        }
+        let feature = |name: &str| caps.features(0).is_some_and(|f| f.contains(name));
+        let memory = [FrameMemory::Cuda, FrameMemory::Gl]
+            .into_iter()
+            .find(|m| m.feature().is_some_and(feature))
+            .unwrap_or(FrameMemory::System);
+        if memory == FrameMemory::System {
+            let info = gst_video::VideoInfo::from_caps(caps)
+                .map_err(|e| Some(format!("video transition: {}", e)))?;
+            return video_blend::blend(&first, &second, &info, &op).map_err(Some);
+        }
+        if self.gl.as_ref().is_none_or(|g| !g.takes(caps)) {
+            let anchor = player.appsrc.upgrade().ok_or(None)?;
+            let blender = GlBlender::new(caps, memory, Some(anchor.upcast_ref()), &player.threads);
+            self.gl = Some(blender.map_err(Some)?);
+        }
+        let gl = self.gl.as_mut().ok_or(None)?;
+        gl.blend(&first, &second, &op).map_err(Some)
+    }
+}
+
+impl ReplayPlayer {
+    /// Clip `n` starts on output frame `k` as `applied`: set up its fade-in,
+    /// the transition to the clip after it, or its fade-out.
+    pub(super) fn plan_clip_video(
+        &self,
+        shaper: &mut VideoShaper,
+        n: usize,
+        applied: &Applied,
+        k: i64,
+        (on, od): (u32, u32),
+    ) -> Result<(), Option<String>> {
+        let item = &self.clips[n];
+        let (Some(region), Some(bounds)) = (applied.region, self.timeline.bounds()) else {
+            return Ok(());
+        };
+        let clip_end = region.end.min(bounds.end).max(region.start + 1);
+        let ticks = clip_ticks(clip_end - applied.tai, applied.speed, k, on, od);
+        let end = k + ticks;
+        shaper.joins.retain(|j| j.window.end > k);
+        if let Some(f) = item.video.fade_in.as_ref().filter(|_| n == 0) {
+            let over = k + frames_of_ms(f.duration_ms, on, od).min(ticks);
+            shaper.fade_in = Some(VideoFade {
+                start: k,
+                end: over,
+                rising: true,
+                color: rgb(f.color.as_deref()),
+            });
+            shaper.done = over;
+        }
+        let Some(next) = self.clips.get(n + 1) else {
+            shaper.fade_out = item.video.fade_out.as_ref().map(|f| {
+                let len = frames_of_ms(f.duration_ms, on, od).min(ticks);
+                // It waits for a fade-in or transition still running, and
+                // still ends the export on its colour.
+                let start = if len > 0 {
+                    (end - len).max(shaper.done.max(k).min(end - 1))
+                } else {
+                    end
+                };
+                VideoFade {
+                    start,
+                    end,
+                    rising: false,
+                    color: rgb(f.color.as_deref()),
+                }
+            });
+            return Ok(());
+        };
+        let Some(spec) = &next.video.transition else {
+            return Ok(());
+        };
+        let len = frames_of_ms(spec.duration_ms, on, od);
+        if len < 1 || spec.kind == ReplayVideoTransitionType::Cut {
+            return Ok(());
+        }
+        let Some((base, open)) = &self.clip_open else {
+            return Ok(());
+        };
+        let open_side = |side: &ExportClip| {
+            self.edge_source(open.as_ref(), side.source.as_deref().unwrap_or(base))
+        };
+        let fail = |n: usize| move |e: String| format!("clip {}: video: {}", n, e);
+        let period_ns = od as f64 * 1e9 / on as f64;
+        let (out_step, in_step) = (period_ns * applied.speed, period_ns * next.clip.speed);
+        // One frame more than a transition can reach, each way.
+        let reach = |step: f64| (step * (len + 1) as f64).ceil() as i64;
+
+        let outgoing = open_side(item)?;
+        let out_offset = outgoing.offset_ns();
+        let out_at = clip_end - out_offset;
+        let after = self
+            .read_pictures(
+                &outgoing,
+                out_at - reach(out_step),
+                out_at + reach(out_step),
+                (on, od),
+            )
+            .map_err(|e| e.map(fail(n)))?;
+        let incoming = open_side(next)?;
+        let in_at = Self::in_source_ns(&incoming, &next.clip, (on, od))?;
+        let before = self
+            .read_pictures(
+                &incoming,
+                in_at - reach(in_step),
+                in_at + reach(in_step),
+                (on, od),
+            )
+            .map_err(|e| e.map(fail(n + 1)))?;
+        // Pictures of two layouts are not blended: a cut.
+        match (&after.caps, &before.caps) {
+            (Some(a), Some(b)) if same_layout(a, b) => {}
+            _ => return Ok(()),
+        }
+        let next_len = match (in_point_tai(&next.clip), out_point_tai(&next.clip)) {
+            (Some(a), Some(b)) => clip_ticks((b - a).max(1), next.clip.speed, end, on, od),
+            _ => return Ok(()),
+        };
+        let room = Room {
+            in_media: before.media_frames(in_at, false, in_step),
+            out_media: after.media_frames(out_at, true, out_step),
+            not_before: shaper.done.max(k),
+            next_end: end + next_len,
+        };
+        let Some(window) = Window::new(spec, end, room, (on, od)) else {
+            return Ok(());
+        };
+        let mut other = HashMap::new();
+        for f in window.start..window.end {
+            let Some(op) = window.composite(f) else {
+                continue;
+            };
+            let incoming_shown = f >= end;
+            if op.blend.is_none() && op.incoming == incoming_shown {
+                continue;
+            }
+            let picture = if incoming_shown {
+                // The outgoing clip goes on past its Out, on the cursor it
+                // had.
+                let run = tick_rt(f, on, od) - tick_rt(k, on, od);
+                let t = applied.tai + (applied.speed * run as f64).round() as i64;
+                after.at(t - out_offset)
+            } else {
+                let run = tick_rt(end, on, od) - tick_rt(f, on, od);
+                before.at(in_at - (next.clip.speed * run as f64).round() as i64)
+            };
+            let Some(picture) = picture else {
+                return Ok(());
+            };
+            other.insert(f, picture);
+        }
+        debug!(
+            "Replay {}: video transition into clip {}: boundary at frame {}, {:?}",
+            self.block_id,
+            n + 1,
+            end,
+            window
+        );
+        shaper.done = window.end;
+        shaper.joins.push(VideoJoin { window, other });
+        Ok(())
+    }
+
+    /// Decode the pictures of the segments of `source` in `[lo, hi)` (source
+    /// time). A segment that does not decode counts as not recorded.
+    fn read_pictures(
+        &self,
+        source: &EdgeSource,
+        lo: i64,
+        hi: i64,
+        rate: (u32, u32),
+    ) -> Result<Pictures, Option<String>> {
+        let info = source.request(source.index.info())?;
+        // Listed from well before `lo`, for the segment that holds it.
+        let segs = source.request(source.index.list(lo - PREROLL_LIST_NS, hi))?;
+        let container = info.container.as_deref();
+        let anchor = self.appsrc.upgrade().map(|a| a.upcast::<gst::Element>());
+        let mut decoder =
+            SegmentDecoder::with_memory(self.decoder, self.frame_memory(), anchor.as_ref())
+                .with_threads(self.threads.clone());
+        let mut pictures = Pictures {
+            frames: BTreeMap::new(),
+            recorded: Vec::new(),
+            caps: None,
+        };
+        for seg in segs.iter().filter(|s| s.end_ns > lo && s.start_ns < hi) {
+            if !self.alive() {
+                return Err(None);
+            }
+            let bytes = Arc::new(source.request(source.index.fetch(seg))?);
+            let timeout = decode_timeout(seg.duration_ns());
+            let decoded = match decoder.decode(bytes, container, timeout) {
+                Ok(d) => d,
+                Err(e) => {
+                    warn!(
+                        "Replay {}: segment {} has no picture for a transition: {}",
+                        self.block_id, seg.object_id, e
+                    );
+                    continue;
+                }
+            };
+            let (n, d) = caps_frame_rate(&decoded.caps).unwrap_or(rate);
+            let Some(grid) = FrameGrid::new(n, d, seg.first_sample_tai()) else {
+                continue;
+            };
+            pictures
+                .frames
+                .extend(map_to_grid(seg, &grid, decoded.frames, decoded.first_pts));
+            pictures
+                .recorded
+                .push((audio::sample_of(seg.start_ns), audio::sample_of(seg.end_ns)));
+            pictures.caps = Some(decoded.caps);
+        }
+        Ok(pictures)
+    }
+}
+
+fn out_point_tai(clip: &Clip) -> Option<i64> {
+    let at = &clip.out;
+    match (&at.t, &at.utc) {
+        (Some(t), _) => t.trim().parse().ok(),
+        (None, Some(u)) => strom_types::tai::parse_utc(u).map(strom_types::tai::utc_to_tai_ns),
+        _ => None,
+    }
+}
