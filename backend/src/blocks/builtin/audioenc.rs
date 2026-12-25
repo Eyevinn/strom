@@ -10,6 +10,7 @@
 //! list to say so, so the block shifts its output earlier by the delay (#1701).
 
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
+use crate::gst::aac_delay::encoder_delay_offset_ns;
 use crate::gst::pipeline::properties::set_property_checked;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -123,8 +124,14 @@ impl BlockBuilder for AudioEncBuilder {
         // A pad offset, set before any data flows, so no sticky event is resent
         // and no probe is needed. It moves the running time of the output, which
         // is what muxers and the TAMS segmenter write.
-        let offset_ns =
-            encoder_delay_offset_ns(&encoder_name, sample_rate.unwrap_or(ASSUMED_SOURCE_RATE));
+        // `avenc_aac` is left alone here: it has rank NONE, so it is not picked
+        // by default, and it can mark its priming with an `AudioClippingMeta`
+        // that some consumers already act on.
+        let offset_ns = if encoder_name == "avenc_aac" {
+            0
+        } else {
+            encoder_delay_offset_ns(&encoder_name, sample_rate.unwrap_or(ASSUMED_SOURCE_RATE))
+        };
         if offset_ns != 0 {
             let src_pad = capsfilter.static_pad("src").ok_or_else(|| {
                 BlockBuildError::ElementCreation("capsfilter has no src pad".to_string())
@@ -174,27 +181,6 @@ impl BlockBuilder for AudioEncBuilder {
             pad_properties: HashMap::new(),
         })
     }
-}
-
-/// Priming samples the encoder puts in front of the audio without signalling them.
-///
-/// Zero for the codecs and encoders not compensated. `avenc_aac` is left out: it
-/// has rank NONE, so it is not picked by default, and it can mark its priming
-/// with an `AudioClippingMeta` that some consumers already act on.
-fn encoder_delay_samples(encoder_name: &str) -> i64 {
-    match encoder_name {
-        "voaacenc" => 1600,
-        "fdkaacenc" => 2048,
-        _ => 0,
-    }
-}
-
-/// The running-time shift that cancels the encoder delay at `sample_rate`.
-fn encoder_delay_offset_ns(encoder_name: &str, sample_rate: i32) -> i64 {
-    if sample_rate <= 0 {
-        return 0;
-    }
-    -(encoder_delay_samples(encoder_name) * 1_000_000_000 / i64::from(sample_rate))
 }
 
 /// Build the raw-audio caps that pin sample rate and channel count.

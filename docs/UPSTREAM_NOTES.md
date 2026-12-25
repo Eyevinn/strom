@@ -386,6 +386,23 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** [#1225](https://github.com/Eyevinn/strom/pull/1225)
 
+### `flvdemux` 1.28: all AAC after a repeated `onMetaData` is dropped
+- **Seen on:** GStreamer 1.28.10 (Debian sid). The same loss on Strom's Linux CI (1.28.2).
+  1.22.0 (Debian 12) reads the same kind of file whole.
+- **Symptom:** an FLV with AAC at 48 kHz gives a few audio buffers, then none; video comes
+  through. No bus message, only `got AAC audio packet before codec data` in the debug log.
+- **Repro:** mux H.264 (`x264enc`) and 48 kHz AAC (`avenc_aac`) with `flvmux`, then
+  `filesrc ! flvdemux ! audio/mpeg ! aacparse ! avdec_aac`. 10 of 95 audio frames came out.
+  With every `onMetaData` tag after the first removed from the file, all 95 came out.
+- **Hint:** `gstflvdemux.c` (1.28.2): `audiosamplerate` in `onMetaData` overwrites the
+  track's rate (48000). The next AAC tag header says 44100, as FLV always does for AAC, so
+  `gst_flv_demux_parse_tag_audio` takes the settings as changed and clears the codec data.
+- **Effect in Strom:** `flvmux` in the RTMP Output repeats `onMetaData` mid-stream, so a
+  receiver that reads it with this `flvdemux` loses the audio. Not changed in the product.
+- **Tests:** `aac_delay_outputs_test` removes the repeated tags before it reads back.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1759](https://github.com/Eyevinn/strom/issues/1759).
+
 ## Transport
 
 ### `tsdemux`: timestamps move early behind a hole in the PCR
@@ -900,18 +917,25 @@ workaround can go once we move past that version.
   packet the PTS of the first input sample. Without an edit list (MPEG-TS) the decoded sound
   is late by the delay. `gstavaudenc.c` registers `avenc_aac` with `GST_RANK_NONE`, so
   choosing an encoder by rank skips it, and without `fdkaacenc` the Audio Encoder block gets
-  `voaacenc`.
-- **Repro:** `backend/tests/it/audioenc_delay_test.rs`.
+  `voaacenc`. The blocks that encode raw audio themselves (Live Recorder, MPEG-TS/SRT
+  Output, RTMP Output) create `avenc_aac` by name. Sound into a Live Recorder measured
+  21.0 ms late on macOS (Strom #1759), which fits 1024 samples at 48 kHz; that this is
+  FFmpeg's priming was not read from its source.
+- **Repro:** `backend/tests/it/audioenc_delay_test.rs`; for `avenc_aac`,
+  `backend/tests/it/aac_delay_outputs_test.rs` and `aac_delay_srt_output_test.rs`.
 - **Hint:** `gstfdkaacenc.c` lists "Signal encoder delay" as not done; `gstvoaacenc.c` does
   nothing about it. 1600 samples for `voaacenc` matches the 33 ms measured at 48 kHz, and
   2048 is libfdk-aac's AAC-LC delay (not measured here). That the beta image picked
   `voaacenc` is inferred from the ranks and the figure, not read from its log.
 - **Tests:** `aac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay`,
   `beep_stays_with_the_picture_in_the_segment_tams_output_stores` and
-  `beep_stays_with_the_picture_in_the_mp4_the_recorder_writes`.
+  `beep_stays_with_the_picture_in_the_mp4_the_recorder_writes`; the
+  `raw_audio_in_*_is_not_late_by_the_encoder_delay` tests.
 - **Upstream:** not searched.
 - **Found in:** [#1701](https://github.com/Eyevinn/strom/issues/1701). Workaround: the Audio
-  Encoder block shifts its output by the delay with a pad offset.
+  Encoder block and the three outputs shift the encoder's output by the delay with a pad
+  offset (`backend/src/gst/aac_delay.rs`). The Audio Encoder block's own `avenc_aac` path
+  is left as it is.
 
 ## Muxing
 

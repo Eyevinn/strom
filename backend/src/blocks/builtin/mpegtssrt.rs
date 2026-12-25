@@ -35,6 +35,7 @@
 
 use super::refusal::{audio_refusal, refuse_input, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
+use crate::gst::aac_delay;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
@@ -701,6 +702,7 @@ impl BlockBuilder for MpegTsSrtOutputBuilder {
                             &instance_id_clone,
                             track_index,
                             audio_pid,
+                            &caps,
                         )
                     } else if caps_name == "audio/mpeg" {
                         // AAC or MP3 - check mpegversion
@@ -907,6 +909,7 @@ fn build_raw_audio_chain(
     instance_id: &str,
     track_index: usize,
     pid: u32,
+    source_caps: &gst::CapsRef,
 ) -> Result<(), String> {
     // Create elements
     let audioconvert_name = format!("{}:audio_convert_{}", instance_id, track_index);
@@ -957,6 +960,7 @@ fn build_raw_audio_chain(
         .static_pad("sink")
         .ok_or("audioconvert has no sink pad")?;
     let parser_src = parser.static_pad("src").ok_or("parser has no src pad")?;
+    aac_delay::compensate_avenc_aac(&parser_src, source_caps);
 
     // Request the track's own mux pad, named after its PID (#1317)
     let mux_sink = request_mux_pad(mux, pid)?;
