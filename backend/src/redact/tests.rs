@@ -766,6 +766,14 @@ const LEAKS: &[(&str, &[&str])] = &[
     ("é?passphrase=\"SEKA SEKB\"", &["SEKA", "SEKB"]),
     ("passphrase=\"abc\"SEKRET", &["SEKRET"]),
     ("passphrase= SEKRET", &["SEKRET"]),
+    // gst-launch allows blanks on both sides of `=`.
+    ("srtsink passphrase = SEKRET ! fakesink", &["SEKRET"]),
+    ("srtsink passphrase =SEKRET", &["SEKRET"]),
+    ("srtsink streamid = SEKRET", &["SEKRET"]),
+    ("whipclientsink signaller::auth-token = SEKRET", &["SEKRET"]),
+    ("srtsink passphrase = \"SEKA SEKB\" latency=1", &["SEKA", "SEKB"]),
+    ("srtsink passphrase =\"SEKA SEKB\" latency=1", &["SEKA", "SEKB"]),
+    ("Authorization = Bearer SEKRET", &["SEKRET"]),
     // `name: value` and quoted names.
     ("\"passphrase\"=\"SEKRET\"", &["SEKRET"]),
     ("'passphrase'='SEKRET'", &["SEKRET"]),
@@ -887,6 +895,7 @@ const UNCHANGED: &[&str] = &[
     "Loading file: file:///home/user/My%20Video.mp4",
     "mail from user@example.com at 12:30:00 user=alice",
     "state changed to PLAYING",
+    "latency = 120 pbkeylen =16",
     // HTTP path words and file names, other paths without tokens.
     "GET https://h:8443/live/index.m3u8: 404 Not Found",
     "https://h/hls/stream0/segment_001.ts not found",
@@ -1005,6 +1014,14 @@ fn free_text_masks_urls_and_pairs() {
             "srtsink passphrase=*** latency=120",
         ),
         ("Authorization: Bearer abc next", "Authorization: ***"),
+        (
+            "srtsink passphrase = hunter2 ! fakesink",
+            "srtsink passphrase = *** ! fakesink",
+        ),
+        (
+            "srtsink passphrase =hunter2 latency = 120",
+            "srtsink passphrase =*** latency = 120",
+        ),
         (
             "srtsink uri=\"srt://h:1?passphrase=two words\" sync=false",
             "srtsink uri=\"srt://h:1?passphrase=***\" sync=false",
@@ -1287,6 +1304,7 @@ fn free_text_takes_linear_time() {
         format!("\"{}\"", " 'srt://h:9000' srt://h:9000".repeat(n / 32)),
         "'a ".repeat(n / 2),
         "a=".repeat(n),
+        "token = a ".repeat(n / 8),
         "\\\"".repeat(n),
     ];
     for input in inputs {

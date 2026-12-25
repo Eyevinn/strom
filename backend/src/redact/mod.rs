@@ -210,9 +210,10 @@ pub fn origin(raw: &str) -> String {
 /// A word is a run of non-blanks. A word with `://` is a URL behind a plain
 /// prefix (`uri=`, `<`, `String("`) and goes through [`url`]. The value of a
 /// `name=value` or `name: value` pair with a secret name ([`is_secret_name`])
-/// is masked, and so is `user:…@host` without `//`. A quoted value, and a
-/// secret inside an open quote, is masked through the closing quote; where it
-/// is not clear that the value ends there, to the end of the text.
+/// is masked, also with blanks around the `=` as gst-launch allows, and so is
+/// `user:…@host` without `//`. A quoted value, and a secret inside an open
+/// quote, is masked through the closing quote; where it is not clear that the
+/// value ends there, to the end of the text.
 ///
 /// Not covered, because nothing tells them from prose: a secret behind a name
 /// that is not secret, an unquoted value with a blank in it, and what [`url`]
@@ -366,22 +367,27 @@ fn through_open_quote(s: &str, (open, escapes): (usize, usize), from: usize) -> 
     }
 }
 
-/// Where the value of the first secret `name=` or `name:` in `word` starts.
-/// The name may be quoted (`"passphrase":`) and percent-encoded.
-fn secret_value(word: &str) -> Option<usize> {
+/// Whether `before`, what stands in front of a `=` or `:`, ends in a secret
+/// name. The name may be quoted (`"passphrase":`) and percent-encoded.
+fn ends_in_secret_name(before: &str) -> bool {
     let is_name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '%');
-    word.match_indices(['=', ':']).find_map(|(i, _)| {
-        let mut name = word.get(..i)?;
-        if let Some(unquoted) = name.strip_suffix(['"', '\'']) {
-            name = unquoted.trim_end_matches('\\');
-        }
-        let start = name
-            .char_indices()
-            .rev()
-            .find(|&(_, c)| !is_name_char(c))
-            .map_or(0, |(j, c)| j + c.len_utf8());
-        is_secret_name(&percent_decoded(name.get(start..)?)).then_some(i + 1)
-    })
+    let mut name = before;
+    if let Some(unquoted) = name.strip_suffix(['"', '\'']) {
+        name = unquoted.trim_end_matches('\\');
+    }
+    let start = name
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !is_name_char(c))
+        .map_or(0, |(j, c)| j + c.len_utf8());
+    name.get(start..)
+        .is_some_and(|name| is_secret_name(&percent_decoded(name)))
+}
+
+/// Where the value of the first secret `name=` or `name:` in `word` starts.
+fn secret_value(word: &str) -> Option<usize> {
+    word.match_indices(['=', ':'])
+        .find_map(|(i, _)| ends_in_secret_name(word.get(..i)?).then_some(i + 1))
 }
 
 fn percent_decoded(name: &str) -> Cow<'_, str> {
@@ -452,7 +458,9 @@ fn pair_mask(
         // `passphrase= abc`, `"passphrase": "a b"`, `auth-token: a b`.
         (from, to) = next_word(s, end)?;
         let word = s.get(from..to)?;
-        if header && !word.trim_start_matches('\\').starts_with(['"', '\'', '`']) {
+        let opens_quote = word.trim_start_matches('\\').starts_with(['"', '\'', '`']);
+        // `auth-token: a b`, `Authorization = Bearer abc`.
+        if (header && !opens_quote) || is_scheme_word(word) {
             to = index.line_end(from, s.len());
         }
     } else if is_scheme_word(s.get(from..to)?) {
@@ -483,6 +491,14 @@ fn word_mask(
     quotes: &mut Quotes,
 ) -> Option<Mask> {
     let word = s.get(start..end)?;
+    // `passphrase = abc`, `passphrase =abc`: the name is in the word before.
+    // Looking back reads only the blanks and that name.
+    if word.starts_with('=')
+        && s.get(..start)
+            .is_some_and(|before| ends_in_secret_name(before.trim_end()))
+    {
+        return pair_mask(s, (start, end), 1, index, quotes);
+    }
     let sep = word.find("://");
     let scheme_start = sep.map(|sep| {
         word.get(..sep)
