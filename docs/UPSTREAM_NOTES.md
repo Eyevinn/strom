@@ -920,7 +920,9 @@ workaround can go once we move past that version.
   `voaacenc`. The blocks that encode raw audio themselves (Live Recorder, MPEG-TS/SRT
   Output, RTMP Output) create `avenc_aac` by name. Sound into a Live Recorder measured
   21.0 ms late on macOS (Strom #1759), which fits 1024 samples at 48 kHz; that this is
-  FFmpeg's priming was not read from its source.
+  FFmpeg's priming was not read from its source. Homebrew's GStreamer on macOS has `faac`
+  and neither `voaacenc` nor `fdkaacenc` (seen on 1.28.7, Strom #1747), so the block picks
+  `faac` there. The delay of `faac` is not measured yet, and the block does not correct it.
 - **Repro:** `backend/tests/it/audioenc_delay_test.rs`; for `avenc_aac`,
   `backend/tests/it/aac_delay_outputs_test.rs` and `aac_delay_srt_output_test.rs`.
 - **Hint:** `gstfdkaacenc.c` lists "Signal encoder delay" as not done; `gstvoaacenc.c` does
@@ -930,7 +932,8 @@ workaround can go once we move past that version.
 - **Tests:** `aac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay`,
   `beep_stays_with_the_picture_in_the_segment_tams_output_stores` and
   `beep_stays_with_the_picture_in_the_mp4_the_recorder_writes`; the
-  `raw_audio_in_*_is_not_late_by_the_encoder_delay` tests.
+  `raw_audio_in_*_is_not_late_by_the_encoder_delay` tests. For `faac`,
+  `faac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay` prints the figures.
 - **Upstream:** not searched.
 - **Found in:** [#1701](https://github.com/Eyevinn/strom/issues/1701). Workaround: the Audio
   Encoder block and the three outputs shift the encoder's output by the delay with a pad
