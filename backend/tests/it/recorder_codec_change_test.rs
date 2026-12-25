@@ -262,6 +262,39 @@ fn describe(errors: &[BusError]) -> String {
         .join("; ")
 }
 
+/// What an mp4's own index says, for a failed read-back: per track the handler
+/// type, the sample count in `stsz` and the raw `elst` entries. It tells a track
+/// the muxer never wrote from one that the demuxer does not give out.
+fn describe_index(data: &[u8], out: &mut String) {
+    let be32 = |b: &[u8], at: usize| {
+        b.get(at..at + 4)
+            .map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
+    };
+    let mut pos = 0;
+    while let (Some(size), Some(kind)) = (be32(data, pos), data.get(pos + 4..pos + 8)) {
+        // 0 runs to the end; 1 (64-bit size) is only used for a large `mdat`.
+        let end = match size {
+            0 => data.len(),
+            n => pos.saturating_add(n as usize).min(data.len()),
+        };
+        let Some(body) = data.get(pos + 8..end) else {
+            return;
+        };
+        match kind {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" => describe_index(body, out),
+            b"hdlr" => {
+                if let Some(handler) = body.get(8..12) {
+                    out.push_str(&format!(" hdlr={}", String::from_utf8_lossy(handler)));
+                }
+            }
+            b"stsz" => out.push_str(&format!(" samples={:?}", be32(body, 8))),
+            b"elst" => out.push_str(&format!(" elst={:?}", body.get(4..))),
+            _ => {}
+        }
+        pos = end;
+    }
+}
+
 /// Read the recording back: audio must go on to the stop, `since_switch` after
 /// the codec change, and video must hold what was recorded before the change.
 fn check_file(
@@ -277,10 +310,16 @@ fn check_file(
     let video = samples.get("video/x-h264").cloned().unwrap_or_default();
     let audio = samples.get("audio/mpeg").cloned().unwrap_or_default();
     let (Some(video_end), Some(audio_end)) = (video.last(), audio.last()) else {
+        let data = std::fs::read(&files[0]).expect("read the recording");
+        let mut index = String::new();
+        describe_index(&data, &mut index);
+        let demuxed: Vec<(&String, usize)> = samples.iter().map(|(k, v)| (k, v.len())).collect();
         panic!(
-            "the file lacks a track: {} video and {} audio samples",
+            "the file lacks a track: {} video and {} audio samples; demuxed: {demuxed:?}; \
+             {video_buffers} video buffers reached the track; index of {} bytes:{index}",
             video.len(),
-            audio.len()
+            audio.len(),
+            data.len()
         );
     };
     // The count at the queue starts a few frames into the recording, so the
