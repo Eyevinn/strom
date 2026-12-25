@@ -35,7 +35,7 @@ The schema is in the OpenAPI spec under the `replay` tag. Every WebSocket messag
 ```json
 {
   "api_version": 2,
-  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels", "audio_tracks", "audio_out_tracks", "still", "clip_source", "clip_audio_tracks", "audio_transitions", "video_transitions"],
+  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels", "audio_tracks", "audio_out_tracks", "still", "clip_source", "clip_audio_tracks", "audio_transitions"],
   "groups": [
     {
       "flow_id": "...", "group": "r1", "time_domain": "tai", "ready": "ready",
@@ -348,7 +348,7 @@ The Strip Switcher block (`builtin.strip_switcher`), with `audio` on, has the sa
 
 ## Offline export: video transitions
 
-With the feature `video_transitions` and `pacing=offline`, an item of the `clips` property can say how the picture goes from the clip before it into this one. It is set apart from the audio `transition`. Real-time play (`cue`, `cue_next`) does not take it yet. Code is the source of truth: this may have drifted.
+With `pacing=offline`, an item of the `clips` property can say how the picture goes from the clip before it into this one. It is set apart from the audio `transition`. Real-time play (`cue`, `cue_next`) does not take it yet. Code is the source of truth: this may have drifted.
 
 ```json
 [
@@ -372,7 +372,7 @@ With the feature `video_transitions` and `pacing=offline`, an item of the `clips
 
 - The clips' times, the number of output frames, the audio and the events are the same as without.
 - The outgoing clip goes on past its `out`, and the incoming clip starts before its `in`, when the transition needs it. Where the recording has less, the transition is shortened; with none it is a cut.
-- A transition never starts before the one before it has ended: the later one is shortened.
+- A transition never starts before the one before it has ended: the later one is shortened. `video_fade_out` likewise waits for a fade-in or transition still running, so on a short clip it is shortened.
 - Between clips of different picture sizes (`layout_changes` on) the picture cuts.
 - Frames in system memory are blended on the CPU, frames in GL or CUDA memory in GL.
 

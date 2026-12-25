@@ -39,7 +39,6 @@ pub const REPLAY_FEATURES: &[&str] = &[
     "clip_source",
     "clip_audio_tracks",
     "audio_transitions",
-    "video_transitions",
 ];
 
 /// Longest audio transition, fade-in or fade-out, ms.
