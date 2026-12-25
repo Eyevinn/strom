@@ -36,6 +36,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -298,13 +299,6 @@ fn median(v: &mut [Duration]) -> Duration {
 
 #[test]
 fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
-    // Still runs on Linux and Windows.
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "a hidden input is processed or a cut to it is slower on the macOS runner, #1485",
-    ) {
-        return;
-    }
     run(Some("cpu"));
 }
 
@@ -552,6 +546,19 @@ fn run(backend: Option<&str>) {
         if by_set {
             continue;
         }
+        let latency = seen_at.saturating_duration_since(applied);
+        // Written past libtest's capture, so a passing run shows it too. The
+        // CPU and GPU runs share one log, so each line names its backend.
+        let _ = writeln!(
+            std::io::stderr(),
+            "cut latency ({}): cut {} {:?}, {} input {}: {:?}",
+            if gpu { "gpu" } else { "cpu" },
+            n,
+            cut,
+            if was_hidden { "hidden" } else { "shown" },
+            input,
+            latency
+        );
         if was_hidden {
             let made = made_at(&sources[input], residue);
             // The source stamps a frame just before `push_buffer`, so a frame
@@ -572,7 +579,6 @@ fn run(backend: Option<&str>) {
                 asked.saturating_duration_since(made)
             );
         }
-        let latency = seen_at.saturating_duration_since(applied);
         if was_hidden {
             to_hidden.push(latency);
         } else {
@@ -596,8 +602,10 @@ fn run(backend: Option<&str>) {
         to_shown.len()
     );
     let (h, s) = (median(&mut to_hidden), median(&mut to_shown));
-    eprintln!(
-        "cut latency, median: to a hidden input {:?} ({} cuts), to a shown one {:?} ({} cuts)",
+    let _ = writeln!(
+        std::io::stderr(),
+        "cut latency ({}), median: to a hidden input {:?} ({} cuts), to a shown one {:?} ({} cuts)",
+        if gpu { "gpu" } else { "cpu" },
         h,
         to_hidden.len(),
         s,
