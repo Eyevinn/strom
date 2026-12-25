@@ -32,14 +32,14 @@ const BEEP_LEN: u64 = RATE / 10;
 const CHUNK: u64 = 1024;
 const TOLERANCE_NS: i64 = 10_000_000;
 /// The video beside the beep: 2 s at 25 fps, as long as the audio.
-const FRAMES: i32 = 50;
+pub(crate) const FRAMES: i32 = 50;
 
 fn samples_ns(samples: u64) -> u64 {
     samples * 1_000_000_000 / RATE
 }
 
 /// Two seconds of stereo S16LE silence with a 1 kHz beep, in `CHUNK` buffers.
-fn push_beep(src: &gstreamer_app::AppSrc) {
+pub(crate) fn push_beep(src: &gstreamer_app::AppSrc) {
     let total = 2 * RATE;
     let mut at = 0;
     while at < total {
@@ -100,6 +100,14 @@ fn add_beep_encoder(
         .build(instance_id, &HashMap::new(), &common::block::context())
         .expect("Audio Encoder block builds");
     let elements = common::block::install(pipeline, &built);
+    let src = add_beep_source(pipeline);
+    src.link(&elements[&format!("{instance_id}:audioconvert")])
+        .unwrap();
+    (src, elements[&format!("{instance_id}:capsfilter")].clone())
+}
+
+/// A stereo 48 kHz `appsrc` in `pipeline`, for [`push_beep`].
+pub(crate) fn add_beep_source(pipeline: &gst::Pipeline) -> gstreamer_app::AppSrc {
     let src = gst::ElementFactory::make("appsrc")
         .property(
             "caps",
@@ -115,12 +123,7 @@ fn add_beep_encoder(
         .build()
         .unwrap();
     pipeline.add(&src).unwrap();
-    src.link(&elements[&format!("{instance_id}:audioconvert")])
-        .unwrap();
-    (
-        src.downcast::<gstreamer_app::AppSrc>().unwrap(),
-        elements[&format!("{instance_id}:capsfilter")].clone(),
-    )
+    src.downcast::<gstreamer_app::AppSrc>().unwrap()
 }
 
 /// The running time of `sample`'s buffer, negative before the segment starts.
@@ -136,7 +139,7 @@ fn frame_running_ns(sample: &gst::Sample) -> i64 {
 
 /// Demux the file at `path` with `demux`, decode its audio as a player does,
 /// and return how long after the first video frame the beep starts.
-fn beep_after_first_frame_ns(path: &Path, demux: &str) -> i64 {
+pub(crate) fn beep_after_first_frame_ns(path: &Path, demux: &str) -> i64 {
     let pipeline = gst::parse::launch(&format!(
         "filesrc name=src ! {demux} name=d \
          d. ! video/x-h264 ! queue ! h264parse ! appsink name=v sync=false \
@@ -185,7 +188,7 @@ fn beep_after_first_frame_ns(path: &Path, demux: &str) -> i64 {
 }
 
 /// The beep starts [`BEEP_AT`] after the first frame in what was fed in.
-fn assert_in_sync(beep_after_first_frame: i64, what: &str) {
+pub(crate) fn assert_in_sync(beep_after_first_frame: i64, what: &str) {
     let late_ns = beep_after_first_frame - samples_ns(BEEP_AT) as i64;
     assert!(
         late_ns.abs() <= TOLERANCE_NS,

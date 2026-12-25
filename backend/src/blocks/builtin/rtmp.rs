@@ -129,6 +129,7 @@
 use super::inputs::input_is_connected;
 use super::refusal::refuse_input;
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
+use crate::gst::aac_delay;
 use crate::redact::rtmp_url;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -560,7 +561,7 @@ impl BlockBuilder for RtmpOutputBuilder {
                 let result = audio_plan(&caps_name, mpegversion, layer).and_then(|plan| {
                     match plan {
                         AudioPlan::Encode => {
-                            build_raw_audio_chain(&bin, &mux, &audio_slot, pad, &instance)
+                            build_raw_audio_chain(&bin, &mux, &audio_slot, pad, &instance, &caps)
                         }
                         AudioPlan::Parse => {
                             build_aac_audio_chain(&bin, &mux, &audio_slot, pad, &instance)
@@ -869,6 +870,7 @@ fn build_raw_audio_chain(
     pad_slot: &PadSlot,
     identity_src_pad: &gst::Pad,
     instance_id: &str,
+    source_caps: &gst::CapsRef,
 ) -> Result<(), String> {
     let convert_name = format!("{}:rtmp_audio_convert", instance_id);
     let resample_name = format!("{}:rtmp_audio_resample", instance_id);
@@ -910,6 +912,7 @@ fn build_raw_audio_chain(
         .static_pad("sink")
         .ok_or("audioconvert has no sink pad")?;
     let parser_src = parser.static_pad("src").ok_or("parser has no src pad")?;
+    aac_delay::compensate_avenc_aac(&parser_src, source_caps);
     let mux_sink = take_mux_pad(pad_slot, mux, "audio", instance_id)?;
 
     // Every path that gives up below must hand the pad back. `flvmux` is a

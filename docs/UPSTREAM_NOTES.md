@@ -900,18 +900,25 @@ workaround can go once we move past that version.
   packet the PTS of the first input sample. Without an edit list (MPEG-TS) the decoded sound
   is late by the delay. `gstavaudenc.c` registers `avenc_aac` with `GST_RANK_NONE`, so
   choosing an encoder by rank skips it, and without `fdkaacenc` the Audio Encoder block gets
-  `voaacenc`.
-- **Repro:** `backend/tests/it/audioenc_delay_test.rs`.
+  `voaacenc`. The blocks that encode raw audio themselves (Live Recorder, MPEG-TS/SRT
+  Output, RTMP Output) create `avenc_aac` by name. Sound into a Live Recorder measured
+  21.0 ms late on macOS (Strom #1759), which fits 1024 samples at 48 kHz; that this is
+  FFmpeg's priming was not read from its source.
+- **Repro:** `backend/tests/it/audioenc_delay_test.rs`; for `avenc_aac`,
+  `backend/tests/it/aac_delay_outputs_test.rs` and `aac_delay_srt_output_test.rs`.
 - **Hint:** `gstfdkaacenc.c` lists "Signal encoder delay" as not done; `gstvoaacenc.c` does
   nothing about it. 1600 samples for `voaacenc` matches the 33 ms measured at 48 kHz, and
   2048 is libfdk-aac's AAC-LC delay (not measured here). That the beta image picked
   `voaacenc` is inferred from the ranks and the figure, not read from its log.
 - **Tests:** `aac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay`,
   `beep_stays_with_the_picture_in_the_segment_tams_output_stores` and
-  `beep_stays_with_the_picture_in_the_mp4_the_recorder_writes`.
+  `beep_stays_with_the_picture_in_the_mp4_the_recorder_writes`; the
+  `raw_audio_in_*_is_not_late_by_the_encoder_delay` tests.
 - **Upstream:** not searched.
 - **Found in:** [#1701](https://github.com/Eyevinn/strom/issues/1701). Workaround: the Audio
-  Encoder block shifts its output by the delay with a pad offset.
+  Encoder block and the three outputs shift the encoder's output by the delay with a pad
+  offset (`backend/src/gst/aac_delay.rs`). The Audio Encoder block's own `avenc_aac` path
+  is left as it is.
 
 ## Muxing
 
