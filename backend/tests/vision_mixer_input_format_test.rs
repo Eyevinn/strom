@@ -149,7 +149,7 @@ async fn gpu_gbr_10le() {
 async fn gpu_converter_comes_out_when_the_format_switches_back() {
     if common::skip_known_ci_failure(
         &["macos"],
-        "the source stops with an internal data stream error on the macOS runner",
+        "the source stops with an internal data stream error on the macOS runner, #1787",
     ) {
         return;
     }

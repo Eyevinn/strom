@@ -711,7 +711,7 @@ fn offset_changes_do_not_restart_the_stream(decode: bool, x264: &str, progress: 
 fn offset_changes_do_not_restart_the_decoder() {
     if common::skip_known_ci_failure(
         &["macos"],
-        "the output starts a new stream twice for one caller on the macOS runner, #1484",
+        "the output starts a new stream twice for one caller on the macOS runner, #1791",
     ) {
         return;
     }

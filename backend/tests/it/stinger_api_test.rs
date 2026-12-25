@@ -281,7 +281,10 @@ async fn removing_the_cued_clip_parks_its_successor() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_take_owns_its_clip_source() {
-    if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the stinger suite fails on the macOS runner, #1779",
+    ) {
         return;
     }
     if !common::plugins_available(CODEC_ELEMENTS) {
@@ -463,7 +466,7 @@ async fn wait_for_layout(
 async fn reload_picks_up_a_clip_rewritten_on_disk() {
     if common::skip_known_ci_failure(
         &["windows"],
-        "Windows refuses to overwrite a clip the player holds open (Access is denied)",
+        "Windows refuses to overwrite a clip the player holds open (Access is denied), #1781",
     ) {
         return;
     }
@@ -528,7 +531,7 @@ async fn reload_picks_up_a_clip_rewritten_on_disk() {
 async fn a_cue_loads_a_parked_clip_rewritten_on_disk() {
     if common::skip_known_ci_failure(
         &["windows"],
-        "Windows refuses to overwrite a clip the player holds open (Access is denied)",
+        "Windows refuses to overwrite a clip the player holds open (Access is denied), #1781",
     ) {
         return;
     }
@@ -570,7 +573,10 @@ async fn a_cue_loads_a_parked_clip_rewritten_on_disk() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_clip_that_cannot_seek_plays_on_every_take() {
-    if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the stinger suite fails on the macOS runner, #1779",
+    ) {
         return;
     }
     let mut needed = CODEC_ELEMENTS.to_vec();
