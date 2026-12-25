@@ -15,7 +15,6 @@ use crate::recorder;
 use crate::tams_output_offline_test::x264_with_bframes;
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::live_recorder::LiveRecorderBuilder;
 use strom::blocks::builtin::rtmp::RtmpOutputBuilder;
@@ -151,55 +150,29 @@ fn raw_audio_in_a_live_recorder_mpegts_is_not_late_by_the_encoder_delay() {
     check_live_recorder("mpegts", "tsdemux");
 }
 
-/// The audio and video tags in `flv`: how many, their payload bytes, and their
-/// timestamps in milliseconds. Tells a muxer that left audio out from a reader
-/// that lost it. Each audio tag is also listed as `ms:size:head`, `head` being
-/// its first two bytes (for AAC the format flags and the packet type, 0 for a
-/// sequence header), with `!` if the size written after it is wrong.
-fn flv_tags(flv: &[u8]) -> String {
-    let mut audio = Vec::new();
-    let mut video = Vec::new();
-    let mut each = Vec::new();
-    let mut bytes = [0usize; 2];
+/// `flv` without the `onMetaData` script tags after its first.
+///
+/// `flvmux` writes one again whenever a stream's tags change, and `flvdemux`
+/// from GStreamer 1.28 then drops all AAC that follows: see
+/// `docs/UPSTREAM_NOTES.md`. The audio and video tags are kept byte for byte.
+fn without_repeated_metadata(flv: &[u8]) -> Vec<u8> {
+    const SCRIPT: u8 = 18;
     // The file header (9 bytes) and the first previous-tag size (4).
     let mut at = 13;
-    while let Some(header) = flv.get(at..at + 11) {
-        let size = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
-        let ms = u32::from_be_bytes([header[7], header[4], header[5], header[6]]);
-        match header[0] {
-            8 => {
-                audio.push(ms);
-                bytes[0] += size;
-                let head = flv.get(at + 11..at + 11 + size.min(2)).unwrap_or(&[]);
-                let trailer = flv.get(at + 11 + size..at + 15 + size);
-                let right = trailer == Some(&(11 + size as u32).to_be_bytes()[..]);
-                each.push(format!(
-                    "{ms}:{size}:{head:02x?}{}",
-                    if right { "" } else { "!" }
-                ));
-            }
-            9 => {
-                video.push(ms);
-                bytes[1] += size;
-            }
-            _ => {}
-        }
+    let mut kept = flv[..at].to_vec();
+    let mut seen = false;
+    while at < flv.len() {
+        let size = u32::from_be_bytes([0, flv[at + 1], flv[at + 2], flv[at + 3]]) as usize;
         // Header, payload and the previous-tag size after it.
-        at += 11 + size + 4;
+        let end = at + 11 + size + 4;
+        let script = flv[at] == SCRIPT;
+        if !(script && seen) {
+            kept.extend_from_slice(&flv[at..end]);
+        }
+        seen |= script;
+        at = end;
     }
-    format!(
-        "{} audio tags, {} bytes, first {:?}, last {:?}; {} video tags, {} bytes, \
-         first {:?}, last {:?}; audio tags: {}",
-        audio.len(),
-        bytes[0],
-        &audio[..audio.len().min(4)],
-        audio.last(),
-        video.len(),
-        bytes[1],
-        &video[..video.len().min(4)],
-        video.last(),
-        each.join(" ")
-    )
+    kept
 }
 
 /// What `flvmux` writes in the RTMP Output, with an `appsink` in place of
@@ -261,10 +234,9 @@ fn raw_audio_in_an_rtmp_output_is_not_late_by_the_encoder_delay() {
         panic!("the RTMP Output pipeline failed: {msg:?}");
     }
     pipeline.set_state(gst::State::Null).unwrap();
-    let _ = writeln!(std::io::stderr(), "RTMP Output FLV: {}", flv_tags(&flv));
 
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("output.flv");
-    std::fs::write(&file, &flv).unwrap();
+    std::fs::write(&file, without_repeated_metadata(&flv)).unwrap();
     assert_in_sync(beep_after_first_frame_ns(&file, "flvdemux"), "RTMP Output");
 }

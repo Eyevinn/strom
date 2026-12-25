@@ -386,6 +386,23 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** [#1225](https://github.com/Eyevinn/strom/pull/1225)
 
+### `flvdemux` 1.28: all AAC after a repeated `onMetaData` is dropped
+- **Seen on:** GStreamer 1.28.10 (Debian sid). The same loss on Strom's Linux CI (1.28.2).
+  1.22.0 (Debian 12) reads the same kind of file whole.
+- **Symptom:** an FLV with AAC at 48 kHz gives a few audio buffers, then none; video comes
+  through. No bus message, only `got AAC audio packet before codec data` in the debug log.
+- **Repro:** mux H.264 (`x264enc`) and 48 kHz AAC (`avenc_aac`) with `flvmux`, then
+  `filesrc ! flvdemux ! audio/mpeg ! aacparse ! avdec_aac`. 10 of 95 audio frames came out.
+  With every `onMetaData` tag after the first removed from the file, all 95 came out.
+- **Hint:** `gstflvdemux.c` (1.28.2): `audiosamplerate` in `onMetaData` overwrites the
+  track's rate (48000). The next AAC tag header says 44100, as FLV always does for AAC, so
+  `gst_flv_demux_parse_tag_audio` takes the settings as changed and clears the codec data.
+- **Effect in Strom:** `flvmux` in the RTMP Output repeats `onMetaData` mid-stream, so a
+  receiver that reads it with this `flvdemux` loses the audio. Not changed in the product.
+- **Tests:** `aac_delay_outputs_test` removes the repeated tags before it reads back.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1759](https://github.com/Eyevinn/strom/issues/1759).
+
 ## Transport
 
 ### `tsdemux`: timestamps move early behind a hole in the PCR
