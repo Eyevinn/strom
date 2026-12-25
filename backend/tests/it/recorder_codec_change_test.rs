@@ -16,6 +16,9 @@
 //! with a counting `appsink` on the other leg, as a source with several
 //! consumers is wired. Audio goes through its own `tee` the same way.
 //!
+//! After a refusal the flow is stopped and the mp4 read back: buffers reaching
+//! the track queues do not show that the muxer still writes them.
+//!
 //! The tests need `x264enc` (gst-plugins-ugly) and `x265enc` (gst-plugins-bad).
 //! They fail when an element is missing instead of skipping, so a CI image that
 //! lacks one cannot let them go quiet.
@@ -42,6 +45,10 @@ const MIN_IN_WINDOW: u64 = 20;
 /// How long the legs are watched after the switch.
 const WINDOW: Duration = Duration::from_secs(2);
 
+/// How long a refused recording goes on after the switch before the stop. Well
+/// above `Block::stop_slack`, so audio that ended at the switch cannot pass.
+const AFTER_SWITCH: Duration = Duration::from_secs(6);
+
 /// How long a test waits for something that must happen.
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -54,12 +61,26 @@ const EXTRA_REQUIRED: &[&str] = &[
     "appsink",
     "capsfilter",
     "isofmp4mux",
+    "qtdemux",
 ];
 
 #[derive(Clone, Copy)]
 enum Block {
     Recorder,
     LiveRecorder,
+}
+
+impl Block {
+    /// How much audio before the stop may be missing from the file. The Live
+    /// Recorder drains its muxer on a stop, so one fragment (1 s) is ample. The
+    /// Recorder's mp4 is stopped without EOS and reads up to the last `moov`
+    /// update, made every 2 s.
+    fn stop_slack(self) -> Duration {
+        match self {
+            Block::Recorder => Duration::from_secs(3),
+            Block::LiveRecorder => Duration::from_secs(1),
+        }
+    }
 }
 
 /// Sets the pipeline to NULL when the test ends, also when an assertion fails.
@@ -241,6 +262,43 @@ fn describe(errors: &[BusError]) -> String {
         .join("; ")
 }
 
+/// Read the recording back: audio must go on to the stop, `since_switch` after
+/// the codec change, and video must hold what was recorded before the change.
+fn check_file(
+    block: Block,
+    media_root: &Path,
+    id: &str,
+    since_switch: Duration,
+    video_buffers: u64,
+) {
+    let files = recorder::recordings(media_root, id);
+    assert_eq!(files.len(), 1, "expected one recording: {files:?}");
+    let samples = crate::live_recorder_test::demux(&files[0]);
+    let video = samples.get("video/x-h264").cloned().unwrap_or_default();
+    let audio = samples.get("audio/mpeg").cloned().unwrap_or_default();
+    let (Some(video_end), Some(audio_end)) = (video.last(), audio.last()) else {
+        panic!(
+            "the file lacks a track: {} video and {} audio samples",
+            video.len(),
+            audio.len()
+        );
+    };
+    // The count at the queue starts a few frames into the recording, so the
+    // file holds at least as many; a few may still be inside the parser.
+    assert!(
+        video.len() as u64 + 5 >= video_buffers,
+        "the file holds {} video frames, but {video_buffers} reached the track before the switch",
+        video.len()
+    );
+    let audio_past_video = Duration::from_nanos(audio_end.saturating_sub(*video_end).nseconds());
+    let least = since_switch.saturating_sub(block.stop_slack());
+    assert!(
+        audio_past_video >= least,
+        "audio ends at {audio_end} and video at {video_end}: {audio_past_video:?} of audio after \
+         the switch, but the flow was stopped {since_switch:?} after it"
+    );
+}
+
 /// Record H.264 from `x264enc`, switch the video to `second` (an encoder, a
 /// width and a height) and check what the block does about it.
 ///
@@ -314,6 +372,7 @@ fn run(block: Block, id: &str, second: (&str, i32, i32), refused: bool) {
     );
 
     selector.set_property("active-pad", &second_pad);
+    let switched = Instant::now();
 
     let input_name = format!("{id}:video_input_0");
     if refused {
@@ -380,6 +439,14 @@ fn run(block: Block, id: &str, second: (&str, i32, i32), refused: bool) {
             video_branch_in, 0,
             "the video branch received {video_branch_in} buffers after the refusal"
         );
+
+        std::thread::sleep(AFTER_SWITCH.saturating_sub(switched.elapsed()));
+        let since_switch = switched.elapsed();
+        // Stop as a flow stop does: to NULL, with no EOS from the sources.
+        pipeline
+            .set_state(gst::State::Null)
+            .expect("pipeline stops");
+        check_file(block, tmp.path(), id, since_switch, video_branch_settled);
     } else {
         assert!(
             errors.is_empty(),
