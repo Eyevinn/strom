@@ -23,6 +23,13 @@
 //! two program buffers from the join on, in arrival time and in PTS, must not
 //! exceed one frame interval plus `TOLERANCE`.
 //!
+//! To say what holds the program back when a gap is large (#1547), the test
+//! also writes: the answers to a LATENCY query on input 0's chain and on the
+//! mixer (before the source sends, 1 s after the join and at the end of the
+//! watch), every LATENCY bus message, and per `WINDOW` the buffers out of the
+//! decoder and out of the mixer with each mixer buffer's lateness against the
+//! flow's running time. None of this is asserted.
+//!
 //! Runs with the other GL tests (`serial(gl)`, #1095). It skips when the host
 //! cannot create a GL context, unless `STROM_REQUIRE_GL` is set, as it is on
 //! the Linux CI job.
@@ -31,7 +38,7 @@ use crate::common;
 use crate::vision_mixer_input_format::{elem, link, mixer_block, ready, Backend};
 
 use std::io::Write;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -73,6 +80,8 @@ const WATCH: Duration = Duration::from_secs(3);
 const WARMUP_BUFFERS: usize = 5;
 /// How long the `late` case waits before the source starts to send.
 const JOIN_AFTER: Duration = Duration::from_secs(3);
+/// The window the buffer counts and lateness are reported in.
+const WINDOW: Duration = Duration::from_millis(500);
 
 /// Stops the flow and the main loop when the test ends, also on a failed
 /// assertion.
@@ -274,12 +283,29 @@ fn largest_gaps(seen: &[Seen], from: Instant, until: Instant) -> Gaps {
     }
 }
 
-/// Where the largest gap ended, for a report line.
-fn describe_end(ended: Option<(usize, Duration)>, from: &str) -> String {
-    match ended {
-        Some((index, at)) => format!("ending at buffer {index}, {at:?} {from}"),
-        None => "not ended by a buffer (the tail of the window)".to_string(),
-    }
+/// Where the largest gap ended, for a report line: the time from the join and
+/// from the flow start. `from` is the start of the window `ended` is counted in.
+fn describe_end(
+    ended: Option<(usize, Duration)>,
+    from: Instant,
+    joined_at: Instant,
+    flow_start: Instant,
+) -> String {
+    let Some((index, at)) = ended else {
+        return "not ended by a buffer (the tail of the window)".to_string();
+    };
+    let end = from + at;
+    let since_join = match end.checked_duration_since(joined_at) {
+        Some(after) => format!("{after:?} after the join"),
+        None => format!(
+            "{:?} before the join",
+            joined_at.saturating_duration_since(end)
+        ),
+    };
+    format!(
+        "ending at buffer {index}, {since_join}, {:?} since flow start",
+        end.saturating_duration_since(flow_start)
+    )
 }
 
 /// Write a report line straight to the stderr handle. libtest captures
@@ -287,6 +313,133 @@ fn describe_end(ended: Option<(usize, Duration)>, from: &str) -> String {
 /// the CI log; the handle is not captured (as `recorder_stall_test.rs` does).
 fn report(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+/// The answer to a latency query, in milliseconds.
+fn latency_answer(
+    answered: bool,
+    (live, min, max): (bool, gst::ClockTime, Option<gst::ClockTime>),
+) -> String {
+    if !answered {
+        return "latency query not answered".to_string();
+    }
+    let max = max.map_or("None".to_string(), |m| m.mseconds().to_string());
+    format!("live={live} min={} ms max={max} ms", min.mseconds())
+}
+
+/// A property of `element` for a report line.
+fn property_of(element: &gst::Element, name: &str) -> String {
+    if element.find_property(name).is_some() {
+        format!("{:?}", element.property_value(name))
+    } else {
+        "n/a".to_string()
+    }
+}
+
+/// The LATENCY answers on the mixer and on input 0's chain: the elements found
+/// by following the sink pads' peers upstream from the mixer's `sink_0`, and
+/// `dec0` and `parse0` even if that walk does not reach them. Each chain line
+/// is the answer on the element's first src pad. As `chain_latency` in
+/// `vision_mixer_bframe_join_srt_test.rs`. Test only; holds no GStreamer object
+/// beyond the call.
+fn latency_lines(pipeline: &gst::Pipeline, mixer_name: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mixer = pipeline.by_name(mixer_name);
+    if let Some(mixer) = &mixer {
+        let mut query = gst::query::Latency::new();
+        let answered = mixer.query(&mut query);
+        lines.push(format!(
+            "{mixer_name}: {}; latency property {}, min-upstream-latency property {}",
+            latency_answer(answered, query.result()),
+            property_of(mixer, "latency"),
+            property_of(mixer, "min-upstream-latency")
+        ));
+    }
+    let mut chain: Vec<gst::Element> = Vec::new();
+    let mut walked = mixer.and_then(|mixer| mixer.static_pad("sink_0"));
+    for _ in 0..30 {
+        let Some(element) = walked
+            .take()
+            .and_then(|pad| pad.peer())
+            .and_then(|peer| peer.parent_element())
+        else {
+            break;
+        };
+        walked = element.sink_pads().into_iter().next();
+        chain.push(element);
+    }
+    for name in ["dec0", "parse0"] {
+        if !chain.iter().any(|element| element.name() == name) {
+            chain.extend(pipeline.by_name(name));
+        }
+    }
+    for element in &chain {
+        let factory = element
+            .factory()
+            .map(|f| f.name().to_string())
+            .unwrap_or_default();
+        let answer = match element.src_pads().into_iter().next() {
+            Some(pad) => {
+                let mut query = gst::query::Latency::new();
+                let answered = pad.query(&mut query);
+                latency_answer(answered, query.result())
+            }
+            None => "no src pad".to_string(),
+        };
+        let threads = if factory == "avdec_h264" {
+            format!(
+                " max-threads={} thread-type={}",
+                property_of(element, "max-threads"),
+                property_of(element, "thread-type")
+            )
+        } else {
+            String::new()
+        };
+        lines.push(format!("{} {factory}: {answer}{threads}", element.name()));
+    }
+    lines
+}
+
+/// Per `WINDOW` from `flow_start` to `until`: the buffers out of the decoder and
+/// out of the mixer, and the lateness in ms of each mixer buffer, which is the
+/// flow's running time at its arrival minus its PTS. The running time at an
+/// arrival is taken from `clock`, one reading of (`Instant`, running time).
+/// `-` is a buffer without a PTS.
+fn report_windows(
+    block_id: &str,
+    flow_start: Instant,
+    until: Instant,
+    decoded: &[Seen],
+    mixed: &[Seen],
+    clock: (Instant, Option<gst::ClockTime>),
+) {
+    let (read_at, running) = clock;
+    let lateness = |seen: &Seen| -> String {
+        let (Some(running), Some(pts)) = (running, seen.1) else {
+            return "-".to_string();
+        };
+        let after = seen.0.saturating_duration_since(read_at).as_secs_f64();
+        let before = read_at.saturating_duration_since(seen.0).as_secs_f64();
+        let arrived = running.nseconds() as f64 / 1e9 + after - before;
+        format!("{:.0}", (arrived - pts.nseconds() as f64 / 1e9) * 1e3)
+    };
+    let mut from = flow_start;
+    while from < until {
+        let to = (from + WINDOW).min(until);
+        let inside = |seen: &&Seen| seen.0 >= from && seen.0 < to;
+        let decoder_count = decoded.iter().filter(inside).count();
+        let late: Vec<String> = mixed.iter().filter(inside).map(lateness).collect();
+        report(&format!(
+            "BFRAME_JOIN_WINDOW {block_id}: {:?} to {:?} since flow start: decoder src {} \
+             buffers, mixer src {} buffers; mixer lateness ms [{}]",
+            from.saturating_duration_since(flow_start),
+            to.saturating_duration_since(flow_start),
+            decoder_count,
+            late.len(),
+            late.join(" ")
+        ));
+        from = to;
+    }
 }
 
 /// `join_after` is how long after the flow started the B-frame source starts
@@ -369,6 +522,40 @@ fn run(block_id: &str, join_after: Duration) {
         gst::PadProbeReturn::Ok
     });
 
+    // The decoder's src pad, to tell a slow decoder from a slow mixer. Test
+    // only, and as light as the mixer's probe.
+    let decoder_src = pipeline
+        .by_name("dec0")
+        .and_then(|e| e.static_pad("src"))
+        .expect("the decoder has a src pad");
+    let (decoded_tx, decoded_rx) = mpsc::channel::<Seen>();
+    decoder_src.add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
+        if let Some(gst::PadProbeData::Buffer(ref buffer)) = info.data {
+            let _ = decoded_tx.send((Instant::now(), buffer.pts()));
+        }
+        gst::PadProbeReturn::Ok
+    });
+
+    // Every LATENCY message and when it was seen. The flow's own bus handler
+    // redistributes the latency; this only records. The closure holds no
+    // GStreamer object.
+    let latency_messages: Arc<Mutex<Vec<(Instant, String)>>> = Arc::default();
+    let latency_handler = {
+        let messages = Arc::clone(&latency_messages);
+        pipeline
+            .bus()
+            .expect("flow bus")
+            .connect_message(Some("latency"), move |_bus, message| {
+                let from = message
+                    .src()
+                    .map(|s| s.path_string().to_string())
+                    .unwrap_or_default();
+                messages.lock().unwrap().push((Instant::now(), from));
+            })
+    };
+
+    // The origin of "since flow start": no buffer can arrive before it.
+    let start_called = Instant::now();
     started.manager.start().expect("start the flow");
     let flow_started = Instant::now();
 
@@ -388,6 +575,11 @@ fn run(block_id: &str, join_after: Duration) {
         );
     }
 
+    // Written after the watch, so that no write delays the source.
+    let mixer_name = format!("{block_id}:mixer");
+    let latency_before = latency_lines(&pipeline, &mixer_name);
+    let latency_before_at = start_called.elapsed();
+
     let joined_at = Instant::now();
     if let Some(warm) = seen.get(WARMUP_BUFFERS) {
         // Before the join the program runs on the mixer's latency alone.
@@ -397,18 +589,67 @@ fn run(block_id: &str, join_after: Duration) {
              gap {:?}, {}",
             before.count,
             before.wall,
-            describe_end(before.wall_ended, "after warm-up"),
+            describe_end(before.wall_ended, warm.0, joined_at, start_called),
         ));
     }
     let feeder = feed(src0, frames);
     let watch_until = joined_at + WATCH;
+    let mut latency_after_1s = None;
     while Instant::now() < watch_until + Duration::from_millis(50) {
         std::thread::sleep(Duration::from_millis(20));
         seen.extend(rx.try_iter());
+        if latency_after_1s.is_none() && joined_at.elapsed() >= Duration::from_secs(1) {
+            latency_after_1s = Some(latency_lines(&pipeline, &mixer_name));
+        }
     }
+    let latency_at_end = latency_lines(&pipeline, &mixer_name);
+    let clock = (Instant::now(), pipeline.current_running_time());
     feeder.join().expect("the feeder thread");
     seen.extend(rx.try_iter());
+    pipeline
+        .bus()
+        .expect("flow bus")
+        .disconnect(latency_handler);
     drop(started);
+
+    // The diagnostics, before the asserts so that a failing run has them.
+    report(&format!(
+        "BFRAME_JOIN_TIMES {block_id}: since flow start: start() returned at {:?}, the source \
+         started to send at {:?}, the watch ended at {:?}",
+        flow_started.saturating_duration_since(start_called),
+        joined_at.saturating_duration_since(start_called),
+        watch_until.saturating_duration_since(start_called),
+    ));
+    for (when, lines) in [
+        (
+            format!("before the source sends, {latency_before_at:?} since flow start"),
+            latency_before,
+        ),
+        (
+            "1 s after the join".to_string(),
+            latency_after_1s.unwrap_or_default(),
+        ),
+        ("at the end of the watch".to_string(), latency_at_end),
+    ] {
+        for line in lines {
+            report(&format!("BFRAME_JOIN_LATENCY {block_id}: {when}: {line}"));
+        }
+    }
+    {
+        let messages = latency_messages.lock().unwrap();
+        report(&format!(
+            "BFRAME_JOIN_LATENCY {block_id}: {} LATENCY messages",
+            messages.len()
+        ));
+        for (at, from) in messages.iter() {
+            report(&format!(
+                "BFRAME_JOIN_LATENCY {block_id}: message from {from} at {:?} since flow start",
+                at.saturating_duration_since(start_called)
+            ));
+        }
+    }
+    let decoded: Vec<Seen> = decoded_rx.try_iter().collect();
+    report_windows(block_id, start_called, watch_until, &decoded, &seen, clock);
 
     assert!(
         seen.len() > WARMUP_BUFFERS,
@@ -429,7 +670,7 @@ fn run(block_id: &str, join_after: Duration) {
         "BFRAME_JOIN_GAP {block_id}: after the join: largest arrival gap {wall:?}, {}; largest \
          PTS gap {pts:?}; {count} program buffers (arrival limit {arrival_limit:?}, PTS limit \
          {limit:?})",
-        describe_end(wall_ended, "after the join"),
+        describe_end(wall_ended, from, joined_at, start_called),
     ));
     println!(
         "{block_id}: join after {join_after:?}: {count} program buffers in {WATCH:?} from the \
