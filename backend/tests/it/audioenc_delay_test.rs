@@ -98,7 +98,7 @@ fn onset_ns(sample: &gst::Sample) -> Option<u64> {
 /// Homebrew's GStreamer has neither `fdkaacenc` nor `voaacenc`, so macOS
 /// requires `faac`, which the block picks there (#1747).
 fn aac_encoder_available() -> bool {
-    let has_encoder = ["fdkaacenc", "voaacenc"]
+    let has_encoder = ["fdkaacenc", "voaacenc", "faac"]
         .iter()
         .any(|e| gst::ElementFactory::find(e).is_some());
     let fallback = if cfg!(target_os = "macos") {

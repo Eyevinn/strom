@@ -913,6 +913,7 @@ workaround can go once we move past that version.
 ### AAC encoders do not signal their delay, and `avenc_aac` has rank NONE
 - **Seen on:** beta build `c596c417` (Linux, Docker image): sound 33 ms late against the
   picture after one AAC encode (Strom #1701). Source read on the GStreamer 1.28 branch.
+  For `faac`: GStreamer 1.28.10 and faac 3.0.1 from Homebrew, `macos-26-arm64` CI runner.
 - **Symptom:** an AAC encoder puts priming samples before the audio and gives the first
   packet the PTS of the first input sample. Without an edit list (MPEG-TS) the decoded sound
   is late by the delay. `gstavaudenc.c` registers `avenc_aac` with `GST_RANK_NONE`, so
@@ -922,18 +923,23 @@ workaround can go once we move past that version.
   21.0 ms late on macOS (Strom #1759), which fits 1024 samples at 48 kHz; that this is
   FFmpeg's priming was not read from its source. Homebrew's GStreamer on macOS has `faac`
   and neither `voaacenc` nor `fdkaacenc` (seen on 1.28.7, Strom #1747), so the block picks
-  `faac` there. The delay of `faac` is not measured yet, and the block does not correct it.
+  `faac` there. `faac` is late by 1024 samples through the block, measured at 44.1 kHz
+  (23.2 ms) and 48 kHz (21.3 ms), each at 64 and 192 kbps (Strom #1747,
+  [job 160252738728](https://github.com/Eyevinn/strom/actions/runs/51834782365/job/160252738728)).
+  Other rates, and `faac` on Linux or Windows, are not measured.
 - **Repro:** `backend/tests/it/audioenc_delay_test.rs`; for `avenc_aac`,
   `backend/tests/it/aac_delay_outputs_test.rs` and `aac_delay_srt_output_test.rs`.
 - **Hint:** `gstfdkaacenc.c` lists "Signal encoder delay" as not done; `gstvoaacenc.c` does
   nothing about it. 1600 samples for `voaacenc` matches the 33 ms measured at 48 kHz, and
   2048 is libfdk-aac's AAC-LC delay (not measured here). That the beta image picked
-  `voaacenc` is inferred from the ranks and the figure, not read from its log.
+  `voaacenc` is inferred from the ranks and the figure, not read from its log. For `faac`,
+  neither `gstfaac.c` nor libfaac was read; that 1024 samples is its priming is a guess.
 - **Tests:** `aac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay`,
   `beep_stays_with_the_picture_in_the_segment_tams_output_stores` and
   `beep_stays_with_the_picture_in_the_mp4_the_recorder_writes`; the
   `raw_audio_in_*_is_not_late_by_the_encoder_delay` tests. For `faac`,
-  `faac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay` prints the figures.
+  `faac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay` prints the figures
+  and, where the block picks `faac`, checks the correction.
 - **Upstream:** not searched.
 - **Found in:** [#1701](https://github.com/Eyevinn/strom/issues/1701). Workaround: the Audio
   Encoder block and the three outputs shift the encoder's output by the delay with a pad
