@@ -44,16 +44,6 @@ fn page_frames_between(first_ns: u64, page_frame_ns: u64, from: u64, to: u64) ->
     index_at(to).saturating_sub(index_at(from)) as u32
 }
 
-/// A take's `file` as the log may show it. A page's is its URL, which can
-/// carry a token; a clip's is a file name, where `?` and `#` are ordinary.
-pub(super) fn logged_name(file: &str, page: bool) -> String {
-    if page {
-        redact_url(file)
-    } else {
-        file.to_string()
-    }
-}
-
 impl PageContext {
     fn settings(&self) -> WebStingerSettings {
         WebStingerSettings::from_properties(&self.properties)
@@ -416,7 +406,9 @@ impl AppState {
                 Started {
                     token,
                     index: 0,
-                    file: base,
+                    // The URL can carry a token, and this goes into the
+                    // take's response, report, events and log lines.
+                    file: crate::redact::url(&base),
                     plan,
                     take,
                     watch,
@@ -457,15 +449,6 @@ mod tests {
             page_frames_between(first, 16_666_667, 1_033_333_333, 2_033_333_333),
             60
         );
-    }
-
-    #[test]
-    fn a_page_take_is_logged_without_its_urls_secrets() {
-        assert_eq!(
-            logged_name("https://user:pw@example.com/gfx?token=secret", true),
-            "https://example.com/gfx"
-        );
-        assert_eq!(logged_name("wipe #2?.mov", false), "wipe #2?.mov");
     }
 
     #[test]

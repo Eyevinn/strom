@@ -13,7 +13,8 @@
 //! wait polls against a generous deadline, and the tests run serially.
 
 use crate::common;
-use crate::stinger as rig;
+use crate::http_file;
+use crate::stinger::{self as rig, bounded};
 use base64::Engine;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -475,6 +476,53 @@ async fn gpu_page_stinger_cuts_on_the_frame_its_cut_point_names() {
         return;
     }
     cuts_on_the_frame_its_cut_point_names("gpu", 30).await;
+}
+
+/// A page URL can carry a token, and a take's `file` goes into the response,
+/// the report and two events that the event log prints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
+#[serial]
+async fn a_page_take_never_shows_its_urls_secrets() {
+    if !cefsrc_available() {
+        return;
+    }
+    let html = covering_page();
+    let html = base64::engine::general_purpose::STANDARD
+        .decode(html.trim_start_matches("data:text/html;base64,"))
+        .expect("the page is base64");
+    let url = http_file::serve_without_ranges(html, "stinger.html", "text/html");
+    let url = format!("{url}?token=page-secret");
+    let r = start("web_stinger_redacted", "cpu", &url, 1000, 30).await;
+    let mut events = r.state.events().subscribe();
+    let response = bounded("take", r.state.stinger_take(&r.flow_id, VM, None, None))
+        .await
+        .expect("stinger take");
+    assert!(!response.file.contains("page-secret"), "{}", response.file);
+
+    let mut started = false;
+    let report = bounded("the take's events", async {
+        loop {
+            let event = events.recv().await.expect("events");
+            let description = event.description();
+            assert!(!description.contains("page-secret"), "{description}");
+            match event {
+                StromEvent::StingerStarted { file, .. } => {
+                    assert!(file.ends_with("/stinger.html?***"), "{file}");
+                    started = true;
+                }
+                StromEvent::StingerCompleted { report, .. } => break report,
+                StromEvent::StingerFailed { reason, .. } => panic!("take failed: {reason}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(started, "no StingerStarted event");
+    assert!(!report.file.contains("page-secret"), "{}", report.file);
+    bounded("stop_flow", r.state.stop_flow(&r.flow_id))
+        .await
+        .expect("stop_flow");
 }
 
 /// A take whose request is dropped while it waits for the page (the client
