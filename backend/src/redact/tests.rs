@@ -1045,6 +1045,106 @@ async fn gst_launch_parsing_logs_no_secrets() {
     assert_no_secret(&logs);
 }
 
+/// A launch string that parses, so the values of its elements' properties are
+/// read and logged. The `location` is a URI, not a file path.
+#[tokio::test]
+async fn gst_launch_property_values_are_logged_without_secrets() {
+    gst::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::with_json_storage(
+        dir.path().join("flows.json"),
+        dir.path().join("blocks.json"),
+        dir.path().join("media"),
+        vec![],
+        "all".to_string(),
+        vec![],
+        false,
+        false,
+    );
+    let (logs, _guard) = capture();
+
+    let pipeline = "filesrc location=srt://h:1?passphrase=hunter2 ! fakesink".to_string();
+    let parsed = parse_gst_launch(
+        State(state),
+        ValidatedJson(ParseGstLaunchRequest { pipeline }),
+    )
+    .await;
+
+    assert!(parsed.is_ok());
+    let logs = logs.text();
+    assert!(
+        logs.contains("Property 'location' differs from default"),
+        "no property line in:\n{logs}"
+    );
+    assert_no_secret(&logs);
+}
+
+/// The debug string of a bus error or warning is logged, not sent. The bus
+/// watch is attached to a main context of this test's own, so the handler runs
+/// on this thread, where the lines are captured.
+#[tokio::test(flavor = "multi_thread")]
+async fn bus_debug_strings_are_logged_without_the_srt_passphrase() {
+    use gst::prelude::*;
+
+    gst::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut flow = Flow::new("bus");
+    flow.elements = vec![element("src", "audiotestsrc"), element("sink", "fakesink")];
+    flow.links.push(Link {
+        from: "src:src".to_string(),
+        to: "sink:sink".to_string(),
+    });
+    let mut manager = PipelineManager::new(
+        &flow,
+        EventBroadcaster::default(),
+        &BlockRegistry::new(dir.path().join("blocks.json")),
+        vec![],
+        "all".to_string(),
+        None,
+        dir.path().to_path_buf(),
+        Arc::new(std::sync::Mutex::new(HashMap::new())),
+        Vec::new(),
+    )
+    .expect("pipeline");
+    let (logs, _guard) = capture();
+
+    let debug = "Could not open srt://192.0.2.1:9000?passphrase=hunter2: refused";
+    let context = gst::glib::MainContext::new();
+    context
+        .with_thread_default(|| {
+            manager.start().expect("start");
+            let bus = manager.pipeline().bus().expect("bus");
+            let sink = manager.pipeline().by_name("sink").expect("sink");
+            bus.post(
+                gst::message::Warning::builder(gst::ResourceError::OpenRead, "slow")
+                    .debug(debug)
+                    .src(&sink)
+                    .build(),
+            )
+            .expect("post warning");
+            bus.post(
+                gst::message::Error::builder(gst::ResourceError::OpenRead, "open failed")
+                    .debug(debug)
+                    .src(&sink)
+                    .build(),
+            )
+            .expect("post error");
+            while context.iteration(false) {}
+            manager.stop().expect("stop");
+        })
+        .expect("own main context");
+
+    let logs = logs.text();
+    assert_no_secret(&logs);
+    let shown = "Could not open srt://192.0.2.1:9000?passphrase=***: refused";
+    for line in ["Pipeline warning in flow", "Pipeline error in flow"] {
+        assert!(
+            logs.lines().any(|l| l.contains(line) && l.contains(shown)),
+            "no '{line}' line with the masked debug string in:\n{logs}"
+        );
+    }
+}
+
 /// Pseudo-random lines of quotes, backslashes, pairs and URLs. `mask_text`,
 /// not `text`, whose guard would hide a panic.
 #[test]
