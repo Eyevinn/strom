@@ -1,0 +1,386 @@
+//! Video transitions through the offline export (#1767).
+//!
+//! Sources of one colour each, so the share of each clip in a picture can be
+//! read from its luma. B-frame H.264, as `write_segments_with` makes it.
+
+use super::*;
+
+const A: &str = r#""in": "1800000001:0", "out": "1800000002:0""#;
+const B: &str = r#""in": "1800000002:0", "out": "1800000003:0", "source": "b""#;
+/// Video black and white.
+const BLACK: f64 = 16.0;
+const WHITE: f64 = 235.0;
+
+/// Sources "a" (red), "b" (blue) and "c" (green).
+fn sources() -> tempfile::TempDir {
+    gst::init().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    for (dir, pattern) in [("a", "red"), ("b", "blue"), ("c", "green")] {
+        write_segments_with(root.path(), dir, pattern, true, 2);
+    }
+    root
+}
+
+/// One output picture: its PTS, source TAI, and the luma of a pixel near the
+/// left edge and near the right edge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Picture {
+    pts: u64,
+    tai: u64,
+    left: f64,
+    right: f64,
+}
+
+/// Export `clips` from the player's source "a" to end of stream.
+fn run(root: &std::path::Path, clips: &str, rate: Option<&str>) -> Vec<Picture> {
+    let flow_id = Uuid::new_v4().to_string();
+    let mut list = vec![
+        ("_flow_id", st(&flow_id)),
+        ("_media_path", st(root.to_str().unwrap())),
+        (SOURCE_PROPERTY, st("a")),
+        (PACING_PROPERTY, st("offline")),
+        (CLIPS_PROPERTY, st(clips)),
+    ];
+    if let Some(rate) = rate {
+        list.push((OUTPUT_FRAMERATE_PROPERTY, st(rate)));
+    }
+    let built = build("video", &props(&list), SessionThreadConfig::new()).unwrap();
+    let pipeline = gst::Pipeline::new();
+    let elements = install_block(&pipeline, &built);
+    let sink = gst_app::AppSink::builder().sync(false).build();
+    pipeline.add(&sink).unwrap();
+    elements["video:video_out"].link(&sink).unwrap();
+    let bus = pipeline.bus().unwrap();
+    let handler = (built.bus_message_handler.unwrap())(
+        &bus,
+        Uuid::nil(),
+        crate::events::EventBroadcaster::default(),
+    );
+    pipeline.set_state(gst::State::Playing).unwrap();
+    let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
+    let mut pictures = Vec::new();
+    while let Some(s) = sink.try_pull_sample(gst::ClockTime::from_seconds(20)) {
+        let b = s.buffer().unwrap();
+        let tai = b
+            .iter_meta::<gst::ReferenceTimestampMeta>()
+            .find(|m| m.reference().can_intersect(&tai_caps))
+            .map(|m| m.timestamp().nseconds())
+            .unwrap();
+        let map = b.map_readable().unwrap();
+        // 320x240 NV12: the middle row of the Y plane.
+        pictures.push(Picture {
+            pts: b.pts().unwrap().nseconds(),
+            tai,
+            left: map[120 * 320 + 20] as f64,
+            right: map[120 * 320 + 300] as f64,
+        });
+    }
+    assert!(
+        sink.is_eos(),
+        "the export ended without end of stream: {:?}",
+        bus.pop_filtered(&[gst::MessageType::Error])
+    );
+    pipeline.set_state(gst::State::Null).unwrap();
+    bus.disconnect(handler);
+    pictures
+}
+
+/// Two 1 s clips, "a" then "b", with `extra` on the second.
+fn pair(root: &std::path::Path, extra: &str) -> Vec<Picture> {
+    run(root, &format!("[{{{A}}}, {{{B}, {extra}}}]"), None)
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+fn assert_luma(got: f64, want: f64, what: &str) {
+    assert!((got - want).abs() <= 3.0, "{what}: luma {got}, want {want}");
+}
+
+fn assert_timing(got: &[Picture], plain: &[Picture]) {
+    let timing = |p: &[Picture]| p.iter().map(|p| (p.pts, p.tai)).collect::<Vec<_>>();
+    assert_eq!(timing(got), timing(plain), "the timing changed");
+}
+
+/// The luma of the two sources, from an export without transitions.
+fn levels(plain: &[Picture]) -> (f64, f64) {
+    let (a, b) = (plain[10].left, plain[40].left);
+    assert!((a - b).abs() > 20.0, "the sources look alike: {a} and {b}");
+    (a, b)
+}
+
+/// Each type over 400 ms (10 frames), centred on frame 25: every frame of the
+/// export, so before, start, middle, end and after. Fails without the blend.
+#[test]
+fn each_type_of_video_transition_has_its_pictures() {
+    let root = sources();
+    let root = root.path();
+    let plain = pair(root, r#""speed": 1.0"#);
+    assert_eq!(plain.len(), 50);
+    let (a, b) = levels(&plain);
+    for kind in ["mix", "fade_in", "fade_out", "v_fade"] {
+        let out = pair(
+            root,
+            &format!(r#""video_transition": {{"type": "{kind}", "duration_ms": 400}}"#),
+        );
+        assert_timing(&out, &plain);
+        for (k, p) in out.iter().enumerate() {
+            let i = k as f64 - 20.0;
+            let want = if k < 20 {
+                a
+            } else if k >= 30 {
+                b
+            } else {
+                match kind {
+                    // The same step in every frame.
+                    "mix" => lerp(a, b, (i + 1.0) / 11.0),
+                    "fade_in" => lerp(b, BLACK, 1.0 - i / 10.0),
+                    "fade_out" => lerp(a, BLACK, (i + 1.0) / 10.0),
+                    _ if k < 25 => lerp(a, BLACK, (i + 1.0) / 5.0),
+                    _ => lerp(b, BLACK, 1.0 - (i - 5.0) / 5.0),
+                }
+            };
+            assert_luma(p.left, want, &format!("{kind}, frame {k}"));
+        }
+    }
+    let cut = pair(
+        root,
+        r#""video_transition": {"type": "cut", "duration_ms": 400, "alignment": "start"}"#,
+    );
+    assert_eq!(cut, plain, "a cut with a duration is not a cut");
+}
+
+#[test]
+fn both_wipe_directions_move_their_edge() {
+    let root = sources();
+    let root = root.path();
+    let plain = pair(root, r#""speed": 1.0"#);
+    let (a, b) = levels(&plain);
+    for (direction, from_left) in [("left_to_right", true), ("right_to_left", false)] {
+        let out = pair(
+            root,
+            &format!(
+                r#""video_transition": {{"type": "wipe", "duration_ms": 400,
+                    "direction": "{direction}"}}"#
+            ),
+        );
+        assert_timing(&out, &plain);
+        // Near the start the edge has passed one side only.
+        let (passed, waiting) = if from_left {
+            (out[21].left, out[21].right)
+        } else {
+            (out[21].right, out[21].left)
+        };
+        assert_luma(passed, b, direction);
+        assert_luma(waiting, a, direction);
+        assert_luma(out[28].left, b, direction);
+        assert_luma(out[28].right, b, direction);
+        assert_luma(out[19].left, a, direction);
+        assert_luma(out[30].left, b, direction);
+    }
+}
+
+#[test]
+fn the_alignments_and_the_colour_are_followed() {
+    let root = sources();
+    let root = root.path();
+    let plain = pair(root, r#""speed": 1.0"#);
+    let (a, b) = levels(&plain);
+    for (alignment, first) in [("start", 25), ("end", 15)] {
+        let out = pair(
+            root,
+            &format!(
+                r#""video_transition": {{"type": "mix", "duration_ms": 400,
+                    "alignment": "{alignment}"}}"#
+            ),
+        );
+        assert_timing(&out, &plain);
+        assert_luma(out[first - 1].left, a, alignment);
+        assert_luma(out[first].left, lerp(a, b, 1.0 / 11.0), alignment);
+        assert_luma(out[first + 9].left, lerp(a, b, 10.0 / 11.0), alignment);
+        assert_luma(out[first + 10].left, b, alignment);
+    }
+    let white = pair(
+        root,
+        r##""video_transition": {"type": "fade_out", "duration_ms": 400, "color": "#ffffff"}"##,
+    );
+    assert_luma(white[29].left, WHITE, "white");
+}
+
+/// 400 ms is 10 frames at 25 fps and 20 at 50 fps, also into a 0.5x clip.
+#[test]
+fn a_mix_lasts_its_duration_in_output_frames() {
+    let root = sources();
+    let root = root.path();
+    let slow = r#""speed": 0.5"#;
+    let mix = r#""video_transition": {"type": "mix", "duration_ms": 400}"#;
+    for (rate, boundary, half) in [(None, 25usize, 5usize), (Some("50/1"), 50, 10)] {
+        // Red into green: far enough apart for the smallest step to show.
+        let clips = |extra: &str| {
+            format!(
+                r#"[{{{A}}}, {{"in": "1800000002:0", "out": "1800000003:0",
+                    "source": "c", {extra}}}]"#
+            )
+        };
+        let plain = run(root, &clips(slow), rate);
+        let out = run(root, &clips(&format!("{slow}, {mix}")), rate);
+        assert_timing(&out, &plain);
+        let changed: Vec<usize> = (0..out.len())
+            .filter(|&k| (out[k].left - plain[k].left).abs() > 1.5)
+            .collect();
+        assert_eq!(
+            changed,
+            (boundary - half..boundary + half).collect::<Vec<_>>(),
+            "at {rate:?}"
+        );
+    }
+}
+
+/// The recording of "a" ends 80 ms (2 frames) past this Out: the mix ends
+/// there. With no media on either side it is a cut.
+#[test]
+fn a_mix_is_shortened_to_the_media_and_is_a_cut_without_any() {
+    let root = sources();
+    let root = root.path();
+    let mix = r#""video_transition": {"type": "mix", "duration_ms": 400}"#;
+    let clips = |out: &str, next_in: &str, extra: &str| {
+        format!(
+            r#"[{{"in": "1800000003:0", "out": "{out}"}},
+                {{"in": "{next_in}", "out": "1800000002:0", "source": "b"{extra}}}]"#
+        )
+    };
+    let with = format!(", {mix}");
+    let end = "1800000003:920000000";
+    let plain = run(root, &clips(end, "1800000001:0", ""), None);
+    let short = run(root, &clips(end, "1800000001:0", &with), None);
+    assert_timing(&short, &plain);
+    let (a, b) = (plain[5].left, plain[35].left);
+    // The boundary is frame 23; [18, 25) instead of [18, 28).
+    assert_eq!(short[17], plain[17]);
+    let (first, last) = (lerp(a, b, 1.0 / 8.0), lerp(a, b, 7.0 / 8.0));
+    assert_luma(short[18].left, first, "shortened, first");
+    assert_luma(short[24].left, last, "shortened, last");
+    assert_eq!(short[25], plain[25]);
+
+    let none = clips("1800000004:0", "1800000000:0", "");
+    let none_mixed = clips("1800000004:0", "1800000000:0", &with);
+    assert_eq!(run(root, &none_mixed, None), run(root, &none, None));
+}
+
+/// A 200 ms clip between two 1 s mixes: the second waits for the first.
+#[test]
+fn a_short_clip_gives_no_overlapping_video_transitions() {
+    let root = sources();
+    let root = root.path();
+    let clips = |mix: &str| {
+        format!(
+            r#"[{{{A}}},
+                {{"in": "1800000001:0", "out": "1800000001:200000000", "source": "b"{mix}}},
+                {{"in": "1800000002:0", "out": "1800000003:0", "source": "c"{mix}}}]"#
+        )
+    };
+    let plain = run(root, &clips(""), None);
+    let out = run(
+        root,
+        &clips(r#", "video_transition": {"type": "mix", "duration_ms": 1000}"#),
+        None,
+    );
+    assert_timing(&out, &plain);
+    let (a, b, c) = (plain[5].left, plain[27].left, plain[50].left);
+    // The first mix is [13, 30), to the end of the short clip; the second
+    // waits for it: [30, 43).
+    assert_luma(out[29].left, lerp(a, b, 17.0 / 18.0), "first mix");
+    assert_luma(out[30].left, lerp(b, c, 1.0 / 14.0), "second mix");
+    assert_luma(out[50].left, c, "after both");
+}
+
+#[test]
+fn the_list_fades_in_and_out_on_its_colour() {
+    let root = sources();
+    let root = root.path();
+    let plain = pair(root, r#""speed": 1.0"#);
+    let (a, b) = levels(&plain);
+    let fade = r#"{"duration_ms": 500}"#;
+    // 500 ms is 13 frames at 25 fps (12.5, rounded up).
+    let out = run(
+        root,
+        &format!(
+            r#"[{{{A}, "video_fade_in": {fade}, "video_fade_out": {fade}}},
+                {{{B}, "video_fade_out": {fade}}}]"#
+        ),
+        None,
+    );
+    assert_timing(&out, &plain);
+    assert_luma(out[0].left, BLACK, "starts on the colour");
+    assert_luma(out[13].left, a, "after the fade-in");
+    assert_luma(out[24].left, a, "no fade-out before another clip");
+    assert_luma(out[36].left, b, "before the fade-out");
+    assert_luma(out[49].left, BLACK, "ends on the colour");
+    let white_then_black = pair(
+        root,
+        &format!(
+            r##""video_transition": {{"type": "fade_in", "duration_ms": 400,
+                "color": "#ffffff"}}, "video_fade_out": {fade}"##
+        ),
+    );
+    assert_luma(white_then_black[20].left, WHITE, "white transition");
+    assert_luma(white_then_black[49].left, BLACK, "ends on black");
+}
+
+/// The audio and its length are the same with a video transition. It passes
+/// before this change too: it guards that the two stay apart.
+#[test]
+fn a_video_transition_leaves_the_audio_alone() {
+    let Some(root) = super::transitions::sources(0.5) else {
+        return;
+    };
+    let root = root.path();
+    let item = r#""in": "1800000002:0", "out": "1800000003:0", "source": "b""#;
+    let plain = super::transitions::run(root, &format!("[{{{A}}}, {{{item}}}]"));
+    let mixed = super::transitions::run(
+        root,
+        &format!(
+            r#"[{{{A}}}, {{{item},
+                "video_transition": {{"type": "mix", "duration_ms": 400}}}}]"#
+        ),
+    );
+    assert_eq!(mixed.video, plain.video);
+    // Past the first decoded frames of each clip, which vary run to run.
+    assert_eq!(mixed.audio.len(), plain.audio.len());
+    assert_eq!(&mixed.audio[4_800..48_000], &plain.audio[4_800..48_000]);
+    assert_eq!(&mixed.audio[52_800..], &plain.audio[52_800..]);
+}
+
+#[test]
+fn a_video_transition_or_fade_outside_the_limits_is_refused() {
+    gst::init().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write_segments_as(root.path(), "a", "smpte", false);
+    for (extra, what) in [
+        (
+            r#""video_transition": {"type": "mix", "duration_ms": 2001}"#,
+            "duration_ms 2001",
+        ),
+        (
+            r#""video_transition": {"type": "v_fade", "color": "red"}"#,
+            "not #RRGGBB",
+        ),
+        (
+            r#""video_fade_in": {"duration_ms": -1}"#,
+            "video_fade_in duration_ms -1",
+        ),
+        (
+            r#""video_fade_out": {"duration_ms": 2001}"#,
+            "video_fade_out duration_ms 2001",
+        ),
+        (r#""video_transition": {"type": "spin"}"#, "spin"),
+    ] {
+        let clips = format!("[{{{A}}}, {{{A}, {extra}}}]");
+        let err = build_export(root.path(), "video_limits", "a", &clips)
+            .err()
+            .unwrap_or_else(|| panic!("{} was accepted", extra))
+            .to_string();
+        assert!(err.contains(what), "{}: {}", extra, err);
+    }
+}

@@ -35,7 +35,7 @@ The schema is in the OpenAPI spec under the `replay` tag. Every WebSocket messag
 ```json
 {
   "api_version": 2,
-  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels", "audio_tracks", "audio_out_tracks", "still", "clip_source", "clip_audio_tracks", "audio_transitions"],
+  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels", "audio_tracks", "audio_out_tracks", "still", "clip_source", "clip_audio_tracks", "audio_transitions", "video_transitions"],
   "groups": [
     {
       "flow_id": "...", "group": "r1", "time_domain": "tai", "ready": "ready",
@@ -196,7 +196,7 @@ A group that follows has the leader's cursor and speed at the same running time,
 - `rel_ms` targets count from the cursor when `cue_next` arrives. `out` not after `in`, or a speed that is not forward, is 400; a range outside the media is 409 `out_of_range`; a full queue (64 clips) is 409 `conflict`.
 - `replace: true` empties the queue before the clip is added. `clear_queue` empties it. `live` and `end` leave clip play and empty it too, and so does any command that drops the cue: `uncue`, or a `seek` or `jog` out of the cue (a queue without a clip to follow means nothing); other commands keep it (pause a clip, play on, and the queue goes on at its out).
 - Events: `ended` with the ref of the clip that ended, then `item_started` with the ref of the clip that started, both with cause `cue_end`. The state's `queue` has the clip's ref (`clip_ref`) and how many clips wait (`waiting`).
-- `play {speed}` changes the clip playing only; the next clip plays at its own `speed`. Transitions other than a cut (a mix, a wipe) take two clip groups, A/B, through the mixer.
+- `play {speed}` changes the clip playing only; the next clip plays at its own `speed`. Video transitions are made by the replay player, so far in the offline export only (see [Offline export: video transitions](#offline-export-video-transitions)); in real time the picture still cuts.
 
 ### Audio transitions
 
@@ -345,6 +345,36 @@ The Strip Switcher block (`builtin.strip_switcher`), with `audio` on, has the sa
 - A cut (`program`, `preview`) moves the summed pad and every track pad of that bus together with the picture. The switcher adds no fade.
 - The track pads are stereo F32 at the block's `audio_rate` (48 kHz by default), and their caps do not change on a cut.
 - An unlinked `audio_in_<i>_<k>` is like an unlinked `audio_in_<i>`: while input `i` is on a bus, that output has a gap.
+
+## Offline export: video transitions
+
+With the feature `video_transitions` and `pacing=offline`, an item of the `clips` property can say how the picture goes from the clip before it into this one. It is set apart from the audio `transition`. Real-time play (`cue`, `cue_next`) does not take it yet. Code is the source of truth: this may have drifted.
+
+```json
+[
+  {"in": "1800000001:0", "out": "1800000005:0", "video_fade_in": {"duration_ms": 500}},
+  {"in": "1800000010:0", "out": "1800000014:0",
+   "video_transition": {"type": "mix", "duration_ms": 400},
+   "video_fade_out": {"duration_ms": 500, "color": "#000000"}}
+]
+```
+
+| `video_transition` field | Default | Values |
+|---|---|---|
+| `type` | required | `cut`: the picture changes at the boundary. `mix`: a dissolve. `wipe`: the incoming clip is revealed behind a moving edge. `fade_in`: the outgoing clip stops at the start, the incoming one fades in from the colour. `fade_out`: the outgoing clip fades to the colour, the incoming one is shown from the end. `v_fade`: to the colour in the first half, from it in the second. |
+| `duration_ms` | `0` | 0 to 2000, rounded to whole output frames. Less than one frame is a cut. |
+| `alignment` | `centred` | `centred`, `start` or `end` on the clip boundary. |
+| `curve` | `linear` | `linear`. |
+| `color` | `#000000` | `#RRGGBB`, for `fade_in`, `fade_out` and `v_fade`. |
+| `direction` | `left_to_right` | `left_to_right` or `right_to_left`, for `wipe`. |
+
+`video_fade_in` (first item) and `video_fade_out` (last item) take `duration_ms` (0 to 2000) and `color`. On other items they are not used. A value outside the limits, or an unknown field, refuses the flow when it is built.
+
+- The clips' times, the number of output frames, the audio and the events are the same as without.
+- The outgoing clip goes on past its `out`, and the incoming clip starts before its `in`, when the transition needs it. Where the recording has less, the transition is shortened; with none it is a cut.
+- A transition never starts before the one before it has ended: the later one is shortened.
+- Between clips of different picture sizes (`layout_changes` on) the picture cuts.
+- Frames in system memory are blended on the CPU, frames in GL or CUDA memory in GL.
 
 ## Offline export: audio transitions
 

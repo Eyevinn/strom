@@ -42,7 +42,8 @@
 //! own player over the same clip in and out.
 //! A `clips` item may carry an audio `transition` from the clip before it, the
 //! first one a `fade_in_ms` and the last one a `fade_out_ms` (see
-//! [`transition`]).
+//! [`transition`]). In the same places it may carry a `video_transition`,
+//! `video_fade_in` and `video_fade_out` (see [`video_transition`]).
 //! A `clips` item may name its own `source` (as the player's `source`, in the
 //! same store: the same TAMS gateway and the block's auth, or a local
 //! directory), so one export can mix cameras. The output rate and grid stay
@@ -69,6 +70,9 @@ pub mod still;
 pub mod timeline;
 pub mod track_ids;
 pub mod transition;
+pub mod video_blend;
+pub mod video_gl;
+pub mod video_transition;
 
 use super::bridge::NetworkBuffer;
 use crate::blocks::{
@@ -92,7 +96,8 @@ use strom_types::mediaplayer::{
     START_MODE_PROPERTY,
 };
 use strom_types::replay::{
-    check_transition_ms, ReplayJogGrid, ReplayTarget, ReplayTransition, MAX_LIVE_MARGIN_SET_MS,
+    check_transition_ms, ReplayJogGrid, ReplayTarget, ReplayTransition, ReplayVideoFade,
+    ReplayVideoTransition, MAX_LIVE_MARGIN_SET_MS,
 };
 use strom_types::{FlowId, PropertyValue};
 use tracing::{info, warn};
@@ -340,6 +345,28 @@ struct ClipItem {
     fade_in_ms: Option<i64>,
     /// Audio fade-out, ms (last item).
     fade_out_ms: Option<i64>,
+    /// The video transition into this clip.
+    video_transition: Option<ReplayVideoTransition>,
+    /// Video fade-in (first item).
+    video_fade_in: Option<ReplayVideoFade>,
+    /// Video fade-out (last item).
+    video_fade_out: Option<ReplayVideoFade>,
+}
+
+/// The video transition and fades of a [`ClipItem`], within their limits.
+fn checked_video(
+    video: video_transition::ClipVideo,
+) -> Result<video_transition::ClipVideo, String> {
+    if let Some(t) = &video.transition {
+        t.validate()?;
+    }
+    if let Some(f) = &video.fade_in {
+        f.validate("video_fade_in")?;
+    }
+    if let Some(f) = &video.fade_out {
+        f.validate("video_fade_out")?;
+    }
+    Ok(video)
 }
 
 /// The transition and fades of a [`ClipItem`], within their limits.
@@ -423,6 +450,7 @@ fn validated_clip(
         transition: None,
         fade_in_ms: 0,
         fade_out_ms: 0,
+        video: Default::default(),
     })
 }
 
@@ -446,6 +474,11 @@ fn clips_from_json(json: &str) -> Result<Vec<player::ExportClip>, String> {
             )
             .and_then(|mut clip| {
                 checked_transition(&mut clip, i.transition, i.fade_in_ms, i.fade_out_ms)?;
+                clip.video = checked_video(video_transition::ClipVideo {
+                    transition: i.video_transition,
+                    fade_in: i.video_fade_in,
+                    fade_out: i.video_fade_out,
+                })?;
                 Ok(clip)
             })
             .map_err(|e| format!("{} item {}: {}", CLIPS_PROPERTY, n, e))
@@ -815,6 +848,7 @@ pub(crate) fn skip_for_missing_elements(what: &str) {
 #[cfg(test)]
 pub(crate) mod tests {
     pub(crate) mod transitions;
+    mod video_transitions;
 
     use super::*;
 

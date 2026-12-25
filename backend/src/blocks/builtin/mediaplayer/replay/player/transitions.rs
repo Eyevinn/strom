@@ -23,7 +23,7 @@ type ReadAudio = (AudioStore, Vec<(i64, i64)>);
 const EDGE_NS: i64 = 4_500_000_000;
 /// How far before that the listing goes, for the segment the decoder's
 /// preroll comes from.
-const PREROLL_LIST_NS: i64 = 10 * S;
+pub(super) const PREROLL_LIST_NS: i64 = 10 * S;
 
 /// What an export does to the audio besides playing each clip.
 #[derive(Default)]
@@ -52,21 +52,21 @@ impl Shaper {
 }
 
 /// A source opened to read the audio around a boundary.
-struct EdgeSource {
+pub(super) struct EdgeSource {
     /// Never started or shown: it carries the source's stats (its offset)
     /// and what was already logged about it.
-    lane: Arc<Lane>,
-    index: Arc<dyn SourceIndex>,
-    runtime: tokio::runtime::Runtime,
+    pub(super) lane: Arc<Lane>,
+    pub(super) index: Arc<dyn SourceIndex>,
+    pub(super) runtime: tokio::runtime::Runtime,
 }
 
 impl EdgeSource {
-    fn offset_ns(&self) -> i64 {
+    pub(super) fn offset_ns(&self) -> i64 {
         self.lane.stats().offset_ns()
     }
 
     /// Run one request to the source, with a deadline.
-    fn request<T>(
+    pub(super) fn request<T>(
         &self,
         request: impl std::future::Future<Output = anyhow::Result<T>>,
     ) -> Result<T, Option<String>> {
@@ -84,7 +84,7 @@ impl EdgeSource {
 
 /// The ticks a clip of `len_ns` (source time) lasts at `speed`, from output
 /// frame `k`: those on which the cursor is still before the clip's end.
-fn clip_ticks(len_ns: i64, speed: f64, k: i64, on: u32, od: u32) -> i64 {
+pub(super) fn clip_ticks(len_ns: i64, speed: f64, k: i64, on: u32, od: u32) -> i64 {
     let at = |n: i64| {
         let run = tick_rt(k + n, on, od) - tick_rt(k, on, od);
         (speed * run as f64).round() as i64
@@ -195,6 +195,15 @@ impl ReplayPlayer {
     fn in_sample(
         source: &EdgeSource,
         clip: &Clip,
+        rate: (u32, u32),
+    ) -> Result<i64, Option<String>> {
+        Self::in_source_ns(source, clip, rate).map(audio::sample_of)
+    }
+
+    /// The source time an incoming clip starts at, as its cue will.
+    pub(super) fn in_source_ns(
+        source: &EdgeSource,
+        clip: &Clip,
         (on, od): (u32, u32),
     ) -> Result<i64, Option<String>> {
         let mut t = in_point_tai(clip).ok_or_else(|| Some("no in point".to_string()))?;
@@ -207,7 +216,7 @@ impl ReplayPlayer {
                 t = covering_frame_start(&grid, t);
             }
         }
-        Ok(audio::sample_of((t - offset).max(first.start_ns)))
+        Ok((t - offset).max(first.start_ns))
     }
 
     /// The audio of `item`'s source around the sample `at` gives, and the
@@ -242,7 +251,11 @@ impl ReplayPlayer {
     }
 
     /// Open `uri` to read the audio around a boundary of it.
-    fn edge_source(&self, open: &OpenSource, uri: &str) -> Result<EdgeSource, Option<String>> {
+    pub(super) fn edge_source(
+        &self,
+        open: &OpenSource,
+        uri: &str,
+    ) -> Result<EdgeSource, Option<String>> {
         let opened = open(uri).map_err(Some)?;
         let index = Arc::clone(&opened.index);
         Ok(EdgeSource {
