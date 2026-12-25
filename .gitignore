@@ -46,3 +46,8 @@ whip-iterate-instructions.md
 # OpenAPI snapshot test diff artifact
 backend/tests/openapi_snapshot.json.new
 openapi.json.new
+
+# Browser tests (backend/static/tests): npm install and Playwright output
+backend/static/tests/node_modules/
+backend/static/tests/test-results/
+backend/static/tests/playwright-report/
