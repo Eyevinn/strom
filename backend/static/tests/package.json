@@ -1,0 +1,11 @@
+{
+  "name": "strom-static-browser-tests",
+  "private": true,
+  "description": "Browser tests for the served WHEP/WHIP pages. CI only; not shipped, not embedded.",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.57.0"
+  }
+}

@@ -1,6 +1,7 @@
 //! gst-launch-1.0 parsing and export API handlers.
 
 use crate::json_rejection::{JsonBody, ValidatedJson};
+use crate::redact;
 use axum::{extract::State, http::StatusCode, Json};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -79,7 +80,10 @@ pub async fn parse_gst_launch(
     State(_state): State<AppState>,
     ValidatedJson(req): ValidatedJson<ParseGstLaunchRequest>,
 ) -> Result<Json<ParseGstLaunchResponse>, (StatusCode, Json<ErrorResponse>)> {
-    info!("Parsing gst-launch pipeline: {}", req.pipeline);
+    info!(
+        "Parsing gst-launch pipeline: {}",
+        redact::text(&req.pipeline)
+    );
     parse_pipeline(&req.pipeline).map(Json)
 }
 
@@ -90,7 +94,7 @@ fn parse_pipeline(
 ) -> Result<ParseGstLaunchResponse, (StatusCode, Json<ErrorResponse>)> {
     // Preprocess the pipeline string (strip gst-launch-1.0, handle line continuations)
     let cleaned_pipeline = preprocess_pipeline_string(input);
-    debug!("Cleaned pipeline: {}", cleaned_pipeline);
+    debug!("Cleaned pipeline: {}", redact::text(&cleaned_pipeline));
 
     // Parsing creates every named element. Loading the qsv plugin crashes on
     // some Intel drivers (#1163), so refuse a qsv element before parsing.
@@ -98,7 +102,7 @@ fn parse_pipeline(
         .split(|c: char| c.is_whitespace() || c == '!')
         .find_map(crate::gst::qsv_refusal)
     {
-        warn!("Refusing pipeline: {}", refusal);
+        warn!("Refusing pipeline: {}", redact::text(&refusal));
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse::with_details(
@@ -112,7 +116,7 @@ fn parse_pipeline(
     let pipeline = match gst::parse::launch(&cleaned_pipeline) {
         Ok(p) => p,
         Err(e) => {
-            warn!("Failed to parse pipeline: {}", e);
+            warn!("Failed to parse pipeline: {}", redact::text(&e.to_string()));
             return Err((
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse::with_details(
@@ -440,7 +444,7 @@ fn extract_non_default_properties(gst_elem: &gst::Element) -> HashMap<String, Pr
                     "Element {}: Property '{}' differs from default -> {:?}",
                     gst_elem.name(),
                     prop_name,
-                    prop_value
+                    redact::value(prop_name, &prop_value)
                 );
                 properties.insert(prop_name.to_string(), prop_value);
             } else {

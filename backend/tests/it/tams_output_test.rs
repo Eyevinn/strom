@@ -2777,7 +2777,7 @@ pub(crate) mod ts_timeline {
     /// The PTS and DTS of every PES packet in `ts`, in file order, read from
     /// the PES headers (33 bits each) without a demuxer, which would rebase
     /// them: `(pid, pts, dts)`.
-    fn pes_timestamps(ts: &[u8]) -> Vec<(u16, u64, Option<u64>)> {
+    pub(crate) fn pes_timestamps(ts: &[u8]) -> Vec<(u16, u64, Option<u64>)> {
         let read = |b: &[u8]| {
             (((b[0] as u64 >> 1) & 7) << 30)
                 | ((b[1] as u64) << 22)

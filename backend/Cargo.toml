@@ -77,6 +77,9 @@ gst-plugin-efp = { git = "https://github.com/Eyevinn/efp", tag = "v0.4.1", packa
 
 # Encoding
 base64 = "0.22"
+# Time-limited TURN credentials are HMAC-SHA1 (see src/turn_credentials.rs)
+hmac = "0.12"
+sha1 = "0.10"
 
 # Error handling
 anyhow = "1.0"
@@ -218,6 +221,13 @@ path = "tests/api_tests.rs"
 [[test]]
 name = "bus_signal_watch_balance_test"
 path = "tests/bus_signal_watch_balance_test.rs"
+
+# CEF initialises once per process and starts Chromium, and these tests count
+# the process's threads and CEF subprocesses, which other tests in a shared
+# process would change. They also need the CEF environment.
+[[test]]
+name = "cefsrc_test"
+path = "tests/cefsrc_test.rs"
 
 # Registers a cudadownload stand-in under the real name.
 [[test]]
