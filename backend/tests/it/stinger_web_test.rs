@@ -200,10 +200,16 @@ async fn start(name: &str, backend: &str, url: &str, duration_ms: u64, page_fps:
         flow.links
             .push(link(&format!("{id}:src"), &format!("{id}_caps:sink")));
     }
+    // A page a test serves itself is on loopback, which a strict source refuses.
+    let strict = !url.starts_with("http://127.0.0.1");
     flow.blocks.push(block(
         "web",
         strom::blocks::builtin::html_input::BLOCK_ID,
         &[
+            (
+                strom::blocks::builtin::html_input::STRICT_NETWORK_PROPERTY,
+                PV::Bool(strict),
+            ),
             ("url", PV::String(url.to_string())),
             ("width", PV::UInt(W as u64)),
             ("height", PV::UInt(H as u64)),
