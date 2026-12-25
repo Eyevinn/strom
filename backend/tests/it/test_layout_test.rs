@@ -145,6 +145,11 @@ const SRT_WITHOUT_SOCKET: &[(&str, &str, &str)] = &[
         "*",
         "rewrites the URI at build; the three that start a flow carry the key",
     ),
+    (
+        "start_error_names_block_test.rs",
+        "*",
+        "the URIs are texts a stand-in posts; no SRT element",
+    ),
 ];
 
 /// `(function, has serial(key))` for each test function in `text`. Each key is
