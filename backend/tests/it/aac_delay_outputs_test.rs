@@ -15,6 +15,7 @@ use crate::recorder;
 use crate::tams_output_offline_test::x264_with_bframes;
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::live_recorder::LiveRecorderBuilder;
 use strom::blocks::builtin::rtmp::RtmpOutputBuilder;
@@ -150,6 +151,46 @@ fn raw_audio_in_a_live_recorder_mpegts_is_not_late_by_the_encoder_delay() {
     check_live_recorder("mpegts", "tsdemux");
 }
 
+/// The audio and video tags in `flv`: how many, their payload bytes, and their
+/// timestamps in milliseconds. Tells a muxer that left audio out from a reader
+/// that lost it.
+fn flv_tags(flv: &[u8]) -> String {
+    let mut audio = Vec::new();
+    let mut video = Vec::new();
+    let mut bytes = [0usize; 2];
+    // The file header (9 bytes) and the first previous-tag size (4).
+    let mut at = 13;
+    while let Some(header) = flv.get(at..at + 11) {
+        let size = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+        let ms = u32::from_be_bytes([header[7], header[4], header[5], header[6]]);
+        match header[0] {
+            8 => {
+                audio.push(ms);
+                bytes[0] += size;
+            }
+            9 => {
+                video.push(ms);
+                bytes[1] += size;
+            }
+            _ => {}
+        }
+        // Header, payload and the previous-tag size after it.
+        at += 11 + size + 4;
+    }
+    format!(
+        "{} audio tags, {} bytes, first {:?}, last {:?}; {} video tags, {} bytes, \
+         first {:?}, last {:?}",
+        audio.len(),
+        bytes[0],
+        &audio[..audio.len().min(4)],
+        audio.last(),
+        video.len(),
+        bytes[1],
+        &video[..video.len().min(4)],
+        video.last()
+    )
+}
+
 /// What `flvmux` writes in the RTMP Output, with an `appsink` in place of
 /// `rtmp2sink` (see `rtmp_output_test` for why the real sink stays out).
 #[test]
@@ -209,6 +250,7 @@ fn raw_audio_in_an_rtmp_output_is_not_late_by_the_encoder_delay() {
         panic!("the RTMP Output pipeline failed: {msg:?}");
     }
     pipeline.set_state(gst::State::Null).unwrap();
+    let _ = writeln!(std::io::stderr(), "RTMP Output FLV: {}", flv_tags(&flv));
 
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("output.flv");

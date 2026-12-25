@@ -11,8 +11,11 @@ use gstreamer::prelude::*;
 /// The highest rate AAC encodes; a faster source is resampled down to it.
 const MAX_AAC_RATE: i32 = 96_000;
 
-/// Priming samples `encoder_name` puts in front of the audio without signalling
-/// them. Zero for the codecs and encoders not listed.
+/// Priming samples `encoder_name` puts in front of the audio while timestamping
+/// them as the input. Zero for the codecs and encoders not listed. `avenc_aac`
+/// can also mark its priming with an `AudioClippingMeta`, which some consumers
+/// act on: the Audio Encoder block leaves it uncompensated for that reason, and
+/// the outputs, which mux what they encode themselves, cancel it.
 fn encoder_delay_samples(encoder_name: &str) -> i64 {
     match encoder_name {
         "voaacenc" => 1600,
@@ -32,8 +35,6 @@ pub(crate) fn encoder_delay_offset_ns(encoder_name: &str, sample_rate: i32) -> i
 
 /// Cancel the delay of an `avenc_aac` that is fed raw audio with `source_caps`,
 /// by offsetting `pad`, a src pad downstream of it that has carried no data yet.
-// temporary revert check for #1759, dropped in the next commit
-#[allow(dead_code)]
 pub(crate) fn compensate_avenc_aac(pad: &gst::Pad, source_caps: &gst::CapsRef) {
     let rate = source_caps
         .structure(0)

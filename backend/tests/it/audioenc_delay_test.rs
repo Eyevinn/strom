@@ -19,6 +19,7 @@ use crate::tams_output_offline_test::{
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::audioenc::AudioEncBuilder;
@@ -137,6 +138,55 @@ fn frame_running_ns(sample: &gst::Sample) -> i64 {
     pts.nseconds() as i64 - ns(segment.start()) - ns(segment.offset()) + ns(segment.base())
 }
 
+/// What the decoder gave, for the failure that finds no beep in it.
+#[derive(Default)]
+struct Decoded {
+    buffers: usize,
+    frames: usize,
+    first_pts: Option<gst::ClockTime>,
+    last_pts: Option<gst::ClockTime>,
+    segment_start: Option<gst::ClockTime>,
+    peak: u16,
+}
+
+impl Decoded {
+    /// Count in a buffer of stereo S16LE.
+    fn add(&mut self, sample: &gst::Sample) {
+        let Some(buffer) = sample.buffer() else {
+            return;
+        };
+        self.buffers += 1;
+        self.first_pts = self.first_pts.or(buffer.pts());
+        self.last_pts = buffer.pts();
+        self.segment_start = sample
+            .segment()
+            .and_then(|s| s.downcast_ref::<gst::ClockTime>())
+            .and_then(|s| s.start());
+        if let Ok(map) = buffer.map_readable() {
+            let (values, _) = map.as_slice().as_chunks::<2>();
+            self.frames += values.len() / 2;
+            for value in values {
+                self.peak = self.peak.max(i16::from_le_bytes(*value).unsigned_abs());
+            }
+        }
+    }
+
+    fn report(&self) -> String {
+        let Self {
+            buffers,
+            frames,
+            first_pts,
+            last_pts,
+            segment_start,
+            peak,
+        } = self;
+        format!(
+            "{buffers} buffers, {frames} frames, first PTS {first_pts:?}, \
+             last PTS {last_pts:?}, segment start {segment_start:?}, peak level {peak}"
+        )
+    }
+}
+
 /// Demux the file at `path` with `demux`, decode its audio as a player does,
 /// and return how long after the first video frame the beep starts.
 pub(crate) fn beep_after_first_frame_ns(path: &Path, demux: &str) -> i64 {
@@ -168,6 +218,7 @@ pub(crate) fn beep_after_first_frame_ns(path: &Path, demux: &str) -> i64 {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut frames = Vec::new();
     let mut onset = None;
+    let mut decoded = Decoded::default();
     while !(video.is_eos() && audio.is_eos()) {
         assert!(Instant::now() < deadline, "no end of stream from {demux}");
         if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
@@ -177,6 +228,7 @@ pub(crate) fn beep_after_first_frame_ns(path: &Path, demux: &str) -> i64 {
             frames.push(frame_running_ns(&sample));
         }
         if let Some(sample) = audio.try_pull_sample(gst::ClockTime::from_mseconds(10)) {
+            decoded.add(&sample);
             onset = onset.or_else(|| onset_ns(&sample));
         }
     }
@@ -184,7 +236,15 @@ pub(crate) fn beep_after_first_frame_ns(path: &Path, demux: &str) -> i64 {
 
     assert_eq!(frames.len(), FRAMES as usize, "video frames read back");
     let first_frame = frames.into_iter().min().unwrap();
-    onset.expect("the beep is in the decoded audio") as i64 - first_frame
+    let Some(onset) = onset else {
+        let report = format!(
+            "no beep in the audio decoded through {demux}: {}",
+            decoded.report()
+        );
+        let _ = writeln!(std::io::stderr(), "{report}");
+        panic!("{report}");
+    };
+    onset as i64 - first_frame
 }
 
 /// The beep starts [`BEEP_AT`] after the first frame in what was fed in.

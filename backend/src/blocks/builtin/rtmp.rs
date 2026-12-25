@@ -129,6 +129,7 @@
 use super::inputs::input_is_connected;
 use super::refusal::refuse_input;
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
+use crate::gst::aac_delay;
 use crate::redact::rtmp_url;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -911,7 +912,7 @@ fn build_raw_audio_chain(
         .static_pad("sink")
         .ok_or("audioconvert has no sink pad")?;
     let parser_src = parser.static_pad("src").ok_or("parser has no src pad")?;
-    let _ = source_caps; // temporary revert check for #1759
+    aac_delay::compensate_avenc_aac(&parser_src, source_caps);
     let mux_sink = take_mux_pad(pad_slot, mux, "audio", instance_id)?;
 
     // Every path that gives up below must hand the pad back. `flvmux` is a

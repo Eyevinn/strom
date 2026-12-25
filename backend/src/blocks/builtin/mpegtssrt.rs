@@ -35,6 +35,7 @@
 
 use super::refusal::{audio_refusal, refuse_input, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
+use crate::gst::aac_delay;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
@@ -959,7 +960,7 @@ fn build_raw_audio_chain(
         .static_pad("sink")
         .ok_or("audioconvert has no sink pad")?;
     let parser_src = parser.static_pad("src").ok_or("parser has no src pad")?;
-    let _ = source_caps; // temporary revert check for #1759
+    aac_delay::compensate_avenc_aac(&parser_src, source_caps);
 
     // Request the track's own mux pad, named after its PID (#1317)
     let mux_sink = request_mux_pad(mux, pid)?;
