@@ -21,6 +21,10 @@ fn encoder_delay_samples(encoder_name: &str) -> i64 {
         "voaacenc" => 1600,
         "fdkaacenc" => 2048,
         "avenc_aac" => 1024,
+        // Measured through the Audio Encoder block at 44.1 and 48 kHz, 64 and
+        // 192 kbps: PR #1777, `Build (macOS)` job 160252738728, GStreamer
+        // 1.28.10, faac 3.0.1.
+        "faac" => 1024,
         _ => 0,
     }
 }
@@ -56,6 +60,8 @@ mod tests {
         assert_eq!(encoder_delay_offset_ns("avenc_aac", 44_100), -23_219_954);
         assert_eq!(encoder_delay_offset_ns("voaacenc", 48_000), -33_333_333);
         assert_eq!(encoder_delay_offset_ns("fdkaacenc", 48_000), -42_666_666);
+        assert_eq!(encoder_delay_offset_ns("faac", 48_000), -21_333_333);
+        assert_eq!(encoder_delay_offset_ns("faac", 44_100), -23_219_954);
         assert_eq!(encoder_delay_offset_ns("avenc_aac", 0), 0);
         assert_eq!(encoder_delay_offset_ns("avenc_aac", -1), 0);
         assert_eq!(encoder_delay_offset_ns("opusenc", 48_000), 0);
