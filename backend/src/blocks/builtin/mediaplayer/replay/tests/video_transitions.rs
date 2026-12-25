@@ -107,8 +107,7 @@ fn play(root: &std::path::Path, clips: &str, rate: Option<&str>, layout_changes:
     );
     // An offline player has a group of its own.
     let flow_uuid = Uuid::parse_str(&flow_id).unwrap();
-    let timeline = timeline::get(flow_uuid, "@video")
-        .expect("the player's group");
+    let timeline = timeline::get(flow_uuid, "@video").expect("the player's group");
     let mut receiver = timeline.subscribe();
     pipeline.set_state(gst::State::Playing).unwrap();
     let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
@@ -450,9 +449,7 @@ fn each_side_of_a_mix_shows_its_own_frames_at_its_own_speed() {
     let flipped = "ball ! videoflip method=rotate-180";
     write_segments_with(root, "b", flipped, true, 2);
     let frames = |clips: String| play(root, &clips, None, false).frames;
-    let longer = frames(
-        r#"[{"in": "1800000001:0", "out": "1800000002:200000000"}]"#.into(),
-    );
+    let longer = frames(r#"[{"in": "1800000001:0", "out": "1800000002:200000000"}]"#.into());
     for k in 21..29 {
         assert!(longer[k].data != longer[k - 1].data, "a holds at {k}");
     }
@@ -525,8 +522,7 @@ fn video_transitions_leave_the_events_alone() {
         .count();
     assert_eq!(ended, 2, "{plain:?}");
     for kind in ["mix", "wipe", "fade_in", "fade_out", "v_fade"] {
-        let extra =
-            format!(r#", "video_transition": {{"type": "{kind}", "duration_ms": 400}}"#);
+        let extra = format!(r#", "video_transition": {{"type": "{kind}", "duration_ms": 400}}"#);
         let events = play(root, &clips(&extra), None, false).events;
         assert_eq!(events, plain, "{kind}");
     }
