@@ -1364,7 +1364,7 @@ pub(crate) mod tests {
             at_sink.load(Ordering::Relaxed),
             element_states(&pipeline)
         );
-        if frames != 51 {
+        if frames != 50 {
             // Said before the teardown, which may hang on a stalled element,
             // and past libtest's capture.
             let _ = writeln!(
@@ -1382,7 +1382,7 @@ pub(crate) mod tests {
         );
         // [1 s, 3 s) of 25p: 50 frames, then end of stream.
         assert_eq!(
-            frames, 51,
+            frames, 50,
             "frames that reached the flow's sink: ended by {ended} after {elapsed_ms} ms, \
              first PTS {first_pts:?}, last PTS {last_pts:?}, \
              bus warnings {warnings:?}, {stopped_at}"

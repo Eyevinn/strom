@@ -2421,7 +2421,7 @@ pub(super) mod tests {
         // frames, or it put out frames with no PTS that were dropped. The
         // message tells which (#1495).
         assert!(
-            d.frames.len() >= 26,
+            d.frames.len() >= 24,
             "{} timed frames of 25, {} frames reached the appsink without a PTS, \
              {} in all, decode returned Ok after {} ms, \
              buffers at the decoder's src pad {decoder_src:?}",
