@@ -403,10 +403,13 @@ fn build_track(
     track.install_probes();
     if kind == TrackKind::Video {
         // A codec change needs another parser and another file. The track is
-        // refused with a message and ended in the muxer (#931).
+        // refused with a message and taken out of the muxer's wait (#931).
         let refused_track = Arc::clone(&track);
+        let refused_mux = mux.downgrade();
         refuse_video_codec_change(&input, BLOCK_NAME, &track.label, move |_input| {
-            refused_track.end_in_muxer();
+            if let Some(mux) = refused_mux.upgrade() {
+                refused_track.release_from_muxer(&mux);
+            }
         });
     }
 

@@ -185,9 +185,7 @@ impl Track {
     }
 
     /// Take the track out of the recording: the muxer stops waiting for it and
-    /// its input drops what it is sent. Only for a track the muxer has had
-    /// nothing from. Once `isofmp4mux` has started, it goes on waiting for a
-    /// released pad and writes nothing more; use [`Track::end_in_muxer`].
+    /// its input drops what it is sent.
     pub fn release_from_muxer(&self, mux: &gst::Element) {
         self.retire();
         let Some(pad) = self
@@ -203,26 +201,6 @@ impl Track {
             let _ = peer.unlink(&pad);
         }
         mux.release_request_pad(&pad);
-    }
-
-    /// Take a track that has been recorded out of the recording: its input
-    /// drops what it is sent, and EOS ends its stream in the muxer, which keeps
-    /// the pad and writes the other tracks on. The EOS goes in at the queue,
-    /// behind what the track has already delivered.
-    pub fn end_in_muxer(&self) {
-        self.retire();
-        if !self.is_connected() {
-            return;
-        }
-        let Some(queue_sink) = self.queue.upgrade().and_then(|q| q.static_pad("sink")) else {
-            return;
-        };
-        if !queue_sink.send_event(gst::event::Eos::new()) {
-            warn!(
-                "Live Recorder: {} refused the EOS that would end its track — the recording may stall",
-                self.label
-            );
-        }
     }
 
     /// The input's drop and caps-query probes, and the queue's position probes.
