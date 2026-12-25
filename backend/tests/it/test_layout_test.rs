@@ -341,19 +341,19 @@ fn every_skip_reason_names_an_issue() {
 #[test]
 fn skip_reason_check_reads_the_reason() {
     let named = [
-        r#"common::skip_known_ci_failure(&["macos"], "panics (add_elst_info); twice, #1")"#,
-        r#"#[cfg_attr(target_os = "macos", ignore = "fails on the runner, #1")]"#,
+        r##"common::skip_known_ci_failure(&["macos"], "panics (add_elst_info); twice, #1")"##,
+        r##"#[cfg_attr(target_os = "macos", ignore = "fails on the runner, #1")]"##,
     ];
     for code in named {
         assert_eq!(skip_reasons(code), [(1, true)], "{code}");
     }
     let unnamed = [
-        r#"common::skip_known_ci_failure(&["macos"], "fails") // #1"#,
-        r#"common::skip_known_ci_failure(
+        r##"common::skip_known_ci_failure(&["macos"], "fails") // #1"##,
+        r##"common::skip_known_ci_failure(
             &["macos"],
             "fails",
-        ) { log("#1") }"#,
-        r#"#[cfg_attr(target_os = "macos", ignore)]"#,
+        ) { log("#1") }"##,
+        r##"#[cfg_attr(target_os = "macos", ignore)]"##,
     ];
     for code in unnamed {
         assert_eq!(skip_reasons(code), [(1, false)], "{code}");
