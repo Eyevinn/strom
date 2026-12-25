@@ -2009,15 +2009,32 @@ mod audio_pairs {
                     gst::PadProbeReturn::Ok
                 });
             }
-            let sink = gst::ElementFactory::make("fakesink").build().unwrap();
+            // `async=false`: tsdemux feeds every pad from one thread, so a
+            // sink that blocks it in preroll must not hold the pipeline back
+            // waiting for another pad's sink (#1755).
+            let sink = gst::ElementFactory::make("fakesink")
+                .property("async", false)
+                .build()
+                .unwrap();
             pipeline.add(&sink).unwrap();
             sink.sync_state_with_parent().unwrap();
             pad.link(&sink.static_pad("sink").unwrap()).unwrap();
         });
         pipeline.set_state(gst::State::Playing).unwrap();
         let ended = wait_for_eos(&pipeline, Duration::from_secs(10));
+        // Where each element stands, for a demux that hung.
+        let states: Vec<_> = pipeline
+            .children()
+            .iter()
+            .map(|e| (e.name(), e.current_state(), e.pending_state()))
+            .collect();
         pipeline.set_state(gst::State::Null).unwrap();
-        assert!(ended, "demuxing a segment never reached EOS");
+        assert!(
+            ended,
+            "demuxing a segment never reached EOS: found {:?}, states {:?}",
+            found.lock().unwrap(),
+            states
+        );
         let mut found = found.lock().unwrap().clone();
         found.sort();
         found
@@ -2188,7 +2205,13 @@ mod audio_pairs {
                 }
                 gst::PadProbeReturn::Ok
             });
-            let sink = gst::ElementFactory::make("fakesink").build().unwrap();
+            // `async=false`: qtdemux feeds every pad from one thread, so a
+            // sink that blocks it in preroll must not hold the pipeline back
+            // waiting for another pad's sink (#1755).
+            let sink = gst::ElementFactory::make("fakesink")
+                .property("async", false)
+                .build()
+                .unwrap();
             pipeline.add(&sink).unwrap();
             sink.sync_state_with_parent().unwrap();
             pad.link(&sink.static_pad("sink").unwrap()).unwrap();
