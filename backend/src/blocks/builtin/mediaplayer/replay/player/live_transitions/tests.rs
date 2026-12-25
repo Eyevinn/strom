@@ -22,6 +22,8 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -775,8 +777,10 @@ struct Played {
     out: Export,
     /// `item_started` and `ended`: the event, its ref and its `at`.
     events: Vec<(&'static str, Option<String>, ReplayInstant)>,
-    /// Late ticks and missed pictures while playing.
-    behind: u64,
+    /// Ticks the player's loop woke too late for, while playing.
+    late_ticks: u64,
+    /// Ticks with no picture for their time, while playing.
+    misses: u64,
 }
 
 impl Played {
@@ -785,6 +789,46 @@ impl Played {
         self.out.audio[(ms - 10) * 48..(ms + 10) * 48]
             .iter()
             .all(|v| v.is_finite())
+    }
+
+    /// Late ticks and missed pictures: above zero, the runner fell behind.
+    fn behind(&self) -> u64 {
+        self.late_ticks + self.misses
+    }
+
+    /// Each stretch no audio buffer brought, in samples from the tick play
+    /// started on, the end excluded.
+    fn gaps(&self) -> Vec<Range<usize>> {
+        let mut gaps: Vec<Range<usize>> = Vec::new();
+        for (i, v) in self.out.audio.iter().enumerate() {
+            if v.is_finite() {
+                continue;
+            }
+            match gaps.last_mut() {
+                Some(gap) if gap.end == i => gap.end += 1,
+                _ => gaps.push(i..i + 1),
+            }
+        }
+        gaps
+    }
+
+    /// What attempt `n` of [`play`] saw, to tell a slow runner from a fault in
+    /// playback (#1751).
+    fn report(&self, n: usize) -> String {
+        let ms = |sample: usize| sample as f64 / 48.0;
+        let gaps: Vec<String> = self
+            .gaps()
+            .into_iter()
+            .map(|gap| format!("{:.2}..{:.2}", ms(gap.start), ms(gap.end)))
+            .collect();
+        format!(
+            "attempt {}: behind={} (late_ticks={}, misses={}), audio gaps in ms after play: [{}]",
+            n,
+            self.behind(),
+            self.late_ticks,
+            self.misses,
+            gaps.join(", ")
+        )
     }
 }
 
@@ -877,14 +921,14 @@ fn play_once(root: &Path, extra: &serde_json::Value) -> Played {
         .unwrap()
         .block_on(tl.apply_reading(command(next)))
         .expect("cue_next");
-    let behind = || -> u64 {
+    // (late ticks, misses)
+    let behind = || -> (u64, u64) {
         tl.diagnostics()
             .angles
             .iter()
-            .map(|a| a.late_ticks + a.misses)
-            .sum()
+            .fold((0, 0), |(l, m), a| (l + a.late_ticks, m + a.misses))
     };
-    let behind_before = behind();
+    let (late_before, misses_before) = behind();
     let tick = 40_000_000;
     let play_rt = tick_rt(tl.now_rt() / tick + 10, 25, 1);
     tl.apply_at(command(serde_json::json!({"cmd": "play"})).command, play_rt)
@@ -942,7 +986,7 @@ fn play_once(root: &Path, extra: &serde_json::Value) -> Played {
             }
         }
     }
-    let behind = behind() - behind_before;
+    let (late_after, misses_after) = behind();
     pipeline.set_state(gst::State::Null).unwrap();
     bus.disconnect(handler);
     Played {
@@ -952,23 +996,64 @@ fn play_once(root: &Path, extra: &serde_json::Value) -> Played {
             peak,
         },
         events: seen,
-        behind,
+        late_ticks: late_after - late_before,
+        misses: misses_after - misses_before,
     }
 }
 
 /// [`play_once`], again while the runner fell behind or the audio read at
-/// `points` has a gap, three times at most.
+/// `points` has a gap, three times at most. An attempt that fell behind or has
+/// a gap anywhere is reported.
 fn play(root: &Path, extra: &serde_json::Value, points: &[usize]) -> Played {
-    let whole = |p: &Played| points.iter().all(|ms| p.has_audio_at(*ms));
-    let mut played = play_once(root, extra);
-    for _ in 0..2 {
-        if played.behind == 0 && whole(&played) {
-            break;
+    let mut attempts = Vec::new();
+    loop {
+        let played = play_once(root, extra);
+        let report = played.report(attempts.len() + 1);
+        if played.behind() > 0 || !played.gaps().is_empty() {
+            // Not `eprintln!`: libtest would keep it from a passing test's log.
+            writeln!(std::io::stderr(), "live playback {extra}, {report}").unwrap();
         }
-        played = play_once(root, extra);
+        attempts.push(report);
+        let missing: Vec<usize> = points
+            .iter()
+            .copied()
+            .filter(|ms| !played.has_audio_at(*ms))
+            .collect();
+        if (played.behind() == 0 && missing.is_empty()) || attempts.len() == 3 {
+            assert!(
+                missing.is_empty(),
+                "audio is missing at {:?} ms with {}\n{}",
+                missing,
+                extra,
+                attempts.join("\n")
+            );
+            return played;
+        }
     }
-    assert!(whole(&played), "audio is missing at {:?} ms", points);
-    played
+}
+
+/// The report of an attempt has its counts and each gap's start and end, one
+/// at the very end of what was played too.
+#[test]
+fn an_attempt_reports_where_its_audio_is_missing() {
+    let mut audio = vec![0.0; 480];
+    audio[48..72].fill(f32::NAN);
+    audio[432..].fill(f32::NAN);
+    let played = Played {
+        out: Export {
+            video: Vec::new(),
+            audio,
+            peak: 0.0,
+        },
+        events: Vec::new(),
+        late_ticks: 2,
+        misses: 1,
+    };
+    assert_eq!(
+        played.report(1),
+        "attempt 1: behind=3 (late_ticks=2, misses=1), \
+         audio gaps in ms after play: [1.00..1.50, 9.00..10.00]"
+    );
 }
 
 /// The same two clips of two sources give the same levels played and

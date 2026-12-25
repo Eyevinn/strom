@@ -739,7 +739,12 @@ pub(super) fn build_whepserversink(
 
     info!(
         "WHEP Output configured: endpoint_id='{}', internal_host={}, stun={:?}, turn={:?}, audio_tracks={}, video_tracks={}",
-        endpoint_id, host_addr, stun_server, turn_server, num_audio_tracks, num_video_tracks
+        endpoint_id,
+        host_addr,
+        stun_server,
+        turn_server.as_deref().map(crate::redact::url),
+        num_audio_tracks,
+        num_video_tracks
     );
 
     // Register WHEP endpoint with the build context

@@ -16,6 +16,11 @@
 //! counts the packets the publisher hands its network sink, those the session
 //! takes off the network and those on both sides of its jitterbuffer, and
 //! prints the jitterbuffer's statistics and both `webrtcbin`s' states.
+//!
+//! The packets have stopped between the publisher's `nicesink` and the
+//! session's `nicesrc` with both ends still connected, so a failing cycle also
+//! prints when each ICE agent and `webrtcbin` changed state, and each
+//! `webrtcbin`'s `get-stats`.
 
 use crate::common;
 use crate::common::bounded::{run_within, Progress};
@@ -323,6 +328,265 @@ impl Elements {
     }
 }
 
+/// The keys [`Timeline::silent`] looks for: what a cycle that gets video
+/// through has on both sides. A signal or property that is not there is noted
+/// under the same key, as absent. Gathering is left out: the session's can be
+/// over before its `webrtcbin` is watched.
+const ICE_EVENTS: [&str; 6] = [
+    "publisher webrtcbin ice-connection-state:",
+    "publisher NiceAgent component-state-changed:",
+    "publisher NiceAgent new-selected-pair:",
+    "session webrtcbin ice-connection-state:",
+    "session NiceAgent component-state-changed:",
+    "session NiceAgent new-selected-pair:",
+];
+
+/// The handlers connected for one element.
+struct Watched {
+    element: gst::glib::WeakRef<gst::Element>,
+    /// Whether the handlers are on the element's `agent`, not on the element.
+    on_agent: bool,
+    handlers: Vec<gst::glib::SignalHandlerId>,
+}
+
+/// What both `webrtcbin`s and their ICE agents reported during one cycle, with
+/// the time of each report. The handlers hold the text and nothing of
+/// GStreamer's.
+#[derive(Clone, Default)]
+struct Timeline {
+    lines: Arc<Mutex<Vec<String>>>,
+    watched: Arc<Mutex<Vec<Watched>>>,
+}
+
+/// Add `text` to `lines` with the time. Runs inside signal handlers, so it does
+/// not panic.
+fn note(lines: &Mutex<Vec<String>>, epoch: Instant, text: String) {
+    if let Ok(mut lines) = lines.lock() {
+        lines.push(format!("{} ms: {text}", epoch.elapsed().as_millis()));
+    }
+}
+
+/// The `guint` argument `index` of a signal, as text.
+fn number_arg(values: &[gst::glib::Value], index: usize) -> String {
+    values
+        .get(index)
+        .and_then(|value| value.get::<u32>().ok())
+        .map_or_else(|| "unreadable".to_string(), |number| number.to_string())
+}
+
+/// The string argument `index` of a signal.
+fn string_arg(values: &[gst::glib::Value], index: usize) -> String {
+    values
+        .get(index)
+        .and_then(|value| value.get::<String>().ok())
+        .unwrap_or_else(|| "unreadable".to_string())
+}
+
+/// The `NiceAgent` of a `nicesrc` or `nicesink`.
+fn agent_of(element: &gst::Element) -> Option<gst::glib::Object> {
+    element.find_property("agent")?;
+    element
+        .property_value("agent")
+        .get::<gst::glib::Object>()
+        .ok()
+}
+
+impl Timeline {
+    /// Note the ICE state changes of `webrtcbin`, once however often it is
+    /// given.
+    fn watch_webrtcbin(&self, epoch: Instant, side: &'static str, webrtcbin: &gst::Element) {
+        let mut watched = self.watched.lock().unwrap();
+        if watched
+            .iter()
+            .any(|w| !w.on_agent && w.element.upgrade().as_ref() == Some(webrtcbin))
+        {
+            return;
+        }
+        let mut handlers = Vec::new();
+        for property in ["ice-connection-state", "ice-gathering-state"] {
+            if webrtcbin.find_property(property).is_none() {
+                let text = format!("{side} webrtcbin {property}: absent");
+                note(&self.lines, epoch, text);
+                continue;
+            }
+            let lines = self.lines.clone();
+            handlers.push(
+                webrtcbin.connect_notify(Some(property), move |webrtcbin, _| {
+                    let value = property_text(webrtcbin, property);
+                    note(
+                        &lines,
+                        epoch,
+                        format!("{side} webrtcbin {property}: {value}"),
+                    );
+                }),
+            );
+            // A change made before the handler was there is not reported.
+            let value = property_text(webrtcbin, property);
+            let text = format!("{side} webrtcbin when watched, {property} is {value}");
+            note(&self.lines, epoch, text);
+        }
+        watched.push(Watched {
+            element: webrtcbin.downgrade(),
+            on_agent: false,
+            handlers,
+        });
+    }
+
+    /// Note the component states and selected pairs of the agent behind a
+    /// `nicesrc` or `nicesink`, once however many elements share it.
+    fn watch_agent(&self, epoch: Instant, side: &'static str, element: &gst::Element) {
+        if element.find_property("agent").is_none() {
+            for signal in ["component-state-changed", "new-selected-pair"] {
+                let text = format!("{side} NiceAgent {signal}: absent, no agent property");
+                note(&self.lines, epoch, text);
+            }
+            return;
+        }
+        let Some(agent) = agent_of(element) else {
+            let text = format!("{side} {}: no agent to watch", element.name());
+            note(&self.lines, epoch, text);
+            return;
+        };
+        let mut watched = self.watched.lock().unwrap();
+        let same_agent = |w: &Watched| {
+            let other = w.element.upgrade().and_then(|element| agent_of(&element));
+            w.on_agent && other.as_ref() == Some(&agent)
+        };
+        if watched.iter().any(same_agent) {
+            return;
+        }
+        let mut handlers = Vec::new();
+        for signal in ["component-state-changed", "new-selected-pair"] {
+            if gst::glib::subclass::signal::SignalId::lookup(signal, agent.type_()).is_none() {
+                let text = format!("{side} NiceAgent {signal}: absent");
+                note(&self.lines, epoch, text);
+                continue;
+            }
+            let lines = self.lines.clone();
+            handlers.push(agent.connect(signal, false, move |values| {
+                // The arguments after the agent: stream, component, and then
+                // the state or the two foundations of the pair.
+                let detail = if signal == "component-state-changed" {
+                    let state = number_arg(values, 3);
+                    let name = match state.as_str() {
+                        "0" => "disconnected",
+                        "1" => "gathering",
+                        "2" => "connecting",
+                        "3" => "connected",
+                        "4" => "ready",
+                        "5" => "failed",
+                        _ => "unknown",
+                    };
+                    format!("state {state} ({name})")
+                } else {
+                    format!(
+                        "local foundation {}, remote foundation {}",
+                        string_arg(values, 3),
+                        string_arg(values, 4)
+                    )
+                };
+                let text = format!(
+                    "{side} NiceAgent {signal}: stream {}, component {}, {detail}",
+                    number_arg(values, 1),
+                    number_arg(values, 2)
+                );
+                note(&lines, epoch, text);
+                None
+            }));
+        }
+        watched.push(Watched {
+            element: element.downgrade(),
+            on_agent: true,
+            handlers,
+        });
+    }
+
+    /// Disconnect every handler whose object is still there.
+    fn unwatch(&self) {
+        for watched in self.watched.lock().unwrap().drain(..) {
+            let Some(element) = watched.element.upgrade() else {
+                continue;
+            };
+            if !watched.on_agent {
+                for handler in watched.handlers {
+                    element.disconnect(handler);
+                }
+            } else if let Some(agent) = agent_of(&element) {
+                for handler in watched.handlers {
+                    agent.disconnect(handler);
+                }
+            }
+        }
+    }
+
+    /// The [`ICE_EVENTS`] nothing was noted for.
+    fn silent(&self) -> Vec<&'static str> {
+        let lines = self.lines.lock().unwrap();
+        ICE_EVENTS
+            .into_iter()
+            .filter(|key| !lines.iter().any(|line| line.contains(key)))
+            .collect()
+    }
+
+    fn report(&self) -> String {
+        let mut report = String::from("  ICE timeline:\n");
+        let lines = self.lines.lock().unwrap();
+        if lines.is_empty() {
+            report.push_str("    nothing noted\n");
+        }
+        for line in lines.iter() {
+            let _ = writeln!(report, "    {line}");
+        }
+        report
+    }
+}
+
+/// Every entry of `webrtcbin`'s `get-stats`, one line each: among them the
+/// transports, the candidate pairs, the local and remote candidates and the
+/// RTP streams with their packet and byte counts.
+fn webrtc_stats(side: &str, webrtcbin: &gst::Element) -> String {
+    if gst::glib::subclass::signal::SignalId::lookup("get-stats", webrtcbin.type_()).is_none() {
+        return format!("  {side} get-stats: absent\n");
+    }
+    let promise = gst::Promise::new();
+    let pad_none: Option<&gst::Pad> = None;
+    webrtcbin.emit_by_name::<()>("get-stats", &[&pad_none, &promise]);
+    // `wait` has no deadline of its own. Interrupting a promise that has its
+    // reply does nothing.
+    let interrupt = promise.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        interrupt.interrupt();
+    });
+    let result = promise.wait();
+    if !matches!(result, gst::PromiseResult::Replied) {
+        return format!("  {side} get-stats: no reply within 5 s ({result:?})\n");
+    }
+    let Some(reply) = promise.get_reply() else {
+        return format!("  {side} get-stats: empty reply\n");
+    };
+    let mut lines = format!("  {side} get-stats:\n");
+    let entries: Vec<gst::Structure> = reply
+        .iter()
+        .filter_map(|(_, value)| value.get::<gst::Structure>().ok())
+        .collect();
+    for entry in &entries {
+        let _ = writeln!(lines, "    {entry:?}");
+    }
+    // Say what this GStreamer version does not report.
+    for (what, field) in [
+        ("selected candidate pair", "local-candidate-id"),
+        ("local and remote candidates", "candidate-type"),
+        ("outbound RTP counts", "packets-sent"),
+        ("inbound RTP counts", "packets-received"),
+    ] {
+        if !entries.iter().any(|entry| entry.has_field(field)) {
+            let _ = writeln!(lines, "    {what}: absent (no entry has {field})");
+        }
+    }
+    lines
+}
+
 /// Call `f` on every element in `root`, now and as it grows. An element added
 /// may be a bin that already holds its children, so those are walked too. `f`
 /// may see an element more than once.
@@ -376,6 +640,7 @@ struct Stages {
     publisher_webrtcbins: Elements,
     session_webrtcbins: Elements,
     session_jitterbuffers: Elements,
+    timeline: Timeline,
 }
 
 impl Stages {
@@ -398,6 +663,7 @@ impl Stages {
             publisher_webrtcbins: Elements::default(),
             session_webrtcbins: Elements::default(),
             session_jitterbuffers: Elements::default(),
+            timeline: Timeline::default(),
         }
     }
 
@@ -425,18 +691,24 @@ impl Stages {
         let epoch = self.epoch;
         let wire_out = self.wire_out.clone();
         let webrtcbins = self.publisher_webrtcbins.clone();
+        let timeline = self.timeline.clone();
         whipclientsink.connect("consumer-pipeline-created", false, move |values| {
             let pipeline = values.get(2).and_then(|v| v.get::<gst::Pipeline>().ok())?;
             let wire_out = wire_out.clone();
             let webrtcbins = webrtcbins.clone();
+            let timeline = timeline.clone();
             for_each_element(pipeline.upcast_ref(), move |element| {
                 let Some(factory) = element.factory() else {
                     return;
                 };
                 if factory.name() == "nicesink" {
                     wire_out.watch_static(epoch, element, "sink");
+                    timeline.watch_agent(epoch, "publisher", element);
+                } else if factory.name() == "nicesrc" {
+                    timeline.watch_agent(epoch, "publisher", element);
                 } else if factory.name() == "webrtcbin" {
                     webrtcbins.add(element);
+                    timeline.watch_webrtcbin(epoch, "publisher", element);
                 }
             });
             None
@@ -493,12 +765,16 @@ impl Stages {
         let jitterbuffer_in = self.jitterbuffer_in.clone();
         let jitterbuffer_out = self.jitterbuffer_out.clone();
         let jitterbuffers = self.session_jitterbuffers.clone();
+        let timeline = self.timeline.clone();
         for_each_element(session.upcast_ref(), move |element| {
             let Some(factory) = element.factory() else {
                 return;
             };
             if factory.name() == "nicesrc" {
                 wire_in.watch_static(epoch, element, "src");
+                timeline.watch_agent(epoch, "session", element);
+            } else if factory.name() == "nicesink" {
+                timeline.watch_agent(epoch, "session", element);
             } else if factory.name() == "rtpjitterbuffer" {
                 jitterbuffer_in.watch_static(epoch, element, "sink");
                 jitterbuffer_out.watch_static(epoch, element, "src");
@@ -511,6 +787,7 @@ impl Stages {
                 continue;
             }
             self.session_webrtcbins.add(&element);
+            self.timeline.watch_webrtcbin(epoch, "session", &element);
             let webrtcbin = self.webrtcbin.clone();
             element.connect_pad_added(move |_, pad| {
                 if pad.direction() == gst::PadDirection::Src {
@@ -525,11 +802,13 @@ impl Stages {
         }
     }
 
-    /// Remove every probe, before the pipelines they are on are stopped.
+    /// Remove every probe and signal handler, before the pipelines they are on
+    /// are stopped.
     fn unwatch(&self) {
         for stage in self.all() {
             stage.unwatch();
         }
+        self.timeline.unwatch();
     }
 
     /// The connection states of both `webrtcbin`s and the statistics of the
@@ -571,13 +850,30 @@ impl Stages {
         lines
     }
 
-    /// The stages that counted nothing.
+    /// The `get-stats` of both `webrtcbin`s.
+    fn webrtc_stats(&self) -> String {
+        let mut lines = String::new();
+        for (side, webrtcbins) in [
+            ("publisher", &self.publisher_webrtcbins),
+            ("session", &self.session_webrtcbins),
+        ] {
+            for webrtcbin in webrtcbins.live() {
+                lines.push_str(&webrtc_stats(side, &webrtcbin));
+            }
+        }
+        lines
+    }
+
+    /// The stages that counted nothing, and the ICE events never noted.
     fn silent(&self) -> Vec<&'static str> {
-        self.all()
+        let mut silent: Vec<&'static str> = self
+            .all()
             .into_iter()
             .filter(|stage| stage.buffers.load(Ordering::Relaxed) == 0)
             .map(|stage| stage.name)
-            .collect()
+            .collect();
+        silent.extend(self.timeline.silent());
+        silent
     }
 }
 
@@ -608,6 +904,8 @@ fn stall_report(tap: &Tap, stages: &Stages, publisher: &gst::Pipeline, ended: &[
         let _ = writeln!(report, "  {}", stage.line());
     }
     report.push_str(&stages.properties());
+    report.push_str(&stages.timeline.report());
+    report.push_str(&stages.webrtc_stats());
     let _ = writeln!(
         report,
         "  publisher pipeline: {:?}, pending {:?}",
