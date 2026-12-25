@@ -17,7 +17,7 @@ async fn prores_4444_keeps_its_alpha() {
     if common::skip_known_ci_failure(
         &["macos", "linux"],
         "ProRes decode fails on the macOS runner (no VideoToolbox ProRes) \
-         and lands frames late on the loaded Linux runner",
+         and lands frames late on the loaded Linux runner, #1782, #1783",
     ) {
         return;
     }
@@ -51,7 +51,7 @@ async fn a_prores_clip_after_another_format_still_airs() {
     if common::skip_known_ci_failure(
         &["macos", "linux"],
         "ProRes decode fails on the macOS runner (no VideoToolbox ProRes) \
-         and lands frames late on the loaded Linux runner",
+         and lands frames late on the loaded Linux runner, #1782, #1783",
     ) {
         return;
     }
@@ -92,7 +92,7 @@ async fn another_format_after_a_prores_clip_still_airs() {
     if common::skip_known_ci_failure(
         &["macos", "linux"],
         "ProRes decode fails on the macOS runner (no VideoToolbox ProRes) \
-         and lands frames late on the loaded Linux runner",
+         and lands frames late on the loaded Linux runner, #1782, #1783",
     ) {
         return;
     }
@@ -134,7 +134,7 @@ async fn the_stinger_source_recovers_after_a_clip_a_consumer_refused() {
     if common::skip_known_ci_failure(
         &["macos", "linux"],
         "ProRes decode fails on the macOS runner (no VideoToolbox ProRes); \
-         the cut lands a few frames late on the Linux runner",
+         the cut lands a few frames late on the Linux runner, #1782, #1783",
     ) {
         return;
     }

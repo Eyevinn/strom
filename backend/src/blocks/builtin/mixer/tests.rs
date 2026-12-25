@@ -1535,7 +1535,7 @@ fn test_channel_keeps_feeding_aux_while_group_waits_for_its_consumer() {
 
 #[test]
 #[ignore = "fails on the Linux CI runner (aux silent in ~60% of intervals at 1.5 s and 2.5 s \
-            flow latency, queues in place) but passes on macOS; cause not yet understood"]
+            flow latency, queues in place) but passes on macOS; cause not yet understood, #1798"]
 fn test_channel_keeps_feeding_aux_while_monitor_waits_for_its_consumer() {
     // Monitor listens to the solo bus, which takes the channel's PFL and AFL
     // taps. Both taps carry audio whether or not they are switched on (the
