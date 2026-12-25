@@ -674,7 +674,7 @@ fn run(case: Case) {
     if common::skip_known_ci_failure(
         &["macos"],
         "the Live Recorder writes no file on the macOS runner (isofmp4mux with FFmpeg 9.1 AAC), \
-         #1334, #1636",
+         #1334",
     ) {
         return;
     }

@@ -139,7 +139,7 @@ async fn a_live_flow_into_srt_output_drops_no_frames_to_qos() {
         &["macos"],
         "the virtual macOS runner wakes timed waits 40 ms late on average and up to about \
          110 ms, so the live sources deliver late and the sinks drop frames to QoS whatever \
-         the pipeline latency",
+         the pipeline latency, #1784",
     ) {
         return;
     }
