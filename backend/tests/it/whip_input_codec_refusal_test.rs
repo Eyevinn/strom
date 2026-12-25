@@ -667,8 +667,8 @@ fn udp_sockets(table: &str, port: u32) -> Vec<String> {
 /// The sockets behind `ports`, what the UDP counters did since `at_start`, and
 /// how to read both.
 fn udp_report(ports: &[(&str, u32)], at_start: Option<&HashMap<String, u64>>) -> String {
-    let tables = ["/proc/net/udp", "/proc/net/udp6"]
-        .map(|path| (path, std::fs::read_to_string(path).ok()));
+    let tables =
+        ["/proc/net/udp", "/proc/net/udp6"].map(|path| (path, std::fs::read_to_string(path).ok()));
     let mut report = String::from("  UDP sockets of the local candidates:\n");
     for side in ["publisher", "session"] {
         if !ports.iter().any(|(of, _)| *of == side) {
