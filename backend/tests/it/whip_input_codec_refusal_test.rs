@@ -20,7 +20,10 @@
 //! The packets have stopped between the publisher's `nicesink` and the
 //! session's `nicesrc` with both ends still connected, so a failing cycle also
 //! prints when each ICE agent and `webrtcbin` changed state, and each
-//! `webrtcbin`'s `get-stats`.
+//! `webrtcbin`'s `get-stats`. It prints the kernel's view of the UDP socket of
+//! each agent's selected local candidate and what the `Udp:` counters did over
+//! the cycle, to tell whether the packets were sent, and whether a socket was
+//! there to take them.
 
 use crate::common;
 use crate::common::bounded::{run_within, Progress};
@@ -543,8 +546,13 @@ impl Timeline {
 
 /// Every entry of `webrtcbin`'s `get-stats`, one line each: among them the
 /// transports, the candidate pairs, the local and remote candidates and the
-/// RTP streams with their packet and byte counts.
-fn webrtc_stats(side: &str, webrtcbin: &gst::Element) -> String {
+/// RTP streams with their packet and byte counts. The port of each selected
+/// local candidate is added to `ports`.
+fn webrtc_stats(
+    side: &'static str,
+    webrtcbin: &gst::Element,
+    ports: &mut Vec<(&'static str, u32)>,
+) -> String {
     if gst::glib::subclass::signal::SignalId::lookup("get-stats", webrtcbin.type_()).is_none() {
         return format!("  {side} get-stats: absent\n");
     }
@@ -573,6 +581,11 @@ fn webrtc_stats(side: &str, webrtcbin: &gst::Element) -> String {
     for entry in &entries {
         let _ = writeln!(lines, "    {entry:?}");
     }
+    for port in local_ports(&entries) {
+        if !ports.contains(&(side, port)) {
+            ports.push((side, port));
+        }
+    }
     // Say what this GStreamer version does not report.
     for (what, field) in [
         ("selected candidate pair", "local-candidate-id"),
@@ -585,6 +598,129 @@ fn webrtc_stats(side: &str, webrtcbin: &gst::Element) -> String {
         }
     }
     lines
+}
+
+/// The ports of the local candidates in a selected pair, or of every local
+/// candidate if no pair names one.
+fn local_ports(entries: &[gst::Structure]) -> Vec<u32> {
+    let selected: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.name() == "candidate-pair")
+        .filter_map(|entry| entry.get::<String>("local-candidate-id").ok())
+        .collect();
+    let locals: Vec<(bool, u32)> = entries
+        .iter()
+        .filter(|entry| entry.name() == "local-candidate")
+        .filter_map(|entry| {
+            let port = entry.get::<u32>("port").ok()?;
+            let id = entry.get::<String>("id");
+            Some((id.is_ok_and(|id| selected.contains(&id)), port))
+        })
+        .collect();
+    let any_selected = locals.iter().any(|(is_selected, _)| *is_selected);
+    locals
+        .into_iter()
+        .filter(|(is_selected, _)| *is_selected || !any_selected)
+        .map(|(_, port)| port)
+        .collect()
+}
+
+/// The `Udp:` counters of `/proc/net/snmp`, by name. They count every IPv4 UDP
+/// socket in the network namespace. `None` where the file cannot be read.
+fn udp_counters() -> Option<HashMap<String, u64>> {
+    let snmp = std::fs::read_to_string("/proc/net/snmp").ok()?;
+    let mut lines = snmp.lines().filter_map(|line| line.strip_prefix("Udp:"));
+    let names = lines.next()?.split_whitespace();
+    let values = lines.next()?.split_whitespace();
+    Some(
+        names
+            .zip(values)
+            .filter_map(|(name, value)| Some((name.to_string(), value.parse().ok()?)))
+            .collect(),
+    )
+}
+
+/// The lines of `table`, the text of `/proc/net/udp` or `udp6`, for the sockets
+/// bound to `port`.
+fn udp_sockets(table: &str, port: u32) -> Vec<String> {
+    let suffix = format!(":{port:04X}");
+    let queue = |hex: Option<&str>| {
+        hex.and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .map_or_else(|| "absent".to_string(), |bytes| bytes.to_string())
+    };
+    table
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let local = fields.get(1).filter(|local| local.ends_with(&suffix))?;
+            let queues = fields.get(4).and_then(|field| field.split_once(':'));
+            Some(format!(
+                "local {local}: rx_queue {}, tx_queue {}, drops {}",
+                queue(queues.map(|(_, rx)| rx)),
+                queue(queues.map(|(tx, _)| tx)),
+                fields.get(12).copied().unwrap_or("absent")
+            ))
+        })
+        .collect()
+}
+
+/// The sockets behind `ports`, what the UDP counters did since `at_start`, and
+/// how to read both.
+fn udp_report(ports: &[(&str, u32)], at_start: Option<&HashMap<String, u64>>) -> String {
+    let tables = ["/proc/net/udp", "/proc/net/udp6"]
+        .map(|path| (path, std::fs::read_to_string(path).ok()));
+    let mut report = String::from("  UDP sockets of the local candidates:\n");
+    for side in ["publisher", "session"] {
+        if !ports.iter().any(|(of, _)| *of == side) {
+            let _ = writeln!(report, "    {side}: local candidate port absent");
+        }
+    }
+    for (side, port) in ports {
+        let _ = writeln!(report, "    {side}, port {port} ({port:04X}):");
+        let mut found = false;
+        for (path, table) in &tables {
+            let Some(table) = table else {
+                let _ = writeln!(report, "      {path}: absent");
+                continue;
+            };
+            for socket in udp_sockets(table, *port) {
+                found = true;
+                let _ = writeln!(report, "      {path}: {socket}");
+            }
+        }
+        if !found && tables.iter().any(|(_, table)| table.is_some()) {
+            report.push_str("      no socket\n");
+        }
+    }
+    report.push_str(
+        "  Udp: counters of /proc/net/snmp, change since the cycle started \
+         (process-wide at least: other tests run at the same time):\n",
+    );
+    let now = udp_counters();
+    for name in [
+        "InDatagrams",
+        "NoPorts",
+        "InErrors",
+        "RcvbufErrors",
+        "SndbufErrors",
+        "OutDatagrams",
+    ] {
+        let change = now
+            .as_ref()
+            .and_then(|now| now.get(name))
+            .zip(at_start.and_then(|then| then.get(name)))
+            .and_then(|(now, then)| now.checked_sub(*then));
+        let _ = match change {
+            Some(change) => writeln!(report, "    {name}: +{change}"),
+            None => writeln!(report, "    {name}: absent"),
+        };
+    }
+    report.push_str(
+        "  reading it: no socket, or NoPorts rising: the socket is gone or rebound; \
+         rx_queue full or drops rising: libnice stopped reading; \
+         SndbufErrors or tx_queue rising: sends are dropped\n",
+    );
+    report
 }
 
 /// Call `f` on every element in `root`, now and as it grows. An element added
@@ -641,6 +777,8 @@ struct Stages {
     session_webrtcbins: Elements,
     session_jitterbuffers: Elements,
     timeline: Timeline,
+    /// [`udp_counters`] when the cycle started.
+    udp_at_start: Option<HashMap<String, u64>>,
 }
 
 impl Stages {
@@ -664,6 +802,7 @@ impl Stages {
             session_webrtcbins: Elements::default(),
             session_jitterbuffers: Elements::default(),
             timeline: Timeline::default(),
+            udp_at_start: udp_counters(),
         }
     }
 
@@ -850,18 +989,20 @@ impl Stages {
         lines
     }
 
-    /// The `get-stats` of both `webrtcbin`s.
-    fn webrtc_stats(&self) -> String {
+    /// The `get-stats` of both `webrtcbin`s, and the ports of their selected
+    /// local candidates.
+    fn webrtc_stats(&self) -> (String, Vec<(&'static str, u32)>) {
         let mut lines = String::new();
+        let mut ports = Vec::new();
         for (side, webrtcbins) in [
             ("publisher", &self.publisher_webrtcbins),
             ("session", &self.session_webrtcbins),
         ] {
             for webrtcbin in webrtcbins.live() {
-                lines.push_str(&webrtc_stats(side, &webrtcbin));
+                lines.push_str(&webrtc_stats(side, &webrtcbin, &mut ports));
             }
         }
-        lines
+        (lines, ports)
     }
 
     /// The stages that counted nothing, and the ICE events never noted.
@@ -905,7 +1046,10 @@ fn stall_report(tap: &Tap, stages: &Stages, publisher: &gst::Pipeline, ended: &[
     }
     report.push_str(&stages.properties());
     report.push_str(&stages.timeline.report());
-    report.push_str(&stages.webrtc_stats());
+    let (stats, ports) = stages.webrtc_stats();
+    report.push_str(&stats);
+    // Read now, right after the stats that name the ports; printed last.
+    let udp = udp_report(&ports, stages.udp_at_start.as_ref());
     let _ = writeln!(
         report,
         "  publisher pipeline: {:?}, pending {:?}",
@@ -968,6 +1112,7 @@ fn stall_report(tap: &Tap, stages: &Stages, publisher: &gst::Pipeline, ended: &[
     for line in ended {
         let _ = writeln!(report, "  ended {line}");
     }
+    report.push_str(&udp);
     report
 }
 
