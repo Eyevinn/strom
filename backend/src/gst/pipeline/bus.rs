@@ -3,6 +3,7 @@ use super::PipelineManager;
 use crate::blocks::builtin::branch_guard::{contain_branch_of, contained_failure_from_details};
 use crate::blocks::builtin::whip::output::whipsink::in_rebuilt_session;
 use crate::gst::flow_error::identify_first_flow_error;
+use crate::redact;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
@@ -127,8 +128,11 @@ impl PipelineManager {
                         return;
                     }
 
-                    let error_msg = err.error().to_string();
-                    let debug_info = err.debug();
+                    // GStreamer may quote a URI with its passphrase or key.
+                    // `text` does not panic, which would abort the process
+                    // here (ADR-003).
+                    let error_msg = redact::text(&err.error().to_string()).into_owned();
+                    let debug_info = err.debug().map(|d| redact::text(&d).into_owned());
                     let source = err.src().map(|s| s.name().to_string());
 
                     // An error from a WHIP Output session the reconnect supervisor
@@ -248,6 +252,11 @@ impl PipelineManager {
                         warning_msg
                     };
 
+                    // Masked only here: the gate and the diagnosis read the
+                    // texts as GStreamer wrote them.
+                    let warning_msg = redact::text(&warning_msg).into_owned();
+                    let debug_info = debug_info.map(|d| redact::text(&d).into_owned());
+
                     warn!(
                         "Pipeline warning in flow '{}': {} (debug: {:?}, source: {:?})",
                         flow_name, warning_msg, debug_info, source
@@ -261,7 +270,7 @@ impl PipelineManager {
                     });
                 }
                 MessageView::Info(inf) => {
-                    let info_msg = inf.error().to_string();
+                    let info_msg = redact::text(&inf.error().to_string()).into_owned();
                     let source = inf.src().map(|s| s.name().to_string());
 
                     info!(
