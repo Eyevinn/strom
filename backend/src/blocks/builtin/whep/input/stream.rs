@@ -1086,7 +1086,25 @@ mod tests {
             },
         );
         let bus = out.pipeline.bus().unwrap();
-        while bus.pop().is_some() {}
+        // The bus's errors and warnings, for the timeout report (#1832).
+        let faults = std::cell::RefCell::new(Vec::new());
+        let keep_fault = |msg: &gst::Message| {
+            let (kind, error, detail) = match msg.view() {
+                gst::MessageView::Error(e) => ("error", e.error(), e.debug()),
+                gst::MessageView::Warning(w) => ("warning", w.error(), w.debug()),
+                _ => return,
+            };
+            let from = msg
+                .src()
+                .map(|s| s.path_string().to_string())
+                .unwrap_or_default();
+            faults
+                .borrow_mut()
+                .push(format!("bus {kind} from {from}: {error} ({detail:?})"));
+        };
+        while let Some(msg) = bus.pop() {
+            keep_fault(&msg);
+        }
 
         let pad = expose(&bin, &tee);
         out.connect(&bin, &pad, 0);
@@ -1104,6 +1122,7 @@ mod tests {
         let seen = std::cell::RefCell::new(Vec::new());
         let drain = || {
             while let Some(msg) = bus.pop() {
+                keep_fault(&msg);
                 if let gst::MessageView::StateChanged(sc) = msg.view() {
                     let from_pipeline = msg.src() == Some(out.pipeline.upcast_ref::<gst::Object>());
                     if from_pipeline {
@@ -1139,10 +1158,26 @@ mod tests {
                     None => "not in the pipeline".into(),
                 };
                 let (_, current, pending) = out.pipeline.state(gst::ClockTime::ZERO);
+                let (_, source, source_pending) = src.state(gst::ClockTime::ZERO);
+                let pad_caps = pad
+                    .current_caps()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "none".into());
+                let faults = faults.borrow();
+                let faults = if faults.is_empty() {
+                    "no error or warning on the bus".to_string()
+                } else {
+                    faults.join("\n")
+                };
                 format!(
                     "decodebin: {decodebin}\n\
+                     new pad {}: caps {pad_caps}, linked {}\n\
+                     audiotestsrc: state {source:?}, pending {source_pending:?}\n\
                      pipeline: state {current:?}, pending {pending:?}\n\
-                     pipeline state changes since the flow played: {:?}",
+                     pipeline state changes since the flow played: {:?}\n\
+                     {faults}",
+                    pad.name(),
+                    pad.is_linked(),
                     seen.borrow()
                 )
             },
