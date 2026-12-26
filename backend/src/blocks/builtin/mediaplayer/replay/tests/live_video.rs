@@ -23,6 +23,7 @@ fn a_running_player_mixes_into_a_queued_clip() {
     ]);
     let built = build("mix_test", &props, SessionThreadConfig::new()).unwrap();
     let pipeline = gst::Pipeline::new();
+    crate::gst::thread_priority::reset_streaming_threads(&pipeline);
     let mut elements = HashMap::new();
     for (id, e) in &built.elements {
         pipeline.add(e).unwrap();
