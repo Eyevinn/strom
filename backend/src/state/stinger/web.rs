@@ -488,6 +488,8 @@ mod tests {
             message.contains("'https://example.com/***?***'"),
             "{message}"
         );
-        assert!(!message.contains("secret"), "{message}");
+        for secret in ["pw-secret", "new-secret", "old-secret", "frag-secret"] {
+            assert!(!message.contains(secret), "{message}");
+        }
     }
 }

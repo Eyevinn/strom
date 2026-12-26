@@ -65,9 +65,7 @@ fn cefsrc_available() -> bool {
         !required,
         "STROM_REQUIRE_CEF is set but the cefsrc element is not installed (check GST_PLUGIN_PATH)"
     );
-    common::skip_notice(
-        "SKIP: cefsrc not installed (set STROM_REQUIRE_CEF=1 to fail instead)",
-    );
+    common::skip_notice("SKIP: cefsrc not installed (set STROM_REQUIRE_CEF=1 to fail instead)");
     false
 }
 
