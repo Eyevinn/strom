@@ -281,12 +281,6 @@ async fn removing_the_cued_clip_parks_its_successor() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_take_owns_its_clip_source() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the stinger suite fails on the macOS runner, #1779",
-    ) {
-        return;
-    }
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -573,12 +567,6 @@ async fn a_cue_loads_a_parked_clip_rewritten_on_disk() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_clip_that_cannot_seek_plays_on_every_take() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the stinger suite fails on the macOS runner, #1779",
-    ) {
-        return;
-    }
     let mut needed = CODEC_ELEMENTS.to_vec();
     needed.extend(["souphttpsrc", "matroskamux", "matroskademux"]);
     if !common::plugins_available(&needed) {

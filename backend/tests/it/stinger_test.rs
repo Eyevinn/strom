@@ -19,12 +19,6 @@ use strom_types::stinger::{StingerLayout, StingerVariant};
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn gpu_stingers_land_frame_accurately() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the stinger suite fails on the macOS runner, #1779",
-    ) {
-        return;
-    }
     if !common::gl_available(GL_ELEMENTS) || !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -178,12 +172,6 @@ async fn gpu_stingers_land_frame_accurately() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn cpu_stingers_play_classic() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the stinger suite fails on the macOS runner, #1779",
-    ) {
-        return;
-    }
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -323,12 +311,6 @@ async fn fade_to_black_waits_for_a_stinger() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_take_plays_with_no_park_probe_on_its_path() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the stinger suite fails on the macOS runner, #1779",
-    ) {
-        return;
-    }
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -372,12 +354,6 @@ async fn a_take_plays_with_no_park_probe_on_its_path() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_clip_that_delivers_no_frame_is_loaded_again() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the stinger suite fails on the macOS runner, #1779",
-    ) {
-        return;
-    }
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -410,12 +386,6 @@ async fn a_clip_that_delivers_no_frame_is_loaded_again() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn stopping_mid_take_releases_the_pipeline() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the stinger suite fails on the macOS runner, #1779",
-    ) {
-        return;
-    }
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -459,12 +429,6 @@ async fn stopping_mid_take_releases_the_pipeline() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_take_outlived_by_a_restart_leaves_the_new_run_alone() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the stinger suite fails on the macOS runner, #1779",
-    ) {
-        return;
-    }
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -762,12 +726,6 @@ async fn a_clip_that_will_not_play_still_changes_the_program() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_clip_with_early_audio_lands_its_first_video_frame_on_the_take() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the stinger suite fails on the macOS runner, #1779",
-    ) {
-        return;
-    }
     if !common::plugins_available(CODEC_ELEMENTS)
         || !common::plugins_available(&["audiotestsrc", "fakesink"])
     {
