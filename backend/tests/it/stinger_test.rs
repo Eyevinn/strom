@@ -429,9 +429,10 @@ async fn stopping_mid_take_releases_the_pipeline() {
     r.stop().await;
 }
 
-/// A take whose request is dropped while it cues its clip (the client went
-/// away) still finishes and frees the mixer: it completes, and the next take
-/// runs.
+/// A take whose request is dropped while it holds the mixer (the client went
+/// away) still finishes and frees it: it completes, and the next take runs.
+/// The request is dropped with the take held after its cue, just before it
+/// programs the mixer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
@@ -448,15 +449,26 @@ async fn a_dropped_take_request_still_frees_the_mixer() {
     let r = start("dropped", "cpu").await;
     let mut events = r.state.events().subscribe();
     // Clip 1 is not the parked one, so its take cues it first.
-    let dropped = tokio::time::timeout(
-        std::time::Duration::from_millis(1),
-        r.state.stinger_take(&r.flow_id, &r.mixer(), Some(1), None),
-    )
-    .await;
+    strom::state::hold_takes_for_tests(r.flow_id, true);
+    let request = {
+        let (state, flow, mixer) = (r.state.clone(), r.flow_id, r.mixer());
+        tokio::spawn(async move { state.stinger_take(&flow, &mixer, Some(1), None).await })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while strom::state::takes_held_for_tests(r.flow_id) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the take never got there"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    request.abort();
+    let ended = bounded("the dropped request", request).await;
     assert!(
-        dropped.is_err(),
-        "the take must still be cueing its clip at 1 ms"
+        ended.is_err_and(|e| e.is_cancelled()),
+        "the request must be dropped while its take is held"
     );
+    strom::state::hold_takes_for_tests(r.flow_id, false);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         match tokio::time::timeout_at(deadline.into(), events.recv()).await {
