@@ -139,6 +139,7 @@ impl Play {
             line: AudioLine {
                 region: Some(region),
                 next,
+                out: Some(region.end),
                 ends_at,
             },
         }
@@ -293,6 +294,7 @@ fn cue_tick(n: i64, rt: i64, speed: f64, r: Region) -> VideoTick {
         line: AudioLine {
             region: Some(r),
             next: None,
+            out: Some(r.end),
             ends_at: (speed > 0.0 && n < CLIP).then(|| rt + (CLIP - n) * FRAME),
         },
     }

@@ -205,7 +205,7 @@ With the feature `video_transitions`, `cue_next` takes a `video_transition` (the
 - A cued clip that waits shows its first picture; its `video_fade_in` starts on `play`.
 - `video_fade_out` is used when nothing is queued behind the clip, and not with `end_action: loop`. The colour is held while the clip is held at its `out`; `end_action: live` cuts to live.
 - A pause holds the picture and `play` goes on with the transition.
-- A `seek`, a new `cue`, another speed, a source switch or removing the queued clip ends a transition with a cut. Queuing the same clip and transition in its place (`replace: true`) does not interrupt it.
+- A `seek`, a new `cue`, another speed, a source switch or removing the queued clip ends a transition with a cut. Queuing the same clip and transition in its place (`replace: true`) does not interrupt it. None starts while a `ramp` is changing the speed.
 - The pictures a transition needs are read ahead of the boundary. The transition is shortened when the recording has too little media beyond the clip's points or the read is late, and is a cut with none, or when the incoming clip has no picture in time.
 - A group that follows another cuts.
 

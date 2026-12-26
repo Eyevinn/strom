@@ -405,6 +405,8 @@ impl LiveShaper {
         let next = t.line.next.as_ref()?;
         let spec = next.video_transition.as_ref()?;
         let ends_at = t.line.ends_at?;
+        // Not from the speed: a ramp would move it on every tick.
+        let end_tai = t.line.out?;
         let (on, od) = t.rate;
         let len = frames_of_ms(spec.duration_ms, on, od);
         if t.switching
@@ -420,7 +422,7 @@ impl LiveShaper {
         let lead = READ_LEAD_S * on as i64 / od.max(1) as i64;
         (frame < 0 && -frame <= len + lead).then(|| Need {
             next: Arc::clone(next),
-            end_tai: t.tai + (t.speed * (ends_at - t.rt) as f64).round() as i64,
+            end_tai,
             frame,
             len,
         })
@@ -497,6 +499,14 @@ struct Request {
     held: Option<(Edge, Edge)>,
     /// The transition is planned, or is a cut.
     decided: bool,
+    /// Set when the request is dropped, so that its thread stops early.
+    given_up: Arc<AtomicBool>,
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.given_up.store(true, Ordering::Relaxed);
+    }
 }
 
 /// The shaper of a playing player, the reading of the pictures it needs and
@@ -506,6 +516,8 @@ pub(super) struct LiveVideo {
     shaper: LiveShaper,
     request: Option<Request>,
     gl: Option<GlBlender>,
+    /// The speed on the tick before.
+    speed: f64,
 }
 
 impl LiveVideo {
@@ -545,12 +557,30 @@ impl LiveVideo {
     }
 
     fn read_ahead(&mut self, player: &Arc<ReplayPlayer>, t: &VideoTick, caps: &gst::Caps) {
+        self.plan_ahead(
+            t,
+            // The source of the clip playing: the one shown.
+            || player.current().uri.clone(),
+            |gl, request| Self::ask(gl, player, request, t, caps),
+        );
+    }
+
+    /// Ask for the pictures of the transition ahead with `ask`, once, and plan
+    /// it with what has come. Nothing is planned while the speed is changing:
+    /// the next change would end it with a cut.
+    fn plan_ahead(
+        &mut self,
+        t: &VideoTick,
+        out_uri: impl FnOnce() -> Option<String>,
+        mut ask: impl FnMut(Option<&GlBlender>, &mut Request),
+    ) {
+        let steady = (t.speed - self.speed).abs() < 1e-9;
+        self.speed = t.speed;
         let Some(need) = self.shaper.need(t) else {
             self.request = None;
             return;
         };
-        // The source of the clip playing: the one shown.
-        let Some(out_uri) = player.current().uri.clone() else {
+        let Some(out_uri) = out_uri() else {
             return;
         };
         let same = self.request.as_ref().is_some_and(|r| {
@@ -566,8 +596,9 @@ impl LiveVideo {
                 reading: None,
                 held: None,
                 decided: false,
+                given_up: Arc::default(),
             };
-            self.ask(player, &mut request, t, caps);
+            ask(self.gl.as_ref(), &mut request);
             self.request = Some(request);
         }
         let Some(mut r) = self.request.take() else {
@@ -594,12 +625,13 @@ impl LiveVideo {
                     && i.pictures.media_frames(i.at, false, next_step) > need.len
             });
             let due = -need.frame <= need.len + (t.rate.0 / t.rate.1.max(1) / 5) as i64;
-            if let Some((outgoing, incoming)) = r.held.as_ref().filter(|_| complete || due) {
+            let now = steady && (complete || due);
+            if let Some((outgoing, incoming)) = r.held.as_ref().filter(|_| now) {
                 self.shaper.plan(t, &need, outgoing, incoming);
                 r.decided = true;
             } else if !complete && r.reading.is_none() && t.rt - r.asked_rt >= RETRY_NS {
                 r.asked_rt = t.rt;
-                self.ask(player, &mut r, t, caps);
+                ask(self.gl.as_ref(), &mut r);
             }
         }
         self.request = Some(r);
@@ -607,7 +639,7 @@ impl LiveVideo {
 
     /// Read the pictures of `request` on a thread of its own.
     fn ask(
-        &self,
+        gl: Option<&GlBlender>,
         player: &Arc<ReplayPlayer>,
         request: &mut Request,
         t: &VideoTick,
@@ -625,8 +657,9 @@ impl LiveVideo {
             t.period_ns() * request.need.next.speed,
         );
         let end_tai = request.need.end_tai;
-        let need_gl = self.gl.as_ref().is_none_or(|g| !g.takes(caps));
+        let need_gl = gl.is_none_or(|g| !g.takes(caps));
         let caps = caps.clone();
+        let given_up = Arc::clone(&request.given_up);
         let job = move || -> Result<Read, Option<String>> {
             let in_uri = need
                 .next
@@ -634,7 +667,15 @@ impl LiveVideo {
                 .map_or(out_uri.as_str(), |s| s.uri.as_str());
             // One frame more than a transition can reach, each way.
             let reach = |step: f64| (step * (need.len + 1) as f64).ceil() as i64;
+            // `None`, as for a stopping player: nothing to say about it.
+            let wanted = || -> Result<(), Option<String>> {
+                if given_up.load(Ordering::Relaxed) {
+                    return Err(None);
+                }
+                Ok(())
+            };
             let read = |uri: &str, tai: i64, step: f64| -> Result<Edge, Option<String>> {
+                wanted()?;
                 let source = player.edge_source(open.as_ref(), uri)?;
                 let at = tai.saturating_sub(source.offset_ns());
                 let pictures =
@@ -643,6 +684,7 @@ impl LiveVideo {
             };
             let outgoing = read(&out_uri, end_tai, out_step)?;
             let incoming = read(in_uri, need.next.start, in_step)?;
+            wanted()?;
             let memory = caps_memory(&caps);
             let mut gl = None;
             if need_gl && memory != FrameMemory::System {
@@ -677,7 +719,7 @@ impl LiveVideo {
             .name("replay-video-transition".into())
             .spawn(move || {
                 let answer = job().map_err(|e| {
-                    // `None`: the player is stopping.
+                    // `None`: the player is stopping, or the request is gone.
                     if let Some(e) = e {
                         warn!(
                             "Replay: no pictures read for a transition into queued clip {}: {}",

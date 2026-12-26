@@ -38,6 +38,9 @@ pub struct AudioLine {
     pub region: Option<Region>,
     /// The clip queued next.
     pub next: Option<Arc<QueueItem>>,
+    /// Where the cue's play ends: its out, or the end of media that no longer
+    /// grows before it.
+    pub out: Option<i64>,
     /// The running time at which the cue's play reaches its out, when it does
     /// so within [`AHEAD_NS`].
     pub ends_at: Option<i64>,
@@ -237,21 +240,20 @@ impl ReplayTimeline {
         }
         let b = self.bounds()?;
         let a = lock(&self.anchor);
-        let ends_at = a.region.and_then(|r| {
+        let out = a.region.map(|r| {
             let grows = r.end > b.end && self.growing(&b);
             let end = if grows { r.end } else { r.end.min(b.end) };
+            end.max(r.start.max(b.start) + 1)
+        });
+        let ends_at = out.and_then(|end| {
             let from = a.tai.unwrap_or(b.start);
-            crossing(
-                &a,
-                rt.saturating_add(AHEAD_NS),
-                from,
-                end.max(r.start.max(b.start) + 1),
-            )
+            crossing(&a, rt.saturating_add(AHEAD_NS), from, end)
         });
         let next = lock(&self.queue).items.front().cloned();
         Some(AudioLine {
             region: a.region,
             next,
+            out,
             ends_at,
         })
     }
