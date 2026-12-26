@@ -745,12 +745,7 @@ fn abort_prints_the_backtrace_of_the_aborting_thread() {
     const CHILD_DEADLINE: Duration = Duration::from_secs(120);
 
     let mut child = Command::new(std::env::current_exe().expect("path of this test binary"))
-        .args([
-            "abort_child",
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+        .args(["abort_child", "--exact", "--nocapture", "--test-threads=1"])
         .env(ABORT_CHILD_ENV, "1")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
