@@ -1,0 +1,741 @@
+//! Playback: the video transitions between queued clips, and the video
+//! fade-in and fade-out of a cue, on the tick thread.
+//!
+//! The model and the blend are those of an export ([`super::video`]): the same
+//! [`Window`], with the boundary at frame 0, and the same pictures. The frame
+//! of a tick follows from the cursor, not from a count of ticks, so a pause
+//! holds the picture and play goes on from it.
+//!
+//! The pictures the player does not show by itself (the incoming clip's before
+//! its In, the outgoing one's after its Out) are decoded ahead of the boundary
+//! on a thread of its own, where the GL blender is also made for pictures in
+//! device memory. A transition is shortened when they come late, and is a cut
+//! when they do not come at all.
+
+use super::transitions::clip_ticks;
+use super::video::{blend_pictures, caps_memory, Pictures};
+use super::*;
+use crate::blocks::builtin::mediaplayer::replay::timeline::{AudioLine, EndAction, QueueItem};
+use crate::blocks::builtin::mediaplayer::replay::video_gl::GlBlender;
+use crate::blocks::builtin::mediaplayer::replay::video_transition::{
+    frames_of_ms, Blend, Composite, Room, VideoFade, Window,
+};
+use strom_types::replay::ReplayVideoTransitionType;
+
+/// How far the cursor may be from where play would have taken it.
+const TOLERANCE_NS: f64 = 5_000_000.0;
+/// How long before the earliest frame a transition can change its pictures
+/// are read.
+const READ_LEAD_S: i64 = 3;
+/// The time between two reads of a recording that is still short.
+const RETRY_NS: i64 = 250_000_000;
+
+/// The group as this tick's picture sees it.
+pub(super) struct VideoTick {
+    /// The tick's running time.
+    pub rt: i64,
+    /// Ticks per second, `num / den`.
+    pub rate: (u32, u32),
+    /// The group's time at `rt`.
+    pub tai: i64,
+    pub speed: f64,
+    /// The queued clip playing (0: none).
+    pub seq: u64,
+    /// A switch of source is under way.
+    pub switching: bool,
+    /// The source shown has the picture of this tick.
+    pub has_picture: bool,
+    pub line: AudioLine,
+}
+
+impl VideoTick {
+    fn period_ns(&self) -> f64 {
+        self.rate.1 as f64 * 1e9 / self.rate.0.max(1) as f64
+    }
+
+    /// The whole output frames play at `speed` takes for `ns` of media.
+    fn frames(&self, ns: i64, speed: f64) -> i64 {
+        (ns as f64 / (speed * self.period_ns()) + 0.01).floor() as i64
+    }
+
+    /// The frame of this tick counted from the first tick at or after
+    /// `ends_at`: negative before it.
+    fn to_end(&self, ends_at: i64) -> i64 {
+        -(((ends_at - self.rt) as f64 / self.period_ns() - 0.01).ceil() as i64)
+    }
+
+    /// Whether the cursor is where play (or a pause) since `seen`, a running
+    /// time and the group's time then, would have it: no seek between.
+    fn follows(&self, seen: (i64, i64), speed: f64) -> bool {
+        let moved = (self.tai - seen.1) as f64;
+        let furthest = speed * (self.rt - seen.0) as f64 + TOLERANCE_NS;
+        (-TOLERANCE_NS..=furthest).contains(&moved)
+    }
+
+    /// Whether the speed is `speed`, or a pause.
+    fn at_speed(&self, speed: f64) -> bool {
+        self.speed == 0.0 || (self.speed - speed).abs() < 1e-9
+    }
+}
+
+/// Whether `b` in place of `a` leaves a video transition as it is.
+fn same_video(a: &QueueItem, b: &QueueItem) -> bool {
+    let uri = |i: &QueueItem| i.source.as_ref().map(|(k, s)| (k.clone(), s.uri.clone()));
+    a.start == b.start
+        && a.end == b.end
+        && a.speed == b.speed
+        && a.video_transition == b.video_transition
+        && uri(a) == uri(b)
+}
+
+/// The pictures read of one side of a boundary, and the source time there.
+#[derive(Clone)]
+pub(super) struct Edge {
+    pub pictures: Pictures,
+    pub at: i64,
+}
+
+/// One planned transition.
+struct Join {
+    /// Boundary at frame 0.
+    window: Window,
+    next: Arc<QueueItem>,
+    /// The queued clip it leaves (0: a cue).
+    from: u64,
+    /// The outgoing clip's out, and the source position play reaches it at.
+    out_end: i64,
+    end_tai: i64,
+    out_speed: f64,
+    /// Running time from the out being reached to the boundary's tick.
+    phase: f64,
+    outgoing: Edge,
+    incoming: Edge,
+    /// The frame of the latest tick, and that tick.
+    frame: i64,
+    seen: (i64, i64),
+    /// The incoming clip plays.
+    crossed: bool,
+}
+
+impl Join {
+    /// Take this tick; `false` when the transition is over, or play left it
+    /// (a seek, another cue or speed, the queued clip removed, a source that
+    /// has no picture): a cut.
+    fn follow(&mut self, t: &VideoTick) -> bool {
+        if t.switching {
+            return false;
+        }
+        let crossing = !self.crossed && t.seq == self.next.seq;
+        self.crossed |= crossing;
+        let (seq, speed) = if self.crossed {
+            (self.next.seq, self.next.speed)
+        } else {
+            (self.from, self.out_speed)
+        };
+        if t.seq != seq || !t.at_speed(speed) || (!crossing && !t.follows(self.seen, speed)) {
+            return false;
+        }
+        let Some(region) = t.line.region else {
+            return false;
+        };
+        if self.crossed {
+            if !t.has_picture {
+                return false;
+            }
+            self.frame = t.frames(t.tai - region.start, speed);
+        } else {
+            let Some(next) = t.line.next.as_ref().filter(|n| same_video(n, &self.next)) else {
+                return false;
+            };
+            // Replaced by the same clip: it is the one to come.
+            self.next = Arc::clone(next);
+            if region.end != self.out_end {
+                return false;
+            }
+            if t.speed != 0.0 {
+                let Some(ends_at) = t.line.ends_at else {
+                    return false;
+                };
+                let end = t.tai as f64 + t.speed * (ends_at - t.rt) as f64;
+                if (end - self.end_tai as f64).abs() > TOLERANCE_NS {
+                    return false;
+                }
+                self.frame = t.to_end(ends_at);
+            }
+        }
+        self.seen = (t.rt, t.tai);
+        self.frame < self.window.end
+    }
+
+    /// The picture of the clip the player does not show on this frame.
+    fn other(&self, period_ns: f64) -> Option<gst::Buffer> {
+        let from_boundary = self.frame as f64 * period_ns + self.phase;
+        let (edge, speed) = if self.frame >= 0 {
+            (&self.outgoing, self.out_speed)
+        } else {
+            (&self.incoming, self.next.speed)
+        };
+        edge.pictures
+            .at(edge.at + (speed * from_boundary).round() as i64)
+    }
+}
+
+/// A fade of a cue that has begun.
+struct Faded {
+    fade: VideoFade,
+    /// The clip's in (fade-in) or out (fade-out).
+    anchor: i64,
+    /// The source position at which play reaches the out (fade-out).
+    end_tai: i64,
+    speed: f64,
+    frame: i64,
+    seen: (i64, i64),
+}
+
+/// What the picture of one tick is made of.
+#[derive(Default)]
+pub(super) struct Shape {
+    pub op: Composite,
+    /// The clip the player does not show, when `op` needs it.
+    pub other: Option<gst::Buffer>,
+    /// The picture shown is the incoming clip's.
+    pub incoming_shown: bool,
+}
+
+/// Which pictures a transition needs.
+#[derive(Clone)]
+pub(super) struct Need {
+    pub next: Arc<QueueItem>,
+    /// The source position of the outgoing clip's out.
+    pub end_tai: i64,
+    /// The frame of this tick, counted from the boundary.
+    pub frame: i64,
+    /// The transition's length in output frames.
+    pub len: i64,
+}
+
+/// The video transitions and fades of playback.
+#[derive(Default)]
+pub(super) struct LiveShaper {
+    joins: Vec<Join>,
+    fade_in: Option<Faded>,
+    fade_out: Option<Faded>,
+    /// A clip (its number and in) and the frames from its in that its fade-in
+    /// or the transition into it take.
+    done: (u64, i64, i64),
+}
+
+impl LiveShaper {
+    /// Take this tick, and say what its picture is made of.
+    pub(super) fn tick(&mut self, t: &VideoTick) -> Shape {
+        let mut i = 0;
+        while i < self.joins.len() {
+            let j = &mut self.joins[i];
+            if j.follow(t) {
+                if let Some(r) = t.line.region.filter(|_| j.crossed) {
+                    self.done = (j.next.seq, r.start, j.window.end);
+                }
+                i += 1;
+            } else {
+                self.joins.remove(i);
+            }
+        }
+        self.tick_fade_in(t);
+        self.tick_fade_out(t);
+        let mut shape = Shape::default();
+        let join = self
+            .joins
+            .iter()
+            .find_map(|j| j.window.composite(j.frame).map(|op| (j, op)));
+        if let Some((j, op)) = join {
+            let incoming_shown = j.frame >= 0;
+            let need = op.blend.is_some() || op.incoming != incoming_shown;
+            let other = need.then(|| j.other(t.period_ns())).flatten();
+            if !need || other.is_some() {
+                shape = Shape {
+                    op,
+                    other,
+                    incoming_shown,
+                };
+            }
+        }
+        // The cue's own fade goes on top of a transition's.
+        shape.op.tints[1] = [&self.fade_out, &self.fade_in]
+            .into_iter()
+            .flatten()
+            .find_map(|f| f.fade.tint(f.frame));
+        shape
+    }
+
+    /// The frames from its in that are taken in the clip `seq` from `start`.
+    fn taken(&self, seq: u64, start: i64) -> i64 {
+        match self.done {
+            (s, from, frames) if s == seq && from == start => frames,
+            _ => 0,
+        }
+    }
+
+    fn tick_fade_in(&mut self, t: &VideoTick) {
+        let region = t.line.region.filter(|_| !t.switching && t.seq == 0);
+        if let Some(f) = &mut self.fade_in {
+            let on_line = region.is_some_and(|r| r.start == f.anchor)
+                && t.at_speed(f.speed)
+                && t.follows(f.seen, f.speed);
+            if on_line {
+                f.frame = t.frames(t.tai - f.anchor, f.speed);
+                f.seen = (t.rt, t.tai);
+            }
+            if !on_line || f.frame >= f.fade.end {
+                self.fade_in = None;
+            }
+        }
+        let Some((r, fade)) = region.and_then(|r| Some((r, r.video_fade_in?))) else {
+            return;
+        };
+        // Only once it plays: a cued clip that waits shows its picture.
+        let into = (t.tai - r.start) as f64;
+        let starts = t.speed > 0.0 && (0.0..2.0 * t.speed * t.period_ns()).contains(&into);
+        if self.fade_in.is_some() || !starts {
+            return;
+        }
+        let (on, od) = t.rate;
+        let len = frames_of_ms(fade.duration_ms, on, od).min(clip_ticks(
+            r.end - r.start,
+            t.speed,
+            0,
+            on,
+            od,
+        ));
+        let frame = t.frames(t.tai - r.start, t.speed);
+        if frame >= len {
+            return;
+        }
+        self.done = (0, r.start, len);
+        self.fade_in = Some(Faded {
+            fade: VideoFade {
+                start: 0,
+                end: len,
+                rising: true,
+                color: fade.color,
+            },
+            anchor: r.start,
+            end_tai: 0,
+            speed: t.speed,
+            frame,
+            seen: (t.rt, t.tai),
+        });
+    }
+
+    fn tick_fade_out(&mut self, t: &VideoTick) {
+        let wanted = t
+            .line
+            .region
+            .filter(|r| r.end_action != EndAction::Loop)
+            .filter(|_| !t.switching)
+            .and_then(|r| Some((r, r.video_fade_out?)));
+        let Some((r, fade)) = wanted else {
+            self.fade_out = None;
+            return;
+        };
+        let queued = t.line.next.is_some();
+        // A clip queued behind a clip frozen on its colour waits for `play`:
+        // the colour stays.
+        let at_out = |f: &&mut Faded| f.anchor == r.end && (!queued || t.speed == 0.0);
+        if let Some(f) = self.fade_out.as_mut().filter(at_out) {
+            // Held at the out: the colour stays.
+            if t.tai as f64 >= f.end_tai as f64 - 1.5 * f.speed * t.period_ns() {
+                f.frame = f.fade.end - 1;
+                f.seen = (t.rt, t.tai);
+                return;
+            }
+        }
+        if queued {
+            self.fade_out = None;
+            return;
+        }
+        if t.speed == 0.0 {
+            // A pause holds the picture.
+            let held = self.fade_out.as_ref().is_some_and(|f| {
+                f.anchor == r.end && t.follows(f.seen, f.speed) && t.tai >= f.seen.1
+            });
+            if !held {
+                self.fade_out = None;
+            }
+            return;
+        }
+        let (Some(ends_at), true) = (t.line.ends_at, t.speed > 0.0) else {
+            self.fade_out = None;
+            return;
+        };
+        let (on, od) = t.rate;
+        let frame = t.to_end(ends_at);
+        let len = frames_of_ms(fade.duration_ms, on, od).min(clip_ticks(
+            r.end - r.start,
+            t.speed,
+            0,
+            on,
+            od,
+        ));
+        // It waits for a fade-in or transition still running, and still ends
+        // on the colour.
+        let done = self.taken(t.seq, r.start);
+        let clip_start = frame - t.frames(t.tai - r.start, t.speed);
+        let start = if len > 0 {
+            (-len).max(clip_start + done).min(-1)
+        } else {
+            0
+        };
+        self.fade_out = Some(Faded {
+            fade: VideoFade {
+                start,
+                end: 0,
+                rising: false,
+                color: fade.color,
+            },
+            anchor: r.end,
+            end_tai: t.tai + (t.speed * (ends_at - t.rt) as f64).round() as i64,
+            speed: t.speed,
+            frame,
+            seen: (t.rt, t.tai),
+        });
+    }
+
+    /// The pictures to read now for the transition into the clip queued next.
+    pub(super) fn need(&self, t: &VideoTick) -> Option<Need> {
+        let next = t.line.next.as_ref()?;
+        let spec = next.video_transition.as_ref()?;
+        let ends_at = t.line.ends_at?;
+        // Not from the speed: a ramp would move it on every tick.
+        let end_tai = t.line.out?;
+        let (on, od) = t.rate;
+        let len = frames_of_ms(spec.duration_ms, on, od);
+        if t.switching
+            || t.speed <= 0.0
+            || t.line.region.is_none()
+            || len < 1
+            || spec.kind == ReplayVideoTransitionType::Cut
+            || self.joins.iter().any(|j| j.next.seq == next.seq)
+        {
+            return None;
+        }
+        let frame = t.to_end(ends_at);
+        let lead = READ_LEAD_S * on as i64 / od.max(1) as i64;
+        (frame < 0 && -frame <= len + lead).then(|| Need {
+            next: Arc::clone(next),
+            end_tai,
+            frame,
+            len,
+        })
+    }
+
+    /// Plan the transition of `need` with the pictures read for it. Call with
+    /// the tick `need` came from. It takes effect from the next tick on, or
+    /// from this one through [`Self::tick`].
+    pub(super) fn plan(&mut self, t: &VideoTick, need: &Need, outgoing: &Edge, incoming: &Edge) {
+        let (Some(region), Some(ends_at), Some(spec)) = (
+            t.line.region,
+            t.line.ends_at,
+            need.next.video_transition.as_ref(),
+        ) else {
+            return;
+        };
+        // Pictures of two layouts are not blended: a cut.
+        match (&outgoing.pictures.caps, &incoming.pictures.caps) {
+            (Some(a), Some(b)) if same_layout(a, b) => {}
+            _ => return,
+        }
+        let (on, od) = t.rate;
+        let next = &need.next;
+        let period = t.period_ns();
+        let done = self.taken(t.seq, region.start);
+        let clip_start = need.frame - t.frames(t.tai - region.start, t.speed);
+        let room = Room {
+            in_media: incoming
+                .pictures
+                .media_frames(incoming.at, false, period * next.speed),
+            out_media: outgoing
+                .pictures
+                .media_frames(outgoing.at, true, period * t.speed),
+            not_before: need.frame.max(clip_start + done),
+            next_end: clip_ticks((next.end - next.start).max(1), next.speed, 0, on, od),
+        };
+        let Some(window) = Window::new(spec, 0, room, t.rate) else {
+            return;
+        };
+        debug!("Replay: video transition into a queued clip: {:?}", window);
+        self.joins.push(Join {
+            window,
+            next: Arc::clone(next),
+            from: t.seq,
+            out_end: region.end,
+            end_tai: need.end_tai,
+            out_speed: t.speed,
+            phase: (t.rt - ends_at) as f64 - need.frame as f64 * period,
+            outgoing: outgoing.clone(),
+            incoming: incoming.clone(),
+            frame: need.frame,
+            seen: (t.rt, t.tai),
+            crossed: false,
+        });
+    }
+}
+
+/// What the reading thread brings.
+struct Read {
+    outgoing: Edge,
+    incoming: Edge,
+    /// Made and warmed up there, for pictures in device memory.
+    gl: Option<GlBlender>,
+}
+
+/// The pictures asked for one [`Need`].
+struct Request {
+    need: Need,
+    out_uri: String,
+    /// Running time of the latest read.
+    asked_rt: i64,
+    /// Where the read under way answers, a channel of its own for each.
+    reading: Option<mpsc::Receiver<Option<Read>>>,
+    held: Option<(Edge, Edge)>,
+    /// The transition is planned, or is a cut.
+    decided: bool,
+    /// Set when the request is dropped, so that its thread stops early.
+    given_up: Arc<AtomicBool>,
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.given_up.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The shaper of a playing player, the reading of the pictures it needs and
+/// the blender.
+#[derive(Default)]
+pub(super) struct LiveVideo {
+    shaper: LiveShaper,
+    request: Option<Request>,
+    gl: Option<GlBlender>,
+    /// The speed on the tick before.
+    speed: f64,
+}
+
+impl LiveVideo {
+    /// The picture to push on this tick, of which `shown` (in `caps`) is what
+    /// the clip playing has. Never waits for the source: the reading is on a
+    /// thread of its own.
+    pub(super) fn apply(
+        &mut self,
+        player: &Arc<ReplayPlayer>,
+        t: &VideoTick,
+        shown: &gst::Buffer,
+        caps: &gst::Caps,
+    ) -> gst::Buffer {
+        self.read_ahead(player, t, caps);
+        let shape = self.shaper.tick(t);
+        if shape.op == Composite::default() {
+            return shown.clone();
+        }
+        let other = shape.other.as_ref().unwrap_or(shown);
+        let (first, second) = match shape.op.blend {
+            Some(_) if shape.incoming_shown => (other, shown),
+            Some(_) => (shown, other),
+            None => (other, other),
+        };
+        match blend_pictures(&mut self.gl, player, caps, first, second, &shape.op) {
+            Ok(picture) => picture,
+            Err(e) => {
+                warn!(
+                    "Replay {}: video transition given up, a cut: {}",
+                    player.block_id, e
+                );
+                self.shaper = LiveShaper::default();
+                self.gl = None;
+                shown.clone()
+            }
+        }
+    }
+
+    fn read_ahead(&mut self, player: &Arc<ReplayPlayer>, t: &VideoTick, caps: &gst::Caps) {
+        self.plan_ahead(
+            t,
+            // The source of the clip playing: the one shown.
+            || player.current().uri.clone(),
+            |gl, request| Self::ask(gl, player, request, t, caps),
+        );
+    }
+
+    /// Ask for the pictures of the transition ahead with `ask`, once, and plan
+    /// it with what has come. Nothing is planned while the speed is changing:
+    /// the next change would end it with a cut.
+    fn plan_ahead(
+        &mut self,
+        t: &VideoTick,
+        out_uri: impl FnOnce() -> Option<String>,
+        mut ask: impl FnMut(Option<&GlBlender>, &mut Request),
+    ) {
+        let steady = (t.speed - self.speed).abs() < 1e-9;
+        self.speed = t.speed;
+        let Some(need) = self.shaper.need(t) else {
+            self.request = None;
+            return;
+        };
+        let Some(out_uri) = out_uri() else {
+            return;
+        };
+        let same = self.request.as_ref().is_some_and(|r| {
+            same_video(&r.need.next, &need.next)
+                && r.out_uri == out_uri
+                && ((r.need.end_tai - need.end_tai) as f64).abs() <= TOLERANCE_NS
+        });
+        if !same {
+            let mut request = Request {
+                need: need.clone(),
+                out_uri,
+                asked_rt: t.rt,
+                reading: None,
+                held: None,
+                decided: false,
+                given_up: Arc::default(),
+            };
+            ask(self.gl.as_ref(), &mut request);
+            self.request = Some(request);
+        }
+        let Some(mut r) = self.request.take() else {
+            return;
+        };
+        if let Some(answer) = r.reading.as_ref().map(|c| c.try_recv()) {
+            if !matches!(answer, Err(mpsc::TryRecvError::Empty)) {
+                r.reading = None;
+                if let Ok(Some(read)) = answer {
+                    if read.gl.is_some() {
+                        self.gl = read.gl;
+                    }
+                    r.held = Some((read.outgoing, read.incoming));
+                }
+            }
+        }
+        if !r.decided {
+            let step = t.period_ns() * t.speed;
+            let next_step = t.period_ns() * need.next.speed;
+            // All the recording the transition can use: reading again would
+            // not change it.
+            let complete = r.held.as_ref().is_some_and(|(o, i)| {
+                o.pictures.media_frames(o.at, true, step) > need.len
+                    && i.pictures.media_frames(i.at, false, next_step) > need.len
+            });
+            let due = -need.frame <= need.len + (t.rate.0 / t.rate.1.max(1) / 5) as i64;
+            let now = steady && (complete || due);
+            if let Some((outgoing, incoming)) = r.held.as_ref().filter(|_| now) {
+                self.shaper.plan(t, &need, outgoing, incoming);
+                r.decided = true;
+            } else if !complete && r.reading.is_none() && t.rt - r.asked_rt >= RETRY_NS {
+                r.asked_rt = t.rt;
+                ask(self.gl.as_ref(), &mut r);
+            }
+        }
+        self.request = Some(r);
+    }
+
+    /// Read the pictures of `request` on a thread of its own.
+    fn ask(
+        gl: Option<&GlBlender>,
+        player: &Arc<ReplayPlayer>,
+        request: &mut Request,
+        t: &VideoTick,
+        caps: &gst::Caps,
+    ) {
+        let Some(open) = player.switching.clone() else {
+            return;
+        };
+        let player = Arc::clone(player);
+        let need = request.need.clone();
+        let out_uri = request.out_uri.clone();
+        let rate = t.rate;
+        let (out_step, in_step) = (
+            t.period_ns() * t.speed,
+            t.period_ns() * request.need.next.speed,
+        );
+        let end_tai = request.need.end_tai;
+        let need_gl = gl.is_none_or(|g| !g.takes(caps));
+        let caps = caps.clone();
+        let given_up = Arc::clone(&request.given_up);
+        let job = move || -> Result<Read, Option<String>> {
+            let in_uri = need
+                .next
+                .source_for(&player.block_id)
+                .map_or(out_uri.as_str(), |s| s.uri.as_str());
+            // One frame more than a transition can reach, each way.
+            let reach = |step: f64| (step * (need.len + 1) as f64).ceil() as i64;
+            // `None`, as for a stopping player: nothing to say about it.
+            let wanted = || -> Result<(), Option<String>> {
+                if given_up.load(Ordering::Relaxed) {
+                    return Err(None);
+                }
+                Ok(())
+            };
+            let read = |uri: &str, tai: i64, step: f64| -> Result<Edge, Option<String>> {
+                wanted()?;
+                let source = player.edge_source(open.as_ref(), uri)?;
+                let at = tai.saturating_sub(source.offset_ns());
+                let pictures =
+                    player.read_pictures(&source, at - reach(step), at + reach(step), rate)?;
+                Ok(Edge { pictures, at })
+            };
+            let outgoing = read(&out_uri, end_tai, out_step)?;
+            let incoming = read(in_uri, need.next.start, in_step)?;
+            wanted()?;
+            let memory = caps_memory(&caps);
+            let mut gl = None;
+            if need_gl && memory != FrameMemory::System {
+                let anchor = player.appsrc.upgrade().ok_or(None)?;
+                let mut blender =
+                    GlBlender::new(&caps, memory, Some(anchor.upcast_ref()), &player.threads)
+                        .map_err(Some)?;
+                // The first blend sets up textures and shaders: done here,
+                // not on a tick.
+                let pictures = (
+                    outgoing.pictures.at(outgoing.at),
+                    incoming.pictures.at(incoming.at),
+                );
+                if let (Some(a), Some(b)) = pictures {
+                    let op = Composite {
+                        blend: Some(Blend::Mix(0.5)),
+                        ..Default::default()
+                    };
+                    blender.blend(&a, &b, &op).map_err(Some)?;
+                }
+                gl = Some(blender);
+            }
+            Ok(Read {
+                outgoing,
+                incoming,
+                gl,
+            })
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let seq = request.need.next.seq;
+        let spawned = std::thread::Builder::new()
+            .name("replay-video-transition".into())
+            .spawn(move || {
+                let answer = job().map_err(|e| {
+                    // `None`: the player is stopping, or the request is gone.
+                    if let Some(e) = e {
+                        warn!(
+                            "Replay: no pictures read for a transition into queued clip {}: {}",
+                            seq, e
+                        );
+                    }
+                });
+                // Refused when the request was given up.
+                let _ = tx.send(answer.ok());
+            });
+        match spawned {
+            Ok(_) => request.reading = Some(rx),
+            Err(e) => warn!("Replay: no thread to read a transition's pictures: {}", e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

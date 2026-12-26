@@ -43,7 +43,8 @@
 //! A `clips` item may carry an audio `transition` from the clip before it, the
 //! first one a `fade_in_ms` and the last one a `fade_out_ms` (see
 //! [`transition`]). In the same places it may carry a `video_transition`,
-//! `video_fade_in` and `video_fade_out` (see [`video_transition`]).
+//! `video_fade_in` and `video_fade_out` (see [`video_transition`]); `cue`
+//! and `cue_next` take the same in real time.
 //! A `clips` item may name its own `source` (as the player's `source`, in the
 //! same store: the same TAMS gateway and the block's auth, or a local
 //! directory), so one export can mix cameras. The output rate and grid stay
@@ -847,6 +848,7 @@ pub(crate) fn skip_for_missing_elements(what: &str) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod live_video;
     pub(crate) mod transitions;
     mod video_transitions;
 
@@ -3520,10 +3522,25 @@ pub(crate) mod tests {
         root: &std::path::Path,
         dir: &str,
         hz: u32,
+        size: (u32, u32),
+        shape: (u32, u64),
+        missing: &[(usize, std::ops::Range<u64>)],
+        volume: f64,
+    ) -> Option<()> {
+        write_av_segments_pattern(root, dir, hz, size, shape, missing, volume, "smpte")
+    }
+
+    /// The same of videotestsrc `pattern`.
+    #[allow(clippy::too_many_arguments)]
+    fn write_av_segments_pattern(
+        root: &std::path::Path,
+        dir: &str,
+        hz: u32,
         (width, height): (u32, u32),
         (fps, secs): (u32, u64),
         missing: &[(usize, std::ops::Range<u64>)],
         volume: f64,
+        pattern: &str,
     ) -> Option<()> {
         const BASE: i64 = 1_800_000_000_000_000_000;
         let per_segment = u64::from(fps) * secs;
@@ -3557,7 +3574,7 @@ pub(crate) mod tests {
         let mut video = Vec::new();
         for i in 0..4usize {
             let p = gst::parse::launch(&format!(
-                "videotestsrc name=src num-buffers={per_segment} ! \
+                "videotestsrc name=src pattern={pattern} num-buffers={per_segment} ! \
                  video/x-raw,width={width},height={height},framerate={fps}/1 ! \
                  x264enc bframes=2 key-int-max={per_segment} \
                  option-string=\"keyint={per_segment}:min-keyint={per_segment}:scenecut=0\" ! \
