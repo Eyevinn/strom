@@ -668,38 +668,147 @@ fn the_chroma_is_blended_and_faded() {
     near(green[29].v, 34.0, "green V");
 }
 
-/// Clips of two picture sizes (`layout_changes` on) cut: every picture is as
-/// without the mix.
-#[test]
-fn a_mix_between_picture_sizes_is_a_cut() {
+/// The size of an output picture, told by its length.
+fn picture_size(f: &Frame) -> (usize, usize) {
+    [(320, 240), (640, 480), (640, 360)]
+        .into_iter()
+        .find(|(w, h)| f.data.len() == w * h * 3 / 2)
+        .unwrap_or_else(|| panic!("a picture of {} bytes", f.data.len()))
+}
+
+/// The Y, U and V of the middle column of `f` on row `y`.
+fn sample(f: &Frame, y: usize) -> [f64; 3] {
+    let (w, h) = picture_size(f);
+    let x = w / 2;
+    let chroma = w * h + (y / 2) * w + x;
+    [y * w + x, chroma, chroma + 1].map(|at| f.data[at] as f64)
+}
+
+/// Sources "a" (red, 320x240), "big" (blue, 640x480) and "wide" (blue,
+/// 640x360).
+fn sized_sources() -> tempfile::TempDir {
     gst::init().unwrap();
     let root = tempfile::tempdir().unwrap();
-    let root = root.path();
     const BASE: i64 = 1_800_000_000_000_000_000;
-    write_segments_with(root, "a", "red", true, 2);
-    write_segments_sized(root, "big", "blue", true, 2, BASE, (640, 480));
-    let clips = |extra: &str| {
-        format!(
-            r#"[{{{A}}}, {{"in": "1800000002:0", "out": "1800000003:0",
-                "source": "big"{extra}}}]"#
-        )
-    };
-    let plain = play(root, &clips(""), None, true).frames;
-    let mixed = play(
+    write_segments_with(root.path(), "a", "red", true, 2);
+    write_segments_sized(root.path(), "big", "blue", true, 2, BASE, (640, 480));
+    write_segments_sized(root.path(), "wide", "blue", true, 2, BASE, (640, 360));
+    root
+}
+
+/// "a", then `source` with `extra`, `layout_changes` on.
+fn sized_pair(root: &std::path::Path, source: &str, extra: &str) -> Run {
+    let clips = format!(
+        r#"[{{{A}}}, {{"in": "1800000002:0", "out": "1800000003:0",
+            "source": "{source}"{extra}}}]"#
+    );
+    play(root, &clips, None, true)
+}
+
+fn assert_shares(got: [f64; 3], from: [f64; 3], to: [f64; 3], t: f64, what: &str) {
+    for (plane, name) in ["Y", "U", "V"].iter().enumerate() {
+        let want = lerp(from[plane], to[plane], t);
+        assert!(
+            (got[plane] - want).abs() <= 3.0,
+            "{what}: {name} {}, want {want}",
+            got[plane]
+        );
+    }
+}
+
+/// A 400 ms mix between two picture sizes (`layout_changes` on): the output
+/// keeps the first size for the whole transition, frames 20 to 29, changes to
+/// the second on frame 30 and nowhere else, and each frame of the transition
+/// has both pictures. Fails without the fit: the picture cuts on frame 25.
+#[test]
+fn a_mix_between_picture_sizes_fits_the_incoming_picture() {
+    let root = sized_sources();
+    let root = root.path();
+    let mix = r#", "video_transition": {"type": "mix", "duration_ms": 400}"#;
+    let plain = sized_pair(root, "big", "");
+    let mixed = sized_pair(root, "big", mix);
+    assert_eq!(plain.events, mixed.events);
+    let (plain, mixed) = (plain.frames, mixed.frames);
+    assert_eq!((plain.len(), mixed.len()), (50, 50));
+    let (red, blue) = (sample(&plain[10], 120), sample(&plain[40], 240));
+    assert!((red[1] - blue[1]).abs() > 100.0, "{red:?} {blue:?}");
+    for (k, (got, want)) in mixed.iter().zip(&plain).enumerate() {
+        assert_eq!((got.pts, got.tai), (want.pts, want.tai), "frame {k}");
+        let size = if k < 30 { (320, 240) } else { (640, 480) };
+        assert_eq!(picture_size(got), size, "frame {k}");
+        if (20..30).contains(&k) {
+            let t = (k - 19) as f64 / 11.0;
+            // Both of 4:3: no border, also near the top.
+            for row in [4, 120, 235] {
+                assert_shares(sample(got, row), red, blue, t, &format!("frame {k}"));
+            }
+        } else {
+            assert!(got.data == want.data, "frame {k} changed");
+        }
+    }
+}
+
+/// A 16:9 picture into a 4:3 output is not stretched: 30 rows of black above
+/// and below it, mixed with the outgoing picture as the rest is.
+#[test]
+fn a_fitted_picture_keeps_its_proportions() {
+    let root = sized_sources();
+    let root = root.path();
+    let plain = sized_pair(root, "wide", "").frames;
+    let mixed = sized_pair(
         root,
-        &clips(r#", "video_transition": {"type": "mix", "duration_ms": 400}"#),
-        None,
-        true,
+        "wide",
+        r#", "video_transition": {"type": "mix", "duration_ms": 400}"#,
     )
     .frames;
-    assert_eq!(plain.len(), 50);
-    assert_eq!(mixed.len(), 50);
-    for (k, (got, want)) in mixed.iter().zip(&plain).enumerate() {
-        let size = if k < 25 { (320, 240) } else { (640, 480) };
-        let bytes = size.0 * size.1 * 3 / 2;
-        assert_eq!(got.data.len(), bytes, "size of frame {k}");
-        assert_eq!((got.pts, got.tai), (want.pts, want.tai), "frame {k}");
-        assert!(got.data == want.data, "frame {k} was blended");
+    let (red, blue) = (sample(&plain[10], 120), sample(&plain[40], 180));
+    let black = [BLACK, 128.0, 128.0];
+    for k in 20..30 {
+        assert_eq!(picture_size(&mixed[k]), (320, 240), "frame {k}");
+        let t = (k - 19) as f64 / 11.0;
+        for (row, incoming) in [
+            (4, black),
+            (26, black),
+            (34, blue),
+            (205, blue),
+            (214, black),
+            (235, black),
+        ] {
+            let what = format!("frame {k}, row {row}");
+            assert_shares(sample(&mixed[k], row), red, incoming, t, &what);
+        }
+    }
+    assert_eq!(picture_size(&mixed[30]), (640, 360));
+}
+
+/// Every type and alignment changes the size once, on the first frame after
+/// the transition; a cut changes it on the boundary.
+#[test]
+fn the_size_changes_after_the_transition() {
+    let root = sized_sources();
+    let root = root.path();
+    let plain = sized_pair(root, "big", "").frames;
+    for (kind, alignment, change) in [
+        ("cut", "centred", 25),
+        ("wipe", "centred", 30),
+        ("fade_in", "centred", 30),
+        ("fade_out", "centred", 30),
+        ("v_fade", "centred", 30),
+        ("mix", "start", 35),
+        ("mix", "end", 25),
+    ] {
+        let extra = format!(
+            r#", "video_transition": {{"type": "{kind}", "duration_ms": 400,
+                "alignment": "{alignment}"}}"#
+        );
+        let out = sized_pair(root, "big", &extra).frames;
+        assert_eq!(out.len(), plain.len(), "{kind} {alignment}");
+        for (k, (got, want)) in out.iter().zip(&plain).enumerate() {
+            let what = format!("{kind} {alignment}, frame {k}");
+            let size = if k < change { (320, 240) } else { (640, 480) };
+            assert_eq!(picture_size(got), size, "{what}");
+            assert_eq!((got.pts, got.tai), (want.pts, want.tai), "{what}");
+        }
     }
 }
 

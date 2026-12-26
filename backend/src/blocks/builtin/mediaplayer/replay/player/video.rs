@@ -7,6 +7,11 @@
 //! source and into the memory the player chose. The export then replaces the
 //! picture of each frame in a transition with the blend. No frame is added or
 //! removed, so the timing is as without.
+//!
+//! Where the two clips differ in picture size only, the output stays in the
+//! outgoing clip's layout for the whole transition and the incoming pictures
+//! are fitted into it, so the size changes once, on the first frame after the
+//! transition.
 
 use super::transitions::{clip_ticks, EdgeSource, PREROLL_LIST_NS};
 use super::*;
@@ -14,7 +19,7 @@ use crate::blocks::builtin::mediaplayer::replay::grid::FrameGrid;
 use crate::blocks::builtin::mediaplayer::replay::timeline::Applied;
 use crate::blocks::builtin::mediaplayer::replay::transition::recorded_beyond;
 use crate::blocks::builtin::mediaplayer::replay::video_blend;
-use crate::blocks::builtin::mediaplayer::replay::video_gl::GlBlender;
+use crate::blocks::builtin::mediaplayer::replay::video_gl::{GlBlender, GlFitter};
 use crate::blocks::builtin::mediaplayer::replay::video_transition::{
     frames_of_ms, rgb, Composite, Room, VideoFade, Window,
 };
@@ -30,6 +35,8 @@ pub(super) struct VideoShaper {
     done: i64,
     /// Made on the first blend of pictures in device memory.
     gl: Option<GlBlender>,
+    /// Made on the first picture in device memory to be fitted.
+    fitter: Option<GlFitter>,
 }
 
 /// One transition: its window and, per output frame, the picture of the clip
@@ -37,6 +44,11 @@ pub(super) struct VideoShaper {
 struct VideoJoin {
     window: Window,
     other: HashMap<i64, gst::Buffer>,
+    outgoing_caps: gst::Caps,
+    incoming_caps: gst::Caps,
+    /// The two differ in picture size: the incoming pictures are fitted into
+    /// the outgoing layout, which the output keeps for the window.
+    fit: bool,
 }
 
 /// The decoded pictures of a source around an instant.
@@ -68,13 +80,24 @@ impl Pictures {
 }
 
 impl VideoShaper {
-    /// The picture of output frame `k`, of which `shown` (in `caps`) is what
-    /// the clip playing has.
+    /// The layout the output is held in on frame `k`, when that frame is in
+    /// a transition between two picture sizes.
+    pub(super) fn layout(&self, k: i64) -> Option<&gst::Caps> {
+        self.joins
+            .iter()
+            .find(|j| j.window.composite(k).is_some())
+            .filter(|j| j.fit)
+            .map(|j| &j.outgoing_caps)
+    }
+
+    /// The picture of output frame `k`, in `caps`, of which `shown` (in
+    /// `shown_caps`) is what the clip playing has.
     pub(super) fn apply(
         &mut self,
         player: &ReplayPlayer,
         k: i64,
         shown: &gst::Buffer,
+        shown_caps: &gst::Caps,
         caps: &gst::Caps,
     ) -> Result<gst::Buffer, Option<String>> {
         let join = self.joins.iter().find(|j| j.window.composite(k).is_some());
@@ -84,23 +107,36 @@ impl VideoShaper {
             .fade_out
             .and_then(|f| f.tint(k))
             .or_else(|| self.fade_in.and_then(|f| f.tint(k)));
-        if op == Composite::default() {
+        if op == Composite::default() && same_layout(shown_caps, caps) {
             return Ok(shown.clone());
         }
-        let (mut first, mut second) = (shown.clone(), shown.clone());
-        if let Some(j) = join {
-            let incoming_shown = k >= j.window.boundary;
-            if let Some(other) = j.other.get(&k) {
-                if op.blend.is_some() {
-                    if incoming_shown {
-                        first = other.clone();
-                    } else {
-                        second = other.clone();
-                    }
+        let shown = fit_picture(&mut self.fitter, player, shown_caps, caps, shown).map_err(Some)?;
+        let incoming_shown = join.is_some_and(|j| k >= j.window.boundary);
+        let other = match join.and_then(|j| j.other.get(&k).map(|b| (j, b))) {
+            Some((j, b)) => {
+                let from = if incoming_shown {
+                    &j.outgoing_caps
                 } else {
-                    first = other.clone();
-                    second = other.clone();
+                    &j.incoming_caps
+                };
+                Some(fit_picture(&mut self.fitter, player, from, caps, b).map_err(Some)?)
+            }
+            None => None,
+        };
+        if op == Composite::default() {
+            return Ok(shown);
+        }
+        let (mut first, mut second) = (shown.clone(), shown);
+        if let Some(other) = other {
+            if op.blend.is_some() {
+                if incoming_shown {
+                    first = other;
+                } else {
+                    second = other;
                 }
+            } else {
+                first = other.clone();
+                second = other;
             }
         }
         blend_pictures(&mut self.gl, player, caps, &first, &second, &op).map_err(Some)
@@ -114,6 +150,61 @@ pub(super) fn caps_memory(caps: &gst::Caps) -> FrameMemory {
         .into_iter()
         .find(|m| m.feature().is_some_and(feature))
         .unwrap_or(FrameMemory::System)
+}
+
+/// Whether pictures in `a` and in `b`, of two layouts, differ in a way that
+/// fitting one into the other covers: in size, not in memory or format, and
+/// neither is interlaced (scaling would mix the fields).
+fn fittable(a: &gst::Caps, b: &gst::Caps) -> bool {
+    let progressive_nv12 = |caps: &gst::Caps| {
+        gst_video::VideoInfo::from_caps(caps).is_ok_and(|i| {
+            i.format() == gst_video::VideoFormat::Nv12
+                && i.interlace_mode() == gst_video::VideoInterlaceMode::Progressive
+        })
+    };
+    caps_memory(a) == caps_memory(b) && progressive_nv12(a) && progressive_nv12(b)
+}
+
+/// `picture`, in `from`, as a picture in the layout of `to`: itself when it
+/// is in that layout, else scaled into it with its proportions kept and black
+/// borders, on the CPU for system memory, else in GL with the fitter `gl`
+/// (made on first use).
+pub(super) fn fit_picture(
+    gl: &mut Option<GlFitter>,
+    player: &ReplayPlayer,
+    from: &gst::Caps,
+    to: &gst::Caps,
+    picture: &gst::Buffer,
+) -> Result<gst::Buffer, String> {
+    if same_layout(from, to) {
+        return Ok(picture.clone());
+    }
+    if !fittable(from, to) {
+        return Err(format!(
+            "video transition: cannot fit {} into {}",
+            layout_name(from),
+            layout_name(to)
+        ));
+    }
+    let memory = caps_memory(to);
+    if memory == FrameMemory::System {
+        let info = |caps: &gst::Caps| {
+            gst_video::VideoInfo::from_caps(caps).map_err(|e| format!("video transition: {}", e))
+        };
+        return video_blend::fit(picture, &info(from)?, &info(to)?);
+    }
+    if gl.as_ref().is_none_or(|g| !g.takes(from, to)) {
+        let anchor = player
+            .appsrc
+            .upgrade()
+            .ok_or_else(|| "the output is gone".to_string())?;
+        let fitter = GlFitter::new(from, to, memory, Some(anchor.upcast_ref()), &player.threads)?;
+        *gl = Some(fitter);
+    }
+    match gl.as_mut() {
+        Some(gl) => gl.fit(picture),
+        None => Err("no GL fitter".to_string()),
+    }
 }
 
 /// The picture `op` makes of `first` and `second`, both in `caps`: on the CPU
@@ -234,10 +325,14 @@ impl ReplayPlayer {
                 (on, od),
             )
             .map_err(|e| e.map(fail(n + 1)))?;
-        // Pictures of two layouts are not blended: a cut.
-        match (&after.caps, &before.caps) {
-            (Some(a), Some(b)) if same_layout(a, b) => {}
-            _ => return Ok(()),
+        // Pictures that differ in more than their size are not blended: a
+        // cut.
+        let (Some(outgoing_caps), Some(incoming_caps)) = (&after.caps, &before.caps) else {
+            return Ok(());
+        };
+        let fit = !same_layout(outgoing_caps, incoming_caps);
+        if fit && !fittable(outgoing_caps, incoming_caps) {
+            return Ok(());
         }
         let next_len = match (in_point_tai(&next.clip), out_point_tai(&next.clip)) {
             (Some(a), Some(b)) => clip_ticks((b - a).max(1), next.clip.speed, end, on, od),
@@ -284,7 +379,13 @@ impl ReplayPlayer {
             window
         );
         shaper.done = window.end;
-        shaper.joins.push(VideoJoin { window, other });
+        shaper.joins.push(VideoJoin {
+            window,
+            other,
+            outgoing_caps: outgoing_caps.clone(),
+            incoming_caps: incoming_caps.clone(),
+            fit,
+        });
         Ok(())
     }
 
@@ -348,5 +449,34 @@ fn out_point_tai(clip: &Clip) -> Option<i64> {
         (Some(t), _) => t.trim().parse().ok(),
         (None, Some(u)) => strom_types::tai::parse_utc(u).map(strom_types::tai::utc_to_tai_ns),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a difference in size is fitted: other memory, another format or
+    /// interlaced pictures stay a cut.
+    #[test]
+    fn only_a_difference_in_size_is_fitted() {
+        gst::init().unwrap();
+        let caps = |width: i32, format: &str, mode: &str| {
+            gst::Caps::builder("video/x-raw")
+                .field("format", format)
+                .field("width", width)
+                .field("height", 240i32)
+                .field("framerate", gst::Fraction::new(25, 1))
+                .field("interlace-mode", mode)
+                .build()
+        };
+        let small = caps(320, "NV12", "progressive");
+        assert!(fittable(&small, &caps(640, "NV12", "progressive")));
+        assert!(!fittable(&small, &caps(640, "I420", "progressive")));
+        assert!(!fittable(&small, &caps(640, "NV12", "interleaved")));
+        let mut cuda = caps(640, "NV12", "progressive");
+        cuda.make_mut()
+            .set_features_simple(Some(gst::CapsFeatures::new(["memory:CUDAMemory"])));
+        assert!(!fittable(&small, &cuda));
     }
 }

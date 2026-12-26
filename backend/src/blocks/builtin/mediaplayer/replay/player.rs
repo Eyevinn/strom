@@ -1526,6 +1526,9 @@ impl ReplayPlayer {
         let mut video_info = gst_video::VideoInfo::from_caps(&caps).ok();
         appsrc()?.set_caps(Some(&caps));
         let mut out_caps = caps.clone();
+        // The layout of the clip's own picture: the output's, except during
+        // a transition between two picture sizes.
+        let mut clip_caps = caps.clone();
         // The audio output, if the block has one: one buffer per tick, the
         // sample clock running on across the clips.
         let mut audio_out = self.audio_appsrc.get().and_then(|w| w.upgrade()).map(|a| {
@@ -1660,7 +1663,8 @@ impl ReplayPlayer {
                 }
                 // A clip from a source of another size (`layout_changes`
                 // on; off, the preflight refused it): the output goes on in
-                // the new layout from this picture, as in playback.
+                // the new layout from this picture, as in playback, or after
+                // the transition that fits the two.
                 let shown_caps = {
                     let cur = self.current();
                     let d = lock(&cur.decoded);
@@ -1669,21 +1673,25 @@ impl ReplayPlayer {
                     d.caps_at(ft)
                         .or_else(|| (!repeat).then(|| lock(&cur.caps).clone()).flatten())
                 };
+                if let Some(c) = shown_caps.filter(|c| *c != clip_caps) {
+                    video_info = gst_video::VideoInfo::from_caps(&c).ok();
+                    clip_caps = c;
+                }
+                let wanted = picture.layout(k).unwrap_or(&clip_caps);
                 let mut changed: Option<gst::Caps> = None;
-                if let Some(lc) = shown_caps.filter(|lc| !same_layout(&out_caps, lc)) {
-                    let mut next = lc;
+                if !same_layout(&out_caps, wanted) {
+                    let mut next = wanted.clone();
                     next.make_mut()
                         .set("framerate", gst::Fraction::new(on as i32, od as i32));
                     info!(
                         "Replay {}: output changes layout, {} -> {}",
                         self.block_id, out_caps, next
                     );
-                    video_info = gst_video::VideoInfo::from_caps(&next).ok();
                     out_caps = next.clone();
                     changed = Some(next);
                 }
                 // The transition or fade of this output frame, if any.
-                let b = picture.apply(self, k, &b, &out_caps)?;
+                let b = picture.apply(self, k, &b, &clip_caps, &out_caps)?;
                 let out = out_buffer(&b, rt, duration, ft, &grid, &tai_caps);
                 // Blocks while downstream is full: the backpressure that
                 // paces the export. The new caps travel with the first
