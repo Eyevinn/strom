@@ -763,8 +763,8 @@ fn a_fitted_picture_keeps_its_proportions() {
     .frames;
     let (red, blue) = (sample(&plain[10], 120), sample(&plain[40], 180));
     let black = [BLACK, 128.0, 128.0];
-    for k in 20..30 {
-        assert_eq!(picture_size(&mixed[k]), (320, 240), "frame {k}");
+    for (k, frame) in mixed.iter().enumerate().take(30).skip(20) {
+        assert_eq!(picture_size(frame), (320, 240), "frame {k}");
         let t = (k - 19) as f64 / 11.0;
         for (row, incoming) in [
             (4, black),
@@ -775,7 +775,7 @@ fn a_fitted_picture_keeps_its_proportions() {
             (235, black),
         ] {
             let what = format!("frame {k}, row {row}");
-            assert_shares(sample(&mixed[k], row), red, incoming, t, &what);
+            assert_shares(sample(frame, row), red, incoming, t, &what);
         }
     }
     assert_eq!(picture_size(&mixed[30]), (640, 360));
