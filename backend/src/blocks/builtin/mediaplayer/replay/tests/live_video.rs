@@ -143,13 +143,16 @@ fn a_running_player_mixes_into_a_queued_clip() {
         "rising: {luma:?}"
     );
     assert!(luma[30..].iter().all(|y| *y >= 230), "after: {luma:?}");
-    let mut started = 0;
+    let (mut started, mut ended) = (0, 0);
     while let Ok(ev) = events.try_recv() {
-        if matches!(ev.kind, ReplayEventKind::ItemStarted { .. }) {
-            started += 1;
+        match ev.kind {
+            ReplayEventKind::ItemStarted { .. } => started += 1,
+            ReplayEventKind::Ended { .. } => ended += 1,
+            _ => {}
         }
     }
-    assert_eq!(started, 1);
+    // Both clips ended, the second held at its out, as with a cut.
+    assert_eq!((started, ended), (1, 2));
     pipeline.set_state(gst::State::Null).unwrap();
     bus.disconnect(handler);
 }

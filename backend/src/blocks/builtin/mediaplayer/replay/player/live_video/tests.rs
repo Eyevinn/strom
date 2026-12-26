@@ -5,10 +5,16 @@
 
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::audio;
-use crate::blocks::builtin::mediaplayer::replay::timeline::Region;
+use crate::blocks::builtin::mediaplayer::replay::timeline::{
+    get_or_create, parse_command, tick_rt, PlayerConfig, PlayerStats, Region, ReplayTimeline,
+};
 use crate::blocks::builtin::mediaplayer::replay::video_transition::ClipFade;
+use serde_json::json;
 use std::collections::BTreeMap;
-use strom_types::replay::{ReplayVideoTransition, ReplayVideoTransitionType as Type};
+use strom_types::replay::{
+    ReplayTransitionAlignment as Align, ReplayVideoTransition, ReplayVideoTransitionType as Type,
+    REPLAY_FEATURES,
+};
 
 const S: i64 = 1_000_000_000;
 /// The source frame period.
@@ -169,7 +175,7 @@ impl Play {
 
 /// What an export makes of the same boundary: the same window, on its own
 /// frame numbers.
-fn offline(kind: Type, rate: u32) -> Window {
+fn offline(spec: &ReplayVideoTransition, rate: u32) -> Window {
     let clip = 2 * rate as i64;
     let room = Room {
         in_media: 100,
@@ -177,8 +183,7 @@ fn offline(kind: Type, rate: u32) -> Window {
         not_before: 0,
         next_end: 2 * clip,
     };
-    let spec = item(kind, 1, 1.0).video_transition.clone().unwrap();
-    Window::new(&spec, clip, room, (rate, 1)).unwrap()
+    Window::new(spec, clip, room, (rate, 1)).unwrap()
 }
 
 #[test]
@@ -191,18 +196,27 @@ fn real_time_makes_the_frames_an_export_makes() {
         (Type::FadeOut, 25, 10),
         (Type::Mix, 50, 20),
     ] {
-        let frames = Play::new(kind, rate, 1.0).all();
-        let window = offline(kind, rate);
-        let clip = 2 * rate as i64;
-        for (n, op, _) in &frames {
-            let want = window.composite(n + clip).unwrap_or_default();
-            assert_eq!(*op, want, "{kind:?} at {rate} fps, frame {n}");
+        for alignment in [Align::Centred, Align::Start, Align::End] {
+            let mut play = Play::new(kind, rate, 1.0);
+            let spec = Arc::make_mut(&mut play.next)
+                .video_transition
+                .as_mut()
+                .unwrap();
+            spec.alignment = alignment;
+            spec.color = Some("#3366ff".into());
+            let window = offline(spec, rate);
+            let frames = play.all();
+            let clip = 2 * rate as i64;
+            for (n, op, _) in &frames {
+                let want = window.composite(n + clip).unwrap_or_default();
+                assert_eq!(*op, want, "{kind:?} {alignment:?} at {rate} fps, frame {n}");
+            }
+            let changed = frames
+                .iter()
+                .filter(|f| f.1 != Composite::default())
+                .count();
+            assert_eq!(changed, len, "{kind:?} {alignment:?} at {rate} fps");
         }
-        let changed = frames
-            .iter()
-            .filter(|f| f.1 != Composite::default())
-            .count();
-        assert_eq!(changed, len, "{kind:?} at {rate} fps");
     }
 }
 
@@ -350,4 +364,336 @@ fn the_colour_of_a_fade_out_is_held_at_the_out() {
         Some(1.0),
         "held with a clip queued"
     );
+}
+
+#[test]
+fn features_list_video_transitions() {
+    assert!(REPLAY_FEATURES.contains(&"video_transitions"));
+}
+
+/// Where the cue of a [`Group`] starts.
+const BASE: i64 = 1_800_000_000_000_000_000;
+const RED: [u8; 3] = [255, 0, 0];
+const WHITE: [u8; 3] = [255; 3];
+const BLACK: [u8; 3] = [0; 3];
+
+/// A group of one camera on the real timeline: its commands are parsed and
+/// applied, and each tick reads the cursor and the line as the player does.
+struct Group {
+    tl: Arc<ReplayTimeline>,
+    _camera: Arc<PlayerStats>,
+    shaper: LiveShaper,
+    rate: u32,
+    /// The recording there is before an incoming clip's in, and after an
+    /// outgoing clip's out.
+    before: i64,
+    after: i64,
+    /// The clip whose pictures were asked for on the tick before.
+    asked: Option<u64>,
+}
+
+impl Group {
+    fn new(rate: u32) -> Self {
+        gst::init().unwrap();
+        let tl = get_or_create(uuid::Uuid::new_v4(), "g");
+        let camera = Arc::new(PlayerStats::with_config("cam", PlayerConfig::default()));
+        camera.start_tai.store(BASE, Ordering::Relaxed);
+        camera.end_tai.store(BASE + 60 * S, Ordering::Relaxed);
+        camera.init_grid(rate, 1, BASE);
+        tl.register_player(&camera);
+        Self {
+            tl,
+            _camera: camera,
+            shaper: LiveShaper::default(),
+            rate,
+            before: 10 * S,
+            after: 10 * S,
+            asked: None,
+        }
+    }
+
+    /// Apply a command on tick `k`.
+    fn cmd(&self, k: i64, command: serde_json::Value) {
+        let command = parse_command(command).unwrap().command;
+        self.tl.apply_at(command, tick_rt(k, self.rate, 1)).unwrap();
+    }
+
+    /// `cue` of `[0, 2 s)` from [`BASE`], with `more` fields.
+    fn cue(&self, more: serde_json::Value) {
+        let mut command = json!({"cmd": "cue", "in": {"t": BASE.to_string()},
+            "out": {"t": (BASE + 2 * S).to_string()}});
+        merge(&mut command, more);
+        self.cmd(0, command);
+    }
+
+    /// `cue_next` of `[from, from + len)` after [`BASE`], with `more` fields.
+    fn cue_next(&self, from: i64, len: i64, more: serde_json::Value) {
+        let mut command = json!({"cmd": "cue_next", "in": {"t": (BASE + from).to_string()},
+            "out": {"t": (BASE + from + len).to_string()}});
+        merge(&mut command, more);
+        self.cmd(0, command);
+    }
+
+    fn video_tick(&self, k: i64) -> VideoTick {
+        let rt = tick_rt(k, self.rate, 1);
+        let (tai, seq, speed, _) = self.tl.cursor_tick(rt).unwrap();
+        VideoTick {
+            rt,
+            rate: (self.rate, 1),
+            tai,
+            speed,
+            seq,
+            switching: false,
+            has_picture: true,
+            line: self.tl.audio_line(rt).unwrap(),
+        }
+    }
+
+    /// Tick `k`: the clip playing and what its picture is made of. The
+    /// pictures a transition asks for come on the next tick, as from the
+    /// player's thread.
+    fn tick(&mut self, k: i64) -> (u64, Composite) {
+        let t = self.video_tick(k);
+        let need = self.shaper.need(&t);
+        let seq = need.as_ref().map(|n| n.next.seq);
+        if let Some(need) = need.filter(|n| self.asked == Some(n.next.seq)) {
+            let a = recorded(1, need.end_tai, 10 * S, self.after);
+            let b = recorded(2, need.next.start, self.before, 10 * S);
+            self.shaper.plan(&t, &need, &a, &b);
+        }
+        self.asked = seq;
+        (t.seq, self.shaper.tick(&t).op)
+    }
+
+    fn run(&mut self, ticks: std::ops::Range<i64>) -> Vec<(i64, u64, Composite)> {
+        ticks
+            .map(|k| {
+                let (seq, op) = self.tick(k);
+                (k, seq, op)
+            })
+            .collect()
+    }
+}
+
+/// Add the fields of the object `more` to `command`.
+fn merge(command: &mut serde_json::Value, more: serde_json::Value) {
+    let more = more.as_object().unwrap().clone();
+    command.as_object_mut().unwrap().extend(more);
+}
+
+/// Pictures around `at` with `before` and `after` of recording there.
+fn recorded(id: u8, at: i64, before: i64, after: i64) -> Edge {
+    let mut e = edge(id, at);
+    e.pictures.recorded = vec![(audio::sample_of(at - before), audio::sample_of(at + after))];
+    e
+}
+
+/// The ticks among `ticks` whose picture is not the clip's own.
+fn changed(ticks: &[(i64, u64, Composite)]) -> Vec<i64> {
+    ticks
+        .iter()
+        .filter(|t| t.2 != Composite::default())
+        .map(|t| t.0)
+        .collect()
+}
+
+#[test]
+fn the_fades_of_a_cue_command_start_and_end_on_their_colours() {
+    let mut group = Group::new(25);
+    group.cue(json!({
+        "video_fade_in": {"duration_ms": 500, "color": "#ff0000"},
+        "video_fade_out": {"duration_ms": 500},
+    }));
+    // Cued and waiting: its own picture.
+    assert_eq!(changed(&group.run(0..10)), Vec::<i64>::new());
+    group.cmd(10, json!({"cmd": "play"}));
+    // 50 ticks of the clip from tick 10, then held at its out.
+    let tints: Vec<_> = group.run(10..70).iter().map(|t| t.2.tints[1]).collect();
+    let at = |k: i64| tints[(k - 10) as usize];
+    // 500 ms is 13 frames.
+    assert_eq!(at(10), Some((RED, 1.0)));
+    for k in 11..23 {
+        let (color, amount) = at(k).unwrap();
+        assert_eq!(color, RED, "tick {k}");
+        assert!(amount < at(k - 1).unwrap().1, "tick {k}: {tints:?}");
+    }
+    for k in 23..47 {
+        assert_eq!(at(k), None, "tick {k}");
+    }
+    for k in 48..60 {
+        let (color, amount) = at(k).unwrap();
+        assert_eq!(color, BLACK, "tick {k}");
+        assert!(amount > at(k - 1).unwrap().1, "tick {k}: {tints:?}");
+    }
+    for k in 59..70 {
+        assert_eq!(at(k), Some((BLACK, 1.0)), "tick {k}");
+    }
+}
+
+#[test]
+fn a_fade_out_with_a_clip_queued_behind_is_not_seen() {
+    let mut group = Group::new(25);
+    group.cue(json!({"video_fade_out": {"duration_ms": 500}}));
+    group.cue_next(10 * S, 2 * S, json!({}));
+    group.cmd(10, json!({"cmd": "play"}));
+    let ticks = group.run(10..115);
+    assert_eq!(ticks.last().unwrap().1, 1, "the queued clip played");
+    assert_eq!(changed(&ticks), Vec::<i64>::new());
+}
+
+#[test]
+fn a_white_transition_and_a_black_fade_out_on_the_last_clip_end_on_black() {
+    let mut group = Group::new(25);
+    group.cue(json!({}));
+    group.cue_next(
+        10 * S,
+        2 * S,
+        json!({
+            "video_transition": {"type": "v_fade", "duration_ms": 800, "color": "#ffffff"},
+            "video_fade_out": {"duration_ms": 500},
+        }),
+    );
+    group.cmd(10, json!({"cmd": "play"}));
+    let ticks = group.run(10..120);
+    assert!(
+        ticks.iter().any(|t| t.2.tints[0] == Some((WHITE, 1.0))),
+        "no white"
+    );
+    // The queued clip's last tick is 109; the colour is held from there.
+    for (k, seq, op) in ticks.iter().filter(|t| t.0 >= 109) {
+        assert_eq!(*seq, 1, "tick {k}");
+        assert_eq!(op.tints[1], Some((BLACK, 1.0)), "tick {k}");
+    }
+}
+
+#[test]
+fn short_media_shortens_a_transition_and_none_is_a_cut() {
+    for (media, frames) in [(10 * S, 10), (2 * FRAME, 4), (0, 0)] {
+        let mut group = Group::new(25);
+        group.before = media;
+        group.after = media;
+        group.cue(json!({}));
+        group.cue_next(
+            10 * S,
+            2 * S,
+            json!({"video_transition": {"type": "mix", "duration_ms": 400}}),
+        );
+        group.cmd(10, json!({"cmd": "play"}));
+        let ticks = group.run(10..115);
+        assert_eq!(changed(&ticks).len(), frames, "{media} ns of media");
+    }
+}
+
+#[test]
+fn the_transitions_of_a_short_clip_do_not_overlap() {
+    let mix = json!({"video_transition": {"type": "mix", "duration_ms": 800}});
+    let mut group = Group::new(25);
+    group.cue(json!({}));
+    // 10 frames, between two mixes of 20.
+    group.cue_next(10 * S, 10 * FRAME, mix.clone());
+    group.cue_next(20 * S, 2 * S, mix);
+    group.cmd(10, json!({"cmd": "play"}));
+    let ticks = group.run(10..100);
+    // The first mix takes the whole short clip (ticks 60 to 69), so the
+    // second begins only with its own clip.
+    assert_eq!(changed(&ticks), (50..80).collect::<Vec<_>>());
+    let (_, seq, op) = ticks[(70 - 10) as usize];
+    assert_eq!(seq, 2);
+    assert_eq!(op.blend, Some(Blend::Mix(1.0 / 11.0)));
+}
+
+#[test]
+fn a_400_ms_mix_between_a_1x_and_a_half_speed_clip_has_its_frames() {
+    for (rate, frames) in [(25, 10), (50, 20)] {
+        for (first, second) in [(1.0, 0.5), (0.5, 1.0)] {
+            let mut group = Group::new(rate);
+            group.cue(json!({}));
+            group.cue_next(
+                10 * S,
+                2 * S,
+                json!({"speed": second,
+                    "video_transition": {"type": "mix", "duration_ms": 400}}),
+            );
+            group.cmd(10, json!({"cmd": "play", "speed": first}));
+            let ticks = group.run(10..10 + 7 * rate as i64);
+            let boundary = ticks.iter().find(|t| t.1 == 1).unwrap().0;
+            let half = frames / 2;
+            assert_eq!(
+                changed(&ticks),
+                (boundary - half..boundary + half).collect::<Vec<_>>(),
+                "{first}x to {second}x at {rate} fps"
+            );
+        }
+    }
+}
+
+/// What the player's thread would answer `request` with, already there.
+fn answer(request: &mut Request) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let need = &request.need;
+    let _ = tx.send(Some(Read {
+        outgoing: recorded(1, need.end_tai, 10 * S, 10 * S),
+        incoming: recorded(2, need.next.start, 10 * S, 10 * S),
+        gl: None,
+    }));
+    request.reading = Some(rx);
+}
+
+#[test]
+fn a_speed_ramp_reads_the_pictures_of_a_transition_once() {
+    let group = Group::new(25);
+    group.cue(json!({}));
+    group.cue_next(
+        10 * S,
+        2 * S,
+        json!({"video_transition": {"type": "mix", "duration_ms": 400}}),
+    );
+    group.cmd(10, json!({"cmd": "play"}));
+    // 1x to 0.5x over ticks 10 to 35; the cue's out is reached after tick 97.
+    group.cmd(10, json!({"cmd": "ramp", "to": 0.5, "duration_ms": 1000}));
+    let mut video = LiveVideo::default();
+    let mut asked = 0;
+    for k in 10..60 {
+        let t = group.video_tick(k);
+        video.plan_ahead(
+            &t,
+            || Some("cam".into()),
+            |_, request| {
+                asked += 1;
+                answer(request);
+            },
+        );
+        video.shaper.tick(&t);
+        if k <= 35 {
+            assert!(video.shaper.joins.is_empty(), "planned on the ramp, {k}");
+        }
+    }
+    assert_eq!(asked, 1, "reads");
+    assert_eq!(video.shaper.joins.len(), 1, "not planned after the ramp");
+}
+
+#[test]
+fn a_request_given_up_tells_its_thread() {
+    let group = Group::new(25);
+    group.cue(json!({}));
+    group.cue_next(
+        10 * S,
+        2 * S,
+        json!({"video_transition": {"type": "mix", "duration_ms": 400}}),
+    );
+    group.cmd(10, json!({"cmd": "play"}));
+    let mut video = LiveVideo::default();
+    let mut flag = None;
+    let t = group.video_tick(20);
+    video.plan_ahead(
+        &t,
+        || Some("cam".into()),
+        |_, request| flag = Some(Arc::clone(&request.given_up)),
+    );
+    let flag = flag.expect("nothing asked");
+    assert!(!flag.load(Ordering::Relaxed));
+    group.cmd(21, json!({"cmd": "clear_queue"}));
+    let t = group.video_tick(21);
+    video.plan_ahead(&t, || Some("cam".into()), |_, _| {});
+    assert!(flag.load(Ordering::Relaxed));
 }
