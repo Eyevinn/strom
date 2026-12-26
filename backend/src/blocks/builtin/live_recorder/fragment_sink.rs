@@ -18,6 +18,13 @@
 //! moves each file's times back to start at zero; MPEG-TS players expect a
 //! running PTS.
 //!
+//! A Matroska file's zero is the earliest block of its first cluster, which can
+//! be older than the cluster itself. That is known only once the cluster is
+//! whole, so the sink writes the cluster as it comes, its timestamp as zero,
+//! and then seeks back and rewrites the timestamp. No write is held back for
+//! this: a crash before the rewrite loses no data, and only leaves the zero at
+//! the cluster's time.
+//!
 //! An MP4 file gets room for a segment index (`sidx`) after its init segment,
 //! held by a `free` box. When the file closes, the sink seeks back and writes
 //! the index there, so a browser reads only the start of the file before it
@@ -68,9 +75,11 @@ const UNSPLIT_INDEX_ENTRIES: usize = 16_384;
 /// Called once for every file the sink opens, with its index, its path, and the
 /// running time of the file's t=0 when the sink can tell it (MP4 and Matroska).
 ///
-/// For those the call waits until the file's first fragment or cluster, which is
-/// where its t=0 is decided, so it can come up to a fragment after the file was
-/// opened. A file that ends before then is reported without a start.
+/// For those the call waits until the file's t=0 is decided, at the first
+/// fragment of an MP4 file and at the end of the first cluster of a Matroska
+/// file, so it can come up to a fragment (Matroska: a cluster) after the file
+/// was opened. An MP4 file that ends before then, or a Matroska file that ends
+/// with no cluster, is reported without a start.
 pub type FileOpenedFn =
     Arc<dyn Fn(&FragmentFileSink, u32, &std::path::Path, Option<gst::ClockTime>) + Send + Sync>;
 
@@ -183,8 +192,11 @@ mod imp {
         /// MP4: track id → timescale, from the init segment.
         timescales: HashMap<u32, u32>,
         /// MP4: decode time (ns) the current file starts at.
-        /// Matroska: cluster timestamp the current file starts at.
+        /// Matroska: cluster time the current file starts at; while
+        /// `first_cluster` is set, that cluster's own, which may yet move back.
         file_base: Option<u64>,
+        /// Matroska: the current file's first cluster, until it is whole.
+        first_cluster: Option<FirstCluster>,
         /// The current file, opened but not reported yet: its start is not
         /// known until its first fragment or cluster.
         unreported: Option<(u32, PathBuf)>,
@@ -193,6 +205,17 @@ mod imp {
         default_durations: HashMap<u32, u32>,
         /// MP4: the room for the current file's index and what goes in it.
         index: Option<FileIndex>,
+    }
+
+    /// A Matroska file's first cluster: written to the file as it comes, and
+    /// kept here too until the sink can read its earliest block.
+    struct FirstCluster {
+        /// Where it starts in the file.
+        at: u64,
+        /// The length of its header, the muxer's first buffer of it.
+        header_len: usize,
+        /// Its bytes as the muxer gave them.
+        bytes: Vec<u8>,
     }
 
     /// The segment index of the MP4 file being written.
@@ -375,9 +398,13 @@ mod imp {
             state: &mut State,
             reports: &mut Vec<Report>,
         ) -> Result<(), gst::ErrorMessage> {
-            if let Some((index, path)) = state.unreported.take() {
-                reports.push((index, path, None));
+            // The current file gets nothing more. A Matroska file that is still
+            // in its first cluster has its start now.
+            if self.format() == Format::Matroska {
+                self.settle_first_cluster(state)?;
+                self.report_if_started(state, reports);
             }
+            Self::report_unstarted(state, reports);
             self.finish_file(state);
             let index = state.next_index;
             let path = self.path_for(index);
@@ -439,6 +466,7 @@ mod imp {
                 // and the cluster timestamp (in the default 1 ms TimestampScale)
                 // the file was moved back by.
                 Format::FragmentedMp4 => state.file_base?,
+                Format::Matroska if state.first_cluster.is_some() => return None,
                 Format::Matroska => state.file_base?.checked_mul(1_000_000)?,
                 // A player starts the file at its earliest PTS, which the sink
                 // would have to read from the PES headers. The cut point's time
@@ -447,6 +475,43 @@ mod imp {
                 Format::MpegTs => return Some(None),
             };
             Some(Some(gst::ClockTime::from_nseconds(ns)))
+        }
+
+        /// The first cluster of a Matroska file is whole. A block in it can be
+        /// older than the cluster's own time, as audio from before the keyframe
+        /// that started the cluster is, and a demuxer plays a block before time
+        /// zero at zero (#1836). The file's t=0 is then that block: rewrite the
+        /// cluster's timestamp, written as zero, so that the block lands on it.
+        fn settle_first_cluster(&self, state: &mut State) -> Result<(), gst::ErrorMessage> {
+            let Some(first) = state.first_cluster.take() else {
+                return Ok(());
+            };
+            let Some(timestamp) = mkv_cluster::cluster_timestamp(&first.bytes) else {
+                return Ok(());
+            };
+            let earliest = mkv_cluster::earliest_block_time(&first.bytes).unwrap_or(0);
+            // Never below zero, the muxer's own zero.
+            let before = u64::from(earliest.min(0).unsigned_abs());
+            let base = timestamp.saturating_sub(before);
+            if base == timestamp {
+                return Ok(());
+            }
+            let Some(file) = state.file.as_mut() else {
+                return Ok(());
+            };
+            let mut header = first.bytes[..first.header_len].to_vec();
+            mkv_cluster::shift_cluster_timestamp(&mut header, base);
+            file.seek(SeekFrom::Start(first.at))
+                .and_then(|_| file.write_all(&header))
+                .and_then(|_| file.seek(SeekFrom::End(0)))
+                .map_err(|e| {
+                    gst::error_msg!(
+                        gst::ResourceError::Write,
+                        ["Could not write recording: {}", e]
+                    )
+                })?;
+            state.file_base = Some(base);
+            Ok(())
         }
 
         /// Report the current file if its start is now known.
@@ -579,8 +644,20 @@ mod imp {
                 }
                 Format::Matroska => {
                     let Some(ts) = mkv_cluster::cluster_timestamp(bytes) else {
+                        if let Some(first) = state.first_cluster.as_mut() {
+                            first.bytes.extend_from_slice(bytes);
+                        }
                         return self.write(state, bytes);
                     };
+                    // A later cluster: the first one is whole.
+                    self.settle_first_cluster(state)?;
+                    if state.file_base.is_none() {
+                        state.first_cluster = Some(FirstCluster {
+                            at: state.bytes_in_file,
+                            header_len: bytes.len(),
+                            bytes: bytes.to_vec(),
+                        });
+                    }
                     let base = *state.file_base.get_or_insert(ts);
                     let mut bytes = bytes.to_vec();
                     mkv_cluster::shift_cluster_timestamp(&mut bytes, base);
@@ -604,6 +681,9 @@ mod imp {
                 if let Err(msg) = self.write_chunks(state, &chunks) {
                     gst::warning!(CAT, imp = self, "{:?}", msg);
                 }
+            }
+            if let Err(msg) = self.settle_first_cluster(state) {
+                gst::warning!(CAT, imp = self, "{:?}", msg);
             }
             Self::flush_file(state);
             self.report_if_started(state, reports);
@@ -737,6 +817,10 @@ mod imp {
                     // new file name shows at once rather than a fragment later.
                     self.open_next_file(state, reports)?;
                 } else if self.split_due(state, buffer.pts()) {
+                    // A cluster held back ends the one before it.
+                    if mkv_cluster::cluster_timestamp(bytes).is_some() {
+                        self.settle_first_cluster(state)?;
+                    }
                     Self::flush_file(state);
                     state.held = Some((
                         buffer.pts(),

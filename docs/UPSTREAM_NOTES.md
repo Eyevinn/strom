@@ -892,6 +892,21 @@ workaround can go once we move past that version.
 
 ## Data flow
 
+### `matroskamux` writes a block before its cluster's time, and `matroskademux` plays one before zero at zero
+- **Seen on:** GStreamer on the macOS CI runner (Homebrew, version not recorded).
+- **Symptom:** audio from just before a video keyframe is written into the cluster the keyframe
+  starts, with a negative relative time (-19 ms measured). That is valid Matroska. A file whose
+  cluster times are moved so that this cluster is at 0, as when a recording is split, then holds
+  a block before zero, which demuxes at 0: it plays late by as much.
+- **Repro:** none with `gst-launch-1.0`; it takes a split that rebases cluster times.
+- **Hint:** `gst_matroska_mux_write_data` starts a cluster at the keyframe's time and writes
+  older buffers of other tracks after it; `matroskademux` sets a time below zero to 0
+  (`matroska-demux.c`, read at 1.22.0 and 1.28.2). Strom moves a file's zero back to the
+  earliest block of its first cluster.
+- **Tests:** `live_recorder_test::fragment_sink::an_mkv_file_starts_at_its_earliest_block`.
+- **Upstream:** not reported.
+- **Found in:** #1836.
+
 ### `whipserversrc` (webrtcsrc): a second `webrtcbin` source pad is left unlinked and stops the video
 - **Seen on:** gst-plugin-webrtc 0.15.4 (statically linked) on Strom's Linux CI, GStreamer
   1.28. The same test has delivered no frames at all on macOS once; that log has not been tied
