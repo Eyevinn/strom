@@ -18,7 +18,11 @@
 
 pub mod common;
 
+#[cfg(unix)]
+use std::backtrace::Backtrace;
 use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
@@ -67,6 +71,8 @@ const DOWN_TIME: Duration = Duration::from_secs(3);
 fn init_process() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        #[cfg(unix)]
+        install_abort_backtrace();
         common::init_static_plugins();
         capture_gstreamer_debug();
         strom::gpu::detect_gpu_capabilities();
@@ -76,6 +82,34 @@ fn init_process() {
 fn available() -> bool {
     init_process();
     common::plugins_available(REQUIRED)
+}
+
+/// Diagnostic for #1691: on SIGABRT, write the aborting thread's backtrace to
+/// stderr, then die of SIGABRT as before.
+///
+/// Not async-signal-safe: capturing and formatting a backtrace allocates, and
+/// the abort being traced is heap corruption, so the handler may itself hang or
+/// crash. Acceptable only because the process is already dying, in a test.
+#[cfg(unix)]
+fn install_abort_backtrace() {
+    extern "C" fn on_abort(signal: libc::c_int) {
+        // SAFETY: restores the default action, so a second abort from within
+        // this handler ends the process instead of entering it again.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+        // Written to the stream itself: the test harness captures `eprintln!`,
+        // and the captured text is lost when the process dies.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SIGABRT, backtrace of the aborting thread:\n{}",
+            Backtrace::force_capture()
+        );
+        // SAFETY: raises the signal whose default action was just restored.
+        unsafe { libc::raise(signal) };
+    }
+    let handler = on_abort as extern "C" fn(libc::c_int) as *const () as libc::sighandler_t;
+    // SAFETY: `handler` has the signature `signal` expects and lives for the
+    // whole process.
+    unsafe { libc::signal(libc::SIGABRT, handler) };
 }
 
 /// A WHEP Output fed by live test sources.
@@ -660,6 +694,7 @@ impl Client {
 }
 
 #[test]
+#[serial_test::serial(whep_reconnect)]
 fn whep_input_reconnects_after_the_server_restarts_twice() {
     reconnects_after_the_server_restarts_twice("whepsrc");
 }
@@ -668,6 +703,7 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
 /// reconnect removed the block keeps the session webrtcsrc ended and no media
 /// returns, so this fails at "no media after".
 #[test]
+#[serial_test::serial(whep_reconnect)]
 fn whep_input_whepclientsrc_reconnects_after_the_server_restarts_twice() {
     reconnects_after_the_server_restarts_twice("whepclientsrc");
 }
@@ -761,6 +797,7 @@ fn closed_port_url() -> String {
 /// prerolled and rendered counts per output and the session's states. Bound of
 /// a few seconds, not the 30 s of the reconnect tests.
 #[test]
+#[serial_test::serial(whep_reconnect)]
 fn first_media_timeout_names_the_stage() {
     if !available() || !common::plugins_available(&["whepsrc"]) {
         return;
@@ -795,6 +832,7 @@ fn first_media_timeout_names_the_stage() {
 /// requires PLAYING, which a closed port never reaches, so the client here is an
 /// empty pipeline: PLAYING, and no media can come.
 #[test]
+#[serial_test::serial(whep_reconnect)]
 fn media_timeout_names_the_stage() {
     init_process();
     let pipeline = gst::Pipeline::new();
@@ -840,6 +878,7 @@ fn media_timeout_names_the_stage() {
 /// #1603: the report carries what GStreamer logs about a decodebin. Fails if
 /// `capture_gstreamer_debug` captures nothing or the report does not print it.
 #[test]
+#[serial_test::serial(whep_reconnect)]
 fn the_report_carries_decodebin_state_changes() {
     init_process();
     common::require_elements(&["decodebin"]);
@@ -893,6 +932,7 @@ fn the_report_carries_decodebin_state_changes() {
 /// #1603: the report carries the errors and warnings the client's bus saw, with
 /// their debug text. Fails if the bus handler of `build_client` drops them.
 #[test]
+#[serial_test::serial(whep_reconnect)]
 fn the_report_carries_bus_errors_and_warnings() {
     if !available() || !common::plugins_available(&["whepsrc"]) {
         return;
@@ -989,6 +1029,7 @@ fn ref_count_of(element: &gst::Element) -> u32 {
 /// the fix: then the note and the block's handling of the old session can be
 /// revisited.
 #[test]
+#[serial_test::serial(whep_reconnect)]
 fn upstream_a_bare_whepsrc_is_not_finalized_after_null_and_removal() {
     if !available() {
         return;
