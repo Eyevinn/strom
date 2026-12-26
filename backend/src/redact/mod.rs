@@ -177,15 +177,22 @@ fn is_plain_query(tail: &str) -> bool {
 }
 
 /// Whether the last `@` of `rest` may be part of a path, so that what stands
-/// behind it is not a host: there is a `/` in front of it, and no plain host
-/// (a name with a dot, `localhost`, a bracketed address) behind it.
+/// behind it is not a host: there is a `/` in front of it, and either no plain
+/// host (a name with a dot, `localhost`, a bracketed address) behind it, or
+/// what stands in front of the first `/` is not `user:password` (no `:`, or a
+/// port or another `@` behind the last one). A key in a path may hold `@` and
+/// a dot.
 fn is_ambiguous_at(rest: &str) -> bool {
     let Some((before, after)) = rest.rsplit_once('@') else {
         return false;
     };
     let host = after.split(['/', '?', '#']).next().unwrap_or_default();
     let plain = host.contains('.') || host.starts_with('[') || host.starts_with("localhost");
-    before.contains('/') && !plain
+    let authority = before.split('/').next().unwrap_or_default();
+    let userinfo = authority
+        .rsplit_once(':')
+        .is_some_and(|(_, p)| !p.contains('@') && !p.bytes().all(|b| b.is_ascii_digit()));
+    before.contains('/') && (!plain || !userinfo)
 }
 
 /// The query or fragment that `tail` starts with, masked.
