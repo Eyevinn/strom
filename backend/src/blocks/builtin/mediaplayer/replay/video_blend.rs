@@ -1,5 +1,6 @@
-//! Blending of NV12 pictures in system memory on the CPU. Frames in GL or
-//! CUDA memory are blended in GL instead (see [`super::video_gl`]).
+//! Blending of NV12 pictures in system memory on the CPU, and fitting one
+//! picture size into another for it. Frames in GL or CUDA memory are blended
+//! and fitted in GL instead (see [`super::video_gl`]).
 
 use super::video_transition::{Blend, Composite, Rgb};
 use gstreamer as gst;
@@ -31,6 +32,121 @@ pub fn yuv(rgb: Rgb, info: &gst_video::VideoInfo) -> [u8; 3] {
 /// `a` towards `b` by `t` (0 to 1).
 fn lerp(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 + (b as f32 - a as f32) * t).round() as u8
+}
+
+/// Where a picture lies in a picture of another size, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// The largest centred area of `to` with the display proportions of `from`
+/// (pixel aspect ratios counted), on even pixels so that no NV12 chroma pair
+/// is split.
+pub fn fitted_rect(from: &gst_video::VideoInfo, to: &gst_video::VideoInfo) -> Rect {
+    let (from_par, to_par) = (from.par(), to.par());
+    let term = |v: i32| v.max(1) as u128;
+    // The width to height the picture has in pixels of `to`: `w / h`.
+    let w = from.width() as u128 * term(from_par.numer()) * term(to_par.denom());
+    let h = from.height() as u128 * term(from_par.denom()) * term(to_par.numer());
+    let (width, height) = (to.width() as u128, to.height() as u128);
+    // `n / d` to the nearest even number of pixels, within `full`.
+    let even = |n: u128, d: u128, full: u128| {
+        let v = (n + d / 2) / d.max(1);
+        if v >= full {
+            full as usize
+        } else {
+            ((v + 1) & !1).clamp(2, full.max(2)) as usize
+        }
+    };
+    let (fit_width, fit_height) = if w * height >= h * width {
+        (width as usize, even(width * h, w, height))
+    } else {
+        (even(height * w, h, width), height as usize)
+    };
+    Rect {
+        x: ((width as usize).saturating_sub(fit_width) / 2) & !1,
+        y: ((height as usize).saturating_sub(fit_height) / 2) & !1,
+        width: fit_width,
+        height: fit_height,
+    }
+}
+
+/// For each of `to` samples, the two of `from` samples it lies between and
+/// the share of the second.
+fn taps(from: usize, to: usize) -> Vec<(usize, usize, f32)> {
+    let last = from.saturating_sub(1);
+    (0..to)
+        .map(|i| {
+            let at = ((i as f32 + 0.5) * from as f32 / to as f32 - 0.5).clamp(0.0, last as f32);
+            let low = at as usize;
+            (low, (low + 1).min(last), at - low as f32)
+        })
+        .collect()
+}
+
+/// `picture` (NV12 in `from`'s layout) as a picture in `to`'s: scaled
+/// (bilinear) into [`fitted_rect`], with black borders around it.
+pub fn fit(
+    picture: &gst::BufferRef,
+    from: &gst_video::VideoInfo,
+    to: &gst_video::VideoInfo,
+) -> Result<gst::Buffer, String> {
+    let nv12 = gst_video::VideoFormat::Nv12;
+    if from.format() != nv12 || to.format() != nv12 {
+        return Err(format!("cannot fit {} pictures", from.format().to_str()));
+    }
+    let src = gst_video::VideoFrameRef::from_buffer_ref_readable(picture, from)
+        .map_err(|_| "a picture cannot be read".to_string())?;
+    let out = gst::Buffer::with_size(to.size()).map_err(|e| e.to_string())?;
+    let mut out = gst_video::VideoFrame::from_buffer_writable(out, to)
+        .map_err(|_| "no picture to write".to_string())?;
+    let rect = fitted_rect(from, to);
+    let black = yuv([0, 0, 0], to);
+    for plane in 0..2u32 {
+        // In samples of the plane: NV12's second one has a U and V pair for
+        // each 2 by 2 pixels.
+        let (step, channels) = if plane == 0 { (1, 1) } else { (2, 2) };
+        let src_stride = src.plane_stride()[plane as usize] as usize;
+        let data = src.plane_data(plane).map_err(|e| e.to_string())?;
+        let stride = out.plane_stride()[plane as usize] as usize;
+        let dst = out.plane_data_mut(plane).map_err(|e| e.to_string())?;
+        let width = (to.width() as usize).div_ceil(step);
+        for y in 0..(to.height() as usize).div_ceil(step) {
+            let line = &mut dst[y * stride..y * stride + width * channels];
+            for (x, o) in line.iter_mut().enumerate() {
+                *o = if plane == 0 {
+                    black[0]
+                } else {
+                    black[1 + x % 2]
+                };
+            }
+        }
+        let columns = taps(
+            (from.width() as usize).div_ceil(step),
+            rect.width.div_ceil(step),
+        );
+        let rows = taps(
+            (from.height() as usize).div_ceil(step),
+            rect.height.div_ceil(step),
+        );
+        for (y, &(y0, y1, fy)) in rows.iter().enumerate() {
+            let start = (rect.y / step + y) * stride + rect.x / step * channels;
+            let line = &mut dst[start..start + columns.len() * channels];
+            for (x, &(x0, x1, fx)) in columns.iter().enumerate() {
+                for c in 0..channels {
+                    let at = |row: usize, col: usize| data[row * src_stride + col * channels + c];
+                    let top = lerp(at(y0, x0), at(y0, x1), fx);
+                    let bottom = lerp(at(y1, x0), at(y1, x1), fx);
+                    line[x * channels + c] = lerp(top, bottom, fy);
+                }
+            }
+        }
+    }
+    Ok(out.into_buffer())
 }
 
 /// The picture `op` makes of `first` and `second`, both NV12 in `info`'s
@@ -141,6 +257,50 @@ mod tests {
             let (first, last) = if new_left { (200, 40) } else { (40, 200) };
             assert_eq!((row[0], row[15]), (first, last), "{direction:?}");
             assert_eq!(row.iter().filter(|v| **v == 200).count(), 4);
+        }
+    }
+
+    fn sized(width: u32, height: u32) -> gst_video::VideoInfo {
+        gst::init().unwrap();
+        gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, width, height)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_picture_is_fitted_with_its_proportions_kept() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        for (from, to, want) in [
+            // Same proportions: all of it.
+            ((640, 480), (320, 240), rect(0, 0, 320, 240)),
+            // Wider: borders above and below.
+            ((640, 360), (320, 240), rect(0, 30, 320, 180)),
+            // Narrower: borders left and right.
+            ((320, 240), (640, 360), rect(80, 0, 480, 360)),
+        ] {
+            let got = fitted_rect(&sized(from.0, from.1), &sized(to.0, to.1));
+            assert_eq!(got, want, "{from:?} into {to:?}");
+        }
+    }
+
+    #[test]
+    fn a_fitted_picture_has_black_borders() {
+        let (from, to) = (sized(16, 8), sized(16, 16));
+        let out = fit(&flat(&from, 200), &from, &to).unwrap();
+        let map = out.map_readable().unwrap();
+        // Luma rows 0 to 3 and 12 to 15 are border, 4 to 11 the picture.
+        for (row, want) in [(0, 16), (3, 16), (4, 200), (11, 200), (12, 16), (15, 16)] {
+            assert_eq!(map[row * 16 + 8], want, "luma row {row}");
+        }
+        // The chroma plane: rows 0 and 1 are border, 2 to 5 the picture.
+        for (row, want) in [(1, 128), (2, 200), (5, 200), (6, 128)] {
+            let at = 16 * 16 + row * 16;
+            assert_eq!((map[at], map[at + 1]), (want, want), "chroma row {row}");
         }
     }
 

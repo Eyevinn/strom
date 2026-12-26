@@ -5,6 +5,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 ## [Unreleased]
 
 ### Added
+- Replay, offline export: with `layout_changes` on, a video transition between clips of different picture sizes blends instead of cutting. The output keeps the outgoing clip's size until the transition ends, with the incoming picture scaled into it and black borders. Real-time play still cuts (#1767)
 - Replay: video transitions in real time. `cue_next` takes an optional `video_transition` and `video_fade_out`, `cue` a `video_fade_in` and `video_fade_out`, with the values and limits of the offline export, and `features` has `video_transitions`. Left out, the pictures are as before. Additive: new optional command fields (#1767)
 - Page stingers: a stinger can play a web page from an HTML Input block in stinger mode, with the cut placed on a frame by the page's own timing. Additive: an optional `source_kind` on `StingerState` (#1056)
 - Media Player, offline export: video transitions between `clips` items. An item takes an optional `video_transition` (`cut`, `mix`, `wipe`, `fade_in`, `fade_out`, `v_fade`), the first item a `video_fade_in` and the last a `video_fade_out`. System-memory frames are blended on the CPU, GL and CUDA frames in GL. Left out, the pictures are as before. Offline only. Additive: new schemas (#1767)
