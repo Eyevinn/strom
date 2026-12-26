@@ -21,7 +21,8 @@ use strom_types::stinger::{
 use strom_types::PropertyValue;
 
 use super::{ClipPlan, FrameGrid};
-use crate::client_auth::redact_url;
+use crate::blocks::builtin::html_input;
+use crate::redact;
 
 /// How soon after a take a page's first frame must arrive to be trusted as
 /// the start of its animation. See [`web_stinger_start`].
@@ -46,6 +47,19 @@ pub fn take_fragment(token: u64) -> String {
     format!("{TAKE_FRAGMENT_PREFIX}{token}")
 }
 
+/// A page URL fit for errors, events and log lines.
+///
+/// A bare address is a page URL too ([`html_input::normalize_url`] reads it as
+/// `https://`), and [`redact::url`] keeps most text without a scheme as it is.
+/// So the URL is normalised first, and masked whole if that gives no
+/// `scheme://` URL (a `data:` URL, or one the block would refuse).
+pub(crate) fn redact_page_url(url: &str) -> String {
+    match html_input::normalize_url(url) {
+        Ok(url) if url.contains("://") => redact::url(&url),
+        _ => redact::MASK.to_string(),
+    }
+}
+
 /// A stinger page's URL cannot carry a fragment of its own: a take replaces
 /// it, which would move a page that routes by its fragment off its route.
 /// The fragment an earlier take set is the take's own, not the page's.
@@ -54,11 +68,11 @@ pub fn check_page_url(url: &str) -> Result<(), String> {
         Some((_, fragment))
             if !fragment.is_empty() && !fragment.starts_with(TAKE_FRAGMENT_PREFIX) =>
         {
-            // The URL can carry a token: scheme, host and path only.
+            // The URL can carry a token, in its path too.
             Err(format!(
                 "a stinger page's URL cannot have a #fragment ('{}' has one): a take sets \
                  the fragment to trigger the page",
-                redact_url(url.trim())
+                redact_page_url(url)
             ))
         }
         _ => Ok(()),
@@ -579,7 +593,7 @@ mod tests {
     fn a_page_url_with_a_fragment_is_refused() {
         let err =
             check_page_url("https://example.com/graphics/?key=secret#token=secret").unwrap_err();
-        assert!(err.contains("'https://example.com/graphics/'"), "{err}");
+        assert!(err.contains("'https://example.com/***?***'"), "{err}");
         assert!(!err.contains("secret"), "{err}");
         assert!(check_page_url("https://example.com/graphics/").is_ok());
         assert!(check_page_url("https://example.com/graphics/#").is_ok());

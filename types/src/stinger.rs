@@ -187,7 +187,9 @@ pub struct StingerClipInfo {
 pub struct StingerClip {
     /// Playlist index on the stinger source.
     pub index: usize,
-    /// Playlist entry (path or URI).
+    /// Playlist entry (path or URI). A stinger page's entry is its URL as
+    /// configured, but a take reports it with possibly secret parts masked,
+    /// so the two can differ, and the masked one is refused as a take's `file`.
     pub file: String,
     /// Settings as stored.
     pub settings: StingerClipSettings,
