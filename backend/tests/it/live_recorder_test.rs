@@ -8,6 +8,7 @@ use crate::common;
 use crate::recorder;
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -141,6 +142,74 @@ fn count_mux_intake(mux: &gst::Element) -> Vec<Arc<AtomicU64>> {
             n
         })
         .collect()
+}
+
+/// Diagnostic for #1571: write what goes into `mux` to stderr, so that it shows
+/// in the CI log of a passing test too. `isofmp4mux` subtracts a buffer's
+/// `AudioClippingMeta` end from its end time, and that underflows on macOS.
+///
+/// Per sink pad: the caps, segment and gap events, the first three buffers, and
+/// every later buffer with a clipping meta. Call it once the pads exist, after
+/// the element setups. A BUFFER probe in a test only: past the first three it
+/// looks up a meta and formats nothing unless there is one.
+pub(crate) fn log_mux_intake(mux: &gst::Element, test: &str) {
+    let factory = mux.factory().map(|f| f.name().to_string());
+    let factory = factory.unwrap_or_default();
+    let pads = mux.sink_pads();
+    assert!(!pads.is_empty(), "{factory} has no sink pads to log");
+    for pad in pads {
+        let prefix = format!("#1571 {test} {factory}:{}", pad.name());
+        let seen = AtomicU64::new(0);
+        pad.add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |pad, info| {
+                if let Some(event) = info.event() {
+                    match event.view() {
+                        gst::EventView::Caps(e) => {
+                            let caps = e.caps();
+                            let _ = writeln!(std::io::stderr(), "{prefix} caps {caps:?}");
+                        }
+                        gst::EventView::Segment(e) => {
+                            let segment = e.segment();
+                            let _ = writeln!(std::io::stderr(), "{prefix} segment {segment:?}");
+                        }
+                        gst::EventView::Gap(e) => {
+                            let gap = e.get();
+                            let _ = writeln!(std::io::stderr(), "{prefix} gap {gap:?}");
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(buffer) = info.buffer() {
+                    let n = seen.fetch_add(1, Ordering::Relaxed);
+                    let clipping = buffer.meta::<gstreamer_audio::AudioClippingMeta>();
+                    if n < 3 || clipping.is_some() {
+                        let media = pad
+                            .current_caps()
+                            .and_then(|c| c.structure(0).map(|s| s.name().to_string()));
+                        let segment = pad.sticky_event::<gst::event::Segment>(0);
+                        let running_time = segment.as_ref().and_then(|e| {
+                            let segment = e.segment().downcast_ref::<gst::ClockTime>()?;
+                            segment.to_running_time_full(buffer.pts()?)
+                        });
+                        let clipping = clipping.map(|m| (m.start(), m.end()));
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "{prefix} buffer {n} {media:?}: pts {:?} (running time \
+                             {running_time:?}) dts {:?} duration {:?} size {} flags {:?} \
+                             clipping (start, end) {clipping:?}",
+                            buffer.pts(),
+                            buffer.dts(),
+                            buffer.duration(),
+                            buffer.size(),
+                            buffer.flags(),
+                        );
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+    }
 }
 
 fn no_errors(pipeline: &gst::Pipeline) {
@@ -2469,6 +2538,7 @@ mod file_start_time {
         let audio_in = log_buffers(&audio_enc);
 
         rec.run_setups_for(uuid::Uuid::new_v4(), &events);
+        log_mux_intake(&rec.mux(), &format!("first_file_starts {container}"));
         pipeline.set_state(gst::State::Playing).unwrap();
         open_after(&valve, Duration::from_millis(500));
         wait_for_eos(&pipeline);
