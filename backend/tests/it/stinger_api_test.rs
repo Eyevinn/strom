@@ -464,12 +464,6 @@ async fn wait_for_layout(
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn reload_picks_up_a_clip_rewritten_on_disk() {
-    if common::skip_known_ci_failure(
-        &["windows"],
-        "Windows refuses to overwrite a clip the player holds open (Access is denied), #1781",
-    ) {
-        return;
-    }
     use strom_types::stinger::StingerLayout;
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
@@ -529,12 +523,6 @@ async fn reload_picks_up_a_clip_rewritten_on_disk() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_cue_loads_a_parked_clip_rewritten_on_disk() {
-    if common::skip_known_ci_failure(
-        &["windows"],
-        "Windows refuses to overwrite a clip the player holds open (Access is denied), #1781",
-    ) {
-        return;
-    }
     use strom_types::stinger::StingerLayout;
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
