@@ -17,6 +17,7 @@
 
 use super::super::audio::TrackMask;
 use super::super::grid::FrameGrid;
+use super::super::video_transition::ClipFade;
 use super::switch::{OpenedSource, Switch};
 use super::{
     clip_fade_ms, clip_track_mask, lock, ramp_view, travel, Anchor, Applied, Bounds, Command,
@@ -24,7 +25,9 @@ use super::{
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
-use strom_types::replay::{ReplayCause, ReplayEventKind, ReplayTransition, MAX_QUEUE_LEN};
+use strom_types::replay::{
+    ReplayCause, ReplayEventKind, ReplayTransition, ReplayVideoTransition, MAX_QUEUE_LEN,
+};
 
 /// How far ahead [`ReplayTimeline::audio_line`] looks for the clip's end.
 const AHEAD_NS: i64 = 10_000_000_000;
@@ -60,6 +63,10 @@ pub struct QueueItem {
     pub transition: Option<ReplayTransition>,
     /// Its audio fade-out, ms; 0 = none.
     pub fade_out_ms: i64,
+    /// The video transition into this clip.
+    pub video_transition: Option<ReplayVideoTransition>,
+    /// Its video fade-out.
+    pub video_fade_out: Option<ClipFade>,
 }
 
 impl std::fmt::Debug for QueueItem {
@@ -194,6 +201,8 @@ impl ReplayTimeline {
                     tracks: next.tracks,
                     fade_in_ms: 0,
                     fade_out_ms: next.fade_out_ms,
+                    video_fade_in: None,
+                    video_fade_out: next.video_fade_out,
                 }),
                 live: false,
                 catch_up: false,
@@ -347,6 +356,8 @@ impl ReplayTimeline {
                 audio_tracks,
                 transition,
                 fade_out_ms,
+                video_transition,
+                video_fade_out,
                 ..
             } => {
                 let tracks = clip_track_mask("cue_next", audio_tracks.as_deref())?;
@@ -355,6 +366,12 @@ impl ReplayTimeline {
                         .map_err(|e| CommandError::Invalid(format!("cue_next: {}", e)))?;
                 }
                 let fade_out_ms = clip_fade_ms("cue_next", "fade_out_ms", fade_out_ms)?;
+                let refused = |e: String| CommandError::Invalid(format!("cue_next: {}", e));
+                if let Some(t) = &video_transition {
+                    t.validate().map_err(refused)?;
+                }
+                let video_fade_out = ClipFade::checked(video_fade_out.as_ref(), "video_fade_out")
+                    .map_err(refused)?;
                 let speed = speed.unwrap_or(1.0);
                 if !speed.is_finite() || speed <= 0.0 || speed > MAX_SPEED {
                     return Err(CommandError::Invalid(format!(
@@ -395,6 +412,8 @@ impl ReplayTimeline {
                         tracks,
                         transition,
                         fade_out_ms,
+                        video_transition,
+                        video_fade_out,
                     },
                     replace.unwrap_or(false),
                 ))

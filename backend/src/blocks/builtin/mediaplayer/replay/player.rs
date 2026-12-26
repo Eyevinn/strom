@@ -71,6 +71,7 @@ use tracing::{debug, info, warn};
 
 mod lane;
 mod live_transitions;
+mod live_video;
 mod transitions;
 mod video;
 
@@ -1154,6 +1155,7 @@ impl ReplayPlayer {
         let mut track_out = self.track_appsrcs.get().map(|a| TrackOutputs::new(a));
         // The clips' transitions and fades.
         let mut transitions = live_transitions::LiveTransitions::default();
+        let mut picture = live_video::LiveVideo::default();
 
         // Output tick period.
         let fd = 1e9 * od_ as f64 / on as f64;
@@ -1380,7 +1382,31 @@ impl ReplayPlayer {
                     video_info = gst_video::VideoInfo::from_caps(&next).ok();
                     out_caps = next;
                 }
-                let out = out_buffer(b, rt, fd as i64, *shown_tai, &grid, &tai_caps);
+                // The transition or fade of this tick, if any. `last` keeps
+                // the clip's own picture.
+                let line = want_group.zip(self.timeline.audio_line(rt));
+                let b = match line {
+                    Some((tai, line)) => picture.apply(
+                        &self,
+                        &live_video::VideoTick {
+                            rt,
+                            rate: (on, od_),
+                            tai,
+                            speed,
+                            seq: item,
+                            switching,
+                            has_picture: hit.is_some(),
+                            line,
+                        },
+                        b,
+                        &out_caps,
+                    ),
+                    None => {
+                        picture = Default::default();
+                        b.clone()
+                    }
+                };
+                let out = out_buffer(&b, rt, fd as i64, *shown_tai, &grid, &tai_caps);
                 let pushed = appsrc.push_buffer(out);
                 if let Some(t) = hit {
                     self.timeline.note_pushed(rt, t.saturating_add(offset));

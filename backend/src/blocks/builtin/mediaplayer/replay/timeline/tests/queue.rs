@@ -23,6 +23,8 @@ fn cue_next(start: i64, end: i64, speed: Option<f64>, end_action: Option<EndActi
         audio_tracks: None,
         transition: None,
         fade_out_ms: None,
+        video_transition: None,
+        video_fade_out: None,
     }
 }
 
@@ -686,4 +688,45 @@ fn a_clip_track_index_over_the_cap_is_refused_and_changes_nothing() {
         assert_eq!(tl.cursor_tick(0).unwrap(), at);
         assert_eq!(tl.queued(), 1);
     }
+}
+
+/// The video fields of `cue_next` and `cue` are limited as the export's are,
+/// and reach the queued clip.
+#[test]
+fn video_transitions_and_fades_are_checked_and_queued() {
+    let (tl, _p) = playing_a();
+    let send = |cmd: &str, video: &str| {
+        let json = format!(
+            r#"{{"cmd": "{cmd}", "in": {{"rel_ms": 1000}}, "out": {{"rel_ms": 2000}}, {video}}}"#
+        );
+        let r = parse_command(serde_json::from_str(&json).unwrap()).unwrap();
+        tl.apply_req_at(r, 0)
+    };
+    for (cmd, video) in [
+        (
+            "cue_next",
+            r#""video_transition": {"type": "mix", "duration_ms": 2001}"#,
+        ),
+        (
+            "cue_next",
+            r#""video_fade_out": {"duration_ms": 100, "color": "red"}"#,
+        ),
+        ("cue", r#""video_fade_in": {"duration_ms": -1}"#),
+        ("cue", r#""video_fade_out": {"duration_ms": 2001}"#),
+    ] {
+        assert!(
+            matches!(send(cmd, video), Err(CommandError::Invalid(_))),
+            "{cmd} {video}"
+        );
+    }
+    assert_eq!(tl.queued(), 0);
+    send(
+        "cue_next",
+        r##""video_transition": {"type": "mix", "duration_ms": 400},
+           "video_fade_out": {"duration_ms": 200, "color": "#FFFFFF"}"##,
+    )
+    .unwrap();
+    let item = tl.queue_view().1.unwrap();
+    assert_eq!(item.video_transition.as_ref().unwrap().duration_ms, 400);
+    assert_eq!(item.video_fade_out.unwrap().color, [255; 3]);
 }

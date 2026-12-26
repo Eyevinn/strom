@@ -43,7 +43,8 @@
 //! A `clips` item may carry an audio `transition` from the clip before it, the
 //! first one a `fade_in_ms` and the last one a `fade_out_ms` (see
 //! [`transition`]). In the same places it may carry a `video_transition`,
-//! `video_fade_in` and `video_fade_out` (see [`video_transition`]).
+//! `video_fade_in` and `video_fade_out` (see [`video_transition`]); `cue`
+//! and `cue_next` take the same in real time.
 //! A `clips` item may name its own `source` (as the player's `source`, in the
 //! same store: the same TAMS gateway and the block's auth, or a local
 //! directory), so one export can mix cameras. The output rate and grid stay
@@ -847,6 +848,7 @@ pub(crate) fn skip_for_missing_elements(what: &str) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod live_video;
     pub(crate) mod transitions;
     mod video_transitions;
 

@@ -52,6 +52,7 @@ pub(crate) use switch::tests as switch_tests;
 pub use switch::{OpenedSource, SourceControl, SourceMedia, Switch};
 
 use super::grid::FrameGrid;
+use super::video_transition::ClipFade;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
@@ -258,6 +259,9 @@ pub struct Region {
     /// used only when nothing is queued behind.
     pub fade_in_ms: i64,
     pub fade_out_ms: i64,
+    /// The clip's video fades, used as the audio ones are.
+    pub video_fade_in: Option<ClipFade>,
+    pub video_fade_out: Option<ClipFade>,
 }
 
 impl Region {

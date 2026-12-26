@@ -5,8 +5,8 @@
 //! the memory the input was in. CUDA frames enter GL through `cudadownload`
 //! and leave it through `cudaupload`, both CUDA-GL interop.
 //!
-//! One pipeline for the length of an export, fed one pair of pictures at a
-//! time and drained of one picture for each.
+//! One pipeline for the length of an export or a playing player, fed one pair
+//! of pictures at a time and drained of one picture for each.
 
 use super::decode::{FrameMemory, PipelineThreads};
 use super::video_transition::{Blend, Composite};

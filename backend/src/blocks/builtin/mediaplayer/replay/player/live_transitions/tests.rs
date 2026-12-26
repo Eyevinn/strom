@@ -581,6 +581,8 @@ fn a_read_given_up_does_not_replace_a_newer_one() {
             tracks: None,
             transition: None,
             fade_out_ms: 0,
+            video_transition: None,
+            video_fade_out: None,
         }),
     };
     let mut live = LiveTransitions::default();
