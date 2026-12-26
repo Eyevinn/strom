@@ -910,6 +910,75 @@ fn html_input_definition() -> BlockDefinition {
                 persist: None,
                 visible_when: None,
             },
+            ExposedProperty {
+                name: strom_types::stinger::STINGER_MODE_PROPERTY.to_string(),
+                label: "Stinger Page".to_string(),
+                description: "Mixer stinger: wire video_out to its stinger input. Start on \
+                              hashchange (#strom-take-<n>), change pixels on the first frame, \
+                              rest transparent and still. No #fragment in the URL."
+                    .to_string(),
+                property_type: PropertyType::Bool,
+                default_value: Some(PropertyValue::Bool(false)),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: strom_types::stinger::STINGER_MODE_PROPERTY.to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: None,
+            },
+            ExposedProperty {
+                name: strom_types::stinger::WEB_STINGER_DURATION_PROPERTY.to_string(),
+                label: "Stinger Duration (ms)".to_string(),
+                description: "How long the stinger page covers the program after a take. Required for a \
+                              stinger page."
+                    .to_string(),
+                property_type: PropertyType::UInt,
+                default_value: Some(PropertyValue::UInt(0)),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: strom_types::stinger::WEB_STINGER_DURATION_PROPERTY.to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: None,
+            },
+            ExposedProperty {
+                name: strom_types::stinger::WEB_STINGER_CUT_POINT_PROPERTY.to_string(),
+                label: "Stinger Cut Point (ms)".to_string(),
+                description: "When the program changes, in ms into the animation. 0 = middle. \
+                              At least about 170 and before the end."
+                    .to_string(),
+                property_type: PropertyType::UInt,
+                default_value: Some(PropertyValue::UInt(0)),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: strom_types::stinger::WEB_STINGER_CUT_POINT_PROPERTY.to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: None,
+            },
+            ExposedProperty {
+                name: strom_types::stinger::WEB_STINGER_MIX_PROPERTY.to_string(),
+                label: "Stinger Mix (ms)".to_string(),
+                description: "How long the program mixes from the old source to the new one at the cut \
+                              point. 0 cuts."
+                    .to_string(),
+                property_type: PropertyType::UInt,
+                default_value: Some(PropertyValue::UInt(0)),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: strom_types::stinger::WEB_STINGER_MIX_PROPERTY.to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: None,
+            },
         ],
         external_pads: ExternalPads {
             inputs: vec![],

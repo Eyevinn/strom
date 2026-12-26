@@ -206,7 +206,7 @@ jobs:
         run: |
           gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
             --jq '.[].filename' > changed-files.txt
-          if grep -E '^(docker/strom-full/|docker/gstcefsrc/|\.github/workflows/build-gstcefsrc\.yml$|backend/tests/cefsrc_test\.rs$)' changed-files.txt; then
+          if grep -E '^(docker/strom-full/|docker/gstcefsrc/|\.github/workflows/build-gstcefsrc\.yml$|backend/tests/cefsrc_test\.rs$|backend/tests/it/stinger_web_test\.rs$|backend/tests/common/stinger\.rs$|backend/src/stinger/|backend/src/state/stinger(\.rs$|/)|backend/src/gst/pipeline/effects/stinger\.rs$|backend/src/blocks/builtin/html_input\.rs$|backend/src/cef_pages\.rs$)' changed-files.txt; then
             echo "touched=true" >> "$GITHUB_OUTPUT"
           else
             echo "touched=false" >> "$GITHUB_OUTPUT"
@@ -217,12 +217,14 @@ jobs:
             echo "image=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # Tests against a real cefsrc (gstcefsrc, the element behind HTML sources and
-  # DSK graphics). No other job has it, and its tests skip without it.
+  # Tests against a real cefsrc (gstcefsrc, the element behind HTML sources, DSK
+  # graphics and page stingers). No other job has it, and its tests skip without
+  # it: cefsrc_test and the stinger_web_test module of the it binary.
   #
   # Runs on every merge to main, on a pull request carrying the `ci:cef` label
-  # or touching the gstcefsrc pin, and on demand. It downloads a ~450 MB plugin
-  # tarball and starts Chromium, which most diffs have no reason to pay for.
+  # or touching the gstcefsrc pin or the page stinger code, and on demand. It
+  # downloads a ~450 MB plugin tarball and starts Chromium, which most diffs
+  # have no reason to pay for.
   #
   # It runs in the image check-linux runs in (see ci-images): ubuntu:26.04 is
   # what strom-full ships, with GStreamer 1.28. The plugin assets published so
@@ -302,7 +304,7 @@ jobs:
         run: sh docker/strom-full/install-gstcefsrc.sh "${{ steps.gstcefsrc.outputs.tarball }}"
 
       - name: Build tests
-        run: cargo test --package strom --test cefsrc_test --no-run
+        run: cargo test --package strom --test cefsrc_test --test it --no-run
 
       - name: Run cefsrc tests
         env:
@@ -328,13 +330,20 @@ jobs:
           cef_setup_cache
           cef_preload_mallinfo_shim
           cargo test --package strom --test cefsrc_test -- --nocapture 2>&1 | tee cefsrc-test.log
+          # The GPU test must run here, not skip for want of a GL context.
+          STROM_REQUIRE_GL=1 cargo test --package strom --test it -- stinger_web_test:: --nocapture --test-threads=1 \
+            2>&1 | tee stinger-web-test.log
+          # A filter that matches nothing passes.
+          ! grep -q '^running 0 tests' stinger-web-test.log
 
       - name: Upload test log
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: cefsrc-test-log
-          path: cefsrc-test.log
+          path: |
+            cefsrc-test.log
+            stinger-web-test.log
           retention-days: 7
           if-no-files-found: ignore
 
