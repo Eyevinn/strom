@@ -55,7 +55,7 @@ fn cefsrc_available() -> bool {
             !required,
             "STROM_REQUIRE_CEF is set, but these tests run on Linux only"
         );
-        eprintln!("SKIP: cefsrc tests run on Linux only");
+        common::skip_notice("SKIP: cefsrc tests run on Linux only");
         return false;
     }
     if gst::ElementFactory::find("cefsrc").is_some() {
@@ -65,7 +65,9 @@ fn cefsrc_available() -> bool {
         !required,
         "STROM_REQUIRE_CEF is set but the cefsrc element is not installed (check GST_PLUGIN_PATH)"
     );
-    eprintln!("SKIP: cefsrc not installed (set STROM_REQUIRE_CEF=1 to fail instead)");
+    common::skip_notice(
+        "SKIP: cefsrc not installed (set STROM_REQUIRE_CEF=1 to fail instead)",
+    );
     false
 }
 
@@ -255,10 +257,14 @@ async fn start(name: &str, backend: &str, url: &str, duration_ms: u64, page_fps:
 
     let state = common::state::new();
     let flow_id = flow.id;
-    state.upsert_flow(flow).await.expect("upsert_flow");
-    state.start_flow(&flow_id).await.expect("start_flow");
+    bounded("upsert_flow", state.upsert_flow(flow))
+        .await
+        .expect("upsert_flow");
+    bounded("start_flow", state.start_flow(&flow_id))
+        .await
+        .expect("start_flow");
     let tap = {
-        let pipelines = state.pipelines_read().await;
+        let pipelines = bounded("pipelines_read", state.pipelines_read()).await;
         pipelines
             .get(&flow_id)
             .and_then(|m| m.pipeline().by_name("pgm_tap"))
@@ -273,11 +279,12 @@ async fn start(name: &str, backend: &str, url: &str, duration_ms: u64, page_fps:
     // Let CEF start and the page load before the first take.
     let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
     loop {
-        let s = running
-            .state
-            .stinger_state(&running.flow_id, VM)
-            .await
-            .unwrap();
+        let s = bounded(
+            "stinger_state",
+            running.state.stinger_state(&running.flow_id, VM),
+        )
+        .await
+        .unwrap();
         if s.ready && s.problem.is_none() {
             break;
         }
@@ -324,13 +331,11 @@ async fn take(r: &Running) -> (Vec<Frame>, strom_types::stinger::StingerTakeRepo
         .is_some()
     {}
     let mut events = r.state.events().subscribe();
-    let response = r
-        .state
-        .stinger_take(&r.flow_id, VM, None, None)
+    let response = bounded("take", r.state.stinger_take(&r.flow_id, VM, None, None))
         .await
         .expect("stinger take");
     let tap = r.tap.clone();
-    let frames = tokio::task::spawn_blocking(move || {
+    let pulling = tokio::task::spawn_blocking(move || {
         let mut frames = Vec::new();
         let mut was = None;
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -353,9 +358,8 @@ async fn take(r: &Running) -> (Vec<Frame>, strom_types::stinger::StingerTakeRepo
             }
         }
         frames
-    })
-    .await
-    .unwrap();
+    });
+    let frames = bounded("pulling the take's frames", pulling).await.unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let report = loop {
@@ -423,7 +427,9 @@ async fn cuts_on_the_frame_its_cut_point_names(backend: &str, page_fps: u64) {
         landed.push(n);
         reports.push(report);
     }
-    r.state.stop_flow(&r.flow_id).await.expect("stop_flow");
+    bounded("stop_flow", r.state.stop_flow(&r.flow_id))
+        .await
+        .expect("stop_flow");
     eprintln!(
         "{backend}: frames from the page's first frame on air to the cut, per take: {landed:?} \
          ({})",
@@ -485,6 +491,23 @@ async fn gpu_page_stinger_cuts_on_the_frame_its_cut_point_names() {
         return;
     }
     cuts_on_the_frame_its_cut_point_names("gpu", 30).await;
+}
+
+/// A page URL can carry a key in its path, and the refusal of a page URL is
+/// logged and sent in `StingerFailed`. Needs no cefsrc.
+#[test]
+#[serial_test::serial(gl)]
+fn a_refused_page_url_shows_no_secret_from_its_path() {
+    gst::init().unwrap();
+    let err = strom::stinger::web::check_page_url(
+        "https://example.com/path-secret/page.html?token=query-secret#frag-secret",
+    )
+    .expect_err("a URL with a fragment is refused");
+    assert!(
+        err.contains("('https://example.com/***?***' has one)"),
+        "{err}"
+    );
+    assert!(!err.contains("secret"), "{err}");
 }
 
 /// A page URL can carry a token, and a take's `file` goes into the response,
@@ -566,9 +589,13 @@ async fn a_dropped_take_request_still_frees_the_mixer() {
     }
     let (frames, _) = take(&r).await;
     assert!(!frames.is_empty(), "the next take must run");
-    let s = r.state.stinger_state(&r.flow_id, VM).await.unwrap();
+    let s = bounded("stinger_state", r.state.stinger_state(&r.flow_id, VM))
+        .await
+        .unwrap();
     assert!(!s.running);
-    r.state.stop_flow(&r.flow_id).await.expect("stop_flow");
+    bounded("stop_flow", r.state.stop_flow(&r.flow_id))
+        .await
+        .expect("stop_flow");
 }
 
 /// A take that waits for the page while its flow restarts leaves the new run
@@ -626,11 +653,18 @@ async fn restart_under_a_held_take(
         assert!(Instant::now() < deadline, "take A never got there");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    r.state.stop_flow(&r.flow_id).await.unwrap();
-    r.state.start_flow(&r.flow_id).await.unwrap();
+    bounded("stop_flow", r.state.stop_flow(&r.flow_id))
+        .await
+        .unwrap();
+    bounded("start_flow", r.state.start_flow(&r.flow_id))
+        .await
+        .unwrap();
     hold(r.flow_id, false);
 
-    let err = take_a.await.unwrap().expect_err("take A lost its flow");
+    let err = bounded("take A", take_a)
+        .await
+        .unwrap()
+        .expect_err("take A lost its flow");
     assert!(err.to_string().contains("restarted"), "{err}");
     let deadline = Instant::now() + Duration::from_secs(5);
     let program_changed = loop {
@@ -646,7 +680,7 @@ async fn restart_under_a_held_take(
 
     // Take A would have cut at about 1.6 s into the new run: watch past that.
     r.tap = {
-        let pipelines = r.state.pipelines_read().await;
+        let pipelines = bounded("pipelines_read", r.state.pipelines_read()).await;
         pipelines
             .get(&r.flow_id)
             .and_then(|m| m.pipeline().by_name("pgm_tap"))
@@ -654,7 +688,7 @@ async fn restart_under_a_held_take(
             .expect("pgm_tap")
     };
     let tap = r.tap.clone();
-    let holes = tokio::task::spawn_blocking(move || {
+    let watching = tokio::task::spawn_blocking(move || {
         let mut holes = Vec::new();
         let until = Instant::now() + Duration::from_secs(3);
         while Instant::now() < until {
@@ -663,9 +697,8 @@ async fn restart_under_a_held_take(
             }
         }
         holes
-    })
-    .await
-    .unwrap();
+    });
+    let holes = bounded("watching the new run", watching).await.unwrap();
     // A starting mixer can put out black before input 0's first frame.
     let black = holes.iter().take_while(|p| **p == [0, 0, 0, 255]).count();
     assert!(black <= MAX_STARTUP_BLACK, "{black} black frames at start");
@@ -679,7 +712,11 @@ async fn restart_under_a_held_take(
 
     // Take B on the new run plays.
     let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
-    while !r.state.stinger_state(&r.flow_id, VM).await.unwrap().ready {
+    while !bounded("stinger_state", r.state.stinger_state(&r.flow_id, VM))
+        .await
+        .unwrap()
+        .ready
+    {
         assert!(Instant::now() < deadline, "the page never came back");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -689,7 +726,9 @@ async fn restart_under_a_held_take(
         Some(1),
         "take B must cut to input 1"
     );
-    r.state.stop_flow(&r.flow_id).await.expect("stop_flow");
+    bounded("stop_flow", r.state.stop_flow(&r.flow_id))
+        .await
+        .expect("stop_flow");
 }
 
 /// A page whose animation opens without changing a pixel paints its first
@@ -715,7 +754,9 @@ async fn a_late_painting_page_is_timed_from_the_take() {
         let (frames, _) = take(&r).await;
         landed.push(frames.last().and_then(|f| page_ms(f.marker)));
     }
-    r.state.stop_flow(&r.flow_id).await.expect("stop_flow");
+    bounded("stop_flow", r.state.stop_flow(&r.flow_id))
+        .await
+        .expect("stop_flow");
     let off: Vec<Option<i64>> = landed
         .iter()
         .map(|l| l.map(|ms| ms - CUT_MS as i64))

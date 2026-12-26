@@ -5,6 +5,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 ## [Unreleased]
 
 ### Added
+- Page stingers: a stinger can play a web page from an HTML Input block in stinger mode, with the cut placed on a frame by the page's own timing. Additive: an optional `source_kind` on `StingerState` (#1056)
 - Media Player, offline export: video transitions between `clips` items. An item takes an optional `video_transition` (`cut`, `mix`, `wipe`, `fade_in`, `fade_out`, `v_fade`), the first item a `video_fade_in` and the last a `video_fade_out`. System-memory frames are blended on the CPU, GL and CUDA frames in GL. Left out, the pictures are as before. Offline only. Additive: new schemas (#1767)
 - Time-limited TURN credentials (TURN REST API, coturn `use-auth-secret`). With `STROM_TURN_AUTH_SECRET` (`[server] turn_auth_secret`) set, a TURN URL configured without user and password gets a minted credential, both from `GET /api/ice-servers` and in the flows Strom starts. Lifetimes: `STROM_TURN_CREDENTIAL_TTL` (`turn_credential_ttl_seconds`, 1 h) for API clients and `STROM_TURN_SERVER_CREDENTIAL_TTL` (`turn_server_credential_ttl_seconds`, 30 days) for Strom's pipelines. Without a secret nothing changes. Additive: no REST or schema change (#1256)
 - Block health: a link that never formed, so that media cannot flow although every block reports healthy, now fails the block that owns its source and names both ends.
