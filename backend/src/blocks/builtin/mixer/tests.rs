@@ -1395,6 +1395,9 @@ fn test_unfed_channel_does_not_change_reported_latency() {
 ///
 /// `synced` is the output whose consumer syncs to the clock, `free` the one
 /// whose consumer does not; `flow_latency_ms` is the flow's latency.
+///
+/// Writes one line per level interval of the free bus to stderr, also when the
+/// test passes, to find why the Monitor case is quiet on Linux (#1798).
 fn assert_free_bus_keeps_input(
     extra: &[(&str, PropertyValue)],
     synced: &str,
@@ -1437,6 +1440,14 @@ fn assert_free_bus_keeps_input(
     tap(&m, free, "audio/x-raw", "tap_free");
     m.pipeline
         .set_latency(gst::ClockTime::from_mseconds(flow_latency_ms));
+    let queues: Vec<(&str, &gst::Element)> = m
+        .result
+        .elements
+        .iter()
+        .filter(|(_, e)| type_name(e) == "GstQueue")
+        .map(|(id, e)| (id.trim_start_matches("mx:"), e))
+        .collect();
+    let mut report = Vec::new();
 
     m.pipeline.set_state(gst::State::Playing).unwrap();
     let bus = m.pipeline.bus().unwrap();
@@ -1470,6 +1481,32 @@ fn assert_free_bus_keeps_input(
             .into_iter()
             .fold(f64::NEG_INFINITY, f64::max);
         let audible = peak > -30.0;
+        // Running time of the interval against the pipeline clock, and what
+        // every queue holds (time/buffers) as the message is read.
+        let interval = if onset.is_some() || audible {
+            format!("{checked}")
+        } else {
+            "pre".to_string()
+        };
+        let interval_ms = structure
+            .get::<u64>("running-time")
+            .ok()
+            .map(|t| t / 1_000_000);
+        let clock_ms = m.pipeline.current_running_time().map(|t| t.mseconds());
+        let levels: Vec<String> = queues
+            .iter()
+            .map(|(name, queue)| {
+                let ms = queue.property::<u64>("current-level-time") / 1_000_000;
+                let buffers = queue.property::<u32>("current-level-buffers");
+                format!("{name}={ms}ms/{buffers}")
+            })
+            .collect();
+        report.push(format!(
+            "interval={interval} peak={peak:.1} quiet={} running_ms={interval_ms:?} \
+             clock_ms={clock_ms:?} {}",
+            !audible,
+            levels.join(" ")
+        ));
         if onset.is_none() {
             if !audible {
                 continue;
@@ -1481,6 +1518,17 @@ fn assert_free_bus_keeps_input(
             quiet_at.push(checked);
         }
         checked += 1;
+    }
+    // Written straight to stderr, past libtest's capture, in one piece so that
+    // tests running beside this one do not split it.
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "DIAG #1798 free={free} synced={synced} flow_latency_ms={flow_latency_ms}: \
+             {quiet} quiet of {checked} intervals\n{}",
+            report.join("\n")
+        );
     }
     assert!(
         onset.is_some(),
@@ -1534,8 +1582,6 @@ fn test_channel_keeps_feeding_aux_while_group_waits_for_its_consumer() {
 }
 
 #[test]
-#[ignore = "fails on the Linux CI runner (aux silent in ~60% of intervals at 1.5 s and 2.5 s \
-            flow latency, queues in place) but passes on macOS; cause not yet understood, #1798"]
 fn test_channel_keeps_feeding_aux_while_monitor_waits_for_its_consumer() {
     // Monitor listens to the solo bus, which takes the channel's PFL and AFL
     // taps. Both taps carry audio whether or not they are switched on (the
