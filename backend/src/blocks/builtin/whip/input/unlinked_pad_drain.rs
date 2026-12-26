@@ -21,9 +21,7 @@ use tracing::{info, warn};
 
 /// Drain every source pad of `webrtcbin` that is still unlinked once the
 /// `pad-added` handlers connected before this call have run.
-#[allow(unreachable_code, unused_variables)]
 pub(super) fn install(webrtcbin: &gst::Element) {
-    return;
     // The handler captures nothing: the webrtcbin is its argument (ADR-003).
     webrtcbin.connect_pad_added(|webrtcbin, pad| {
         if pad.direction() != gst::PadDirection::Src || pad.is_linked() {
