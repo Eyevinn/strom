@@ -100,11 +100,11 @@ fn urls_are_masked() {
     for (raw, shown) in [
         (
             "https://user:hunter2@example.com/a.mp4?X-Amz-Signature=hunter2",
-            "https://***@example.com/a.mp4?***",
+            "https://***@example.com/***?***",
         ),
         (
             "http://example.com/a#access_token=hunter2",
-            "http://example.com/a#***",
+            "http://example.com/***#***",
         ),
         ("rtsp://user:p/w@192.0.2.1/cam", "rtsp://***@192.0.2.1/cam"),
         ("https://user:p?w@example.com/a", "https://***"),
@@ -115,7 +115,15 @@ fn urls_are_masked() {
         ),
         (
             "https://user:hunter2@example.com/a@2x/b.mp4",
-            "https://***@example.com/a@2x/b.mp4",
+            "https://***@example.com/***",
+        ),
+        // An `@` in the path is not userinfo: the host shows.
+        ("https://example.com/clip@2x.mp4", "https://example.com/***"),
+        ("http://192.0.2.1/clips/a@2x/b.mp4", "http://192.0.2.1/***"),
+        ("rtsp://localhost:8554/a@2x", "rtsp://localhost:8554/***"),
+        (
+            "https://[2001:db8::1]:443/a@2x",
+            "https://[2001:db8::1]:443/***",
         ),
         ("user:hunter2@example.com", "***"),
         ("example.com/a?token=hunter2", "***"),
@@ -170,15 +178,10 @@ fn what_holds_no_secret_is_unchanged() {
         "/media/clip@2x.mp4",
         "file:///media/what?#@.mp4",
         "http://192.0.2.1:8080/path/index.m3u8",
-        "https://[2001:db8::1]:443/a",
+        "https://[2001:db8::1]:443/live",
         "rtmp://127.0.0.1:1935",
         "srt://192.0.2.1:9000?mode=caller&latency=120",
         "srt+relay://***",
-        // An `@` in the path is not userinfo.
-        "https://example.com/clip@2x.mp4",
-        "http://192.0.2.1/clips/a@2x/b.mp4",
-        "rtsp://localhost:8554/a@2x",
-        "https://[2001:db8::1]:443/a@2x",
     ] {
         assert_eq!(url(plain), plain);
     }
@@ -187,7 +190,10 @@ fn what_holds_no_secret_is_unchanged() {
         ("pbkeylen", "32"),
         ("pattern", "smpte"),
         ("description", "size: value @ 25 fps?"),
-        ("playlist", r#"["a.mp4","http://192.0.2.1/b.mp4"]"#),
+        (
+            "playlist",
+            r#"["a.mp4","http://192.0.2.1/live/index.m3u8"]"#,
+        ),
     ] {
         let plain = string(plain);
         assert!(matches!(value(name, &plain), Cow::Borrowed(_)), "{name}");
@@ -835,6 +841,12 @@ const LEAKS: &[(&str, &[&str])] = &[
     ("rtsp://u:p@h/live/Abcdefghijklmnop: 404", &["Abcdefghijklmnop"]),
     ("rtmp://h/live/SEKA@SEKB", &["SEKA", "SEKB"]),
     ("https://h/whip/SEKA@SEKB/x", &["SEKA", "SEKB"]),
+    ("https://h/whip/SEKA@SEK.B/x", &["SEKA", "SEK.B"]),
+    (
+        "https://mediamtx:8889/whip/SEKA@SEK.B/x",
+        &["SEKA", "SEK.B"],
+    ),
+    ("https://u:p@h/whip/SEKA@SEK.B/x", &["SEKA", "SEK.B"]),
     // HTTP path words: anything else masks the rest.
     ("https://h/whip/SEKRET/whip", &["SEKRET"]),
     ("https://h/live/SEKRET.m3u8", &["SEKRET"]),
@@ -908,50 +920,11 @@ const UNCHANGED: &[&str] = &[
     "{\"a\":\"b \",\"uri\":\"srt://h:9000\"}",
 ];
 
-/// Vectors whose secret a URL rule keeps: [`url`] shows the path of a URL, and
-/// [`redact_srt_uri`] hides the `passphrase` and `streamid` of an SRT query.
-/// Property values are logged with the same rules.
-const KEPT_BY_URL_RULES: &[&str] = &[
-    // A secret in the path.
-    "whipclientsink0: Unexpected status 401 for https://customer-abc.cloudflarestream.com/SEKRETKEY0123/webRTC/publish",
-    "error sending request for url (https://h/SEKRETKEY/webRTC/publish)",
-    "wss://h/SEKRETKEY",
-    "rtsp://h:554/SEKRET0123456789/stream",
-    "srt://h:9000/SEKRETabcdefghij1",
-    "rtsp://u:p@h/live/Abcdefghijklmnop: 404",
-    "https://h/whip/SEKA@SEKB/x",
-    "https://h/whip/SEKRET/whip",
-    "https://h/live/SEKRET.m3u8",
-    "https://h/index.SEKRET",
-    "https://h/segment_SEKRET.ts",
-    "https://h/stream-SEKRET/whip",
-    "https://h/whip/12345678901",
-    "https://h/v12345678901",
-    "https://h/live/live-1234567890-9876543210-5555555555",
-    "https://h/live/chunk-12345-678901.m4s",
-    "wss://h/whip/SEKRET",
-    // SRT: other parameters, a raw `&` or `?`, an odd authority.
-    "srt://ü?ä@ö&token=SEKRET",
-    "srt://user:1234?x=SEKRET@h:9000",
-    "srt://user:?x=SEKRET@h:9000",
-    "srt://:12?x=SEKRET@h",
-    "srt://us(SEKRET)er:9000",
-    "srt://u:p@ss?w=SEKRET@h",
-    "srt://h:9000?a=1?passphrase=SEKRET",
-    "srt://h?md5=SEKRET&expires=1",
-    "srt://h?wowzatokenhash=SEKRET",
-    "srt://h?passphrase=SEKA&SEKB=SEKC",
-    "srt://h?passphrase=SEKA&latency=1&SEKB=SEKC",
-    "srt://h?passphrase=SEKA&SEKBtoken=SEKC",
-];
+/// Vectors of [`LEAKS`] whose secret a URL rule keeps. None since #1761.
+const KEPT_BY_URL_RULES: &[&str] = &[];
 
-/// Ordinary lines of #1192 that [`url`] masks a part of: an RTMP path of one
-/// segment, and the query of a URL that is not SRT.
-const MASKED_BY_URL_RULES: &[&str] = &[
-    "rtmp://a.rtmp.youtube.com/live2: Connection refused",
-    "rtmps://example.com/live",
-    "rtsp://h/cam/realmonitor?channel=1&subtype=0",
-];
+/// Lines of [`UNCHANGED`] that a URL rule masks a part of. None since #1761.
+const MASKED_BY_URL_RULES: &[&str] = &[];
 
 /// `s`, `{:?}` of it and `{:?}` of that.
 fn dumps(s: &str) -> [String; 3] {
@@ -994,6 +967,133 @@ fn shared_vectors_keep_ordinary_lines() {
         for input in dumps(line) {
             assert_eq!(text(&input), input.as_str());
             assert!(matches!(text(&input), Cow::Borrowed(_)), "{input}");
+        }
+    }
+}
+
+/// The URL shapes of #1761, which the URL rules once kept: a key in a path,
+/// and SRT queries and addresses that are not well formed.
+#[test]
+fn keys_in_paths_and_odd_srt_uris_are_masked() {
+    for (raw, shown) in [
+        ("wss://h/SEKRETKEY", "wss://h/***"),
+        ("rtsp://h:554/SEKRET0123456789/stream", "rtsp://h:554/***"),
+        ("srt://h:9000/SEKRETabcdefghij1", "srt://h:9000/***"),
+        (
+            "rtsp://u:p@h/live/Abcdefghijklmnop: 404",
+            "rtsp://***@h/live/***",
+        ),
+        ("https://h/whip/SEKA@SEKB/x", "https://***"),
+        ("https://h/whip/SEKA@SEK.B/x", "https://***"),
+        ("https://mediamtx:8889/whip/SEKA@SEK.B/x", "https://***"),
+        ("https://u:p@h/whip/SEKA@SEK.B/x", "https://***"),
+        ("https://h/whip/SEKRET/whip", "https://h/whip/***"),
+        ("https://h/live/SEKRET.m3u8", "https://h/live/***"),
+        ("https://h/index.SEKRET", "https://h/***"),
+        ("https://h/segment_SEKRET.ts", "https://h/***"),
+        ("https://h/stream-SEKRET/whip", "https://h/***"),
+        ("https://h/whip/12345678901", "https://h/whip/***"),
+        ("https://h/v12345678901", "https://h/***"),
+        (
+            "https://h/live/live-1234567890-9876543210-5555555555",
+            "https://h/live/***",
+        ),
+        (
+            "https://h/live/chunk-12345-678901.m4s",
+            "https://h/live/***",
+        ),
+        ("wss://h/whip/SEKRET", "wss://h/whip/***"),
+        ("srt://ü?ä@ö&token=SEKRET", "srt://ü?***&***"),
+        ("srt://user:1234?x=SEKRET@h:9000", "srt://user:1234?***"),
+        ("srt://user:?x=SEKRET@h:9000", "srt://user:?***"),
+        ("srt://:12?x=SEKRET@h", "srt://:12?***"),
+        ("srt://us(SEKRET)er:9000", "srt://***"),
+        ("srt://u:p@ss?w=SEKRET@h", "srt://***@ss?***"),
+        ("srt://h:9000?a=1?passphrase=SEKRET", "srt://h:9000?***"),
+        ("srt://h?md5=SEKRET&expires=1", "srt://h?***&***"),
+        ("srt://h?wowzatokenhash=SEKRET", "srt://h?***"),
+        (
+            "srt://h?passphrase=SEKA&SEKB=SEKC",
+            "srt://h?passphrase=***&***",
+        ),
+        (
+            "srt://h?passphrase=SEKA&latency=1&SEKB=SEKC",
+            "srt://h?passphrase=***&latency=1&***",
+        ),
+        (
+            "srt://h?passphrase=SEKA&SEKBtoken=SEKC",
+            "srt://h?passphrase=***&***",
+        ),
+        // What is shown is shown only as far as it cannot be a key.
+        ("rtmp://h/SEKRET", "rtmp://h/***"),
+        ("rtmp://h/live1234", "rtmp://h/***"),
+        ("https://h/12345", "https://h/***"),
+        ("https://h/stream-1234567890", "https://h/***"),
+        ("rtsp://h/cam?channel=SEKRET", "rtsp://h/cam?***"),
+        ("rtsp://h/cam?channel=1&token=SEKRET", "rtsp://h/cam?***"),
+    ] {
+        assert_eq!(url(raw), shown, "{raw}");
+    }
+}
+
+/// The vectors of [`LEAKS`] that the URL rules kept before #1761.
+const ONCE_KEPT: &[&str] = &[
+    // A secret in the path.
+    "whipclientsink0: Unexpected status 401 for https://customer-abc.cloudflarestream.com/SEKRETKEY0123/webRTC/publish",
+    "error sending request for url (https://h/SEKRETKEY/webRTC/publish)",
+    "wss://h/SEKRETKEY",
+    "rtsp://h:554/SEKRET0123456789/stream",
+    "srt://h:9000/SEKRETabcdefghij1",
+    "rtsp://u:p@h/live/Abcdefghijklmnop: 404",
+    "https://h/whip/SEKA@SEKB/x",
+    "https://h/whip/SEKA@SEK.B/x",
+    "https://mediamtx:8889/whip/SEKA@SEK.B/x",
+    "https://u:p@h/whip/SEKA@SEK.B/x",
+    "https://h/whip/SEKRET/whip",
+    "https://h/live/SEKRET.m3u8",
+    "https://h/index.SEKRET",
+    "https://h/segment_SEKRET.ts",
+    "https://h/stream-SEKRET/whip",
+    "https://h/whip/12345678901",
+    "https://h/v12345678901",
+    "https://h/live/live-1234567890-9876543210-5555555555",
+    "https://h/live/chunk-12345-678901.m4s",
+    "wss://h/whip/SEKRET",
+    // SRT: other parameters, a raw `&` or `?`, an odd authority.
+    "srt://ü?ä@ö&token=SEKRET",
+    "srt://user:1234?x=SEKRET@h:9000",
+    "srt://user:?x=SEKRET@h:9000",
+    "srt://:12?x=SEKRET@h",
+    "srt://us(SEKRET)er:9000",
+    "srt://u:p@ss?w=SEKRET@h",
+    "srt://h:9000?a=1?passphrase=SEKRET",
+    "srt://h?md5=SEKRET&expires=1",
+    "srt://h?wowzatokenhash=SEKRET",
+    "srt://h?passphrase=SEKA&SEKB=SEKC",
+    "srt://h?passphrase=SEKA&latency=1&SEKB=SEKC",
+    "srt://h?passphrase=SEKA&SEKBtoken=SEKC",
+];
+
+/// Their secrets are masked through [`text`] and [`value`] alike, as they are
+/// and as `{:?}` dumps.
+#[test]
+fn keys_in_urls_are_masked_in_text_and_property_values() {
+    for raw in ONCE_KEPT {
+        let (_, secrets) = LEAKS
+            .iter()
+            .find(|(vector, _)| vector == raw)
+            .expect("a vector of LEAKS");
+        for input in dumps(raw) {
+            let shown = [
+                text(&input).into_owned(),
+                format!("{:?}", value("location", &string(&input))),
+            ];
+            for shown in shown {
+                assert!(
+                    !secrets.iter().any(|secret| shown.contains(secret)),
+                    "{input:?} -> {shown}"
+                );
+            }
         }
     }
 }
