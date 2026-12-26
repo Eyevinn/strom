@@ -147,17 +147,43 @@ fn still_ours(flow: FlowId, block: &str, token: u64) -> bool {
 /// Why a take whose flow was stopped under it gives up.
 const RESTARTED: &str = "the flow stopped or restarted during the take";
 
-/// Flows whose takes wait before programming the mixer; the value counts
-/// the takes waiting. See [`hold_takes_for_tests`].
-static HELD_TAKES: LazyLock<Mutex<HashMap<FlowId, u32>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Flows whose takes wait at one point; the value counts the takes waiting.
+type Holds = LazyLock<Mutex<HashMap<FlowId, u32>>>;
+
+/// Before programming the mixer. See [`hold_takes_for_tests`].
+static HELD_TAKES: Holds = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Before triggering a stinger page. See [`hold_page_triggers_for_tests`].
+static HELD_TRIGGERS: Holds = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Make takes on `flow` wait after their cue and analysis, just before they
 /// program the mixer, until called again with `hold` false. Lets a test stop
 /// and restart a flow at exactly that point. Returns how many takes wait.
 #[doc(hidden)]
 pub fn hold_takes_for_tests(flow: FlowId, hold: bool) -> u32 {
-    let mut held = HELD_TAKES.lock().unwrap_or_else(|p| p.into_inner());
+    set_hold(&HELD_TAKES, flow, hold)
+}
+
+/// How many takes on `flow` wait in [`hold_takes_for_tests`].
+#[doc(hidden)]
+pub fn takes_held_for_tests(flow: FlowId) -> u32 {
+    held(&HELD_TAKES, flow)
+}
+
+/// [`hold_takes_for_tests`], for page takes just before they trigger the page.
+#[doc(hidden)]
+pub fn hold_page_triggers_for_tests(flow: FlowId, hold: bool) -> u32 {
+    set_hold(&HELD_TRIGGERS, flow, hold)
+}
+
+/// How many takes on `flow` wait in [`hold_page_triggers_for_tests`].
+#[doc(hidden)]
+pub fn page_triggers_held_for_tests(flow: FlowId) -> u32 {
+    held(&HELD_TRIGGERS, flow)
+}
+
+fn set_hold(holds: &Holds, flow: FlowId, hold: bool) -> u32 {
+    let mut held = holds.lock().unwrap_or_else(|p| p.into_inner());
     if hold {
         *held.entry(flow).or_default()
     } else {
@@ -166,10 +192,8 @@ pub fn hold_takes_for_tests(flow: FlowId, hold: bool) -> u32 {
     }
 }
 
-/// How many takes on `flow` wait in [`hold_takes_for_tests`].
-#[doc(hidden)]
-pub fn takes_held_for_tests(flow: FlowId) -> u32 {
-    HELD_TAKES
+fn held(holds: &Holds, flow: FlowId) -> u32 {
+    holds
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(&flow)
@@ -177,9 +201,9 @@ pub fn takes_held_for_tests(flow: FlowId) -> u32 {
         .unwrap_or(0)
 }
 
-async fn wait_while_held(flow: FlowId) {
+async fn wait_while_held(holds: &Holds, flow: FlowId) {
     let counted = {
-        let mut held = HELD_TAKES.lock().unwrap_or_else(|p| p.into_inner());
+        let mut held = holds.lock().unwrap_or_else(|p| p.into_inner());
         match held.get_mut(&flow) {
             Some(n) => {
                 *n += 1;
@@ -191,7 +215,7 @@ async fn wait_while_held(flow: FlowId) {
     if !counted {
         return;
     }
-    while HELD_TAKES
+    while holds
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .contains_key(&flow)
@@ -1149,7 +1173,7 @@ impl AppState {
         )
         .map_err(|e| (e, false))?;
 
-        wait_while_held(*flow_id).await;
+        wait_while_held(&HELD_TAKES, *flow_id).await;
 
         // Program the mixer for the frame the clip lands on.
         let (take, watch, now, now_at, ftb_cancelled) = {

@@ -913,13 +913,9 @@ fn html_input_definition() -> BlockDefinition {
             ExposedProperty {
                 name: strom_types::stinger::STINGER_MODE_PROPERTY.to_string(),
                 label: "Stinger Page".to_string(),
-                description: "Play this page as a Vision Mixer stinger: wire video_out to the mixer's stinger \
-                              input, and a take triggers the page by setting its URL fragment to \
-                              #strom-take-<n> (listen for hashchange), so its URL cannot \
-                              have a fragment of its own. The page must be transparent and \
-                              stop drawing at rest, and change something visible on the first \
-                              frame of its animation; the cut is timed from that frame. Plays as \
-                              a classic stinger with premultiplied alpha."
+                description: "Mixer stinger: wire video_out to its stinger input. Start on \
+                              hashchange (#strom-take-<n>), change pixels on the first frame, \
+                              rest transparent and still. No #fragment in the URL."
                     .to_string(),
                 property_type: PropertyType::Bool,
                 default_value: Some(PropertyValue::Bool(false)),
@@ -952,10 +948,8 @@ fn html_input_definition() -> BlockDefinition {
             ExposedProperty {
                 name: strom_types::stinger::WEB_STINGER_CUT_POINT_PROPERTY.to_string(),
                 label: "Stinger Cut Point (ms)".to_string(),
-                description: "How far into the page's animation the program changes beneath it, while the \
-                              page covers the frame. 0 takes the middle of the duration. Must be \
-                              at least about 170 ms (the take finds the page's first frame \
-                              first) and before the end."
+                description: "When the program changes, in ms into the animation. 0 = middle. \
+                              At least about 170 and before the end."
                     .to_string(),
                 property_type: PropertyType::UInt,
                 default_value: Some(PropertyValue::UInt(0)),

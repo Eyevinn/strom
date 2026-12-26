@@ -17,7 +17,8 @@ use strom_types::{FlowId, PropertyValue, StromEvent};
 use tracing::{debug, warn};
 
 use super::{
-    err, still_ours, take_on_grid, wait_while_held, AppState, PageContext, Started, RESTARTED,
+    err, still_ours, take_on_grid, wait_while_held, AppState, PageContext, Started, HELD_TAKES,
+    HELD_TRIGGERS, RESTARTED,
 };
 use crate::blocks::builtin::html_input;
 use crate::client_auth::redact_url;
@@ -285,7 +286,13 @@ impl AppState {
         };
         let staged = &staged;
         let abort = |reason: String| async move {
-            if let Some(manager) = self.inner.pipelines.read().await.get(flow_id) {
+            let pipelines = self.inner.pipelines.read().await;
+            // A restart under the take is what failed it: the new run has no
+            // graphic to lower and no cut to make.
+            if !still_ours(*flow_id, block, token) {
+                return (RESTARTED.to_string(), false);
+            }
+            if let Some(manager) = pipelines.get(flow_id) {
                 manager.abort_stinger(block, staged);
             }
             if ftb_cancelled {
@@ -307,6 +314,7 @@ impl AppState {
         if fixed_rate {
             anchor.ready(Duration::from_millis(100)).await;
         }
+        wait_while_held(&HELD_TRIGGERS, *flow_id).await;
         // A new fragment is a same-document navigation: the loaded page gets
         // `hashchange` and starts its animation, rather than reloading.
         let base = shown.split('#').next().unwrap_or_default().to_string();
@@ -376,7 +384,7 @@ impl AppState {
         let counted_from = cefsrc
             .current_running_time()
             .map_or(take.start, |t| t.nseconds().max(take.start));
-        wait_while_held(*flow_id).await;
+        wait_while_held(&HELD_TAKES, *flow_id).await;
         let programmed = {
             let pipelines = self.inner.pipelines.read().await;
             // As before raising the graphic: a restart while the take waited

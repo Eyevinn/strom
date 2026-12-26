@@ -581,24 +581,54 @@ async fn a_take_outlived_by_a_restart_leaves_the_new_run_alone() {
     if !cefsrc_available() {
         return;
     }
-    let mut r = start("web_stinger_restart", "cpu", &covering_page(), 1000, 30).await;
+    // Take A has found the page's start and is about to program the mixer.
+    restart_under_a_held_take(
+        "web_stinger_restart",
+        strom::state::hold_takes_for_tests,
+        strom::state::takes_held_for_tests,
+    )
+    .await;
+}
+
+/// The same before the page is triggered, where the take finds its element
+/// gone and gives up: that must not cut the new run either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
+#[serial]
+async fn a_take_restarted_before_its_trigger_leaves_the_new_run_alone() {
+    if !cefsrc_available() {
+        return;
+    }
+    restart_under_a_held_take(
+        "web_stinger_restart_early",
+        strom::state::hold_page_triggers_for_tests,
+        strom::state::page_triggers_held_for_tests,
+    )
+    .await;
+}
+
+/// Restart the flow under a take held by `hold`, and check the new run.
+async fn restart_under_a_held_take(
+    name: &str,
+    hold: fn(FlowId, bool) -> u32,
+    held: fn(FlowId) -> u32,
+) {
+    let mut r = start(name, "cpu", &covering_page(), 1000, 30).await;
     let mut events = r.state.events().subscribe();
 
-    // Take A stops once it has found the page's start, just before it
-    // programs the mixer; the flow restarts under it there.
-    strom::state::hold_takes_for_tests(r.flow_id, true);
+    hold(r.flow_id, true);
     let take_a = {
         let (state, flow) = (r.state.clone(), r.flow_id);
         tokio::spawn(async move { state.stinger_take(&flow, VM, None, None).await })
     };
     let deadline = Instant::now() + Duration::from_secs(10);
-    while strom::state::takes_held_for_tests(r.flow_id) == 0 {
+    while held(r.flow_id) == 0 {
         assert!(Instant::now() < deadline, "take A never got there");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     r.state.stop_flow(&r.flow_id).await.unwrap();
     r.state.start_flow(&r.flow_id).await.unwrap();
-    strom::state::hold_takes_for_tests(r.flow_id, false);
+    hold(r.flow_id, false);
 
     let err = take_a.await.unwrap().expect_err("take A lost its flow");
     assert!(err.to_string().contains("restarted"), "{err}");
