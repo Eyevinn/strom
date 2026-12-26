@@ -636,6 +636,37 @@ fn blocks(heard: &Heard, hz: u32) -> Vec<f64> {
         .collect()
 }
 
+/// Each jump in the PTS of what an output gave, which [`blocks`] joins up: the
+/// block it falls in and its length.
+fn holes(heard: &Heard) -> Vec<String> {
+    let mut samples = 0;
+    let mut end: Option<i64> = None;
+    let mut holes = Vec::new();
+    for (pts, buffer) in heard {
+        let pts = *pts as i64;
+        // Over 1 ms: more than the rounding of a PTS.
+        if let Some(by) = end.map(|end| pts - end).filter(|by| by.abs() > 1_000_000) {
+            let ms = by as f64 / 1e6;
+            holes.push(format!("block {}: {:.0} ms", samples / 4_800, ms));
+        }
+        let frames = buffer.len() / CHANNELS;
+        samples += frames;
+        end = Some(pts + frames as i64 * S / 48_000);
+    }
+    holes
+}
+
+/// A jump is reported with the block of the joined samples it falls in.
+#[test]
+fn a_hole_is_reported_with_the_block_it_falls_in() {
+    let buffer = vec![0.0; N * CHANNELS];
+    let heard: Heard = [0, 1, 2, 3, 4, 5, 46]
+        .into_iter()
+        .map(|tick| (tick * PERIOD_NS as u64, buffer.clone()))
+        .collect();
+    assert_eq!(holes(&heard), ["block 1: 800 ms"]);
+}
+
 /// The blocks in which both tones are heard.
 fn both(a: &[f64], b: &[f64]) -> usize {
     a.iter()
@@ -733,6 +764,14 @@ fn a_player_mixes_two_sources_each_with_its_own_tracks() {
         .unwrap()
         .block_on(tl.apply_reading(queued))
         .expect("cue_next");
+    // (late ticks, misses)
+    let behind = || -> (u64, u64) {
+        tl.diagnostics()
+            .angles
+            .iter()
+            .fold((0, 0), |(l, m), a| (l + a.late_ticks, m + a.misses))
+    };
+    let (late_before, misses_before) = behind();
     tl.apply(command(serde_json::json!({"cmd": "play"})))
         .expect("play");
 
@@ -746,8 +785,21 @@ fn a_player_mixes_two_sources_each_with_its_own_tracks() {
     }
     std::thread::sleep(Duration::from_secs(2));
     let heard: Vec<Heard> = sinks.iter().map(drain).collect();
+    let (late_after, misses_after) = behind();
     pipeline.set_state(gst::State::Null).unwrap();
     bus.disconnect(handler);
+
+    // To tell a slow runner from a mix the player cut short (#1755).
+    let (late, misses) = (late_after - late_before, misses_after - misses_before);
+    let jumps: Vec<Vec<String>> = heard.iter().map(holes).collect();
+    let report = format!(
+        "late_ticks={late}, misses={misses}, \
+         PTS jumps in [audio_out, track 0, track 1]: {jumps:?}"
+    );
+    if late + misses > 0 || jumps.iter().any(|j| !j.is_empty()) {
+        // Not `eprintln!`: libtest would keep it from a passing test's log.
+        writeln!(std::io::stderr(), "live two-source mix: {report}").unwrap();
+    }
 
     let [sum, first, second] = &heard[..] else {
         panic!("three outputs");
@@ -755,13 +807,13 @@ fn a_player_mixes_two_sources_each_with_its_own_tracks() {
     // About 1 s of the 1.6 s mix has both above a fifth of their level; a cut
     // has both in one block at most.
     let (old, new) = (blocks(sum, A[0]), blocks(sum, B[1]));
-    assert!(both(&old, &new) >= 5, "{:?} {:?}", old, new);
+    assert!(both(&old, &new) >= 5, "{report}\n{:?} {:?}", old, new);
     for hz in [A[1], B[0]] {
         let levels = blocks(sum, hz);
         assert!(levels.iter().all(|v| *v < 0.03), "{} Hz: {:?}", hz, levels);
     }
     let (old, new) = (blocks(first, A[0]), blocks(second, B[1]));
-    assert!(both(&old, &new) >= 5, "{:?} {:?}", old, new);
+    assert!(both(&old, &new) >= 5, "{report}\n{:?} {:?}", old, new);
     assert!(blocks(first, B[1]).iter().all(|v| *v < 0.03));
     assert!(blocks(second, A[0]).iter().all(|v| *v < 0.03));
 }

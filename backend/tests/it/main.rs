@@ -22,6 +22,8 @@ pub mod recorder;
 #[path = "../common/stinger.rs"]
 pub mod stinger;
 
+pub mod aac_delay_outputs_test;
+pub mod aac_delay_srt_output_test;
 pub mod aes67_buffersplit_queue_test;
 pub mod api_not_found_test;
 pub mod audio_mixer_output_containment_test;

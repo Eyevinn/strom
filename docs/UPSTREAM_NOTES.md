@@ -386,6 +386,23 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** [#1225](https://github.com/Eyevinn/strom/pull/1225)
 
+### `flvdemux` 1.28: all AAC after a repeated `onMetaData` is dropped
+- **Seen on:** GStreamer 1.28.10 (Debian sid). The same loss on Strom's Linux CI (1.28.2).
+  1.22.0 (Debian 12) reads the same kind of file whole.
+- **Symptom:** an FLV with AAC at 48 kHz gives a few audio buffers, then none; video comes
+  through. No bus message, only `got AAC audio packet before codec data` in the debug log.
+- **Repro:** mux H.264 (`x264enc`) and 48 kHz AAC (`avenc_aac`) with `flvmux`, then
+  `filesrc ! flvdemux ! audio/mpeg ! aacparse ! avdec_aac`. 10 of 95 audio frames came out.
+  With every `onMetaData` tag after the first removed from the file, all 95 came out.
+- **Hint:** `gstflvdemux.c` (1.28.2): `audiosamplerate` in `onMetaData` overwrites the
+  track's rate (48000). The next AAC tag header says 44100, as FLV always does for AAC, so
+  `gst_flv_demux_parse_tag_audio` takes the settings as changed and clears the codec data.
+- **Effect in Strom:** `flvmux` in the RTMP Output repeats `onMetaData` mid-stream, so a
+  receiver that reads it with this `flvdemux` loses the audio. Not changed in the product.
+- **Tests:** `aac_delay_outputs_test` removes the repeated tags before it reads back.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1759](https://github.com/Eyevinn/strom/issues/1759).
+
 ## Transport
 
 ### `tsdemux`: timestamps move early behind a hole in the PCR
@@ -896,22 +913,38 @@ workaround can go once we move past that version.
 ### AAC encoders do not signal their delay, and `avenc_aac` has rank NONE
 - **Seen on:** beta build `c596c417` (Linux, Docker image): sound 33 ms late against the
   picture after one AAC encode (Strom #1701). Source read on the GStreamer 1.28 branch.
+  For `faac`: GStreamer 1.28.10 and faac 3.0.1 from Homebrew, `macos-26-arm64` CI runner.
 - **Symptom:** an AAC encoder puts priming samples before the audio and gives the first
   packet the PTS of the first input sample. Without an edit list (MPEG-TS) the decoded sound
   is late by the delay. `gstavaudenc.c` registers `avenc_aac` with `GST_RANK_NONE`, so
   choosing an encoder by rank skips it, and without `fdkaacenc` the Audio Encoder block gets
-  `voaacenc`.
-- **Repro:** `backend/tests/it/audioenc_delay_test.rs`.
+  `voaacenc`. The blocks that encode raw audio themselves (Live Recorder, MPEG-TS/SRT
+  Output, RTMP Output) create `avenc_aac` by name. Sound into a Live Recorder measured
+  21.0 ms late on macOS (Strom #1759), which fits 1024 samples at 48 kHz; that this is
+  FFmpeg's priming was not read from its source. Homebrew's GStreamer on macOS has `faac`
+  and neither `voaacenc` nor `fdkaacenc` (seen on 1.28.7, Strom #1747), so the block picks
+  `faac` there. `faac` is late by 1024 samples through the block, measured at 44.1 kHz
+  (23.2 ms) and 48 kHz (21.3 ms), each at 64 and 192 kbps (Strom #1747,
+  [job 160252738728](https://github.com/Eyevinn/strom/actions/runs/51834782365/job/160252738728)).
+  Other rates, and `faac` on Linux or Windows, are not measured.
+- **Repro:** `backend/tests/it/audioenc_delay_test.rs`; for `avenc_aac`,
+  `backend/tests/it/aac_delay_outputs_test.rs` and `aac_delay_srt_output_test.rs`.
 - **Hint:** `gstfdkaacenc.c` lists "Signal encoder delay" as not done; `gstvoaacenc.c` does
   nothing about it. 1600 samples for `voaacenc` matches the 33 ms measured at 48 kHz, and
   2048 is libfdk-aac's AAC-LC delay (not measured here). That the beta image picked
-  `voaacenc` is inferred from the ranks and the figure, not read from its log.
+  `voaacenc` is inferred from the ranks and the figure, not read from its log. For `faac`,
+  neither `gstfaac.c` nor libfaac was read; that 1024 samples is its priming is a guess.
 - **Tests:** `aac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay`,
   `beep_stays_with_the_picture_in_the_segment_tams_output_stores` and
-  `beep_stays_with_the_picture_in_the_mp4_the_recorder_writes`.
+  `beep_stays_with_the_picture_in_the_mp4_the_recorder_writes`; the
+  `raw_audio_in_*_is_not_late_by_the_encoder_delay` tests. For `faac`,
+  `faac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay` prints the figures
+  and, where the block picks `faac`, checks the correction.
 - **Upstream:** not searched.
 - **Found in:** [#1701](https://github.com/Eyevinn/strom/issues/1701). Workaround: the Audio
-  Encoder block shifts its output by the delay with a pad offset.
+  Encoder block and the three outputs shift the encoder's output by the delay with a pad
+  offset (`backend/src/gst/aac_delay.rs`). The Audio Encoder block's own `avenc_aac` path
+  is left as it is.
 
 ## Muxing
 
@@ -923,6 +956,15 @@ workaround can go once we move past that version.
 - **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the two Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`. `backend/tests/it/vision_mixer_bframe_join_srt_test.rs`, all four cases (skipped on macOS CI; job 157210314302 shows the same panic and no file recorded).
 - **Upstream:** not searched, not reported.
 - **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases listed under **Tests** are skipped on macOS and run on Linux. A fix needs a patch to the fork (a decision on the pin) or the first PTS/DTS and the clipping meta logged on the macOS job.
+
+### `isofmp4mux` (gst-plugin-isobmff): releasing a request pad mid-stream stops all output
+- **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin); one beta run of the Live Recorder, GStreamer version not read.
+- **Symptom:** after a video request pad is released while the muxer is running, nothing more is written, the other tracks included. No error reaches the bus. Measured once: video 9.70 s and audio 9.73 s in the file of a flow that ran about 14 s longer.
+- **Repro:** untested. Sketch: a live video and audio into `isofmp4mux`, then unlink and `release_request_pad` the video pad after a few fragments.
+- **Hint:** from reading the source, not traced at run time: `release_pad` (`src/isobmff/fmp4mux/imp.rs`) removes the pad but leaves its stream in `state.streams`. That stream has no buffers and its pad never reports EOS, and video streams sort first, so a timeout drain asks for more data for ever.
+- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the refused Live Recorder case reads the file back.
+- **Upstream:** not searched, not reported.
+- **Found in:** strom#931. Workaround: the Live Recorder keeps the pad and ends the track with EOS.
 
 ### `multifilesink`: `next-file=max-duration` assumes PTS never steps back
 - **Seen on:** read in the 1.22.0 source; not observed or measured.

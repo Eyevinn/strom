@@ -371,7 +371,7 @@ fn early_caller_is_retimed(decode: bool, progress: &Progress) {
 fn a_caller_that_encoded_before_connecting_is_retimed_passthrough() {
     if common::skip_known_ci_failure(
         &["macos"],
-        "the arrival retiming suite fails on the macOS runner, #1336",
+        "the arrival retiming suite fails on the macOS runner, #1774",
     ) {
         return;
     }
@@ -383,7 +383,7 @@ fn a_caller_that_encoded_before_connecting_is_retimed_passthrough() {
 fn a_caller_that_encoded_before_connecting_is_retimed_decoded() {
     if common::skip_known_ci_failure(
         &["macos"],
-        "the arrival retiming suite fails on the macOS runner, #1336",
+        "the arrival retiming suite fails on the macOS runner, #1774",
     ) {
         return;
     }
@@ -399,7 +399,7 @@ fn a_caller_that_encoded_before_connecting_is_retimed_decoded() {
 fn a_clean_caller_stays_within_the_margin() {
     if common::skip_known_ci_failure(
         &["macos"],
-        "the arrival retiming suite fails on the macOS runner, #1336",
+        "the arrival retiming suite fails on the macOS runner, #1774",
     ) {
         return;
     }
@@ -456,7 +456,7 @@ fn a_clean_caller_stays_within_the_margin_scenario(progress: &Progress) {
 fn a_clean_caller_after_a_corrected_one_is_not_late() {
     if common::skip_known_ci_failure(
         &["macos"],
-        "the arrival retiming suite fails on the macOS runner, #1336",
+        "the arrival retiming suite fails on the macOS runner, #1774",
     ) {
         return;
     }
@@ -513,7 +513,7 @@ fn a_clean_caller_after_a_corrected_one_is_not_late_scenario(progress: &Progress
 fn b_frames_get_the_offset_of_every_other_stream() {
     if common::skip_known_ci_failure(
         &["macos"],
-        "the arrival retiming suite fails on the macOS runner, #1336",
+        "the arrival retiming suite fails on the macOS runner, #1774",
     ) {
         return;
     }
@@ -711,7 +711,7 @@ fn offset_changes_do_not_restart_the_stream(decode: bool, x264: &str, progress: 
 fn offset_changes_do_not_restart_the_decoder() {
     if common::skip_known_ci_failure(
         &["macos"],
-        "the output starts a new stream twice for one caller on the macOS runner, #1484",
+        "the output starts a new stream twice for one caller on the macOS runner, #1791",
     ) {
         return;
     }
@@ -736,12 +736,6 @@ fn offset_changes_do_not_restart_the_stream_passthrough() {
 #[test]
 #[serial_test::serial(srt)]
 fn a_new_caller_with_another_resolution_gets_through() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the arrival retiming suite fails on the macOS runner (srtsrc start fails), #1336",
-    ) {
-        return;
-    }
     run_bounded(a_new_caller_with_another_resolution_gets_through_scenario);
 }
 

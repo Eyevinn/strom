@@ -171,7 +171,7 @@ fn finish(pipeline: &gst::Pipeline) {
 }
 
 /// PTS of every sample per stream, by caps name, from demuxing `path`.
-fn demux(path: &Path) -> HashMap<String, Vec<gst::ClockTime>> {
+pub(crate) fn demux(path: &Path) -> HashMap<String, Vec<gst::ClockTime>> {
     let demuxer = match path.extension().and_then(|e| e.to_str()) {
         Some("mkv") => "matroskademux",
         Some("ts") => "tsdemux",
