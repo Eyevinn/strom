@@ -103,6 +103,64 @@ pub(super) mod test_decoder {
     }
 }
 
+/// What a test reads to say where a `vtdec_hw` decode stopped (#1495): a
+/// player makes its decode sessions on threads of its own, out of the test's
+/// reach (test builds only).
+#[cfg(test)]
+pub(super) mod session_watch {
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    pub struct Session {
+        anchor: Option<gst::glib::WeakRef<gst::Element>>,
+        pub pipeline: gst::glib::WeakRef<gst::Pipeline>,
+        /// Buffers that left the decoder's source pad.
+        pub decoded: Arc<AtomicUsize>,
+    }
+
+    static SESSIONS: Mutex<Vec<Session>> = Mutex::new(Vec::new());
+
+    /// Count the buffers that pass `pad` (per buffer: an atomic only).
+    pub fn count_buffers(pad: &gst::Pad) -> Arc<AtomicUsize> {
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
+        count
+    }
+
+    /// Note a session and count what its decoder puts out.
+    pub fn add(decoder_src: &gst::Pad, pipeline: &gst::Pipeline, anchor: Option<&gst::Element>) {
+        let session = Session {
+            anchor: anchor.map(|a| a.downgrade()),
+            pipeline: pipeline.downgrade(),
+            decoded: count_buffers(decoder_src),
+        };
+        SESSIONS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(session);
+    }
+
+    /// The sessions made for `anchor` since the last call, so that tests
+    /// running side by side do not read each other's.
+    pub fn take(anchor: Option<&gst::Element>) -> Vec<Session> {
+        let mine = |s: &Session| match (&s.anchor, anchor) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.upgrade().as_ref() == Some(b),
+            _ => false,
+        };
+        let mut all = SESSIONS.lock().unwrap_or_else(|p| p.into_inner());
+        let (taken, kept) = std::mem::take(&mut *all).into_iter().partition(mine);
+        *all = kept;
+        taken
+    }
+}
+
 /// Where decoded frames live, from the decoder to the flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameMemory {
@@ -889,7 +947,19 @@ impl DecoderSession {
             // surfaces exported instead, it would hold the decoder's few.
             dec.set_property("num-output-surfaces", 1u32);
         }
-        Self::with_decoder(dec, memory, flow_anchor, threads)
+        let session = Self::with_decoder(dec, memory, flow_anchor, threads)?;
+        #[cfg(test)]
+        if decoder == "vtdec_hw" {
+            let src = session
+                .feed
+                .peer()
+                .and_then(|p| p.parent_element())
+                .and_then(|e| e.static_pad("src"));
+            if let Some(src) = src {
+                session_watch::add(&src, &session.pipeline, flow_anchor);
+            }
+        }
+        Ok(session)
     }
 
     /// A session around a decoder element made by the caller.
@@ -2305,17 +2375,30 @@ pub(super) mod tests {
             let mut dec = SegmentDecoder::with_memory("vtdec_hw", FrameMemory::Gl, None);
             let _ = tx.send(dec.decode(bytes, None, Duration::from_secs(10)));
         });
-        let d = rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("decode returned")
-            .expect("decode ok");
+        let got = rx.recv_timeout(Duration::from_secs(30));
+        // What the decoder itself put out, one count per session (#1495).
+        let decoder_src: Vec<usize> = session_watch::take(None)
+            .iter()
+            .map(|s| s.decoded.load(Ordering::Relaxed))
+            .collect();
+        let d = match got {
+            Ok(Ok(d)) => d,
+            Ok(Err(e)) => panic!(
+                "decode failed after {} ms: {e}; buffers at the decoder's src pad {decoder_src:?}",
+                started.elapsed().as_millis()
+            ),
+            Err(e) => panic!(
+                "decode did not return ({e}); buffers at the decoder's src pad {decoder_src:?}"
+            ),
+        };
         // A short count is one of two things: the decoder put out too few
         // frames, or it put out frames with no PTS that were dropped. The
         // message tells which (#1495).
         assert!(
             d.frames.len() >= 24,
             "{} timed frames of 25, {} frames reached the appsink without a PTS, \
-             {} in all, decode returned Ok after {} ms",
+             {} in all, decode returned Ok after {} ms, \
+             buffers at the decoder's src pad {decoder_src:?}",
             d.frames.len(),
             d.untimed,
             d.frames.len() + d.untimed,
