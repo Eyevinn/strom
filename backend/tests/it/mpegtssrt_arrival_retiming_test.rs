@@ -19,6 +19,7 @@ use crate::common;
 use crate::common::bounded::{run_bounded, Progress};
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use strom::blocks::builtin::mpegtssrt_input::MpegTsSrtInputBuilder;
@@ -101,6 +102,8 @@ struct VideoOut {
     corrupted: usize,
     /// Width in each caps event, by the number of video buffers before it.
     widths: Vec<(usize, i32)>,
+    /// When the first video buffer after each entry of `widths` left.
+    first_after_caps: Vec<std::time::Instant>,
 }
 
 fn running_time(pad: &gst::Pad, pts: gst::ClockTime) -> Option<i64> {
@@ -165,6 +168,10 @@ fn build_receiver(port: u16, decode: bool, retiming: bool, progress: &Progress) 
             let mut v = v.lock().unwrap();
             if let Some(buffer) = info.buffer() {
                 v.buffers += 1;
+                let caps = v.widths.len();
+                if v.first_after_caps.len() < caps {
+                    v.first_after_caps.resize(caps, std::time::Instant::now());
+                }
                 if buffer.flags().contains(gst::BufferFlags::CORRUPTED) {
                     v.corrupted += 1;
                 }
@@ -730,6 +737,41 @@ fn offset_changes_do_not_restart_the_stream_passthrough() {
     run_bounded(|progress| offset_changes_do_not_restart_the_stream(false, B_FRAMES, progress));
 }
 
+/// How far the second caller of the reconnect test got (#1803): connected to
+/// the listener, its 640x360 caps at the output, its first frame there.
+fn second_caller_stage(
+    events: &[(&str, std::time::Instant)],
+    second_start: std::time::Instant,
+    video: &VideoOut,
+    switch_at: usize,
+) -> String {
+    let ms = |t: std::time::Instant| t.saturating_duration_since(second_start).as_millis();
+    let first_removed = events
+        .iter()
+        .any(|&(signal, t)| signal == "caller-removed" && t < second_start);
+    let connected = events
+        .iter()
+        .find(|&&(signal, t)| signal == "caller-added" && t >= second_start)
+        .map(|&(_, t)| ms(t));
+    let caps = video.widths.iter().position(|&(_, width)| width == 640);
+    let first_frame = caps.and_then(|i| {
+        let at = video.first_after_caps.get(i)?;
+        Some((video.widths[i].0, ms(*at)))
+    });
+    let reached = match (first_frame, caps, connected) {
+        (Some(_), _, _) => "its first frame reached the output",
+        (None, Some(_), _) => "its caps reached the output, but no frame followed them",
+        (None, None, Some(_)) => "it connected, but its caps did not reach the output",
+        (None, None, None) => "it did not connect (no caller-added)",
+    };
+    format!(
+        "second caller: {reached}; caller-added after (ms): {connected:?}; first caller \
+         removed before it started: {first_removed}; first 640x360 frame (index, ms): \
+         {first_frame:?}; {} frames after the switch at frame {switch_at}",
+        video.buffers - switch_at
+    )
+}
+
 /// A new caller with another resolution after the first one leaves: its
 /// stream-start and caps are new events and must reach the output, while the
 /// re-sends of its offset changes do not.
@@ -746,6 +788,16 @@ fn a_new_caller_with_another_resolution_gets_through_scenario(progress: &Progres
     }
     let port = common::listener_port();
     let r = build_receiver(port, true, true, progress);
+    let events: Arc<Mutex<Vec<(&str, std::time::Instant)>>> = Default::default();
+    for signal in ["caller-added", "caller-removed"] {
+        let events = events.clone();
+        r.srtsrc.connect(signal, false, move |_| {
+            if let Ok(mut events) = events.lock() {
+                events.push((signal, std::time::Instant::now()));
+            }
+            None
+        });
+    }
     play(&r, progress);
     progress.at("waiting for the listener to come up");
     std::thread::sleep(Duration::from_millis(500));
@@ -756,6 +808,7 @@ fn a_new_caller_with_another_resolution_gets_through_scenario(progress: &Progres
     let switch_at = r.video.lock().unwrap().buffers;
     progress.at("waiting after the first caller stopped");
     std::thread::sleep(Duration::from_millis(500));
+    let second_start = std::time::Instant::now();
     let second = start_stalling_caller(port, B_FRAMES, (640, 360), "second caller", progress);
     progress.at("waiting for media from the second caller");
     std::thread::sleep(Duration::from_secs(6));
@@ -764,27 +817,32 @@ fn a_new_caller_with_another_resolution_gets_through_scenario(progress: &Progres
     let samples = r.samples.lock().unwrap().clone();
     let video = r.video.lock().unwrap().clone();
     let changes = video_offset_changes(&samples);
-    eprintln!("reconnect at video buffer {switch_at}: {video:?}, offset changes {changes:?}");
+    let stage = second_caller_stage(&events.lock().unwrap(), second_start, &video, switch_at);
+    // Not `eprintln!`: a passing run shows the stage in the CI log too.
+    let _ = writeln!(
+        std::io::stderr(),
+        "{stage}; {video:?}, offset changes {changes:?}"
+    );
     assert!(
         video.buffers > switch_at + 60,
-        "the second caller delivered {} frames",
+        "the second caller delivered {} frames; {stage}",
         video.buffers - switch_at
     );
     assert_eq!(
         video.widths.last().map(|w| w.1),
         Some(640),
-        "the second caller's caps did not reach the output: {:?}",
+        "the second caller's caps did not reach the output: {:?}; {stage}",
         video.widths
     );
     assert!(
         video.stream_starts.len() <= 2,
-        "two callers started {} streams (at video buffer: {:?})",
+        "two callers started {} streams (at video buffer: {:?}); {stage}",
         video.stream_starts.len(),
         video.stream_starts
     );
     assert_eq!(
         video.corrupted, 0,
-        "{} of {} decoded frames had no reference",
+        "{} of {} decoded frames had no reference; {stage}",
         video.corrupted, video.buffers
     );
 }

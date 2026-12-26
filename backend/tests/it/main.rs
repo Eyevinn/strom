@@ -24,6 +24,8 @@ pub mod stinger;
 
 pub mod aac_delay_outputs_test;
 pub mod aac_delay_srt_output_test;
+#[cfg(unix)]
+pub mod abort_trace_test;
 pub mod aes67_buffersplit_queue_test;
 pub mod api_not_found_test;
 pub mod audio_mixer_output_containment_test;
@@ -116,8 +118,10 @@ pub mod start_error_names_block_test;
 pub mod stinger_api_test;
 pub mod stinger_bench;
 pub mod stinger_clip_test;
+pub mod stinger_page_api_test;
 pub mod stinger_prores_test;
 pub mod stinger_test;
+pub mod stinger_web_test;
 pub mod strip_switcher_audio_tracks_test;
 pub mod strip_switcher_gl_selector_test;
 pub mod strip_switcher_gpu_test;
@@ -158,6 +162,7 @@ pub mod whep_output_unconnected_viewer_test;
 pub mod whip_health_wiring_test;
 pub mod whip_idle_slot_test;
 pub mod whip_input_codec_refusal_test;
+pub mod whip_input_unused_pad_test;
 pub mod whip_output_latency_test;
 pub mod whip_output_video_test;
 pub mod whip_session_branch_test;

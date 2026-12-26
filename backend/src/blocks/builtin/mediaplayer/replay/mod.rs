@@ -1885,10 +1885,39 @@ pub(crate) mod tests {
         );
         let play_rt = play_rt as u64;
         let end_rt = play_rt + (END - FIRST) * FRAME;
+        // (late ticks, misses) of the player so far.
+        let behind = || -> (u64, u64) {
+            tl.diagnostics()
+                .angles
+                .iter()
+                .fold((0, 0), |(l, m), a| (l + a.late_ticks, m + a.misses))
+        };
+        // Read one tick before play, to leave the cue out of the play window
+        // (#1775). The sink queues the pictures meanwhile.
+        let lead = (play_rt as i64 - FRAME as i64 - tl.now_rt()).max(0) as u64;
+        std::thread::sleep(std::time::Duration::from_nanos(lead));
+        let (late_before, misses_before) = behind();
+        // About -20 ms on time. Nearer 0 or above, the sleep overshot, and
+        // late ticks and misses early in the window are counted before it.
+        let read_ms = (tl.now_rt() - play_rt as i64) / 1_000_000;
+        // Ticks skipped in the window, told by the PTS jumping more than one
+        // frame: how many jumps, and the largest in frames.
+        let mut last_tick = play_rt - FRAME;
+        let mut jumps = 0;
+        let mut largest_jump = 0u64;
         let mut ticks = 0;
         let mut before = BASE + FIRST * FRAME;
         loop {
             let (pts, tai) = pull();
+            if pts >= play_rt {
+                // Cut at the end of the window.
+                let step = pts.min(end_rt).saturating_sub(last_tick) / FRAME;
+                if step > 1 {
+                    jumps += 1;
+                    largest_jump = largest_jump.max(step);
+                }
+                last_tick = pts;
+            }
             if pts >= end_rt {
                 break;
             }
@@ -1903,21 +1932,27 @@ pub(crate) mod tests {
             }
             before = tai;
         }
-        // Counted since the pipeline started, the cue before play included.
-        let angles = tl.diagnostics().angles;
-        let late_ticks: u64 = angles.iter().map(|a| a.late_ticks).sum();
-        let misses: u64 = angles.iter().map(|a| a.misses).sum();
+        // The totals are counted since the pipeline started, the cue before
+        // play included.
+        let (late_ticks, misses) = behind();
+        let late_in_window = late_ticks - late_before;
+        let misses_in_window = misses - misses_before;
         let seen = format!(
             "real-time playback, {case}: {ticks} of {} ticks seen, \
-             late_ticks={late_ticks}, misses={misses}",
+             late_ticks={late_ticks}, misses={misses}; start read at \
+             {read_ms} ms from play; in the play window: \
+             late_ticks={late_in_window}, misses={misses_in_window}, \
+             PTS jumps over one frame={jumps}, largest={largest_jump} frames",
             END - FIRST
         );
         // The macOS runner wakes the player late, and one late wake-up skips
-        // several ticks. Seen there, of 135: 39 and 40 (counters not yet
-        // reported), 47 with the missing frames (late_ticks=32, misses=14) and
-        // 57 with complete segments (late_ticks=30, misses=0). 25 leaves 14
-        // ticks under the lowest of these (#1715, #1490).
-        let floor = if cfg!(target_os = "macos") { 25 } else { 100 };
+        // several ticks. Lowest counts seen there, of 135 (#1775): 18 with the
+        // missing frames (late_ticks=34, misses=9) and 15 with complete
+        // segments (late_ticks=35, misses=0). With the play window counted
+        // apart, 45 ticks had misses=22 there, within the 44 ticks of the
+        // holes, and 59 complete ones had misses=0. 10 leaves 5 ticks under
+        // the lowest (#1490).
+        let floor = if cfg!(target_os = "macos") { 10 } else { 100 };
         assert!(ticks >= floor, "{seen}");
         // Not `eprintln!`: the log of a passing test must show it (#1715).
         writeln!(std::io::stderr(), "{seen}").unwrap();

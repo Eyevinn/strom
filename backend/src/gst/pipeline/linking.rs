@@ -1,4 +1,5 @@
 use super::{GuardedLinks, PipelineError, PipelineManager, ProcessedLinks};
+use crate::redact;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use strom_types::element::ElementPadRef;
@@ -71,7 +72,53 @@ fn mixer_output_specs(block: &BlockInstance) -> Vec<String> {
         .collect()
 }
 
+/// Whether `name` is one a pad template such as `src_%u` would produce.
+pub(super) fn name_fits_template(name: &str, template: &str) -> bool {
+    let Some((prefix, conversion)) = template.split_once('%') else {
+        return name == template;
+    };
+    let Some(rest) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    match conversion {
+        "u" | "d" => !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()),
+        _ => !rest.is_empty(),
+    }
+}
+
 impl PipelineManager {
+    /// `links` without the exact repeats of a link into one named pad. Such
+    /// a repeat can never form, but it puts an auto-tee on the source, and on
+    /// a late pad its refusal is reported once the stream leaves.
+    ///
+    /// A repeat stays where each copy gets a request pad of its own: no sink
+    /// pad named, a `%u` template, or an element whose pad name is not used.
+    pub(super) fn drop_repeated_links(&self, links: &[Link]) -> Vec<Link> {
+        let names_one_pad = |link: &Link| {
+            let (_, to) = link.to_pad_refs();
+            let factory = self.elements.get(&to.element_id).and_then(|e| e.factory());
+            let ignores_name = factory
+                .is_some_and(|f| matches!(f.name().as_str(), "mpegtsmux" | "glvideomixerelement"));
+            to.pad_name.is_some_and(|pad| !pad.contains('%')) && !ignores_name
+        };
+        let mut seen = std::collections::HashSet::new();
+        links
+            .iter()
+            .filter(|l| {
+                let keep = seen.insert((l.from.as_str(), l.to.as_str())) || !names_one_pad(l);
+                if !keep {
+                    info!(
+                        "Dropping repeated link: {} -> {}",
+                        redact::text(&l.from),
+                        redact::text(&l.to)
+                    );
+                }
+                keep
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Try to link two elements according to a link definition.
     /// Returns Ok if successful, Err if pads don't exist yet (dynamic pads).
     pub(super) fn try_link_elements(&self, link: &Link) -> Result<(), PipelineError> {
@@ -409,7 +456,13 @@ impl PipelineManager {
     /// 1. Dynamic pads with pending links - link them when they appear
     /// 2. Dynamic pads WITHOUT links - auto-attach a tee with allow-not-linked=true
     ///    so unlinked streams don't block the pipeline
-    pub(super) fn setup_dynamic_pad_handlers(&mut self) {
+    ///
+    /// `tees` maps each auto-tee construction inserted to the source it stands
+    /// in for, so an attempt is recorded against the link the flow declares.
+    pub(super) fn setup_dynamic_pad_handlers(
+        &mut self,
+        tees: &std::collections::HashMap<String, String>,
+    ) {
         info!(
             "Setting up dynamic pad handlers ({} pending link(s))",
             self.pending_links.len()
@@ -427,6 +480,11 @@ impl PipelineManager {
         let pending_links = self.pending_links.clone();
         let pipeline_weak: gst::glib::WeakRef<gst::Pipeline> = self.pipeline.downgrade();
         let dynamic_pad_tees = self.dynamic_pad_tees.clone();
+        let declared_links: Vec<Link> = pending_links
+            .iter()
+            .map(|link| Self::declared_link(link, tees))
+            .collect();
+        let unformed_links = self.unformed_links.clone();
 
         for (element_id, element) in &self.elements {
             let element_id = element_id.clone();
@@ -434,6 +492,8 @@ impl PipelineManager {
             let pending_links = pending_links.clone();
             let pipeline_weak = pipeline_weak.clone();
             let dynamic_pad_tees = dynamic_pad_tees.clone();
+            let declared_links = declared_links.clone();
+            let unformed_links = unformed_links.clone();
 
             // Connect to pad-added signal
             element.connect_pad_added(move |_elem, new_pad| {
@@ -448,7 +508,7 @@ impl PipelineManager {
 
                 // Check if any pending links match this pad
                 let mut found_link = false;
-                for link in &pending_links {
+                for (link, declared) in pending_links.iter().zip(&declared_links) {
                     let (from_elem, from_pad) = Self::parse_element_pad(&link.from);
                     let (to_elem, to_pad) = Self::parse_element_pad(&link.to);
 
@@ -501,6 +561,7 @@ impl PipelineManager {
                                                 "Sink pad {} not found on {}",
                                                 sink_pad_name, to_elem
                                             );
+                                            unformed_links.record(declared, &new_pad_name, false);
                                             continue;
                                         };
 
@@ -512,12 +573,14 @@ impl PipelineManager {
                                                     link.from, link.to
                                                 );
                                                 found_link = true;
+                                                unformed_links.record(declared, &new_pad_name, true);
                                             }
                                             Err(e) => {
                                                 error!(
                                                     "Failed to link dynamic pad {} -> {}: {}",
                                                     link.from, link.to, e
                                                 );
+                                                unformed_links.record(declared, &new_pad_name, false);
                                             }
                                         }
                                     }
@@ -807,6 +870,68 @@ impl PipelineManager {
         }
     }
 
+    /// The link as the flow declares it, for a link construction may have
+    /// rewritten to start from an auto-tee.
+    pub(super) fn declared_link(
+        link: &Link,
+        tees: &std::collections::HashMap<String, String>,
+    ) -> Link {
+        let (from_ref, _) = link.to_pad_refs();
+        match tees.get(&from_ref.element_id) {
+            Some(source) => Link {
+                from: source.clone(),
+                to: link.to.clone(),
+            },
+            None => link.clone(),
+        }
+    }
+
+    /// `link` with a mixer output guard taken out of it: the end that is a
+    /// guard is replaced by what `guarded`, the links before tee insertion,
+    /// joins on the guard's other side.
+    pub(super) fn unguarded_link(link: Link, guards: &[String], guarded: &[Link]) -> Link {
+        let guard_of = |spec: &str| {
+            let element = ElementPadRef::from_string(spec).element_id;
+            guards.contains(&element).then_some(element)
+        };
+        let Link { mut from, mut to } = link;
+        if let Some(guard) = guard_of(&from) {
+            let sink = format!("{}:sink", guard);
+            if let Some(into) = guarded.iter().find(|l| l.to == sink) {
+                from = into.from.clone();
+            }
+        }
+        if let Some(guard) = guard_of(&to) {
+            let src = format!("{}:src", guard);
+            if let Some(out) = guarded.iter().find(|l| l.from == src) {
+                to = out.to.clone();
+            }
+        }
+        Link { from, to }
+    }
+
+    /// Whether `src` has, or can be asked for, a source pad named `pad_name`.
+    ///
+    /// A refused link to such a pad is never retried: the `pad-added` handler
+    /// only runs for pads that appear later, and a request pad that failed to
+    /// link was released again. A pad that only appears on its own, such as
+    /// `decodebin`'s `src_%u`, is still to come.
+    pub(super) fn source_pad_is_available(src: &gst::Element, pad_name: &str) -> bool {
+        if src
+            .static_pad(pad_name)
+            .is_some_and(|pad| pad.direction() == gst::PadDirection::Src)
+        {
+            return true;
+        }
+        src.pad_template_list().iter().any(|template| {
+            template.direction() == gst::PadDirection::Src
+                && template.presence() == gst::PadPresence::Request
+                // A block output on a tee is declared as `src_%u` itself.
+                && (pad_name == template.name_template()
+                    || name_fits_template(pad_name, template.name_template()))
+        })
+    }
+
     /// Analyze links and insert tee elements where multiple links share the same source.
     pub(super) fn insert_tees_if_needed(original_links: &[strom_types::Link]) -> ProcessedLinks {
         use std::collections::HashMap;
@@ -1013,5 +1138,124 @@ mod guard_tests {
             out.contain_flushing,
             vec!["rec:mixer_out_guard_0", "mon:mixer_out_guard_1"]
         );
+    }
+}
+
+#[cfg(test)]
+mod repeated_link_tests {
+    use super::*;
+    use crate::blocks::BlockRegistry;
+    use crate::events::EventBroadcaster;
+    use std::collections::HashMap;
+    use strom_types::{Element, Flow};
+
+    fn element(id: &str, element_type: &str) -> Element {
+        Element {
+            id: id.to_string(),
+            element_type: element_type.to_string(),
+            properties: HashMap::new(),
+            pad_properties: HashMap::new(),
+            position: (0.0, 0.0),
+        }
+    }
+
+    fn link(from: &str, to: &str) -> Link {
+        Link {
+            from: from.to_string(),
+            to: to.to_string(),
+        }
+    }
+
+    /// Only an exact repeat into one named sink pad is dropped, and each
+    /// dropped link is logged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drop_repeated_links_drops_and_logs_only_repeats_into_a_named_pad() {
+        gst::init().unwrap();
+        let mut flow = Flow::new("repeated link test");
+        flow.elements = vec![
+            element("mix", "audiomixer"),
+            element("ts", "mpegtsmux"),
+            element("out", "fakesink"),
+        ];
+        let manager = PipelineManager::new(
+            &flow,
+            EventBroadcaster::default(),
+            &BlockRegistry::new("test_blocks.json"),
+            vec!["stun:stun.l.google.com:19302".to_string()],
+            "all".to_string(),
+            None,
+            std::path::PathBuf::from("./media"),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
+        )
+        .expect("pipeline should build");
+
+        let named = link("a:src", "out:sink");
+        let kept_repeats = [
+            // No sink pad named.
+            link("b:src", "mix"),
+            // A request pad template.
+            link("c:src", "mix:sink_%u"),
+            // An element whose pad name is not used.
+            link("d:src", "ts:sink_65"),
+        ];
+        let mut links = vec![named.clone(), named.clone()];
+        let mut expected = vec![("a:src", "out:sink")];
+        for repeat in &kept_repeats {
+            links.extend([repeat.clone(), repeat.clone()]);
+            expected.extend([(repeat.from.as_str(), repeat.to.as_str()); 2]);
+        }
+
+        let (logs, _guard) = crate::redact::test_logs::capture();
+        let kept = manager.drop_repeated_links(&links);
+
+        let kept: Vec<(&str, &str)> = kept
+            .iter()
+            .map(|l| (l.from.as_str(), l.to.as_str()))
+            .collect();
+        assert_eq!(kept, expected);
+
+        let logs = logs.text();
+        let dropped: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("Dropping repeated link"))
+            .collect();
+        assert_eq!(dropped.len(), 1, "one link is dropped:\n{logs}");
+        assert!(
+            dropped[0].contains("Dropping repeated link: a:src -> out:sink"),
+            "the line must name both ends:\n{logs}"
+        );
+    }
+
+    /// Link ends are client-chosen ids, so the line that names a dropped link
+    /// masks a secret in either end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drop_repeated_links_logs_no_secret_from_either_end() {
+        gst::init().unwrap();
+        let mut flow = Flow::new("repeated link secret test");
+        flow.elements = vec![element("out", "fakesink")];
+        let manager = PipelineManager::new(
+            &flow,
+            EventBroadcaster::default(),
+            &BlockRegistry::new("test_blocks.json"),
+            vec!["stun:stun.l.google.com:19302".to_string()],
+            "all".to_string(),
+            None,
+            std::path::PathBuf::from("./media"),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
+        )
+        .expect("pipeline should build");
+        let secret = link("passphrase=hunter2:src", "token=hunter2:sink");
+
+        let (logs, _guard) = crate::redact::test_logs::capture();
+        manager.drop_repeated_links(&[secret.clone(), secret]);
+
+        let logs = logs.text();
+        assert!(
+            logs.contains("Dropping repeated link"),
+            "the repeat must be dropped and logged:\n{logs}"
+        );
+        crate::redact::test_logs::assert_no_secret(&logs);
     }
 }

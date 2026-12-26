@@ -239,14 +239,18 @@ pub fn create_whipserversrc_for_session(
         orphan_guard::install(&bin);
 
         bin.connect("deep-element-added", false, move |values| {
-            let element = values[2].get::<gst::Element>().unwrap();
+            let element = values.get(2).and_then(|v| v.get::<gst::Element>().ok())?;
             let element_name = element.name();
+            let factory_name = element
+                .factory()
+                .map(|f| f.name().to_string())
+                .unwrap_or_default();
 
             // Workaround for GStreamer rtpjitterbuffer packet_spacing bug:
             // see comment in whep.rs build_whepsrc iterate_recurse for details.
             // Configurable because the workaround costs late packets a
             // downstream WebRTC endpoint could still have used.
-            if element_name.starts_with("rtpbin") && element.has_property("drop-on-latency") {
+            if factory_name == "rtpbin" && element.has_property("drop-on-latency") {
                 element.set_property("drop-on-latency", drop_on_latency);
                 info!(
                     "WHIP Input: Set drop-on-latency={} on {}",
@@ -254,11 +258,14 @@ pub fn create_whipserversrc_for_session(
                 );
             }
 
-            if element_name.starts_with("webrtcbin") {
+            if factory_name == "webrtcbin" {
                 // First, and before the signaller's `webrtcbin-ready` handler
                 // connects its own: this runs while webrtcsrc adds the session
                 // bin, ahead of that signal (see the module).
                 super::ice_complete_guard::install(&element, &block_id_for_callback);
+                // Its `pad-added` handler has to run after webrtcsrc's, which
+                // is connected by now (see the module).
+                super::unlinked_pad_drain::install(&element);
 
                 if element.has_property("ice-transport-policy") {
                     element.set_property_from_str("ice-transport-policy", &ice_transport_policy);
@@ -332,10 +339,6 @@ pub fn create_whipserversrc_for_session(
                 });
             }
 
-            let factory_name = element
-                .factory()
-                .map(|f| f.name().to_string())
-                .unwrap_or_default();
             if factory_name == "rtpsession" && element.has_property("internal-session") {
                 let internal: gst::glib::Object = element.property("internal-session");
                 if internal.has_property("twcc-feedback-interval") {

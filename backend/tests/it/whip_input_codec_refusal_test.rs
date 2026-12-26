@@ -35,6 +35,12 @@
 //! failing cycle also counts the pads of the elements behind the jitterbuffer
 //! in the session's `webrtcbin`, and prints when each source pad appeared there
 //! and when the handlers of its `pad-added` returned.
+//!
+//! The stop has come with the first RED packet, on a second source pad of the
+//! session's `webrtcbin`, so a failing cycle also says of each source pad of
+//! that `webrtcbin` and of `whipserversrc` whether it is unlinked, blocked or
+//! flowing. Every cycle prints one line with its RED count and source pads, to
+//! compare the cycles that pass with those that fail.
 
 use crate::common;
 use crate::common::bounded::{run_within, Progress};
@@ -66,7 +72,7 @@ const BLOCK_ID: &str = "whip";
 
 /// Skipping on a missing element passes green and guards nothing, so CI sets
 /// `STROM_REQUIRE_GST_PLUGINS=1` to turn a skip into a failure.
-const REQUIRED: &[&str] = &[
+pub(crate) const REQUIRED: &[&str] = &[
     "whipserversrc",
     "webrtcbin",
     "nicesrc",
@@ -200,7 +206,7 @@ async fn video_in_an_unsupported_codec_is_refused_and_the_slot_freed() {
 }
 
 /// Elements the publisher and the decoded output need on top of [`REQUIRED`].
-const REQUIRED_FOR_MEDIA: &[&str] = &[
+pub(crate) const REQUIRED_FOR_MEDIA: &[&str] = &[
     "videotestsrc",
     "x264enc",
     "h264parse",
@@ -503,10 +509,112 @@ impl Chain {
             .collect()
     }
 
+    /// The counter at `pad`, if it is watched.
+    fn stage_of(&self, pad: &gst::Pad) -> Option<Arc<Stage>> {
+        let pads = self.0.lock().unwrap();
+        pads.iter()
+            .find(|known| known.stage.watches(pad))
+            .map(|known| known.stage.clone())
+    }
+
+    /// The buffers counted at the pads named `pad` of the elements of
+    /// `factory`, with the payload type in the caps of the first that names one.
+    /// `None` where no such pad is watched.
+    fn count_at(&self, factory: &str, pad: &str) -> Option<(u64, String)> {
+        let pads = self.0.lock().unwrap();
+        let mut found = None;
+        for known in pads.iter() {
+            if known.factory != factory || known.pad != pad {
+                continue;
+            }
+            let (buffers, payload) = found.get_or_insert((0, String::new()));
+            *buffers += known.stage.buffers.load(Ordering::Relaxed);
+            if payload.is_empty() {
+                if let Some(pad) = known.weak.upgrade() {
+                    *payload = payload_text(&pad);
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether any pad of an element of `factory` has counted a buffer.
+    fn counted_any(&self, factory: &str) -> bool {
+        let pads = self.0.lock().unwrap();
+        pads.iter()
+            .any(|pad| pad.factory == factory && pad.stage.buffers.load(Ordering::Relaxed) > 0)
+    }
+
+    /// The watched pads by element and name, in the order they were first seen.
+    fn names(&self) -> Vec<String> {
+        let pads = self.0.lock().unwrap();
+        pads.iter()
+            .map(|pad| pad.stage.name.trim_start_matches("session: ").to_string())
+            .collect()
+    }
+
     fn unwatch(&self) {
         for pad in self.0.lock().unwrap().iter() {
             pad.stage.unwatch();
         }
+    }
+}
+
+/// What GStreamer says of `pad`: its links and blocks, the last flow result and
+/// the caps.
+fn pad_state(pad: &gst::Pad) -> String {
+    let caps = pad
+        .current_caps()
+        .map_or_else(|| "none".to_string(), |caps| caps.to_string());
+    format!(
+        "linked {}, blocked {}, blocking {}, last flow result {:?}, caps {caps}",
+        pad.is_linked(),
+        pad.is_blocked(),
+        pad.is_blocking(),
+        pad.last_flow_result()
+    )
+}
+
+/// Whether a push on the source pad `pad` has not returned. An idle probe runs
+/// inside `add_probe` where the pad is idle, and only later where it is not.
+fn push_pending(pad: &gst::Pad) -> bool {
+    let idle = Arc::new(AtomicBool::new(false));
+    let seen = idle.clone();
+    // Not a buffer probe: it asks whether the pad is idle and is removed at
+    // once, and only a failing cycle asks.
+    let probe = pad.add_probe(gst::PadProbeType::IDLE, move |_, _| {
+        seen.store(true, Ordering::Relaxed);
+        gst::PadProbeReturn::Ok
+    });
+    let pending = !idle.load(Ordering::Relaxed);
+    if let Some(probe) = probe {
+        pad.remove_probe(probe);
+    }
+    pending
+}
+
+/// In plain words, whether the source pad `pad` is unlinked, blocked or flowing.
+/// `last_ms` is when the last buffer was counted there.
+fn pad_verdict(pad: &gst::Pad, last_ms: Option<u64>, now_ms: u64) -> String {
+    if !pad.is_linked() {
+        return "unlinked".to_string();
+    }
+    if pad.is_blocking() {
+        return "blocked: a pad probe holds its data".to_string();
+    }
+    let age = last_ms.map(|last| now_ms.saturating_sub(last));
+    // The publisher sends 30 frames a second.
+    if let Some(age) = age.filter(|&age| age < 1000) {
+        return format!("linked and flowing: last buffer {age} ms ago");
+    }
+    let since = age.map_or_else(
+        || "no buffer counted".to_string(),
+        |age| format!("no buffer for {age} ms"),
+    );
+    if push_pending(pad) {
+        format!("blocked: linked, and a push on it has not returned ({since})")
+    } else {
+        format!("linked and not blocked, but not flowing: no push is in progress ({since})")
     }
 }
 
@@ -1151,6 +1259,9 @@ struct Stages {
     session_jitterbuffers: Elements,
     session_nicesrcs: Elements,
     session_queues: Elements,
+    session_whipserversrcs: Elements,
+    /// The source pads of the session's `webrtcbin` and `whipserversrc`.
+    source_pads: Chain,
     chain: Chain,
     after_jitterbuffer: Chain,
     pads: PadLog,
@@ -1181,6 +1292,8 @@ impl Stages {
             session_jitterbuffers: Elements::default(),
             session_nicesrcs: Elements::default(),
             session_queues: Elements::default(),
+            session_whipserversrcs: Elements::default(),
+            source_pads: Chain::default(),
             chain: Chain::default(),
             after_jitterbuffer: Chain::default(),
             pads: PadLog::default(),
@@ -1325,6 +1438,8 @@ impl Stages {
             let factory = element.factory().map(|f| f.name());
             if factory.as_deref() == Some("whipserversrc") {
                 self.pads.watch_element(epoch, &element);
+                self.session_whipserversrcs.add(&element);
+                self.watch_source_pads("whipserversrc", &element);
             }
         }
 
@@ -1346,7 +1461,105 @@ impl Stages {
             }
             // A webrtcbin with no src pad yet is watched from the first one.
             self.webrtcbin.attached.store(true, Ordering::Relaxed);
+            self.watch_source_pads("webrtcbin", &element);
         }
+    }
+
+    /// Count at each source pad of `element` on its own, those it has and those
+    /// it gets.
+    fn watch_source_pads(&self, factory: &'static str, element: &gst::Element) {
+        let epoch = self.epoch;
+        let source_pads = self.source_pads.clone();
+        element.connect_pad_added(move |element, pad| {
+            if pad.direction() == gst::PadDirection::Src {
+                // Buffer probe: to tell a pad that still flows from one that
+                // stopped.
+                source_pads.watch_pad(epoch, factory, element, pad);
+            }
+        });
+        for pad in element.src_pads() {
+            self.source_pads.watch_pad(epoch, factory, element, &pad);
+        }
+    }
+
+    /// The state of each source pad of the session's `webrtcbin` and
+    /// `whipserversrc` and of the pad it is linked to, and what that says of
+    /// `webrtcbin`'s `src_1`.
+    fn source_pad_report(&self) -> String {
+        let now = self.epoch.elapsed().as_millis() as u64;
+        let mut report = String::from("  source pads of the session:\n");
+        let mut src_1 = Vec::new();
+        for (factory, elements) in [
+            ("webrtcbin", &self.session_webrtcbins),
+            ("whipserversrc", &self.session_whipserversrcs),
+        ] {
+            let elements = elements.live();
+            if elements.is_empty() {
+                let _ = writeln!(report, "    {factory}: none found");
+            }
+            for element in elements {
+                let mut pads = element.src_pads();
+                pads.sort_by_key(|pad| pad.name());
+                for pad in pads {
+                    let stage = self.source_pads.stage_of(&pad);
+                    let last_ms = stage
+                        .as_ref()
+                        .filter(|stage| stage.buffers.load(Ordering::Relaxed) > 0)
+                        .map(|stage| stage.last_ms.load(Ordering::Relaxed));
+                    // Read before the verdict, which may add a probe.
+                    let state = pad_state(&pad);
+                    let verdict = pad_verdict(&pad, last_ms, now);
+                    let _ = writeln!(report, "    {factory} {}: {verdict}", pad.name());
+                    let _ = writeln!(report, "      {state}");
+                    let count = stage.map_or_else(
+                        || "not counted, no probe was attached".to_string(),
+                        |stage| stage.line(),
+                    );
+                    let _ = writeln!(report, "      {count}");
+                    let _ = match pad.peer() {
+                        Some(peer) => writeln!(
+                            report,
+                            "      peer {}: {}",
+                            peer.path_string(),
+                            pad_state(&peer)
+                        ),
+                        None => writeln!(report, "      peer: none"),
+                    };
+                    if factory == "webrtcbin" && pad.name() == "src_1" {
+                        src_1.push(verdict);
+                    }
+                }
+            }
+        }
+        if src_1.is_empty() {
+            report.push_str("  webrtcbin src_1: no such pad\n");
+        }
+        for verdict in src_1 {
+            let _ = writeln!(report, "  webrtcbin src_1: {verdict}");
+        }
+        report
+    }
+
+    /// The line every cycle prints, to compare those that pass with those that
+    /// fail.
+    fn cycle_line(&self) -> String {
+        let red = self
+            .after_jitterbuffer
+            .count_at("rtpptdemux", "src_96")
+            .map_or_else(
+                || "no such pad".to_string(),
+                |(packets, payload)| format!("{packets} packet(s){payload}"),
+            );
+        let pads = self.source_pads.names();
+        let last = match self.webrtcbin.buffers.load(Ordering::Relaxed) {
+            0 => "none".to_string(),
+            _ => format!("at {} ms", self.webrtcbin.last_ms.load(Ordering::Relaxed)),
+        };
+        format!(
+            "RED count, rtpptdemux src_96: {red}; source pads that appeared: {}; \
+             last packet out of webrtcbin: {last}",
+            pads.join(", ")
+        )
     }
 
     /// Remove every probe and signal handler, before the pipelines they are on
@@ -1355,6 +1568,7 @@ impl Stages {
         for stage in self.all() {
             stage.unwatch();
         }
+        self.source_pads.unwatch();
         self.chain.unwatch();
         self.after_jitterbuffer.unwatch();
         self.pads.unwatch();
@@ -1440,6 +1654,15 @@ impl Stages {
             .filter(|stage| stage.buffers.load(Ordering::Relaxed) == 0)
             .map(|stage| stage.name.clone())
             .collect();
+        for factory in ["webrtcbin", "whipserversrc"] {
+            if !self.source_pads.counted_any(factory) {
+                silent.push(format!("session: a {factory} source pad"));
+            }
+        }
+        let demuxed = self.after_jitterbuffer.count_at("rtpptdemux", "sink");
+        if demuxed.map_or(0, |(packets, _)| packets) == 0 {
+            silent.push("session: rtpptdemux sink".to_string());
+        }
         silent.extend(self.chain.silent());
         silent.extend(self.timeline.silent().into_iter().map(String::from));
         silent
@@ -1498,6 +1721,7 @@ fn stall_report(tap: &Tap, stages: &Stages, publisher: &gst::Pipeline, ended: &[
         "  reading the receive chain (indented): the first element that takes more \
          than its source pads give out together is where the push stops\n",
     );
+    report.push_str(&stages.source_pad_report());
     report.push_str(&stages.properties());
     report.push_str(&stages.pads.report());
     report.push_str(&stages.timeline.report());
@@ -1642,7 +1866,7 @@ async fn offer_vp8_too(tap: Arc<Tap>, request: Request<Body>, next: Next) -> Res
 }
 
 /// Await `future`, or fail naming it.
-async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
+pub(crate) async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), future)
         .await
         .unwrap_or_else(|_| panic!("{what} did not finish within 30 s"))
@@ -1676,7 +1900,7 @@ fn start_publisher(url: &str, stages: &Stages) -> gst::Pipeline {
 }
 
 /// [`whip_flow`] with decoding on and its video going into a `fakesink`.
-fn decoding_flow(endpoint_id: &str) -> Flow {
+pub(crate) fn decoding_flow(endpoint_id: &str) -> Flow {
     let mut flow = whip_flow(endpoint_id);
     flow.blocks[0]
         .properties
@@ -1788,6 +2012,17 @@ async fn publish_once(
         );
     }
     let decoded = frames.load(Ordering::Relaxed);
+    let outcome = if decoded < FRAMES {
+        "short of frames"
+    } else {
+        "got its frames"
+    };
+    // Not `eprintln!`: libtest would hide the line of a passing test.
+    let _ = writeln!(
+        std::io::stderr(),
+        "cycle {cycle}: {outcome}, {decoded} decoded; {}",
+        stages.cycle_line()
+    );
     if decoded < FRAMES {
         note_ended_sessions(&mut events, stages.epoch, &mut ended);
         let report = stall_report(tap, &stages, &publisher, &ended);
