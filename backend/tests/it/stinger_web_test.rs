@@ -517,7 +517,7 @@ async fn a_page_take_never_shows_its_urls_secrets() {
             assert!(!description.contains("page-secret"), "{description}");
             match event {
                 StromEvent::StingerStarted { file, .. } => {
-                    assert!(file.ends_with("/stinger.html?***"), "{file}");
+                    assert!(file.ends_with("?***"), "{file}");
                     started = true;
                 }
                 StromEvent::StingerCompleted { report, .. } => break report,

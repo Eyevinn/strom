@@ -459,7 +459,10 @@ async fn stopping_mid_take_releases_the_pipeline() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_dropped_take_request_still_frees_the_mixer() {
-    if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the stinger suite fails on the macOS runner, #1779",
+    ) {
         return;
     }
     if !common::plugins_available(CODEC_ELEMENTS) {
