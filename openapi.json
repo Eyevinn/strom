@@ -11769,6 +11769,28 @@
                   "null"
                 ],
                 "description": "A source URI for angle `block` to switch to."
+              },
+              "video_fade_in": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ReplayVideoFade",
+                    "description": "Fade the picture in from a colour, from `in`. A cued clip that\nwaits shows its first picture; the fade starts on play."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "video_fade_out": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ReplayVideoFade",
+                    "description": "Fade the picture out to a colour, ending at `out`; the colour is\nheld while the clip is held at its out. Used only when no clip is\nqueued behind this one, and not with `end_action: loop`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             }
           },
@@ -11885,6 +11907,28 @@
                   {
                     "$ref": "#/components/schemas/ReplayTransition",
                     "description": "The audio transition into this clip from the one before it."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "video_fade_out": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ReplayVideoFade",
+                    "description": "Fade the picture out to a colour, ending at `out`; the colour is\nheld while the clip is held at its out. Used only when no clip is\nqueued behind this one, and not with `end_action: loop`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "video_transition": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ReplayVideoTransition",
+                    "description": "The video transition into this clip from the one before it."
                   },
                   {
                     "type": "null"

@@ -40,17 +40,18 @@ struct VideoJoin {
 }
 
 /// The decoded pictures of a source around an instant.
-struct Pictures {
+#[derive(Clone)]
+pub(super) struct Pictures {
     /// By source time, ns.
-    frames: BTreeMap<i64, gst::Buffer>,
+    pub(super) frames: BTreeMap<i64, gst::Buffer>,
     /// The recorded ranges, in audio samples of source time.
-    recorded: Vec<(i64, i64)>,
-    caps: Option<gst::Caps>,
+    pub(super) recorded: Vec<(i64, i64)>,
+    pub(super) caps: Option<gst::Caps>,
 }
 
 impl Pictures {
     /// The picture at `t`: the last that has started, else the first.
-    fn at(&self, t: i64) -> Option<gst::Buffer> {
+    pub(super) fn at(&self, t: i64) -> Option<gst::Buffer> {
         self.frames
             .range(..=t)
             .next_back()
@@ -60,7 +61,7 @@ impl Pictures {
 
     /// The whole output frames of `step_ns` of source time there are media
     /// for, after `at` (`after`) or before it.
-    fn media_frames(&self, at: i64, after: bool, step_ns: f64) -> i64 {
+    pub(super) fn media_frames(&self, at: i64, after: bool, step_ns: f64) -> i64 {
         let samples = recorded_beyond(&self.recorded, audio::sample_of(at), after);
         (audio::ns_of(samples) as f64 / step_ns).floor() as i64
     }
@@ -102,23 +103,46 @@ impl VideoShaper {
                 }
             }
         }
-        let feature = |name: &str| caps.features(0).is_some_and(|f| f.contains(name));
-        let memory = [FrameMemory::Cuda, FrameMemory::Gl]
-            .into_iter()
-            .find(|m| m.feature().is_some_and(feature))
-            .unwrap_or(FrameMemory::System);
-        if memory == FrameMemory::System {
-            let info = gst_video::VideoInfo::from_caps(caps)
-                .map_err(|e| Some(format!("video transition: {}", e)))?;
-            return video_blend::blend(&first, &second, &info, &op).map_err(Some);
-        }
-        if self.gl.as_ref().is_none_or(|g| !g.takes(caps)) {
-            let anchor = player.appsrc.upgrade().ok_or(None)?;
-            let blender = GlBlender::new(caps, memory, Some(anchor.upcast_ref()), &player.threads);
-            self.gl = Some(blender.map_err(Some)?);
-        }
-        let gl = self.gl.as_mut().ok_or(None)?;
-        gl.blend(&first, &second, &op).map_err(Some)
+        blend_pictures(&mut self.gl, player, caps, &first, &second, &op).map_err(Some)
+    }
+}
+
+/// The memory pictures in `caps` are in.
+pub(super) fn caps_memory(caps: &gst::Caps) -> FrameMemory {
+    let feature = |name: &str| caps.features(0).is_some_and(|f| f.contains(name));
+    [FrameMemory::Cuda, FrameMemory::Gl]
+        .into_iter()
+        .find(|m| m.feature().is_some_and(feature))
+        .unwrap_or(FrameMemory::System)
+}
+
+/// The picture `op` makes of `first` and `second`, both in `caps`: on the CPU
+/// for system memory, else in GL, with the blender `gl` (made on first use).
+pub(super) fn blend_pictures(
+    gl: &mut Option<GlBlender>,
+    player: &ReplayPlayer,
+    caps: &gst::Caps,
+    first: &gst::Buffer,
+    second: &gst::Buffer,
+    op: &Composite,
+) -> Result<gst::Buffer, String> {
+    let memory = caps_memory(caps);
+    if memory == FrameMemory::System {
+        let info = gst_video::VideoInfo::from_caps(caps)
+            .map_err(|e| format!("video transition: {}", e))?;
+        return video_blend::blend(first, second, &info, op);
+    }
+    if gl.as_ref().is_none_or(|g| !g.takes(caps)) {
+        let anchor = player
+            .appsrc
+            .upgrade()
+            .ok_or_else(|| "the output is gone".to_string())?;
+        let blender = GlBlender::new(caps, memory, Some(anchor.upcast_ref()), &player.threads)?;
+        *gl = Some(blender);
+    }
+    match gl.as_mut() {
+        Some(gl) => gl.blend(first, second, op),
+        None => Err("no GL blender".to_string()),
     }
 }
 
@@ -266,7 +290,7 @@ impl ReplayPlayer {
 
     /// Decode the pictures of the segments of `source` in `[lo, hi)` (source
     /// time). A segment that does not decode counts as not recorded.
-    fn read_pictures(
+    pub(super) fn read_pictures(
         &self,
         source: &EdgeSource,
         lo: i64,
