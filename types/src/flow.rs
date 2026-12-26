@@ -563,14 +563,15 @@ impl Flow {
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum BlockHealthStatus {
-    /// No stopped pad task was found in this block's element chain, and no
-    /// WHIP slot of the block is stalled.
+    /// No stopped pad task was found in this block's element chain, no WHIP
+    /// slot of the block is stalled, and no link from the block is reported
+    /// as never formed.
     Ok,
-    /// A pad task in this block's element chain has stopped, or a WHIP Input
+    /// A pad task in this block's element chain has stopped, a WHIP Input
     /// slot has stopped producing usable media (see
-    /// [`BlockHealthCause::WhipMedium`]). The block is not passing data, at
-    /// least not on all its branches, regardless of what the pipeline state
-    /// says.
+    /// [`BlockHealthCause::WhipMedium`]), or a link from the block never
+    /// formed. The block is not passing data, at least not on all its
+    /// branches, regardless of what the pipeline state says.
     Failed,
 }
 
@@ -590,7 +591,8 @@ pub struct BlockHealth {
     /// Whether the block's element chain is running or has stopped.
     pub status: BlockHealthStatus,
     /// Human-readable detail naming the element and pad whose task stopped,
-    /// or the WHIP slot that stalled. `None` when the block is healthy.
+    /// the WHIP slot that stalled, or both ends of a link that never formed.
+    /// `None` when the block is healthy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// What failed, for a client that acts on the failure instead of showing

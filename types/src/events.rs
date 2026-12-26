@@ -238,7 +238,8 @@ pub enum StromEvent {
         connected: bool,
     },
     /// A block stopped passing data, or resumed: a pad task in its element
-    /// chain stopped, or a WHIP Input slot stopped producing usable media.
+    /// chain stopped, a WHIP Input slot stopped producing usable media, or a
+    /// link from the block never formed.
     ///
     /// Emitted on a change of status, and on a change of `causes` while the
     /// block stays failed; not on every health poll.
@@ -249,8 +250,8 @@ pub enum StromEvent {
         block_id: String,
         /// Whether the block is passing data or has stopped
         status: BlockHealthStatus,
-        /// Element and pad whose task stopped, or the WHIP slot that stalled;
-        /// None when the block recovered
+        /// Element and pad whose task stopped, the WHIP slot that stalled, or
+        /// both ends of a link that never formed; None when the block recovered
         detail: Option<String>,
         /// Structured reasons for the failure; empty when the block recovered
         /// or the failure has none. See `BlockHealth::causes`.
