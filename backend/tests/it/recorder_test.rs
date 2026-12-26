@@ -1457,11 +1457,7 @@ mod splitmux_threading {
         let demux_watch = watch.clone();
         demux.connect_pad_added(move |_demux, pad| {
             // Before the link, so the first push is counted.
-            demux_watch.pad(
-                Stage::DemuxSrc,
-                &format!("tsdemux {} pad", pad.name()),
-                pad,
-            );
+            demux_watch.pad(Stage::DemuxSrc, &format!("tsdemux {} pad", pad.name()), pad);
             let media_type = pad
                 .current_caps()
                 .and_then(|c| c.structure(0).map(|s| s.name().to_string()))
