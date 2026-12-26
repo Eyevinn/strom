@@ -632,12 +632,6 @@ async fn a_late_cut_frame_is_reported() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_take_that_fails_to_program_leaves_the_old_source_on_air() {
-    if common::skip_known_ci_failure(
-        &["macos", "windows"],
-        "the old source's first frames miss on the macOS and Windows runners, #1780",
-    ) {
-        return;
-    }
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -688,7 +682,17 @@ async fn a_take_that_fails_to_program_leaves_the_old_source_on_air() {
     // Past where the clip and its cut would have aired: the old source alone,
     // out of black, with no graphic and no cut.
     let frames = r.collect(1800).await;
+    // For the failure messages: a slow runner (few frames, a short span) must
+    // be told from an old source that is off air.
+    let read = format!(
+        "{} frames read, pts {:?} to {:?}, the failed take returned at mixer position \
+         {rolled_back_at}",
+        frames.len(),
+        frames.first().map(|(t, _)| *t),
+        frames.last().map(|(t, _)| *t),
+    );
     let mut checked = 0;
+    let mut off_air = Vec::new();
     for (t, f) in &frames {
         let right = px(f, 3 * W / 4, H / 2);
         let left = px(f, W / 4, H / 2);
@@ -704,24 +708,22 @@ async fn a_take_that_fails_to_program_leaves_the_old_source_on_air() {
             continue;
         }
         checked += 1;
-        assert_eq!(
-            colour(right),
-            Colour::Red,
-            "frame at {t}: the old source must stay on air; right {right:?}, left {left:?}, \
-             the failed take returned at mixer position {rolled_back_at}"
-        );
-        assert_eq!(
-            colour(left),
-            Colour::Red,
-            "frame at {t}: no graphic after a failed take; right {right:?}, left {left:?}, \
-             the failed take returned at mixer position {rolled_back_at}"
-        );
+        if colour(right) != Colour::Red || colour(left) != Colour::Red {
+            off_air.push((*t, colour(right), right, colour(left), left));
+        }
     }
+    // Every such frame is listed: one at the start and a run to the end are
+    // different faults.
+    assert!(
+        off_air.is_empty(),
+        "the old source must stay on air, with no graphic, after a failed take: {} of \
+         {checked} frames after the rollback are not red on both halves; {read}; (pts, right \
+         colour, right RGBA, left colour, left RGBA): {off_air:?}",
+        off_air.len()
+    );
     assert!(
         checked >= 30,
-        "only {checked} of {} frames came after the rollback (mixer position \
-         {rolled_back_at})",
-        frames.len()
+        "only {checked} frames came after the rollback, at least 30 are needed; {read}"
     );
     let mut ftb_ended = false;
     while let Ok(event) = events.try_recv() {
