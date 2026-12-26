@@ -1352,11 +1352,31 @@ fn the_report_carries_decodebin_sink_pads_and_typefind_errors() {
         src
     };
 
-    let untyped = feed("cli:video_decodebin_0_1", None, 2);
+    let _untyped = feed("cli:video_decodebin_0_1", None, 2);
     let caps = gst::Caps::builder("application/x-strom-test").build();
     let _typed = feed("cli:decodebin_1", Some(caps), 1);
-    // Typefind has to decide now, and cannot: it posts the error.
-    let _ = untyped.push_event(gst::event::Eos::new());
+    // The error #1338 sees, posted from the decodebin's own typefind. What
+    // typefind makes of the test bytes is GStreamer's choice (CI typed them
+    // as text, an error from decodebin, not typefind), so it is not relied on.
+    let typefind = client
+        .pipeline
+        .by_name("cli:video_decodebin_0_1")
+        .and_then(|decodebin| decodebin.downcast::<gst::Bin>().ok())
+        .and_then(|decodebin| decodebin.by_name("typefind"))
+        .expect("the decodebin's typefind");
+    client
+        .pipeline
+        .bus()
+        .expect("pipeline bus")
+        .post(
+            gst::message::Error::builder(
+                gst::StreamError::TypeNotFound,
+                "Could not determine type of stream.",
+            )
+            .src(&typefind)
+            .build(),
+        )
+        .expect("post the typefind error");
 
     let report = client.stage_report();
     let untyped_lines: Vec<&str> = report
