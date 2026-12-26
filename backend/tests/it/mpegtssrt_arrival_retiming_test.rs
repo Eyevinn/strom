@@ -93,6 +93,10 @@ struct Sample {
     since_src_ms: Option<i64>,
 }
 
+/// A step in a stream's DTS above this is another timeline, such as the next
+/// caller's (ms). Frames and B-frame reordering step far less.
+const TS_JUMP_MS: i64 = 500;
+
 /// What tells a late runner from media placed wrongly (#1774).
 #[derive(Default)]
 struct Timing {
@@ -119,9 +123,10 @@ impl Timing {
     /// what left the block, then the sleeps.
     ///
     /// `late` is how much later against the wall clock a buffer left than the
-    /// most punctual buffer of its stream and caller, going by its DTS (else
-    /// PTS). A burst of stale media counts as late too. `since srtsrc` is the
-    /// time since the newest input buffer, not since this frame's own data.
+    /// most punctual buffer of its group, going by its DTS (else PTS). A group
+    /// is one stream's buffers of one caller with no jump in DTS. A burst of
+    /// stale media counts as late too. `since srtsrc` is the time since the
+    /// newest input buffer, not since this frame's own data.
     fn report(&self, samples: &[Sample]) -> String {
         let Some(first) = samples.first() else {
             return format!(
@@ -136,17 +141,35 @@ impl Timing {
             None => -(origin.duration_since(t).as_millis() as i64),
         };
 
-        let mut punctual: HashMap<(&str, usize), i64> = HashMap::new();
-        for s in samples {
+        // The caller count alone does not split two callers: it is read as a
+        // buffer leaves the block, and a frame of the last caller can still be
+        // inside it when the next one connects. Counted with the new caller,
+        // that one frame became the reference for all of its video.
+        let mut last_ts: HashMap<&str, i64> = HashMap::new();
+        let mut jumps: HashMap<&str, usize> = HashMap::new();
+        let groups: Vec<_> = samples
+            .iter()
+            .map(|s| {
+                let run = jumps.entry(s.media).or_insert(0);
+                if let Some(last) = last_ts.insert(s.media, s.ts_ms) {
+                    if (s.ts_ms - last).abs() > TS_JUMP_MS {
+                        *run += 1;
+                    }
+                }
+                (s.media, s.caller, *run)
+            })
+            .collect();
+        let mut punctual: HashMap<_, i64> = HashMap::new();
+        for (s, &group) in samples.iter().zip(&groups) {
             let behind = ms(s.out) - s.ts_ms;
-            let least = punctual.entry((s.media, s.caller)).or_insert(behind);
+            let least = punctual.entry(group).or_insert(behind);
             *least = (*least).min(behind);
         }
         // Per second and stream: buffers, most late, longest since srtsrc.
         let mut per_second: std::collections::BTreeMap<(i64, &str), (usize, i64, Option<i64>)> =
             Default::default();
-        for s in samples {
-            let late = ms(s.out) - s.ts_ms - punctual[&(s.media, s.caller)];
+        for (s, group) in samples.iter().zip(&groups) {
+            let late = ms(s.out) - s.ts_ms - punctual[group];
             let e = per_second
                 .entry((s.at_ms / 1000, s.media))
                 .or_insert((0, 0, None));
