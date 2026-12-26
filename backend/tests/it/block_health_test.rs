@@ -8,9 +8,11 @@
 //! feeding the aggregator, and names the source; the refused link posts
 //! nothing. These tests pin that; `gst::pipeline::health` covers the detection.
 
+use crate::common;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::time::{Duration, Instant};
+use strom_types::{Element, Flow, Link, PipelineState, PropertyValue};
 
 fn init() {
     gst::init().unwrap();
@@ -263,4 +265,77 @@ fn an_unformed_link_is_silent_and_leaves_no_paused_task() {
         "expected no paused pad task, got: {:?}",
         rig.paused_pads()
     );
+}
+
+/// `gltestsrc` into a system-memory capsfilter, so the linker puts a
+/// `gldownload` between them.
+fn gl_flow(links: &[(&str, &str)]) -> Flow {
+    let element = |id: &str, element_type: &str, property: (&str, PropertyValue)| Element {
+        id: id.to_string(),
+        element_type: element_type.to_string(),
+        properties: [(property.0.to_string(), property.1)].into(),
+        position: [0.0, 0.0].into(),
+        pad_properties: Default::default(),
+    };
+    let mut flow = Flow::new("gldownload health test");
+    flow.elements = vec![
+        element("gl", "gltestsrc", ("is-live", PropertyValue::Bool(true))),
+        element(
+            "cap",
+            "capsfilter",
+            (
+                "caps",
+                PropertyValue::String("video/x-raw,format=RGBA".to_string()),
+            ),
+        ),
+        element("out", "fakesink", ("sync", PropertyValue::Bool(false))),
+    ];
+    flow.links = links
+        .iter()
+        .chain(&[("cap", "out")])
+        .map(|(from, to)| Link {
+            from: from.to_string(),
+            to: to.to_string(),
+        })
+        .collect();
+    flow
+}
+
+/// One connection spelled two ways, joined through a `gldownload`: the refused
+/// second spelling is not a dead branch.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(gl)]
+async fn a_link_spelled_two_ways_across_a_gldownload_is_healthy() {
+    if !common::gl_available(&["gltestsrc", "gldownload"]) {
+        return;
+    }
+    let named = ("gl:src", "cap:sink");
+    let bare = ("gl", "cap");
+    for links in [[named, bare], [bare, named]] {
+        let mut manager = common::manager::build(&gl_flow(&links)).expect("pipeline should build");
+        manager.start().expect("pipeline should start");
+        assert!(
+            wait_for(
+                || manager.get_state() == PipelineState::Playing,
+                Duration::from_secs(10)
+            ),
+            "pipeline never reached Playing"
+        );
+        assert!(
+            manager.pipeline().by_name("cap_sink_gldownload").is_some(),
+            "the link must go through a gldownload for this test to mean anything"
+        );
+        // A fault is confirmed over two scans, two seconds apart.
+        let failed = wait_for(
+            || {
+                manager
+                    .get_block_health()
+                    .iter()
+                    .any(|h| h.status.is_failed())
+            },
+            Duration::from_secs(10),
+        );
+        assert!(!failed, "{links:?}: {:?}", manager.get_block_health());
+        manager.stop().expect("pipeline should stop");
+    }
 }

@@ -255,13 +255,14 @@ fn pad_fits(pad_name: &str, asked: Option<&str>) -> bool {
             .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// Whether `element` is one Strom puts into a link: a tee or a mixer output
-/// guard.
+/// Whether `element` is one Strom puts into a link: a tee, a mixer output
+/// guard, or the `gldownload` of `gst::gl_link`.
 fn is_inserted(element: &gst::Element) -> bool {
     let name = element.name();
     name.starts_with("auto_tee_")
         || name.ends_with("_autotee")
         || name.contains(":mixer_out_guard_")
+        || name.ends_with("_gldownload")
 }
 
 /// Whether the two ends of `link` are connected in the pipeline, however that
