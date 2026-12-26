@@ -18,7 +18,11 @@
 
 pub mod common;
 
+#[cfg(unix)]
+use std::backtrace::Backtrace;
 use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
@@ -67,6 +71,8 @@ const DOWN_TIME: Duration = Duration::from_secs(3);
 fn init_process() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        #[cfg(unix)]
+        install_abort_backtrace();
         common::init_static_plugins();
         capture_gstreamer_debug();
         strom::gpu::detect_gpu_capabilities();
@@ -76,6 +82,50 @@ fn init_process() {
 fn available() -> bool {
     init_process();
     common::plugins_available(REQUIRED)
+}
+
+/// First line of what the SIGABRT handler writes.
+#[cfg(unix)]
+const ABORT_HEADER: &str = "SIGABRT, backtrace of the aborting thread:";
+
+/// Longest the SIGABRT handler may run before SIGALRM ends the process.
+#[cfg(unix)]
+const ABORT_HANDLER_SECONDS: libc::c_uint = 60;
+
+/// Diagnostic for #1691: on SIGABRT, write the aborting thread's backtrace to
+/// stderr, then die of SIGABRT as before.
+///
+/// Not async-signal-safe: capturing and formatting a backtrace allocates, and
+/// the abort being traced is heap corruption, so the handler may itself hang or
+/// crash. Acceptable only because the process is already dying, in a test.
+/// A hang (glibc reports some heap corruption with the arena lock held) is
+/// ended by SIGALRM, so it does not hold the CI job to its timeout.
+#[cfg(unix)]
+fn install_abort_backtrace() {
+    extern "C" fn on_abort(signal: libc::c_int) {
+        // SAFETY: restores the default action, so a second abort from within
+        // this handler ends the process instead of entering it again.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+        // SAFETY: both calls are async-signal-safe. The default action of
+        // SIGALRM ends the process if the handler is still running by then.
+        unsafe {
+            libc::signal(libc::SIGALRM, libc::SIG_DFL);
+            libc::alarm(ABORT_HANDLER_SECONDS);
+        }
+        // Written to the stream itself: the test harness captures `eprintln!`,
+        // and the captured text is lost when the process dies.
+        let _ = writeln!(
+            std::io::stderr(),
+            "{ABORT_HEADER}\n{}",
+            Backtrace::force_capture()
+        );
+        // SAFETY: raises the signal whose default action was just restored.
+        unsafe { libc::raise(signal) };
+    }
+    let handler = on_abort as extern "C" fn(libc::c_int) as *const () as libc::sighandler_t;
+    // SAFETY: `handler` has the signature `signal` expects and lives for the
+    // whole process.
+    unsafe { libc::signal(libc::SIGABRT, handler) };
 }
 
 /// A WHEP Output fed by live test sources.
@@ -659,7 +709,90 @@ impl Client {
     }
 }
 
+/// Set by [`abort_prints_the_backtrace_of_the_aborting_thread`] in the process
+/// it starts, to make [`abort_child`] abort.
+#[cfg(unix)]
+const ABORT_CHILD_ENV: &str = "STROM_TEST_ABORT_CHILD";
+
+/// Not a test of its own: the process that
+/// [`abort_prints_the_backtrace_of_the_aborting_thread`] starts. Returns at once
+/// in a normal run.
+#[cfg(unix)]
 #[test]
+#[serial_test::serial(whep_reconnect)]
+fn abort_child() {
+    if std::env::var_os(ABORT_CHILD_ENV).is_none() {
+        return;
+    }
+    init_process();
+    // SAFETY: ends this process, which was started to be ended this way.
+    unsafe { libc::abort() };
+}
+
+/// The guard of the #1691 diagnostic: an abort in a process set up by
+/// [`init_process`] writes a backtrace to stderr and still dies of SIGABRT.
+/// It does not cover an abort raised while glibc holds a lock.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial(whep_reconnect)]
+fn abort_prints_the_backtrace_of_the_aborting_thread() {
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+
+    /// Longer than [`ABORT_HANDLER_SECONDS`], so a hung handler is reported
+    /// by the signal that ended it.
+    const CHILD_DEADLINE: Duration = Duration::from_secs(120);
+
+    let mut child = Command::new(std::env::current_exe().expect("path of this test binary"))
+        .args(["abort_child", "--exact", "--nocapture", "--test-threads=1"])
+        .env(ABORT_CHILD_ENV, "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the test binary starts again");
+
+    // Read while waiting, so a full pipe cannot block the child.
+    let mut pipe = child.stderr.take().expect("stderr is piped");
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+
+    let deadline = Instant::now() + CHILD_DEADLINE;
+    while child.try_wait().expect("the child can be polled").is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "abort_child did not end within {CHILD_DEADLINE:?} and was killed; stderr:\n{}",
+                reader.join().unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let status = child.wait().expect("the child has ended");
+    let stderr = reader.join().expect("stderr reader");
+
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGABRT),
+        "abort_child ended with {status}; stderr:\n{stderr}"
+    );
+    let Some((_, backtrace)) = stderr.split_once(ABORT_HEADER) else {
+        panic!("no backtrace header in the stderr of abort_child:\n{stderr}");
+    };
+    assert!(
+        backtrace
+            .lines()
+            .any(|line| line.trim_start().starts_with("0: ")),
+        "no frame after the backtrace header:\n{stderr}"
+    );
+}
+
+#[test]
+#[serial_test::serial(whep_reconnect)]
 fn whep_input_reconnects_after_the_server_restarts_twice() {
     reconnects_after_the_server_restarts_twice("whepsrc");
 }
@@ -668,6 +801,7 @@ fn whep_input_reconnects_after_the_server_restarts_twice() {
 /// reconnect removed the block keeps the session webrtcsrc ended and no media
 /// returns, so this fails at "no media after".
 #[test]
+#[serial_test::serial(whep_reconnect)]
 fn whep_input_whepclientsrc_reconnects_after_the_server_restarts_twice() {
     reconnects_after_the_server_restarts_twice("whepclientsrc");
 }
@@ -761,6 +895,7 @@ fn closed_port_url() -> String {
 /// prerolled and rendered counts per output and the session's states. Bound of
 /// a few seconds, not the 30 s of the reconnect tests.
 #[test]
+#[serial_test::serial(whep_reconnect)]
 fn first_media_timeout_names_the_stage() {
     if !available() || !common::plugins_available(&["whepsrc"]) {
         return;
@@ -795,6 +930,7 @@ fn first_media_timeout_names_the_stage() {
 /// requires PLAYING, which a closed port never reaches, so the client here is an
 /// empty pipeline: PLAYING, and no media can come.
 #[test]
+#[serial_test::serial(whep_reconnect)]
 fn media_timeout_names_the_stage() {
     init_process();
     let pipeline = gst::Pipeline::new();
@@ -840,6 +976,7 @@ fn media_timeout_names_the_stage() {
 /// #1603: the report carries what GStreamer logs about a decodebin. Fails if
 /// `capture_gstreamer_debug` captures nothing or the report does not print it.
 #[test]
+#[serial_test::serial(whep_reconnect)]
 fn the_report_carries_decodebin_state_changes() {
     init_process();
     common::require_elements(&["decodebin"]);
@@ -893,6 +1030,7 @@ fn the_report_carries_decodebin_state_changes() {
 /// #1603: the report carries the errors and warnings the client's bus saw, with
 /// their debug text. Fails if the bus handler of `build_client` drops them.
 #[test]
+#[serial_test::serial(whep_reconnect)]
 fn the_report_carries_bus_errors_and_warnings() {
     if !available() || !common::plugins_available(&["whepsrc"]) {
         return;
@@ -989,6 +1127,7 @@ fn ref_count_of(element: &gst::Element) -> u32 {
 /// the fix: then the note and the block's handling of the old session can be
 /// revisited.
 #[test]
+#[serial_test::serial(whep_reconnect)]
 fn upstream_a_bare_whepsrc_is_not_finalized_after_null_and_removal() {
     if !available() {
         return;
