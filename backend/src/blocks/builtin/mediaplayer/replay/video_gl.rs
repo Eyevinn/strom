@@ -2,8 +2,8 @@
 //! memory: `glvideomixerelement` puts the incoming picture over the outgoing
 //! one (its share is the pad's alpha, a wipe's edge a shader's), and a
 //! `glshader` behind it takes the result towards a colour. The output is in
-//! the memory the input was in. CUDA frames enter GL through `cudadownload`
-//! and leave it through `cudaupload`, both CUDA-GL interop.
+//! the memory the input was in. CUDA frames go through system memory on the
+//! way into GL and out of it (see [`transfer`]).
 //!
 //! One pipeline for the length of an export or a playing player, fed one pair
 //! of pictures at a time and drained of one picture for each.
@@ -28,13 +28,18 @@ const PERIOD_NS: u64 = 40_000_000;
 const GL: &str = "video/x-raw(memory:GLMemory)";
 
 /// The launch elements that take pictures in `memory` into GL, and back.
+///
+/// CUDA frames are downloaded to system memory and uploaded again, not handed
+/// to GL by CUDA-GL interop: with `cudadownload` straight to GL memory, a
+/// `glcolorconvert` here failed with "Failed to convert video buffer" (#1846).
 fn transfer(memory: FrameMemory) -> (&'static str, &'static str) {
     match memory {
         FrameMemory::System => ("glupload", "gldownload ! video/x-raw,format=NV12"),
         FrameMemory::Gl => ("glupload", "identity"),
         FrameMemory::Cuda => (
-            "cudadownload ! video/x-raw(memory:GLMemory)",
-            "cudaupload ! video/x-raw(memory:CUDAMemory),format=NV12",
+            "cudadownload ! video/x-raw,format=NV12 ! glupload",
+            "gldownload ! video/x-raw,format=NV12 ! cudaupload ! \
+             video/x-raw(memory:CUDAMemory),format=NV12",
         ),
     }
 }
@@ -118,13 +123,19 @@ fn pull(pipeline: &gst::Pipeline, sink: &gst_app::AppSink) -> Result<gst::Buffer
         .ok_or_else(|| "GL blend: an empty sample".to_string())
 }
 
-/// The pipeline's error, if it posted one, to end a message with.
+/// The pipeline's error, if it posted one, to end a message with: the element
+/// that posted it, its text and its debug text.
 fn error(pipeline: &gst::Pipeline) -> String {
     pipeline
         .bus()
         .and_then(|b| b.pop_filtered(&[gst::MessageType::Error]))
         .map(|m| match m.view() {
-            gst::MessageView::Error(e) => format!(": {}", e.error()),
+            gst::MessageView::Error(e) => {
+                let from = e.src().map(|s| s.path_string());
+                let from = from.as_deref().unwrap_or("unknown element");
+                let debug = e.debug().map(|d| format!(" ({d})")).unwrap_or_default();
+                format!(": {from}: {}{debug}", e.error())
+            }
             _ => String::new(),
         })
         .unwrap_or_default()
@@ -155,11 +166,14 @@ impl GlBlender {
         // The output keeps the input's colorimetry.
         let colorimetry = colorimetry_field(caps);
         let launch = format!(
-            "appsrc name=a format=time ! {upload} ! glcolorconvert ! {GL},format=RGBA ! mix.sink_0 \
-             appsrc name=b format=time ! {upload} ! glcolorconvert ! {GL},format=RGBA ! \
+            "appsrc name=a format=time ! {upload} ! glcolorconvert name=convert_a ! \
+             {GL},format=RGBA ! mix.sink_0 \
+             appsrc name=b format=time ! {upload} ! glcolorconvert name=convert_b ! \
+             {GL},format=RGBA ! \
              glshader name=wipe ! mix.sink_1 \
              glvideomixerelement name=mix ! {GL},format=RGBA ! glshader name=tint ! \
-             glcolorconvert ! {GL},format=NV12{colorimetry} ! {download} ! appsink name=out sync=false"
+             glcolorconvert name=convert_out ! {GL},format=NV12{colorimetry} ! {download} ! \
+             appsink name=out sync=false"
         );
         let pipeline = parse(&launch)?;
         let sources = [source(&pipeline, "a")?, source(&pipeline, "b")?];
@@ -271,11 +285,11 @@ impl GlFitter {
         // Square pixels inside: the fitted area already counts the pixel
         // aspect ratios, and the mixer would apply them again.
         let launch = format!(
-            "appsrc name=a format=time ! {upload} ! glcolorconvert ! {GL},format=RGBA ! \
-             mix.sink_0 \
+            "appsrc name=a format=time ! {upload} ! glcolorconvert name=convert_in ! \
+             {GL},format=RGBA ! mix.sink_0 \
              glvideomixerelement name=mix background=black ! \
              {GL},format=RGBA,width={width},height={height},pixel-aspect-ratio=1/1 ! \
-             glcolorconvert ! {GL},format=NV12{colorimetry} ! {download} ! \
+             glcolorconvert name=convert_out ! {GL},format=NV12{colorimetry} ! {download} ! \
              appsink name=out sync=false"
         );
         let pipeline = parse(&launch)?;
@@ -370,6 +384,32 @@ mod tests {
             return false;
         }
         true
+    }
+
+    /// A failure names the element that posted the error and keeps its debug
+    /// text (#1846).
+    #[test]
+    fn a_pipeline_error_names_its_element() {
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::with_name("blend");
+        let element = gst::ElementFactory::make("identity")
+            .name("convert_a")
+            .build()
+            .unwrap();
+        pipeline.add(&element).unwrap();
+        let message = gst::message::Error::builder(gst::CoreError::Failed, "no conversion")
+            .debug("the debug text")
+            .src(&element)
+            .build();
+        element.post_message(message).unwrap();
+
+        let text = error(&pipeline);
+        assert!(
+            text.contains("/GstPipeline:blend/GstIdentity:convert_a"),
+            "{text}"
+        );
+        assert!(text.contains("no conversion"), "{text}");
+        assert!(text.contains("the debug text"), "{text}");
     }
 
     /// The GL fit gives the CPU fit's picture, borders and picture, within
