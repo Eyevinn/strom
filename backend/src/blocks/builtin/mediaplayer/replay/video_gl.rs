@@ -404,7 +404,10 @@ mod tests {
         element.post_message(message).unwrap();
 
         let text = error(&pipeline);
-        assert!(text.contains("/GstPipeline:blend/GstIdentity:convert_a"), "{text}");
+        assert!(
+            text.contains("/GstPipeline:blend/GstIdentity:convert_a"),
+            "{text}"
+        );
         assert!(text.contains("no conversion"), "{text}");
         assert!(text.contains("the debug text"), "{text}");
     }
