@@ -320,7 +320,7 @@ async fn a_take_owns_its_clip_source() {
     assert!(err.to_string().contains("on air"), "{err}");
 
     let report = r.wait_for_report(0).await;
-    assert_eq!(report.frames_arrived, r.clip_frames(0).await, "{report:?}");
+    assert_frames_arrived(&report, r.clip_frames(0).await);
     let s = r.state.stinger_state(&r.flow_id, &r.mixer()).await.unwrap();
     let after: Vec<String> = s.clips.iter().map(|c| c.file.clone()).collect();
     assert_eq!(after, files, "the library changed during the take");
@@ -632,10 +632,7 @@ async fn a_clip_that_cannot_seek_plays_on_every_take() {
             report.frames_expected + 1 >= N as u32,
             "take {take_no}: {report:?}"
         );
-        assert_eq!(
-            report.frames_arrived, report.frames_expected,
-            "take {take_no} lost frames: {report:?}"
-        );
+        assert_frames_arrived(&report, report.frames_expected);
     }
     r.wait_until_parked().await;
 

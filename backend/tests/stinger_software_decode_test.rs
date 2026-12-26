@@ -117,7 +117,8 @@ mod stand_in {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(stinger)]
 async fn a_clip_its_hardware_decoder_refuses_plays_in_software() {
-    // Still runs on the macOS and Windows CI jobs.
+    // Still runs on the Windows CI job, and on the macOS job with the relaxed
+    // frame count of `assert_frames_arrived`.
     if common::skip_known_ci_failure(
         &["linux"],
         "the take drops a frame on the Linux runner, #1783",

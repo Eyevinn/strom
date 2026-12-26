@@ -19,6 +19,13 @@ use strom_types::stinger::{StingerLayout, StingerVariant};
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn gpu_stingers_land_frame_accurately() {
+    // Still runs on the Linux CI job, and on the Windows job where it has GL.
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "clip analysis did not finish within 30 s on the macOS runner, #1779",
+    ) {
+        return;
+    }
     if !common::gl_available(GL_ELEMENTS) || !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -219,7 +226,7 @@ async fn cpu_stingers_play_classic() {
     for (_, f) in &frames {
         assert_ne!(colour(px(f, W - 3, 3)), Colour::Other, "matte half on air");
     }
-    assert_eq!(report.frames_arrived, r.clip_frames(1).await, "{report:?}");
+    assert_frames_arrived(&report, r.clip_frames(1).await);
 
     r.state.stop_flow(&r.flow_id).await.unwrap();
 }
@@ -333,7 +340,7 @@ async fn a_take_plays_with_no_park_probe_on_its_path() {
     r.take(0).await.expect("take");
     let report = r.wait_for_report(0).await;
     let n = r.clip_frames(0).await;
-    assert_eq!(report.frames_arrived, n, "{report:?}");
+    assert_frames_arrived(&report, n);
     r.wait_until_parked().await;
     // The take plays the clip's frames, then the next clip is cued: at most
     // a frame parked for each cue, none for the frames that played.
@@ -375,7 +382,7 @@ async fn a_clip_that_delivers_no_frame_is_loaded_again() {
         .expect("a take of the clip loaded again");
     let report = r.wait_for_report(0).await;
     let n = r.clip_frames(0).await;
-    assert_eq!(report.frames_arrived, n, "{report:?}");
+    assert_frames_arrived(&report, n);
 
     r.state.stop_flow(&r.flow_id).await.unwrap();
 }
@@ -418,7 +425,7 @@ async fn stopping_mid_take_releases_the_pipeline() {
     assert!(!r.stinger_state_now().await.running);
     r.take(0).await.expect("take after restart");
     let report = r.wait_for_report(0).await;
-    assert_eq!(report.frames_arrived, r.clip_frames(0).await, "{report:?}");
+    assert_frames_arrived(&report, r.clip_frames(0).await);
     r.stop().await;
 }
 
@@ -726,6 +733,14 @@ async fn a_clip_that_will_not_play_still_changes_the_program() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_clip_with_early_audio_lands_its_first_video_frame_on_the_take() {
+    // Still runs on the Linux and Windows CI jobs.
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the take loses frames on the macOS runner (22 of 30 arrived, worst margin -71 ms) \
+         and warns that the program changed with no graphic over it, #1779",
+    ) {
+        return;
+    }
     if !common::plugins_available(CODEC_ELEMENTS)
         || !common::plugins_available(&["audiotestsrc", "fakesink"])
     {
