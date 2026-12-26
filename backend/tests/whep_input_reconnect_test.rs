@@ -550,7 +550,11 @@ struct Watched {
     name: String,
     /// The probe on a decodebin's sink pad and what it counts; `None` for an
     /// identity.
-    probe: Option<(gst::glib::WeakRef<gst::Pad>, gst::PadProbeId, Arc<SinkCounts>)>,
+    probe: Option<(
+        gst::glib::WeakRef<gst::Pad>,
+        gst::PadProbeId,
+        Arc<SinkCounts>,
+    )>,
 }
 
 /// The most typefind errors a report keeps the pad state of.
@@ -588,8 +592,7 @@ impl Decoders {
             let probe = if is_decodebin {
                 element.static_pad("sink").and_then(|pad| {
                     let counts = Arc::new(SinkCounts::default());
-                    count_buffers_before_caps(&pad, &counts)
-                        .map(|id| (pad.downgrade(), id, counts))
+                    count_buffers_before_caps(&pad, &counts).map(|id| (pad.downgrade(), id, counts))
                 })
             } else {
                 None
