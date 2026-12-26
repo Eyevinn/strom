@@ -14,10 +14,10 @@ use rig::*;
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn prores_4444_keeps_its_alpha() {
+    // Still runs on the macOS CI job.
     if common::skip_known_ci_failure(
-        &["macos", "linux"],
-        "ProRes decode fails on the macOS runner (no VideoToolbox ProRes) \
-         and lands frames late on the loaded Linux runner, #1782, #1783",
+        &["linux"],
+        "ProRes lands frames late on the loaded Linux runner, #1783",
     ) {
         return;
     }
