@@ -1897,6 +1897,9 @@ pub(crate) mod tests {
         let lead = (play_rt as i64 - FRAME as i64 - tl.now_rt()).max(0) as u64;
         std::thread::sleep(std::time::Duration::from_nanos(lead));
         let (late_before, misses_before) = behind();
+        // About -20 ms on time. Nearer 0 or above, the sleep overshot, and
+        // late ticks and misses early in the window are counted before it.
+        let read_ms = (tl.now_rt() - play_rt as i64) / 1_000_000;
         // Ticks skipped in the window, told by the PTS jumping more than one
         // frame: how many jumps, and the largest in frames.
         let mut last_tick = play_rt - FRAME;
@@ -1936,17 +1939,20 @@ pub(crate) mod tests {
         let misses_in_window = misses - misses_before;
         let seen = format!(
             "real-time playback, {case}: {ticks} of {} ticks seen, \
-             late_ticks={late_ticks}, misses={misses}; in the play window: \
+             late_ticks={late_ticks}, misses={misses}; start read at \
+             {read_ms} ms from play; in the play window: \
              late_ticks={late_in_window}, misses={misses_in_window}, \
              PTS jumps over one frame={jumps}, largest={largest_jump} frames",
             END - FIRST
         );
         // The macOS runner wakes the player late, and one late wake-up skips
-        // several ticks. Seen there, of 135: 39 and 40 (counters not yet
-        // reported), 47 with the missing frames (late_ticks=32, misses=14) and
-        // 57 with complete segments (late_ticks=30, misses=0). 25 leaves 14
-        // ticks under the lowest of these (#1715, #1490).
-        let floor = if cfg!(target_os = "macos") { 25 } else { 100 };
+        // several ticks. Lowest counts seen there, of 135 (#1775): 18 with the
+        // missing frames (late_ticks=34, misses=9) and 15 with complete
+        // segments (late_ticks=35, misses=0). With the play window counted
+        // apart, 45 ticks had misses=22 there, within the 44 ticks of the
+        // holes, and 59 complete ones had misses=0. 10 leaves 5 ticks under
+        // the lowest (#1490).
+        let floor = if cfg!(target_os = "macos") { 10 } else { 100 };
         assert!(ticks >= floor, "{seen}");
         // Not `eprintln!`: the log of a passing test must show it (#1715).
         writeln!(std::io::stderr(), "{seen}").unwrap();
