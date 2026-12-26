@@ -384,7 +384,7 @@ With `pacing=offline`, an item of the `clips` property can say how the picture g
 - The clips' times, the number of output frames, the audio and the events are the same as without.
 - The outgoing clip goes on past its `out`, and the incoming clip starts before its `in`, when the transition needs it. Where the recording has less, the transition is shortened; with none it is a cut.
 - A transition never starts before the one before it has ended: the later one is shortened. `video_fade_out` likewise waits for a fade-in or transition still running, so on a short clip it is shortened.
-- Between clips of different picture sizes (`layout_changes` on) the picture cuts.
+- Between clips of different picture sizes (`layout_changes` on) the output keeps the outgoing clip's size for the whole transition. The incoming picture is scaled into it with its proportions kept and black borders, and the output changes to the incoming clip's size on the first frame after the transition. Interlaced pictures of different sizes cut. In real time ([Video transitions](#video-transitions)) pictures of different sizes still cut.
 - Frames in system memory are blended on the CPU, frames in GL or CUDA memory in GL.
 
 ## Offline export: audio transitions
