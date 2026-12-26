@@ -378,9 +378,9 @@ fn lv2_elements() -> [gst::Element; 4] {
 #[test]
 fn test_lv2_backend_falls_back_to_identity() {
     init_gst();
-    // Without lsp-plugins-lv2 (as in CI) every LV2 stage must still build, as
-    // a passthrough identity. With the plugins installed, it must be the
-    // plugin and not the fallback.
+    // Without lsp-plugins-lv2 every LV2 stage must still build, as a
+    // passthrough identity. With the plugins installed, as in the Linux CI
+    // image, it must be the plugin and not the fallback.
     for (factory, element) in LV2_FACTORIES.iter().zip(lv2_elements()) {
         let installed = gst::ElementFactory::find(factory).is_some();
         assert_eq!(
@@ -393,7 +393,10 @@ fn test_lv2_backend_falls_back_to_identity() {
 }
 
 #[test]
-#[ignore = "needs lsp-plugins-lv2, which CI does not install"]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "needs lsp-plugins-lv2, which CI installs only on Linux (#1802)"
+)]
 fn test_lv2_backend_elements_take_their_settings() {
     init_gst();
     let [gate, comp, eq, _lim] = lv2_elements();
