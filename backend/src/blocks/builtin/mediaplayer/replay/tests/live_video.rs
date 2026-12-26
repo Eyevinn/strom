@@ -228,7 +228,12 @@ fn a_running_player_mixes_into_a_queued_clip() {
     let root = pictures();
     let run = run(root.path(), Some(mix()), false);
     // The timing is that of a cut.
-    assert_eq!(times(&run), cut_times(), "{} late ticks or misses", run.late);
+    assert_eq!(
+        times(&run),
+        cut_times(),
+        "{} late ticks or misses",
+        run.late
+    );
     // Ten frames of 400 ms, five each side of the boundary, between black and
     // white, rising.
     let luma: Vec<u8> = run.shown.iter().map(|(_, y)| *y).collect();
@@ -260,7 +265,12 @@ fn a_cut_with_a_duration_stays_a_cut_in_a_running_player() {
         Some(serde_json::json!({"type": "cut", "duration_ms": 400})),
         false,
     );
-    assert_eq!(times(&run), cut_times(), "{} late ticks or misses", run.late);
+    assert_eq!(
+        times(&run),
+        cut_times(),
+        "{} late ticks or misses",
+        run.late
+    );
     assert_cut(&run);
 }
 
@@ -294,9 +304,8 @@ fn a_video_transition_leaves_frame_audio_and_event_times_as_a_cut_has_them() {
     assert_eq!(mixed.events, plain.events);
     assert_eq!(plain.events.len(), 3, "{:?}", plain.events);
     // The same buffers at the same times, with the same sound in them.
-    let layout = |r: &Run| -> Vec<(u64, usize)> {
-        r.audio.iter().map(|(at, s)| (*at, s.len())).collect()
-    };
+    let layout =
+        |r: &Run| -> Vec<(u64, usize)> { r.audio.iter().map(|(at, s)| (*at, s.len())).collect() };
     assert_eq!(layout(&mixed), layout(&plain), "{late}");
     let count: usize = plain.audio.iter().map(|(_, s)| s.len()).sum();
     // 2.2 s of stereo at 48 kHz.
