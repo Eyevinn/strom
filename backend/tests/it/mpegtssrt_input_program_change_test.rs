@@ -12,7 +12,7 @@
 //! are driven here.
 
 use crate::common;
-use crate::common::bounded::{run_bounded, Progress};
+use crate::common::bounded::{pipeline_report, run_bounded, Progress};
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -160,6 +160,8 @@ fn buffers_across_pid_change(decode: bool, progress: &Progress) -> (u64, u64, Op
 
     progress.at("caller B to NULL");
     let _ = caller_b.set_state(gst::State::Null);
+    // The hang of #1523: say which element is still on its way down.
+    progress.on_timeout(pipeline_report(&pipeline));
     progress.at("block pipeline to NULL");
     let _ = pipeline.set_state(gst::State::Null);
 
