@@ -1,6 +1,7 @@
 //! A video transition in a running player (#1767): a real pipeline on its
 //! clock, `cue`, `cue_next`, `play`.
 
+use super::video_transitions::{off_the_mix, play};
 use super::*;
 use strom_types::replay::{ReplayCause, ReplayEventKind};
 
@@ -15,6 +16,8 @@ struct Run {
     /// The 50 frames of the two clips: (TAI of the frame shown, luma of the
     /// top left pixel).
     shown: Vec<(u64, u8)>,
+    /// The bytes of those frames.
+    pictures: Vec<Vec<u8>>,
     /// Late ticks and misses, for a failure's message.
     late: u64,
     /// The clips' starts and ends, each with the time it names.
@@ -24,14 +27,49 @@ struct Run {
     audio: Vec<(u64, Vec<f32>)>,
 }
 
+/// Two clips of 25 output frames each to play out: the source cued first, the
+/// commands, and what tells where the 50 frames are in the output.
+struct Clips {
+    source: &'static str,
+    cue: serde_json::Value,
+    next: serde_json::Value,
+    play: serde_json::Value,
+    /// The first frame whose TAI is not that of frame 0, and its TAI.
+    second: (usize, u64),
+    /// The TAI of the last frame, which stays.
+    last: u64,
+}
+
+fn at(ms: u64) -> String {
+    (BASE + ms * MS).to_string()
+}
+
 /// Cue a clip of the source `black` under `root`, queue one of `white` behind
 /// it with `video_transition`, and play both out. `sound`: with `audio_out`.
 fn run(root: &std::path::Path, video_transition: Option<serde_json::Value>, sound: bool) -> Run {
+    let mut next = serde_json::json!({"cmd": "cue_next", "in": {"t": at(2000)},
+        "out": {"t": at(3000)}, "source": "white"});
+    if let Some(spec) = video_transition {
+        next["video_transition"] = spec;
+    }
+    let clips = Clips {
+        source: "black",
+        cue: serde_json::json!({"cmd": "cue", "in": {"t": at(500)}, "out": {"t": at(1500)}}),
+        next,
+        play: serde_json::json!({"cmd": "play"}),
+        second: (1, BASE + 520 * MS),
+        last: BASE + 2960 * MS,
+    };
+    run_clips(root, clips, sound)
+}
+
+/// Play `clips` out in a running player of the sources under `root`.
+fn run_clips(root: &std::path::Path, clips: Clips, sound: bool) -> Run {
     let flow_id = Uuid::new_v4();
     let props = props(&[
         ("_media_path", st(root.to_str().unwrap())),
         ("_flow_id", st(&flow_id.to_string())),
-        (SOURCE_PROPERTY, st("black")),
+        (SOURCE_PROPERTY, st(clips.source)),
         (GROUP_PROPERTY, st("g")),
         (AUDIO_PROPERTY, PropertyValue::Bool(sound)),
     ]);
@@ -74,48 +112,34 @@ fn run(root: &std::path::Path, video_transition: Option<serde_json::Value>, soun
     let tl = timeline::get(flow_id, "g").unwrap();
     let mut events = tl.subscribe();
     let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
-    // (TAI of the frame shown, luma of the top left pixel)
+    // (TAI of the frame shown, its bytes)
     let pull = || {
         sink.try_pull_sample(gst::ClockTime::from_seconds(10))
             .map(|s| {
-                let tai = s
-                    .buffer()
-                    .unwrap()
+                let buffer = s.buffer().unwrap();
+                let tai = buffer
                     .iter_meta::<gst::ReferenceTimestampMeta>()
                     .find(|m| m.reference().can_intersect(&tai_caps))
                     .map(|m| m.timestamp().nseconds())
                     .unwrap();
-                let info = gstreamer_video::VideoInfo::from_caps(s.caps().unwrap()).unwrap();
-                let frame = gstreamer_video::VideoFrameRef::from_buffer_ref_readable(
-                    s.buffer().unwrap(),
-                    &info,
-                )
-                .unwrap();
-                (tai, frame.plane_data(0).unwrap()[0])
+                let data = buffer.map_readable().unwrap().to_vec();
+                (tai, data)
             })
     };
     let t0 = std::time::Instant::now();
-    while pull().is_none_or(|(_, y)| y > 40) {
+    while pull().is_none_or(|(_, data)| data[0] > 40) {
         assert!(t0.elapsed().as_secs() < 20, "no black picture");
     }
     let cmd = |v: serde_json::Value| {
         tl.apply(timeline::parse_command(v).unwrap()).unwrap();
     };
-    let t = |ms: u64| (BASE + ms * MS).to_string();
-    cmd(serde_json::json!({"cmd": "cue", "in": {"t": t(500)}, "out": {"t": t(1500)}}));
-    let mut next = serde_json::json!({"cmd": "cue_next", "in": {"t": t(2000)},
-        "out": {"t": t(3000)}, "source": "white"});
-    if let Some(spec) = video_transition {
-        next["video_transition"] = spec;
-    }
-    cmd(next);
+    cmd(clips.cue);
+    cmd(clips.next);
     std::thread::sleep(std::time::Duration::from_millis(500));
     // On a tick, as the test of queued clips does (#1443).
     let play_rt = timeline::tick_rt(tl.now_rt() / FRAME as i64 + 10, 25, 1);
     tl.apply_at(
-        timeline::parse_command(serde_json::json!({"cmd": "play"}))
-            .unwrap()
-            .command,
+        timeline::parse_command(clips.play).unwrap().command,
         play_rt,
     )
     .unwrap();
@@ -126,7 +150,7 @@ fn run(root: &std::path::Path, video_transition: Option<serde_json::Value>, soun
         .iter()
         .rev()
         .take(10)
-        .filter(|(tai, _)| *tai == BASE + 2960 * MS)
+        .filter(|(tai, _)| *tai == clips.last)
         .count()
         < 10
     {
@@ -135,10 +159,15 @@ fn run(root: &std::path::Path, video_transition: Option<serde_json::Value>, soun
     }
     let first = frames
         .iter()
-        .position(|(tai, _)| *tai == BASE + 520 * MS)
+        .position(|(tai, _)| *tai == clips.second.1)
         .expect("clip a not shown")
-        - 1;
-    let shown: Vec<(u64, u8)> = frames[first..].iter().take(50).copied().collect();
+        - clips.second.0;
+    let (shown, pictures): (Vec<(u64, u8)>, Vec<Vec<u8>>) = frames
+        .into_iter()
+        .skip(first)
+        .take(50)
+        .map(|(tai, data)| ((tai, data[0]), data))
+        .unzip();
     let late: u64 = tl
         .diagnostics()
         .angles
@@ -184,6 +213,7 @@ fn run(root: &std::path::Path, video_transition: Option<serde_json::Value>, soun
     bus.disconnect(handler);
     Run {
         shown,
+        pictures,
         late,
         events: seen,
         audio,
@@ -326,5 +356,85 @@ fn a_video_transition_leaves_frame_audio_and_event_times_as_a_cut_has_them() {
             .filter(|(t, _)| (at..at + 2 * FRAME).contains(t))
             .any(|(_, s)| s.iter().any(|x| x.abs() > 0.2));
         assert!(heard, "silent at {at} ns; {late}");
+    }
+}
+
+/// A 400 ms mix between a 1x and a 0.5x clip, in both orders, of moving
+/// B-frame pictures. Every frame a running player puts out is the one an
+/// export of the same clip list puts out, and every mixed one is the mix of
+/// the frames the two clips show there by themselves: each its own, at its own
+/// speed.
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
+fn a_running_player_mixes_the_frames_an_export_mixes() {
+    gst::init().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    write_segments_with(root, "a", "ball", true, 2);
+    let flipped = "ball ! videoflip method=rotate-180";
+    write_segments_with(root, "b", flipped, true, 2);
+    let export = |clips: String| play(root, &clips, None, false).frames;
+    let item = |source: &str, from: u64, to: u64, speed: f64, extra: &str| {
+        format!(
+            r#"{{"in": "{}", "out": "{}", "source": "{source}", "speed": {speed}{extra}}}"#,
+            at(from),
+            at(to)
+        )
+    };
+    // The speed and Out of "a" (In 1 s), the same for "b" (In 2 s), then: the
+    // Out of "a" for it to reach the end of the window by itself, and the In
+    // of "b" 5 output frames earlier.
+    for (a_speed, a_out, b_speed, b_out, a_longer, b_earlier) in [
+        (1.0, 2000, 0.5, 2500, 2200, 1900),
+        (0.5, 1500, 1.0, 3000, 1600, 1800),
+    ] {
+        let order = format!("{a_speed}x into {b_speed}x");
+        let extra = r#", "video_transition": {"type": "mix", "duration_ms": 400}"#;
+        let offline = export(format!(
+            "[{}, {}]",
+            item("a", 1000, a_out, a_speed, ""),
+            item("b", 2000, b_out, b_speed, extra)
+        ));
+        assert_eq!(offline.len(), 50, "{order}");
+        let a = export(format!("[{}]", item("a", 1000, a_longer, a_speed, "")));
+        let b = export(format!("[{}]", item("b", b_earlier, b_out, b_speed, "")));
+        let second = offline
+            .iter()
+            .position(|f| f.tai != offline[0].tai)
+            .unwrap();
+        let live = run_clips(
+            root,
+            Clips {
+                source: "a",
+                cue: serde_json::json!({"cmd": "cue", "in": {"t": at(1000)},
+                    "out": {"t": at(a_out)}}),
+                next: serde_json::json!({"cmd": "cue_next", "in": {"t": at(2000)},
+                    "out": {"t": at(b_out)}, "source": "b", "speed": b_speed,
+                    "video_transition": {"type": "mix", "duration_ms": 400}}),
+                play: serde_json::json!({"cmd": "play", "speed": a_speed}),
+                second: (second, offline[second].tai),
+                last: offline[49].tai,
+            },
+            false,
+        );
+        let late = format!("{order}, {} late ticks or misses", live.late);
+        let exported: Vec<u64> = offline.iter().map(|f| f.tai).collect();
+        assert_eq!(times(&live), exported, "{late}");
+        assert_eq!(live.pictures.len(), 50, "{late}");
+        for (k, (got, want)) in live.pictures.iter().zip(&offline).enumerate() {
+            assert!(*got == want.data, "frame {k} is not the export's: {late}");
+        }
+        for k in 20..30 {
+            // A clip shows each source frame for 1 / speed output frames:
+            // that far back is another picture, so a wrong one shows.
+            let j = k - 20;
+            let back = |speed: f64| (1.0 / speed) as usize;
+            assert!(a[k].data != a[k - back(a_speed)].data, "a holds at {k}");
+            let moved = b[j + back(b_speed)].data != b[j].data;
+            assert!(moved, "b holds at {j}");
+            let t = (k - 19) as f32 / 11.0;
+            let off = off_the_mix(&live.pictures[k], &a[k].data, &b[j].data, t);
+            assert!(off <= 1, "frame {k} is off the mix by {off}: {late}");
+        }
     }
 }

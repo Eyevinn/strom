@@ -38,16 +38,16 @@ struct Picture {
 }
 
 /// One output buffer: its PTS, source TAI and bytes.
-struct Frame {
+pub(super) struct Frame {
     pts: u64,
-    tai: u64,
-    data: Vec<u8>,
+    pub(super) tai: u64,
+    pub(super) data: Vec<u8>,
 }
 
 /// What an export put out: the pictures, and the `item_started` and `ended`
 /// events of the player's group.
-struct Run {
-    frames: Vec<Frame>,
+pub(super) struct Run {
+    pub(super) frames: Vec<Frame>,
     events: Vec<ReplayEventKind>,
 }
 
@@ -79,7 +79,12 @@ fn pictures(run: &Run) -> Vec<Picture> {
 }
 
 /// Export `clips` from the player's source "a" to end of stream.
-fn play(root: &std::path::Path, clips: &str, rate: Option<&str>, layout_changes: bool) -> Run {
+pub(super) fn play(
+    root: &std::path::Path,
+    clips: &str,
+    rate: Option<&str>,
+    layout_changes: bool,
+) -> Run {
     let flow_id = Uuid::new_v4().to_string();
     let mut list = vec![
         ("_flow_id", st(&flow_id)),
@@ -437,7 +442,7 @@ fn a_short_clip_with_both_fades_does_not_jump() {
 
 /// How far `got` is, at most in any byte, from the mix of `a` and `b` with
 /// the share `t` of `b`.
-fn off_the_mix(got: &[u8], a: &[u8], b: &[u8], t: f32) -> u8 {
+pub(super) fn off_the_mix(got: &[u8], a: &[u8], b: &[u8], t: f32) -> u8 {
     assert_eq!((got.len(), b.len()), (a.len(), a.len()));
     got.iter()
         .zip(a.iter().zip(b))
