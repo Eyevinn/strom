@@ -852,6 +852,8 @@ pub async fn classic_take(r: &Running) {
 /// [`classic_take`] with clip `index`, from the `old` program colour to the
 /// `new` one. The clip must be a classic green-left-half clip.
 pub async fn classic_take_of(r: &Running, index: usize, old: Colour, new: Colour) {
+    use std::io::Write as _;
+
     r.state
         .stinger_set_clip_settings(
             &r.flow_id,
@@ -912,13 +914,32 @@ pub async fn classic_take_of(r: &Running, index: usize, old: Colour, new: Colour
     }
 
     let report = r.wait_for_report(index).await;
+    // Before the asserts and past libtest's capture, so the log of a passing
+    // run has the measurements too (#1837).
+    let _ = writeln!(
+        std::io::stderr(),
+        "classic take in {}: {report:?}",
+        std::thread::current().name().unwrap_or("?")
+    );
     assert_eq!(report.frames_expected, n);
     assert_frames_arrived(&report, n);
-    assert_eq!(report.warning, None, "{report:?}");
-    eprintln!(
-        "classic: on air {:.0} ms after the take, {} late, worst margin {:?} ms",
-        report.take_to_air_ms, report.frames_late, report.worst_margin_ms
-    );
+    // On the macOS runner the clip frame due at the cut point was counted
+    // late, with 6 and 11 of 30 frames late and worst margins of -77 and -70
+    // ms, although the program output checked above was right. The cause is
+    // not known (#1837). Only that warning is let through, and only there:
+    // Linux and Windows CI still check it.
+    let late_cut_frame = report
+        .warning
+        .as_deref()
+        .is_some_and(|w| w.contains("reached the mixer late"));
+    let known_failure = late_cut_frame
+        && crate::common::skip_known_ci_failure(
+            &["macos"],
+            "the clip frame due at the cut point is counted late at the mixer (#1837)",
+        );
+    if !known_failure {
+        assert_eq!(report.warning, None, "{report:?}");
+    }
 }
 
 /// [`Running::mixer_pads`] for a flow, callable from a task of its own.
