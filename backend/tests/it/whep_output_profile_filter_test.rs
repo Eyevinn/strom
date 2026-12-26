@@ -619,7 +619,7 @@ fn level_3_1_offer_gets_720p60_video() {
 fn level_3_1_offer_gets_1080p_video_encoded_by_the_block() {
     if common::skip_known_ci_failure(
         &["windows"],
-        "the block's WHEP endpoint never starts listening on the Windows runner",
+        "the block's WHEP endpoint never starts listening on the Windows runner, #1789",
     ) {
         return;
     }
