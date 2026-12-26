@@ -253,6 +253,40 @@ workaround can go once we move past that version.
 - **Found in:** [#1292](https://github.com/Eyevinn/strom/pull/1292), the replay engine (media
   player timeline mode).
 
+### Video encoders sometimes never return from a frame or a stop (`vtenc`, `svtav1enc`)
+- **Seen on:** GStreamer 1.28.8, SVT-AV1 4.2.0 (Homebrew), macOS 27.2.1, Apple M4 Max, host
+  load average 10 to 25.
+- **Symptom:** a flow with a 720p to 1080p size change in front of the encoder does not
+  reach NULL within 30 s. 60 runs of the seven tests in `whep_output_level_change_test`, run
+  in parallel, had 11 failing runs: nine did not reach NULL, and in two (one H.264, one
+  H.265) WHEP Output's sink never got the 1080p caps. 6 of 30 failed with `videoconvert`
+  and 5 of 30 with Strom's vImage converter.
+- **Repro:** `cargo test --test it whep_output_level_change_test`, repeated. Untested as
+  `gst-launch`.
+- **Hint:** stack samples show `vtenc` blocked in `VTCompressionSessionCompleteFrames` (from
+  `gst_vtenc_stop`) or `VTCompressionSessionEncodeFrame`, and `svtav1enc` blocked in
+  `svt_block_on_semaphore` (from `gst_svtav1enc_handle_frame` or `gst_svtav1enc_finish`).
+  Which call never completes underneath is not known.
+- **Tests:** `whep_output_level_change_test`.
+- **Upstream:** not searched.
+- **Found in:** [#747](https://github.com/Eyevinn/strom/pull/747).
+
+### `vtenc` and `x265enc` drop the input's `chroma-site`
+- **Seen on:** GStreamer 1.28.8, x265 4.3 (Homebrew), macOS 27.2.1, Apple M4 Max.
+- **Symptom:** with `chroma-site=jpeg` on the input caps, `vtenc_h264_hw`, `vtenc_h265_hw` and
+  `x265enc` write `chroma_loc_info_present_flag = 0`, so a decoder assumes left-sited chroma.
+  `vtenc`'s output caps still say `jpeg`. `x264enc` writes the siting.
+- **Repro:** `gst-launch-1.0 videotestsrc num-buffers=10 !
+  video/x-raw,format=NV12,width=1920,height=1080,chroma-site=jpeg ! vtenc_h264_hw !
+  h264parse ! video/x-h264,stream-format=byte-stream ! filesink location=a.h264`, then
+  `ffmpeg -i a.h264 -c copy -bsf:v trace_headers -f null -`.
+- **Hint:** neither element seems to map the caps field to the encoder's setting. Guess, the
+  sources were not read.
+- **Tests:** none reads the bitstream. Strom writes left-sited chroma, which is what such a
+  stream implies (`rgb_to_yuv_output_is_left_sited`).
+- **Upstream:** not searched.
+- **Found in:** [#747](https://github.com/Eyevinn/strom/pull/747).
+
 ### `vtenc`: ABR rate control ignores the bitrate target
 - **Seen on:** GStreamer 1.28 on Apple Silicon (720p30, 5 Mbit/s target).
 - **Symptom:** in ABR mode the encoder ran at about 95 Mbit/s against a 5 Mbit/s target.

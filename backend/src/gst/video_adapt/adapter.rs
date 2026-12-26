@@ -10,6 +10,11 @@ pub const GL_MEMORY_FEATURE: &str = "memory:GLMemory";
 pub const CUDA_MEMORY_FEATURE: &str = "memory:CUDAMemory";
 
 /// The element that converts raw video in system memory between pixel formats.
+///
+/// Not [`crate::gpu::video_convert_factory`]. [`super::decide`] works from caps,
+/// so which of the two converters a flow already has does not change its
+/// decisions. A chain it builds gets this one, also where that replaces a
+/// block's vImage converter (Video Format, after its input needed another chain).
 pub const VIDEO_CONVERT_FACTORY: &str = "videoconvert";
 
 /// The element that downloads GL memory to system memory.
