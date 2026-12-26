@@ -351,10 +351,13 @@ struct Client {
     /// State-change, error and warning messages the pipeline's bus saw, newest
     /// last, kept so a failed check can name the element that posted them.
     bus_log: Arc<Mutex<Vec<String>>>,
+    /// The block's decoders and stream identities, for #1338.
+    decoders: Decoders,
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
+        self.decoders.unwatch(&self.pipeline);
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
@@ -411,12 +414,17 @@ fn build_client(url: &str, implementation: &str) -> Client {
             .expect("link block output");
     }
 
+    let decoders = Decoders::default();
+    decoders.watch(&pipeline);
+
     let bus_log = Arc::new(Mutex::new(Vec::<String>::new()));
     let started = Instant::now();
     if let Some(bus) = pipeline.bus() {
         let log = Arc::clone(&bus_log);
+        let decoders = decoders.clone();
         bus.set_sync_handler(move |_, msg| {
             use gst::MessageView;
+            decoders.note_typefind_error(msg);
             let what = match msg.view() {
                 MessageView::AsyncStart(_) => "async-start".to_string(),
                 MessageView::AsyncDone(_) => "async-done".to_string(),
@@ -488,6 +496,7 @@ fn build_client(url: &str, implementation: &str) -> Client {
         audio,
         video,
         bus_log,
+        decoders,
     }
 }
 
@@ -525,6 +534,232 @@ fn trace_events(pad: &gst::Pad, log: &Arc<Mutex<Vec<String>>>, started: Instant)
             gst::PadProbeReturn::Pass
         },
     );
+}
+
+/// What passed a decodebin's sink pad, counted by a probe on it.
+#[derive(Default)]
+struct SinkCounts {
+    caps_seen: AtomicBool,
+    buffers: AtomicU64,
+    buffers_before_caps: AtomicU64,
+}
+
+/// A decoder or a stream identity of the block, held weakly.
+struct Watched {
+    element: gst::glib::WeakRef<gst::Element>,
+    name: String,
+    /// The probe on a decodebin's sink pad and what it counts; `None` for an
+    /// identity.
+    probe: Option<(gst::glib::WeakRef<gst::Pad>, gst::PadProbeId, Arc<SinkCounts>)>,
+}
+
+/// The most typefind errors a report keeps the pad state of.
+const TYPEFIND_REPORTS: usize = 4;
+
+/// Diagnostic for #1338 ("Could not determine type of stream"): the sink pad
+/// of every decodebin the block adds, and the src pad of every stream identity,
+/// to tell data that arrived before any caps from caps that could not be typed.
+#[derive(Clone, Default)]
+struct Decoders {
+    watched: Arc<Mutex<Vec<Watched>>>,
+    /// The pad state at each typefind error, taken before the session is torn
+    /// down.
+    at_errors: Arc<Mutex<Vec<String>>>,
+    handler: Arc<Mutex<Option<gst::glib::SignalHandlerId>>>,
+}
+
+impl Decoders {
+    /// Watch the elements added to `pipeline` from now on. A decodebin gets its
+    /// probe as it is added, before it is linked, so no buffer is missed.
+    fn watch(&self, pipeline: &gst::Pipeline) {
+        let watched = Arc::clone(&self.watched);
+        let id = pipeline.connect_deep_element_added(move |_, _, element| {
+            let Some(factory) = element.factory() else {
+                return;
+            };
+            let name = element.name().to_string();
+            // `cli:decodebin_N`, `cli:video_decodebin_N_M`.
+            let factory = factory.name();
+            let is_decodebin = factory == "decodebin" && name.contains("decodebin_");
+            let is_identity = factory == "identity" && name.contains("stream_identity_");
+            if !is_decodebin && !is_identity {
+                return;
+            }
+            let probe = if is_decodebin {
+                element.static_pad("sink").and_then(|pad| {
+                    let counts = Arc::new(SinkCounts::default());
+                    count_buffers_before_caps(&pad, &counts)
+                        .map(|id| (pad.downgrade(), id, counts))
+                })
+            } else {
+                None
+            };
+            if let Ok(mut watched) = watched.lock() {
+                watched.push(Watched {
+                    element: element.downgrade(),
+                    name,
+                    probe,
+                });
+            }
+        });
+        if let Ok(mut handler) = self.handler.lock() {
+            *handler = Some(id);
+        }
+    }
+
+    /// Disconnect the handler and remove the probes, before the pipeline stops.
+    fn unwatch(&self, pipeline: &gst::Pipeline) {
+        if let Some(id) = self.handler.lock().ok().and_then(|mut h| h.take()) {
+            pipeline.disconnect(id);
+        }
+        if let Ok(mut watched) = self.watched.lock() {
+            for (pad, id, _) in watched.drain(..).filter_map(|w| w.probe) {
+                if let Some(pad) = pad.upgrade() {
+                    pad.remove_probe(id);
+                }
+            }
+        }
+    }
+
+    /// The pads of every watched element, one line each.
+    fn report(&self) -> String {
+        let Ok(watched) = self.watched.lock() else {
+            return "decoder list is poisoned".to_string();
+        };
+        let mut lines = Vec::new();
+        for entry in watched.iter() {
+            let pad_name = if entry.probe.is_some() { "sink" } else { "src" };
+            let pad = entry
+                .element
+                .upgrade()
+                .and_then(|element| element.static_pad(pad_name));
+            let mut line = format!(
+                "{} {} pad: {}",
+                entry.name,
+                pad_name,
+                pad.map(|pad| pad_report(&pad))
+                    .unwrap_or_else(|| "element is gone".to_string())
+            );
+            if let Some((_, _, counts)) = &entry.probe {
+                line.push_str(&format!(
+                    ", {} of {} buffers before its first caps event (caps event seen: {})",
+                    counts.buffers_before_caps.load(Ordering::SeqCst),
+                    counts.buffers.load(Ordering::SeqCst),
+                    counts.caps_seen.load(Ordering::SeqCst)
+                ));
+            }
+            lines.push(line);
+        }
+        if lines.is_empty() {
+            return "no decodebin or stream identity was added".to_string();
+        }
+        lines.join("\n")
+    }
+
+    /// From the bus sync handler: when a typefind posts an error, keep the pad
+    /// state as it is now and print it, so it reaches the log even if the test
+    /// passes. The error tears the session down, and the pads lose their sticky
+    /// events with it.
+    fn note_typefind_error(&self, msg: &gst::Message) {
+        use std::io::Write as _;
+
+        if !matches!(msg.view(), gst::MessageView::Error(_)) {
+            return;
+        }
+        let Some(source) = msg.src() else {
+            return;
+        };
+        let from_typefind = source
+            .downcast_ref::<gst::Element>()
+            .and_then(|element| element.factory())
+            .is_some_and(|factory| factory.name().as_str() == "typefind");
+        if !from_typefind {
+            return;
+        }
+        let report = format!(
+            "at the typefind error of {}:\n{}",
+            source.path_string(),
+            self.report()
+        );
+        let _ = writeln!(std::io::stderr(), "#1338 {report}");
+        if let Ok(mut reports) = self.at_errors.lock() {
+            if reports.len() < TYPEFIND_REPORTS {
+                reports.push(report);
+            }
+        }
+    }
+
+    /// The pads now, and as they were at each typefind error.
+    fn full_report(&self) -> String {
+        let mut out = format!("decoder pads now:\n{}", self.report());
+        if let Ok(reports) = self.at_errors.lock() {
+            for report in reports.iter() {
+                out.push('\n');
+                out.push_str(report);
+            }
+        }
+        out
+    }
+}
+
+/// Count the buffers on `pad`, and those that came before its first caps
+/// event. A per-buffer probe, so atomics only; it holds no GStreamer object.
+fn count_buffers_before_caps(pad: &gst::Pad, counts: &Arc<SinkCounts>) -> Option<gst::PadProbeId> {
+    let counts = Arc::clone(counts);
+    pad.add_probe(
+        gst::PadProbeType::BUFFER
+            | gst::PadProbeType::BUFFER_LIST
+            | gst::PadProbeType::EVENT_DOWNSTREAM,
+        move |_, info| {
+            let buffers = match &info.data {
+                Some(gst::PadProbeData::Buffer(_)) => 1,
+                Some(gst::PadProbeData::BufferList(list)) => list.len() as u64,
+                Some(gst::PadProbeData::Event(event)) => {
+                    if event.type_() == gst::EventType::Caps {
+                        counts.caps_seen.store(true, Ordering::SeqCst);
+                    }
+                    0
+                }
+                _ => 0,
+            };
+            if buffers > 0 {
+                counts.buffers.fetch_add(buffers, Ordering::SeqCst);
+                if !counts.caps_seen.load(Ordering::SeqCst) {
+                    counts
+                        .buffers_before_caps
+                        .fetch_add(buffers, Ordering::SeqCst);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        },
+    )
+}
+
+/// The sticky stream-start, caps and segment of `pad`, and its peer.
+fn pad_report(pad: &gst::Pad) -> String {
+    let stream_start = pad
+        .sticky_event::<gst::event::StreamStart>(0)
+        .map(|e| e.stream_id().to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let caps = pad
+        .sticky_event::<gst::event::Caps>(0)
+        .map(|e| e.caps().to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let segment = pad
+        .sticky_event::<gst::event::Segment>(0)
+        .map(|e| format!("{:?}", e.segment()))
+        .unwrap_or_else(|| "none".to_string());
+    let peer = pad
+        .peer()
+        .map(|peer| {
+            let parent = peer
+                .parent()
+                .map(|p| p.name().to_string())
+                .unwrap_or_else(|| "(no parent)".to_string());
+            format!("{}:{}", parent, peer.name())
+        })
+        .unwrap_or_else(|| "unlinked".to_string());
+    format!("stream-start {stream_start}, caps {caps}, segment {segment}, peer {peer}")
 }
 
 /// The state and pending state of every element, to name the one still
@@ -664,6 +899,8 @@ impl Client {
         if !found {
             out.push_str("session webrtcbin: none in the pipeline\n");
         }
+        out.push_str(&self.decoders.full_report());
+        out.push('\n');
         out.push_str(&format!(
             "elements not PLAYING or still changing:\n{}\nbus messages:\n{}",
             element_states(&self.pipeline),
@@ -943,6 +1180,7 @@ fn media_timeout_names_the_stage() {
         audio: Arc::default(),
         video: Arc::default(),
         bus_log: Arc::default(),
+        decoders: Decoders::default(),
     };
 
     let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -998,6 +1236,7 @@ fn the_report_carries_decodebin_state_changes() {
         audio: Arc::default(),
         video: Arc::default(),
         bus_log: Arc::default(),
+        decoders: Decoders::default(),
     };
 
     // Repeated, because the tests beside this one can push these lines out of
@@ -1067,6 +1306,85 @@ fn the_report_carries_bus_errors_and_warnings() {
             report
         );
     }
+}
+
+/// #1338: the report names what a decodebin's sink pad holds and how many
+/// buffers came before its caps, and a typefind error is reported with it.
+/// The decodebins are driven by hand, since the flake does not come on demand.
+/// Fails if `build_client` stops watching them or the report drops a field.
+#[test]
+#[serial_test::serial(whep_reconnect)]
+fn the_report_carries_decodebin_sink_pads_and_typefind_errors() {
+    if !available() || !common::plugins_available(&["whepsrc"]) {
+        return;
+    }
+    let client = build_client(&closed_port_url(), "whepsrc");
+
+    // A decodebin added as the block adds one, fed by a pad of the test.
+    let feed = |name: &str, caps: Option<gst::Caps>, buffers: usize| {
+        let decodebin = gst::ElementFactory::make("decodebin")
+            .name(name)
+            .property("async-handling", true)
+            .build()
+            .expect("decodebin");
+        client.pipeline.add(&decodebin).expect("add decodebin");
+        decodebin
+            .set_state(gst::State::Paused)
+            .expect("decodebin goes to PAUSED");
+        let src = gst::Pad::builder(gst::PadDirection::Src).build();
+        src.set_active(true).expect("activate the test pad");
+        src.link(&decodebin.static_pad("sink").expect("decodebin sink pad"))
+            .expect("link the test pad");
+        assert!(src.push_event(gst::event::StreamStart::new("guard-stream")));
+        if let Some(caps) = caps {
+            // Not asserted: nothing decodes these caps.
+            let _ = src.push_event(gst::event::Caps::new(&caps));
+        }
+        let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+        let _ = src.push_event(gst::event::Segment::new(&segment));
+        for _ in 0..buffers {
+            // No type can be told from these bytes.
+            let _ = src.push(gst::Buffer::from_mut_slice(vec![0x01u8; 4096]));
+        }
+        src
+    };
+
+    let untyped = feed("cli:video_decodebin_0_1", None, 2);
+    let caps = gst::Caps::builder("application/x-strom-test").build();
+    let _typed = feed("cli:decodebin_1", Some(caps), 1);
+    // Typefind has to decide now, and cannot: it posts the error.
+    let _ = untyped.push_event(gst::event::Eos::new());
+
+    let report = client.stage_report();
+    let untyped_lines: Vec<&str> = report
+        .lines()
+        .filter(|line| line.starts_with("cli:video_decodebin_0_1 sink pad:"))
+        .collect();
+    let typed_lines: Vec<&str> = report
+        .lines()
+        .filter(|line| line.starts_with("cli:decodebin_1 sink pad:"))
+        .collect();
+    for (lines, field) in [
+        (&untyped_lines, "stream-start guard-stream"),
+        (&untyped_lines, "caps none"),
+        (&untyped_lines, "segment "),
+        (&untyped_lines, "peer (no parent):"),
+        (&untyped_lines, "2 of 2 buffers before its first caps event"),
+        (&typed_lines, "caps application/x-strom-test"),
+        (&typed_lines, "0 of 1 buffers before its first caps event"),
+    ] {
+        assert!(
+            lines.iter().any(|line| line.contains(field)),
+            "report lacks {:?}:\n{}",
+            field,
+            report
+        );
+    }
+    assert!(
+        report.contains("at the typefind error of"),
+        "the typefind error was not reported:\n{}",
+        report
+    );
 }
 
 /// What is left of an element that should have been finalized, to name what
