@@ -14561,7 +14561,7 @@
           },
           "file": {
             "type": "string",
-            "description": "Playlist entry (path or URI)."
+            "description": "Playlist entry (path or URI). A stinger page's entry is its URL as\nconfigured, but a take reports it with possibly secret parts masked,\nso the two can differ, and the masked one is refused as a take's `file`."
           },
           "index": {
             "type": "integer",
