@@ -1885,10 +1885,36 @@ pub(crate) mod tests {
         );
         let play_rt = play_rt as u64;
         let end_rt = play_rt + (END - FIRST) * FRAME;
+        // (late ticks, misses) of the player so far.
+        let behind = || -> (u64, u64) {
+            tl.diagnostics()
+                .angles
+                .iter()
+                .fold((0, 0), |(l, m), a| (l + a.late_ticks, m + a.misses))
+        };
+        // Read one tick before play, to leave the cue out of the play window
+        // (#1775). The sink queues the pictures meanwhile.
+        let lead = (play_rt as i64 - FRAME as i64 - tl.now_rt()).max(0) as u64;
+        std::thread::sleep(std::time::Duration::from_nanos(lead));
+        let (late_before, misses_before) = behind();
+        // Ticks skipped in the window, told by the PTS jumping more than one
+        // frame: how many jumps, and the largest in frames.
+        let mut last_tick = play_rt - FRAME;
+        let mut jumps = 0;
+        let mut largest_jump = 0u64;
         let mut ticks = 0;
         let mut before = BASE + FIRST * FRAME;
         loop {
             let (pts, tai) = pull();
+            if pts >= play_rt {
+                // Cut at the end of the window.
+                let step = pts.min(end_rt).saturating_sub(last_tick) / FRAME;
+                if step > 1 {
+                    jumps += 1;
+                    largest_jump = largest_jump.max(step);
+                }
+                last_tick = pts;
+            }
             if pts >= end_rt {
                 break;
             }
@@ -1903,13 +1929,16 @@ pub(crate) mod tests {
             }
             before = tai;
         }
-        // Counted since the pipeline started, the cue before play included.
-        let angles = tl.diagnostics().angles;
-        let late_ticks: u64 = angles.iter().map(|a| a.late_ticks).sum();
-        let misses: u64 = angles.iter().map(|a| a.misses).sum();
+        // The totals are counted since the pipeline started, the cue before
+        // play included.
+        let (late_ticks, misses) = behind();
+        let late_in_window = late_ticks - late_before;
+        let misses_in_window = misses - misses_before;
         let seen = format!(
             "real-time playback, {case}: {ticks} of {} ticks seen, \
-             late_ticks={late_ticks}, misses={misses}",
+             late_ticks={late_ticks}, misses={misses}; in the play window: \
+             late_ticks={late_in_window}, misses={misses_in_window}, \
+             PTS jumps over one frame={jumps}, largest={largest_jump} frames",
             END - FIRST
         );
         // The macOS runner wakes the player late, and one late wake-up skips
