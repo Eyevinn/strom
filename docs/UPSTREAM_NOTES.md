@@ -976,13 +976,25 @@ workaround can go once we move past that version.
 ## Muxing
 
 ### `isofmp4mux` (gst-plugin-isobmff): `add_elst_info` subtracts with overflow on a clipped AAC buffer
-- **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin), with `gstreamer-rs` 0.25.3, on the `Build (macOS)` CI runner (GitHub-hosted, Homebrew GStreamer; version not read from the log). Not seen on `Check (Linux)`.
+- **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin), with `gstreamer-rs` 0.25.3, on the `Build (macOS)` CI runner (GitHub-hosted, Homebrew GStreamer; 1.28.10 in job 160364382907, not read for the earlier runs). Not seen on `Check (Linux)` (1.28.2 in job 160363333250).
 - **Symptom:** two muxer threads panic with `attempt to subtract with overflow` at `gstreamer-0.25.3/src/format/clock_time.rs:623`, from `add_elst_info` (`src/isobmff/fmp4mux/imp.rs:584`) <- `pop_buffer` (`:1008`) <- `queue_available_buffers` (`:1473`) <- `aggregate` (`:5133`). The aggregator then stops, nothing is recorded, and the Live Recorder cases time out. Measured: three of three PR runs (job 156224460862 and two others) panic the same way.
+
+  **Measured** muxer input, one run per platform on Strom commit c4451bee (macOS job 160364382907, Linux job 160363333250): audio buffer 0 into `isofmp4mux:sink_1` in `mp4_first_file_starts_at_the_earliest_track` (AAC-LC, 44100 Hz, mono).
+
+  | | macOS | Linux |
+  |---|---|---|
+  | PTS = DTS | 0:00:00.000287667 | 0:00:00.000423772 |
+  | duration | 0:00:00.023219954 | 0:00:00.023219954 |
+  | size | 196 | 302 |
+  | flags | `DISCONT` | `DISCONT` |
+  | `AudioClippingMeta` (start, end), `Default` format | 1275069150, 912488033 | none |
+
+  Also measured: audio buffers 1 and 2 carry no clipping meta on either platform; the video buffers logged in the mp4 and mkv cases carry none; on macOS, audio buffer 0 into `matroskamux` carries the same two numbers, and that case passed.
 - **Repro:** untested. Sketch: `audiotestsrc is-live=true ! audioconvert ! audioresample ! avenc_aac ! aacparse ! isofmp4mux` with a video pad, on macOS.
-- **Hint:** guess, from reading `add_elst_info` only (the input values were not logged). The function takes the buffer's `AudioClippingMeta` and, when the meta has an `end` value, computes `duration = buffer.end_pts - end` on `ClockTime`, which panics when `end` is larger than `end_pts`. For a clip in samples that is a duration to remove, not a position, so it looks like a mix-up of a trim length and a timestamp; it only underflows on a buffer whose end PTS is small, such as the first ones of a live stream. Why only macOS is not known: possibly the AAC encoder there (the existing skips in `live_recorder_test.rs` name FFmpeg 9.1 AAC, #1334) sets a clipping meta on a buffer that the Linux one does not. Strom feeds the muxer ordinary parsed AAC from `aacparse`; no Strom-side input fix is known.
-- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the two Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`. `backend/tests/it/vision_mixer_bframe_join_srt_test.rs`, all four cases (skipped on macOS CI; job 157210314302 shows the same panic and no file recorded).
+- **Hint:** guess, from reading `add_elst_info`. The function takes the buffer's `AudioClippingMeta` and, when the meta has an `end` value, computes `duration = buffer.end_pts - end` on `ClockTime`, which panics when `end` is larger than `end_pts`. For a clip in samples that is a duration to remove, not a position, so it looks like a mix-up of a trim length and a timestamp; it would underflow on any buffer whose end PTS is smaller than the clip, such as the first ones of a live stream. The measured `end` on macOS is far larger than any trim of one AAC frame, so the meta itself may be wrong too. A further guess: written as little-endian bytes, the two numbers are `DE 02 00 4C 61 76 63 36`, which looks like the start of an FFmpeg AAC fill element carrying "Lavc6", so the meta may hold payload bytes rather than a real trim. Which element attaches the meta is not established. Why only macOS is not known. No Strom-side input fix is known.
+- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the two Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`. `backend/tests/it/vision_mixer_bframe_join_srt_test.rs`, all four cases (skipped on macOS CI; job 157210314302 shows the same panic and no file recorded). `live_recorder_test::file_start_time::mp4_first_file_starts_at_the_earliest_track` is not skipped, and failed on macOS with this panic in job 160364382907.
 - **Upstream:** not searched, not reported.
-- **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases listed under **Tests** are skipped on macOS and run on Linux. A fix needs a patch to the fork (a decision on the pin) or the first PTS/DTS and the clipping meta logged on the macOS job.
+- **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases described under **Tests** as skipped on macOS run on Linux. `mp4_first_file_starts_at_the_earliest_track` and, where they run, the two Live Recorder cases of `recorder_codec_change_test` log the muxer's input (lines starting `#1571`).
 
 ### `isofmp4mux` (gst-plugin-isobmff): releasing a request pad mid-stream stops all output
 - **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin); one beta run of the Live Recorder, GStreamer version not read.
