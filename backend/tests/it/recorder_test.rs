@@ -1174,6 +1174,7 @@ mod splitmux_threading {
     /// to completion. Without its queue per leg the two `splitmuxsink` sink
     /// pads deadlock on that shared thread and this times out.
     #[test]
+    #[ignore = "flaky on Linux CI: timed out waiting for EOS, three times in 7 days, quarantined per Flaky CI digest #1812; tracked in #1439"]
     fn records_video_and_audio_from_a_single_demux_thread() {
         if !plugins_available() {
             return;
