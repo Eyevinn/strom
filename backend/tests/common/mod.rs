@@ -4,7 +4,7 @@
 //! test binary does not call from being reported as dead code.
 
 #[cfg(unix)]
-mod abort_trace;
+pub mod abort_trace;
 pub mod block;
 pub mod bounded;
 pub mod bus;
