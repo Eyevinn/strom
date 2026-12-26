@@ -72,7 +72,7 @@ const BLOCK_ID: &str = "whip";
 
 /// Skipping on a missing element passes green and guards nothing, so CI sets
 /// `STROM_REQUIRE_GST_PLUGINS=1` to turn a skip into a failure.
-const REQUIRED: &[&str] = &[
+pub(crate) const REQUIRED: &[&str] = &[
     "whipserversrc",
     "webrtcbin",
     "nicesrc",
@@ -206,7 +206,7 @@ async fn video_in_an_unsupported_codec_is_refused_and_the_slot_freed() {
 }
 
 /// Elements the publisher and the decoded output need on top of [`REQUIRED`].
-const REQUIRED_FOR_MEDIA: &[&str] = &[
+pub(crate) const REQUIRED_FOR_MEDIA: &[&str] = &[
     "videotestsrc",
     "x264enc",
     "h264parse",
@@ -1866,7 +1866,7 @@ async fn offer_vp8_too(tap: Arc<Tap>, request: Request<Body>, next: Next) -> Res
 }
 
 /// Await `future`, or fail naming it.
-async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
+pub(crate) async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), future)
         .await
         .unwrap_or_else(|_| panic!("{what} did not finish within 30 s"))
@@ -1900,7 +1900,7 @@ fn start_publisher(url: &str, stages: &Stages) -> gst::Pipeline {
 }
 
 /// [`whip_flow`] with decoding on and its video going into a `fakesink`.
-fn decoding_flow(endpoint_id: &str) -> Flow {
+pub(crate) fn decoding_flow(endpoint_id: &str) -> Flow {
     let mut flow = whip_flow(endpoint_id);
     flow.blocks[0]
         .properties

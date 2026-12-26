@@ -24,6 +24,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 - WHIP Input: a guest whose audio stops while their video keeps arriving is now reported in block health as `whip_medium`, `audio` / `publisher_stopped`. The seat is not taken away.
 
 ### Fixed
+- WHIP Input: a session's video no longer stops for good when the publisher's stream makes the receiver open a second RTP payload type that nothing reads, such as a RED packet (#1730)
 - Audio Encoder: AAC encoded with `faac`, which the block picks on macOS with Homebrew's GStreamer, is no longer late by the encoder delay. The block now moves its output 1024 samples earlier (21.3 ms at 48 kHz, 23.2 ms at 44.1 kHz), as it already does for `voaacenc` and `fdkaacenc` (#1747)
 - WHIP Input: a publisher session that never delivers any media its endpoint takes (nothing at all, or only video to an audio-only endpoint, or only audio to a video-only one) is now ended 45 s after it is created, and its slot freed. Before, it held the slot until the WebRTC connection failed. `WhipSessionEnded` reports it as `idle_reaped`. Sessions that have sent media, and takeover by a new client, behave as before (#1037)
 - Video Encoder: the block's rate control (CBR, VBR, CQP) is now applied to the Intel Quick Sync encoders, on Windows and Linux. Before, they kept the element's default whatever the block asked for. A mode the element does not list is logged and left at the default (#1719)
