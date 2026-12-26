@@ -297,7 +297,11 @@ fn median(v: &mut [Duration]) -> Duration {
     v[v.len() / 2]
 }
 
+// `serial(gl)` is the GPU twin's key: the CPU run creates no GL context, but its
+// cut latencies are compared against a one-frame allowance, so the two runs do
+// not share the runner (#1485).
 #[test]
+#[serial_test::serial(gl)]
 fn a_hidden_input_is_not_processed_and_a_cut_to_it_is_as_fast() {
     run(Some("cpu"));
 }
