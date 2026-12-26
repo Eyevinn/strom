@@ -892,6 +892,33 @@ workaround can go once we move past that version.
 
 ## Data flow
 
+### `whipserversrc` (webrtcsrc): a second `webrtcbin` source pad is left unlinked and stops the video
+- **Seen on:** gst-plugin-webrtc 0.15.4 (statically linked) on Strom's Linux CI, GStreamer
+  1.28. The same test has delivered no frames at all on macOS once; that log has not been tied
+  to this.
+- **Symptom:** decoded video from a `whipclientsink` publisher stops for good after 4 to 6
+  frames. Measured: a RED packet (payload type 96, next to H.264 on 97) reaches the session's
+  `rtpptdemux`, `webrtcbin` adds a second source pad `src_1`, nothing links it
+  (`whipserversrc` exposes `video_0` only), and its last flow result is `not-linked`. In the
+  same millisecond `rtpjitterbuffer` stops pushing; about 30 ms later `nicesrc` stops reading
+  and the socket's receive queue fills. ICE and DTLS stay connected and nothing is posted on
+  the bus. Cycles without a RED pad passed.
+- **Repro:** not possible with `gst-launch-1.0`; the test below puts the RED payload type on one
+  H.264 packet of a live session.
+- **Hint:** `rtpptdemux` returns its pad's flow return as it is (`gst_rtp_pt_demux_chain`, read
+  at 1.28.2), and `webrtcsrc`'s `handle_webrtc_src_pad` adds a ghost pad with no target for a
+  pad it has no source pad for ("Unused webrtcbin pad", read at 0.15.4). Guess: the
+  jitterbuffer's task pauses on the `not-linked` (source not read). Not known: how a RED packet
+  gets past `rtpreddec` in the runs that failed, and whether other publishers send one that
+  does.
+- **Tests:** `a_webrtcbin_pad_nobody_exposes_does_not_stop_the_video` in
+  `whip_input_unused_pad_test.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1730](https://github.com/Eyevinn/strom/issues/1730). Workaround: WHIP Input
+  drains a session `webrtcbin` source pad that is still unlinked after `webrtcsrc` has handled
+  it (`blocks/builtin/whip/input/unlinked_pad_drain.rs`). WHEP Input also builds on `webrtcsrc`
+  and has not been checked.
+
 ### `GstAggregator` stops on `not-negotiated` without posting to the bus
 - **Seen on:** GStreamer 1.28.8 (macOS, Homebrew).
 - **Symptom:** after a downstream `not-negotiated`, the aggregator pauses its source pad
