@@ -21,6 +21,7 @@ use strom_types::stinger::{
 use strom_types::PropertyValue;
 
 use super::{ClipPlan, FrameGrid};
+use crate::blocks::builtin::html_input;
 use crate::redact;
 
 /// How soon after a take a page's first frame must arrive to be trusted as
@@ -46,6 +47,19 @@ pub fn take_fragment(token: u64) -> String {
     format!("{TAKE_FRAGMENT_PREFIX}{token}")
 }
 
+/// A page URL fit for errors, events and log lines.
+///
+/// A bare address is a page URL too ([`html_input::normalize_url`] reads it as
+/// `https://`), and [`redact::url`] keeps most text without a scheme as it is.
+/// So the URL is normalised first, and masked whole if that gives no
+/// `scheme://` URL (a `data:` URL, or one the block would refuse).
+pub(crate) fn redact_page_url(url: &str) -> String {
+    match html_input::normalize_url(url) {
+        Ok(url) if url.contains("://") => redact::url(&url),
+        _ => redact::MASK.to_string(),
+    }
+}
+
 /// A stinger page's URL cannot carry a fragment of its own: a take replaces
 /// it, which would move a page that routes by its fragment off its route.
 /// The fragment an earlier take set is the take's own, not the page's.
@@ -58,7 +72,7 @@ pub fn check_page_url(url: &str) -> Result<(), String> {
             Err(format!(
                 "a stinger page's URL cannot have a #fragment ('{}' has one): a take sets \
                  the fragment to trigger the page",
-                redact::url(url)
+                redact_page_url(url)
             ))
         }
         _ => Ok(()),

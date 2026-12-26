@@ -22,11 +22,10 @@ use super::{
 };
 use crate::blocks::builtin::html_input;
 use crate::gst::pipeline::PipelineError;
-use crate::redact;
 use crate::stinger::web::{
-    check_page_url, take_fragment, web_first_output_frame, WebAnchor, WebStart, WebStingerSettings,
-    PAGE_FIRST_FRAME_DELAY_FIXED_RATE, PAGE_FIRST_FRAME_DELAY_PAINTED, PAGE_FIRST_FRAME_GRACE,
-    VARIABLE_RATE_PROPERTY,
+    check_page_url, redact_page_url, take_fragment, web_first_output_frame, WebAnchor, WebStart,
+    WebStingerSettings, PAGE_FIRST_FRAME_DELAY_FIXED_RATE, PAGE_FIRST_FRAME_DELAY_PAINTED,
+    PAGE_FIRST_FRAME_GRACE, VARIABLE_RATE_PROPERTY,
 };
 use crate::stinger::FrameGrid;
 
@@ -89,8 +88,8 @@ impl PageContext {
             // A page URL can carry a token, in its path too.
             Some(want) if want != self.configured_url() => Err(PipelineError::Conflict(format!(
                 "the stinger page is now '{}', not '{}' (parts that may hold a secret are not shown)",
-                redact::url(&self.configured_url()),
-                redact::url(want)
+                redact_page_url(&self.configured_url()),
+                redact_page_url(want)
             ))),
             _ => Ok(()),
         }
@@ -416,7 +415,7 @@ impl AppState {
                     index: 0,
                     // The URL can carry a token, and this goes into the
                     // take's response, report, events and log lines.
-                    file: redact::url(&base),
+                    file: redact_page_url(&base),
                     plan,
                     take,
                     watch,
@@ -489,6 +488,31 @@ mod tests {
             "{message}"
         );
         for secret in ["pw-secret", "new-secret", "old-secret", "frag-secret"] {
+            assert!(!message.contains(secret), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_take_of_a_replaced_bare_address_shows_neither_urls_secrets() {
+        let page = PageContext {
+            source_block_id: "page-input".to_string(),
+            properties: HashMap::from([(
+                "url".to_string(),
+                PropertyValue::String("example.com/new-secret/page.html".to_string()),
+            )]),
+            preroll_ms: 0,
+            matte_supported: false,
+        };
+        let err = page
+            .check_take(None, Some("example.com/old-secret/page.html#frag-secret"))
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("'https://example.com/***'"), "{message}");
+        assert!(
+            message.contains("'https://example.com/***#***'"),
+            "{message}"
+        );
+        for secret in ["new-secret", "old-secret", "frag-secret"] {
             assert!(!message.contains(secret), "{message}");
         }
     }

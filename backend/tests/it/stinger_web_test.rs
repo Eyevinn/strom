@@ -508,6 +508,27 @@ fn a_refused_page_url_shows_no_secret_from_its_path() {
     assert!(!err.contains("secret"), "{err}");
 }
 
+/// A bare address is a page URL too, and is masked like one with a scheme.
+#[test]
+#[serial_test::serial(gl)]
+fn a_refused_bare_page_address_shows_no_secret() {
+    gst::init().unwrap();
+    let err = strom::stinger::web::check_page_url(
+        "example.com/path-secret/page.html#access_token=frag-secret",
+    )
+    .expect_err("a URL with a fragment is refused");
+    assert!(
+        err.contains("('https://example.com/***#***' has one)"),
+        "{err}"
+    );
+    assert!(!err.contains("secret"), "{err}");
+    // No `scheme://` URL to mask by parts: nothing of it is shown.
+    let err = strom::stinger::web::check_page_url("data:text/html,path-secret#frag-secret")
+        .expect_err("a URL with a fragment is refused");
+    assert!(err.contains("('***' has one)"), "{err}");
+    assert!(!err.contains("secret"), "{err}");
+}
+
 /// A page URL can carry a token, and a take's `file` goes into the response,
 /// the report and two events that the event log prints.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
