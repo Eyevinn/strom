@@ -54,7 +54,7 @@ const GST_SRT_MODES: &[&str] = &["caller", "listener", "rendezvous"];
 /// `gst_srt_object_set_uri` handles itself and its `srt_options` table
 /// (identical in 1.22 and 1.28). Used to name the right spelling when a key
 /// differs from one of them only in case.
-const GST_SRT_URI_KEYS: &[&str] = &[
+pub(crate) const GST_SRT_URI_KEYS: &[&str] = &[
     "mode",
     "localaddress",
     "localport",
