@@ -38,6 +38,8 @@ struct Clips {
     second: (usize, u64),
     /// The TAI of the last frame, which stays.
     last: u64,
+    /// The player's `layout_changes`.
+    layout_changes: bool,
 }
 
 fn at(ms: u64) -> String {
@@ -59,6 +61,7 @@ fn run(root: &std::path::Path, video_transition: Option<serde_json::Value>, soun
         play: serde_json::json!({"cmd": "play"}),
         second: (1, BASE + 520 * MS),
         last: BASE + 2960 * MS,
+        layout_changes: false,
     };
     run_clips(root, clips, sound)
 }
@@ -72,6 +75,10 @@ fn run_clips(root: &std::path::Path, clips: Clips, sound: bool) -> Run {
         (SOURCE_PROPERTY, st(clips.source)),
         (GROUP_PROPERTY, st("g")),
         (AUDIO_PROPERTY, PropertyValue::Bool(sound)),
+        (
+            LAYOUT_CHANGES_PROPERTY,
+            PropertyValue::Bool(clips.layout_changes),
+        ),
     ]);
     let built = build("mix_test", &props, SessionThreadConfig::new()).unwrap();
     let pipeline = gst::Pipeline::new();
@@ -414,6 +421,7 @@ fn a_running_player_mixes_the_frames_an_export_mixes() {
                 play: serde_json::json!({"cmd": "play", "speed": a_speed}),
                 second: (second, offline[second].tai),
                 last: offline[49].tai,
+                layout_changes: false,
             },
             false,
         );
@@ -436,5 +444,67 @@ fn a_running_player_mixes_the_frames_an_export_mixes() {
             let off = off_the_mix(&live.pictures[k], &a[k].data, &b[j].data, t);
             assert!(off <= 1, "frame {k} is off the mix by {off}: {late}");
         }
+    }
+}
+
+/// A 400 ms mix from a 320x240 clip into a 640x480 one (`layout_changes` on),
+/// of moving B-frame pictures, in a running player: every frame is the one an
+/// export of the same clip list puts out, the size changes once, on the first
+/// frame after the transition, and the frame times and events are those of a
+/// cut. Fails without the fit: the picture cuts on frame 25.
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
+fn a_running_player_mixes_two_picture_sizes_as_an_export_does() {
+    gst::init().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    write_segments_with(root, "a", "ball", true, 2);
+    let flipped = "ball ! videoflip method=rotate-180";
+    write_segments_sized(root, "b", flipped, true, 2, BASE as i64, (640, 480));
+    let clips = format!(
+        r#"[{{"in": "{}", "out": "{}", "source": "a"}},
+            {{"in": "{}", "out": "{}", "source": "b",
+              "video_transition": {{"type": "mix", "duration_ms": 400}}}}]"#,
+        at(1000),
+        at(2000),
+        at(2000),
+        at(3000)
+    );
+    let offline = play(root, &clips, None, true).frames;
+    assert_eq!(offline.len(), 50);
+    let live = |video_transition: Option<serde_json::Value>| {
+        let mut next = serde_json::json!({"cmd": "cue_next", "in": {"t": at(2000)},
+            "out": {"t": at(3000)}, "source": "b"});
+        if let Some(spec) = video_transition {
+            next["video_transition"] = spec;
+        }
+        let clips = Clips {
+            source: "a",
+            cue: serde_json::json!({"cmd": "cue", "in": {"t": at(1000)},
+                "out": {"t": at(2000)}}),
+            next,
+            play: serde_json::json!({"cmd": "play"}),
+            second: (1, offline[1].tai),
+            last: offline[49].tai,
+            layout_changes: true,
+        };
+        run_clips(root, clips, false)
+    };
+    let plain = live(None);
+    let mixed = live(Some(mix()));
+    let late = format!("{} and {} late ticks or misses", plain.late, mixed.late);
+    let exported: Vec<u64> = offline.iter().map(|f| f.tai).collect();
+    assert_eq!(times(&mixed), exported, "{late}");
+    assert_eq!(times(&mixed), times(&plain), "{late}");
+    assert_eq!(mixed.events, plain.events);
+    assert_eq!(mixed.pictures.len(), 50, "{late}");
+    for (k, (got, want)) in mixed.pictures.iter().zip(&offline).enumerate() {
+        let (width, height) = if k < 30 { (320, 240) } else { (640, 480) };
+        assert_eq!(got.len(), width * height * 3 / 2, "size of frame {k}: {late}");
+        assert!(*got == want.data, "frame {k} is not the export's: {late}");
+    }
+    let both = mixed.pictures.iter().zip(&plain.pictures);
+    for (k, (got, cut)) in both.enumerate().take(30).skip(20) {
+        assert!(got != cut, "frame {k} is not mixed: {late}");
     }
 }

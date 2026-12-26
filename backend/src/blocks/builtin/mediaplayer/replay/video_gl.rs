@@ -325,6 +325,11 @@ impl GlFitter {
         &self.from == from && &self.to == to
     }
 
+    /// The caps this fitter takes pictures from and into.
+    pub fn caps(&self) -> (gst::Caps, gst::Caps) {
+        (self.from.clone(), self.to.clone())
+    }
+
     /// `picture` fitted.
     pub fn fit(&mut self, picture: &gst::Buffer) -> Result<gst::Buffer, String> {
         push(&self.pipeline, &self.source, picture, self.frames)?;

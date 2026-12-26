@@ -11,7 +11,7 @@
 //! Where the two clips differ in picture size only, the output stays in the
 //! outgoing clip's layout for the whole transition and the incoming pictures
 //! are fitted into it, so the size changes once, on the first frame after the
-//! transition.
+//! transition. Playback does the same ([`super::live_video`]).
 
 use super::transitions::{clip_ticks, EdgeSource, PREROLL_LIST_NS};
 use super::*;
@@ -43,12 +43,11 @@ pub(super) struct VideoShaper {
 /// the export does not show on that frame.
 struct VideoJoin {
     window: Window,
-    other: HashMap<i64, gst::Buffer>,
-    outgoing_caps: gst::Caps,
-    incoming_caps: gst::Caps,
-    /// The two differ in picture size: the incoming pictures are fitted into
-    /// the outgoing layout, which the output keeps for the window.
-    fit: bool,
+    /// Per output frame, the picture and the caps it decoded to.
+    other: HashMap<i64, (gst::Buffer, gst::Caps)>,
+    /// The outgoing clip's layout on the first frame of the window, which the
+    /// output keeps for the whole window.
+    held: gst::Caps,
 }
 
 /// The decoded pictures of a source around an instant.
@@ -58,7 +57,9 @@ pub(super) struct Pictures {
     pub(super) frames: BTreeMap<i64, gst::Buffer>,
     /// The recorded ranges, in audio samples of source time.
     pub(super) recorded: Vec<(i64, i64)>,
-    pub(super) caps: Option<gst::Caps>,
+    /// The caps each segment decoded to, by the source time of its first
+    /// picture: a source may change layout from one segment to the next.
+    pub(super) layouts: BTreeMap<i64, gst::Caps>,
 }
 
 impl Pictures {
@@ -71,6 +72,15 @@ impl Pictures {
             .map(|(_, b)| b.clone())
     }
 
+    /// The caps of the picture [`Self::at`] gives for `t`.
+    pub(super) fn caps_at(&self, t: i64) -> Option<gst::Caps> {
+        self.layouts
+            .range(..=t)
+            .next_back()
+            .or_else(|| self.layouts.iter().next())
+            .map(|(_, c)| c.clone())
+    }
+
     /// The whole output frames of `step_ns` of source time there are media
     /// for, after `at` (`after`) or before it.
     pub(super) fn media_frames(&self, at: i64, after: bool, step_ns: f64) -> i64 {
@@ -81,13 +91,12 @@ impl Pictures {
 
 impl VideoShaper {
     /// The layout the output is held in on frame `k`, when that frame is in
-    /// a transition between two picture sizes.
+    /// a transition.
     pub(super) fn layout(&self, k: i64) -> Option<&gst::Caps> {
         self.joins
             .iter()
             .find(|j| j.window.composite(k).is_some())
-            .filter(|j| j.fit)
-            .map(|j| &j.outgoing_caps)
+            .map(|j| &j.held)
     }
 
     /// The picture of output frame `k`, in `caps`, of which `shown` (in
@@ -112,13 +121,8 @@ impl VideoShaper {
         }
         let shown = fit_picture(&mut self.fitter, player, shown_caps, caps, shown).map_err(Some)?;
         let incoming_shown = join.is_some_and(|j| k >= j.window.boundary);
-        let other = match join.and_then(|j| j.other.get(&k).map(|b| (j, b))) {
-            Some((j, b)) => {
-                let from = if incoming_shown {
-                    &j.outgoing_caps
-                } else {
-                    &j.incoming_caps
-                };
+        let other = match join.and_then(|j| j.other.get(&k)) {
+            Some((b, from)) => {
                 Some(fit_picture(&mut self.fitter, player, from, caps, b).map_err(Some)?)
             }
             None => None,
@@ -163,6 +167,12 @@ fn fittable(a: &gst::Caps, b: &gst::Caps) -> bool {
         })
     };
     caps_memory(a) == caps_memory(b) && progressive_nv12(a) && progressive_nv12(b)
+}
+
+/// Whether pictures in `caps` can be shown in the layout `held`: as they are,
+/// or fitted into it.
+pub(super) fn fits_into(held: &gst::Caps, caps: &gst::Caps) -> bool {
+    same_layout(held, caps) || fittable(held, caps)
 }
 
 /// `picture`, in `from`, as a picture in the layout of `to`: itself when it
@@ -325,15 +335,6 @@ impl ReplayPlayer {
                 (on, od),
             )
             .map_err(|e| e.map(fail(n + 1)))?;
-        // Pictures that differ in more than their size are not blended: a
-        // cut.
-        let (Some(outgoing_caps), Some(incoming_caps)) = (&after.caps, &before.caps) else {
-            return Ok(());
-        };
-        let fit = !same_layout(outgoing_caps, incoming_caps);
-        if fit && !fittable(outgoing_caps, incoming_caps) {
-            return Ok(());
-        }
         let next_len = match (in_point_tai(&next.clip), out_point_tai(&next.clip)) {
             (Some(a), Some(b)) => clip_ticks((b - a).max(1), next.clip.speed, end, on, od),
             _ => return Ok(()),
@@ -347,6 +348,19 @@ impl ReplayPlayer {
         let Some(window) = Window::new(spec, end, room, (on, od)) else {
             return Ok(());
         };
+        // The output keeps the layout the outgoing clip has on the first
+        // frame of the transition. Pictures that differ from it in more than
+        // their size are not blended: a cut.
+        let run = tick_rt(end, on, od) - tick_rt(window.start, on, od);
+        let back = ((applied.speed * run as f64).round() as i64).max(1);
+        let (Some(held), Some(incoming_caps)) =
+            (after.caps_at(out_at - back), before.caps_at(in_at))
+        else {
+            return Ok(());
+        };
+        if !fits_into(&held, &incoming_caps) {
+            return Ok(());
+        }
         let mut other = HashMap::new();
         for f in window.start..window.end {
             let Some(op) = window.composite(f) else {
@@ -356,20 +370,24 @@ impl ReplayPlayer {
             if op.blend.is_none() && op.incoming == incoming_shown {
                 continue;
             }
-            let picture = if incoming_shown {
+            let (pictures, at) = if incoming_shown {
                 // The outgoing clip goes on past its Out, on the cursor it
                 // had.
                 let run = tick_rt(f, on, od) - tick_rt(k, on, od);
                 let t = applied.tai + (applied.speed * run as f64).round() as i64;
-                after.at(t - out_offset)
+                (&after, t - out_offset)
             } else {
                 let run = tick_rt(end, on, od) - tick_rt(f, on, od);
-                before.at(in_at - (next.clip.speed * run as f64).round() as i64)
+                let t = in_at - (next.clip.speed * run as f64).round() as i64;
+                (&before, t)
             };
-            let Some(picture) = picture else {
+            let (Some(picture), Some(caps)) = (pictures.at(at), pictures.caps_at(at)) else {
                 return Ok(());
             };
-            other.insert(f, picture);
+            if !fits_into(&held, &caps) {
+                return Ok(());
+            }
+            other.insert(f, (picture, caps));
         }
         debug!(
             "Replay {}: video transition into clip {}: boundary at frame {}, {:?}",
@@ -382,9 +400,7 @@ impl ReplayPlayer {
         shaper.joins.push(VideoJoin {
             window,
             other,
-            outgoing_caps: outgoing_caps.clone(),
-            incoming_caps: incoming_caps.clone(),
-            fit,
+            held,
         });
         Ok(())
     }
@@ -409,7 +425,7 @@ impl ReplayPlayer {
         let mut pictures = Pictures {
             frames: BTreeMap::new(),
             recorded: Vec::new(),
-            caps: None,
+            layouts: BTreeMap::new(),
         };
         for seg in segs.iter().filter(|s| s.end_ns > lo && s.start_ns < hi) {
             if !self.alive() {
@@ -431,13 +447,14 @@ impl ReplayPlayer {
             let Some(grid) = FrameGrid::new(n, d, seg.first_sample_tai()) else {
                 continue;
             };
-            pictures
-                .frames
-                .extend(map_to_grid(seg, &grid, decoded.frames, decoded.first_pts));
+            let frames = map_to_grid(seg, &grid, decoded.frames, decoded.first_pts);
+            if let Some((first, _)) = frames.first() {
+                pictures.layouts.insert(*first, decoded.caps);
+            }
+            pictures.frames.extend(frames);
             pictures
                 .recorded
                 .push((audio::sample_of(seg.start_ns), audio::sample_of(seg.end_ns)));
-            pictures.caps = Some(decoded.caps);
         }
         Ok(pictures)
     }
