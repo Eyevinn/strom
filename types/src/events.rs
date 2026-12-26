@@ -251,7 +251,8 @@ pub enum StromEvent {
         /// Whether the block is passing data or has stopped
         status: BlockHealthStatus,
         /// Element and pad whose task stopped, the WHIP slot that stalled, or
-        /// both ends of a link that never formed; None when the block recovered
+        /// the link that never formed (only its source where Strom inserted a
+        /// tee); None when the block recovered
         detail: Option<String>,
         /// Structured reasons for the failure; empty when the block recovered
         /// or the failure has none. See `BlockHealth::causes`.

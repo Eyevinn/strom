@@ -591,8 +591,8 @@ pub struct BlockHealth {
     /// Whether the block's element chain is running or has stopped.
     pub status: BlockHealthStatus,
     /// Human-readable detail naming the element and pad whose task stopped,
-    /// the WHIP slot that stalled, or both ends of a link that never formed.
-    /// `None` when the block is healthy.
+    /// the WHIP slot that stalled, or the link that never formed (only its
+    /// source where Strom inserted a tee). `None` when the block is healthy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// What failed, for a client that acts on the failure instead of showing

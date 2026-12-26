@@ -1226,4 +1226,36 @@ mod repeated_link_tests {
             "the line must name both ends:\n{logs}"
         );
     }
+
+    /// Link ends are client-chosen ids, so the line that names a dropped link
+    /// masks a secret in either end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drop_repeated_links_logs_no_secret_from_either_end() {
+        gst::init().unwrap();
+        let mut flow = Flow::new("repeated link secret test");
+        flow.elements = vec![element("out", "fakesink")];
+        let manager = PipelineManager::new(
+            &flow,
+            EventBroadcaster::default(),
+            &BlockRegistry::new("test_blocks.json"),
+            vec!["stun:stun.l.google.com:19302".to_string()],
+            "all".to_string(),
+            None,
+            std::path::PathBuf::from("./media"),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
+        )
+        .expect("pipeline should build");
+        let secret = link("passphrase=hunter2:src", "token=hunter2:sink");
+
+        let (logs, _guard) = crate::redact::test_logs::capture();
+        manager.drop_repeated_links(&[secret.clone(), secret]);
+
+        let logs = logs.text();
+        assert!(
+            logs.contains("Dropping repeated link"),
+            "the repeat must be dropped and logged:\n{logs}"
+        );
+        crate::redact::test_logs::assert_no_secret(&logs);
+    }
 }
