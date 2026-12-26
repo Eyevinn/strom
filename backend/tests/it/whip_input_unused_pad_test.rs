@@ -90,8 +90,7 @@ fn divert_one_packet(session: &gst::Pipeline, cycle: &Arc<Cycle>, h264: u8, red:
             let is_h264 = buffer
                 .map_readable()
                 .is_ok_and(|map| map.len() > 1 && map[1] & 0x7f == h264);
-            if !is_h264
-                || cycle.h264_packets.fetch_add(1, Ordering::Relaxed) + 1 < DIVERTED_PACKET
+            if !is_h264 || cycle.h264_packets.fetch_add(1, Ordering::Relaxed) + 1 < DIVERTED_PACKET
             {
                 return gst::PadProbeReturn::Ok;
             }
