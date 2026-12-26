@@ -3487,10 +3487,25 @@ pub(crate) mod tests {
         root: &std::path::Path,
         dir: &str,
         hz: u32,
+        size: (u32, u32),
+        shape: (u32, u64),
+        missing: &[(usize, std::ops::Range<u64>)],
+        volume: f64,
+    ) -> Option<()> {
+        write_av_segments_pattern(root, dir, hz, size, shape, missing, volume, "smpte")
+    }
+
+    /// The same of videotestsrc `pattern`.
+    #[allow(clippy::too_many_arguments)]
+    fn write_av_segments_pattern(
+        root: &std::path::Path,
+        dir: &str,
+        hz: u32,
         (width, height): (u32, u32),
         (fps, secs): (u32, u64),
         missing: &[(usize, std::ops::Range<u64>)],
         volume: f64,
+        pattern: &str,
     ) -> Option<()> {
         const BASE: i64 = 1_800_000_000_000_000_000;
         let per_segment = u64::from(fps) * secs;
@@ -3524,7 +3539,7 @@ pub(crate) mod tests {
         let mut video = Vec::new();
         for i in 0..4usize {
             let p = gst::parse::launch(&format!(
-                "videotestsrc name=src num-buffers={per_segment} ! \
+                "videotestsrc name=src pattern={pattern} num-buffers={per_segment} ! \
                  video/x-raw,width={width},height={height},framerate={fps}/1 ! \
                  x264enc bframes=2 key-int-max={per_segment} \
                  option-string=\"keyint={per_segment}:min-keyint={per_segment}:scenecut=0\" ! \
