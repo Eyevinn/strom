@@ -7277,7 +7277,7 @@
               "string",
               "null"
             ],
-            "description": "Human-readable detail naming the element and pad whose task stopped,\nor the WHIP slot that stalled. `None` when the block is healthy."
+            "description": "Human-readable detail naming the element and pad whose task stopped,\nthe WHIP slot that stalled, or the link that never formed (only its\nsource where Strom inserted a tee). `None` when the block is healthy."
           },
           "status": {
             "$ref": "#/components/schemas/BlockHealthStatus",
@@ -16168,7 +16168,7 @@
           },
           {
             "type": "object",
-            "description": "A block stopped passing data, or resumed: a pad task in its element\nchain stopped, or a WHIP Input slot stopped producing usable media.\n\nEmitted on a change of status, and on a change of `causes` while the\nblock stays failed; not on every health poll.",
+            "description": "A block stopped passing data, or resumed: a pad task in its element\nchain stopped, a WHIP Input slot stopped producing usable media, or a\nlink from the block never formed.\n\nEmitted on a change of status, and on a change of `causes` while the\nblock stays failed; not on every health poll.",
             "required": [
               "data",
               "type"
@@ -16176,7 +16176,7 @@
             "properties": {
               "data": {
                 "type": "object",
-                "description": "A block stopped passing data, or resumed: a pad task in its element\nchain stopped, or a WHIP Input slot stopped producing usable media.\n\nEmitted on a change of status, and on a change of `causes` while the\nblock stays failed; not on every health poll.",
+                "description": "A block stopped passing data, or resumed: a pad task in its element\nchain stopped, a WHIP Input slot stopped producing usable media, or a\nlink from the block never formed.\n\nEmitted on a change of status, and on a change of `causes` while the\nblock stays failed; not on every health poll.",
                 "required": [
                   "flow_id",
                   "block_id",
@@ -16199,7 +16199,7 @@
                       "string",
                       "null"
                     ],
-                    "description": "Element and pad whose task stopped, or the WHIP slot that stalled;\nNone when the block recovered"
+                    "description": "Element and pad whose task stopped, the WHIP slot that stalled, or\nthe link that never formed (only its source where Strom inserted a\ntee); None when the block recovered"
                   },
                   "flow_id": {
                     "type": "string",

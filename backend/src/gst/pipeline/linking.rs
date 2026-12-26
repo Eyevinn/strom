@@ -1,4 +1,5 @@
 use super::{GuardedLinks, PipelineError, PipelineManager, ProcessedLinks};
+use crate::redact;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use strom_types::element::ElementPadRef;
@@ -103,7 +104,17 @@ impl PipelineManager {
         let mut seen = std::collections::HashSet::new();
         links
             .iter()
-            .filter(|l| seen.insert((l.from.as_str(), l.to.as_str())) || !names_one_pad(l))
+            .filter(|l| {
+                let keep = seen.insert((l.from.as_str(), l.to.as_str())) || !names_one_pad(l);
+                if !keep {
+                    info!(
+                        "Dropping repeated link: {} -> {}",
+                        redact::text(&l.from),
+                        redact::text(&l.to)
+                    );
+                }
+                keep
+            })
             .cloned()
             .collect()
     }
@@ -1127,5 +1138,124 @@ mod guard_tests {
             out.contain_flushing,
             vec!["rec:mixer_out_guard_0", "mon:mixer_out_guard_1"]
         );
+    }
+}
+
+#[cfg(test)]
+mod repeated_link_tests {
+    use super::*;
+    use crate::blocks::BlockRegistry;
+    use crate::events::EventBroadcaster;
+    use std::collections::HashMap;
+    use strom_types::{Element, Flow};
+
+    fn element(id: &str, element_type: &str) -> Element {
+        Element {
+            id: id.to_string(),
+            element_type: element_type.to_string(),
+            properties: HashMap::new(),
+            pad_properties: HashMap::new(),
+            position: (0.0, 0.0),
+        }
+    }
+
+    fn link(from: &str, to: &str) -> Link {
+        Link {
+            from: from.to_string(),
+            to: to.to_string(),
+        }
+    }
+
+    /// Only an exact repeat into one named sink pad is dropped, and each
+    /// dropped link is logged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drop_repeated_links_drops_and_logs_only_repeats_into_a_named_pad() {
+        gst::init().unwrap();
+        let mut flow = Flow::new("repeated link test");
+        flow.elements = vec![
+            element("mix", "audiomixer"),
+            element("ts", "mpegtsmux"),
+            element("out", "fakesink"),
+        ];
+        let manager = PipelineManager::new(
+            &flow,
+            EventBroadcaster::default(),
+            &BlockRegistry::new("test_blocks.json"),
+            vec!["stun:stun.l.google.com:19302".to_string()],
+            "all".to_string(),
+            None,
+            std::path::PathBuf::from("./media"),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
+        )
+        .expect("pipeline should build");
+
+        let named = link("a:src", "out:sink");
+        let kept_repeats = [
+            // No sink pad named.
+            link("b:src", "mix"),
+            // A request pad template.
+            link("c:src", "mix:sink_%u"),
+            // An element whose pad name is not used.
+            link("d:src", "ts:sink_65"),
+        ];
+        let mut links = vec![named.clone(), named.clone()];
+        let mut expected = vec![("a:src", "out:sink")];
+        for repeat in &kept_repeats {
+            links.extend([repeat.clone(), repeat.clone()]);
+            expected.extend([(repeat.from.as_str(), repeat.to.as_str()); 2]);
+        }
+
+        let (logs, _guard) = crate::redact::test_logs::capture();
+        let kept = manager.drop_repeated_links(&links);
+
+        let kept: Vec<(&str, &str)> = kept
+            .iter()
+            .map(|l| (l.from.as_str(), l.to.as_str()))
+            .collect();
+        assert_eq!(kept, expected);
+
+        let logs = logs.text();
+        let dropped: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("Dropping repeated link"))
+            .collect();
+        assert_eq!(dropped.len(), 1, "one link is dropped:\n{logs}");
+        assert!(
+            dropped[0].contains("Dropping repeated link: a:src -> out:sink"),
+            "the line must name both ends:\n{logs}"
+        );
+    }
+
+    /// Link ends are client-chosen ids, so the line that names a dropped link
+    /// masks a secret in either end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drop_repeated_links_logs_no_secret_from_either_end() {
+        gst::init().unwrap();
+        let mut flow = Flow::new("repeated link secret test");
+        flow.elements = vec![element("out", "fakesink")];
+        let manager = PipelineManager::new(
+            &flow,
+            EventBroadcaster::default(),
+            &BlockRegistry::new("test_blocks.json"),
+            vec!["stun:stun.l.google.com:19302".to_string()],
+            "all".to_string(),
+            None,
+            std::path::PathBuf::from("./media"),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
+        )
+        .expect("pipeline should build");
+        let secret = link("passphrase=hunter2:src", "token=hunter2:sink");
+
+        let (logs, _guard) = crate::redact::test_logs::capture();
+        manager.drop_repeated_links(&[secret.clone(), secret]);
+
+        let logs = logs.text();
+        assert!(
+            logs.contains("Dropping repeated link"),
+            "the repeat must be dropped and logged:\n{logs}"
+        );
+        crate::redact::test_logs::assert_no_secret(&logs);
     }
 }
