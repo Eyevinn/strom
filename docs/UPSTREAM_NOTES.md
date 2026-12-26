@@ -1068,6 +1068,44 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** strom#932. Workaround: the Recorder (`backend/src/blocks/builtin/recorder/reservation.rs`) sets the muxer's reservation to `max-size-time` plus one hour and puts it back from a `notify` handler whenever `splitmuxsink` lowers it. Audio-only stretches past that hour are not handled.
 
+### A bin with `async-handling` can be left short of its target state for good
+- **Seen on:** GStreamer 1.28 in CI (Linux) and 1.28.10 (conda-forge, Linux), `splitmuxsink` with
+  `async-handling=true`.
+- **Symptom:** the pipeline stays `PAUSED` with `PLAYING` pending and never posts EOS, although
+  EOS reached the file sink inside `splitmuxsink`. `splitmuxsink` is `PAUSED` with `PLAYING`
+  pending, and the pipeline posts `ASYNC_DONE` over and over (947622 of them in 30 s). About one
+  run in twenty of a 50-buffer audio-only recording in CI; within 30 recordings when the test is
+  pinned to one busy CPU. Measured.
+- **Repro:** untested, and not `gst-launch`: unlock such a bin in a pipeline still going to
+  `PAUSED` and call `gst_element_sync_state_with_parent` from a streaming thread.
+- **Hint:** measured with `GST_DEBUG=bin:5,GST_STATES:4`: the continuation is scheduled, the
+  pipeline sets the sink to `PAUSED`, then `state continue aborted due to intervening change`.
+  Read in `gstbin.c` (1.28.2): the bin takes the
+  `ASYNC_DONE` of its first preroll and queues `gst_bin_continue_func`, which returns without
+  doing anything if `state_cookie` changed, as it does when the parent asks for `PAUSED` and
+  then `PLAYING`. A later `set_state` finds a state still pending and returns `ASYNC`, so nothing
+  continues it. A parent whose child answers `ASYNC` without having posted `ASYNC_START` commits
+  and retries at once, hence the flood of `ASYNC_DONE`.
+- **Tests:** `recorder_test::activation_during_preroll`.
+- **Upstream:** not searched.
+- **Found in:** strom#1749. Workaround: the Recorder never sets its sink further than the pipeline
+  has asked of its children (`activate_recording_sink` in
+  `backend/src/blocks/builtin/recorder.rs`).
+
+### A pipeline at PLAYING can hold every sink's EOS and not post its own
+- **Seen on:** GStreamer 1.28.10 (conda-forge, Linux), test processes pinned to one busy CPU.
+- **Symptom:** pipeline and `splitmuxsink` are `PLAYING`, `splitmuxsink` has posted EOS to the
+  pipeline, and the pipeline posts none. 4 stalls in about 700 runs of up to 92 short recordings.
+  Measured.
+- **Repro:** none outside the Recorder tests. A loop with no late-joining sink, `splitmuxsink` with
+  and without `async-handling`, did not stall in about 25000 recordings each.
+- **Hint:** a guess. `gst_bin_post_message` posts a `state-changed` first and sets `posted_playing`
+  after, so an older message posted by a second state-continue thread could clear the flag that
+  `bin_do_eos` needs. The flag was not observed.
+- **Tests:** `recorder_test::activation_during_preroll` and `unfed_track` can hit it.
+- **Upstream:** not searched.
+- **Found in:** strom#1749. No workaround.
+
 ### `splitmuxsink`: a file sink that cannot open its file pauses the source behind a `tee`
 - **Seen on:** GStreamer 1.28.2 (Strom beta build at `aeaa62dc`).
 - **Symptom:** an `mp4` recording into a folder that does not exist logs "Could not open file" and

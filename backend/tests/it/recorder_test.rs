@@ -8,6 +8,8 @@
 //! - `ts_passthrough_idle`: the same for the `multifilesink` of `ts_passthrough`.
 //! - `unfed_track`: `splitmuxsink` pads go to connected tracks only, and to
 //!   every connected track before data flows.
+//! - `activation_during_preroll`: a sink activated while the pipeline is on its
+//!   way to PAUSED stays behind it, and short recordings reach EOS (#1749).
 //! - `stalled_track`, in `recorder_stall_test`: a track that stops delivering
 //!   must not freeze the rest.
 //! - `late_first_data`: a recorder whose first buffer arrives after the flow is
@@ -656,6 +658,134 @@ mod ts_passthrough_split {
         let tmp = tempfile::tempdir().expect("tempdir");
         record(150, "snow", ("max_size_mb", 1), tmp.path());
         assert_split_by_size(&recordings(tmp.path(), "ts_split"), 1024 * 1024);
+    }
+}
+
+/// The recording sink joins from a caps probe, on a streaming thread, while the
+/// pipeline may still be changing state. A sink taken to PLAYING ahead of the
+/// pipeline could be left short of it for good, with no EOS (#1749).
+mod activation_during_preroll {
+    use super::*;
+
+    /// Activates the sink while a second, unfed sink holds the pipeline short
+    /// of PAUSED, so the order of events does not depend on timing.
+    #[test]
+    fn the_recording_sink_does_not_get_ahead_of_the_pipeline() {
+        if !plugins_available() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pipeline = gst::Pipeline::new();
+        let rec = add_mp4_recorder(&pipeline, "rec", tmp.path(), 0, 1);
+        let audio = audio_source(&pipeline, 50, false);
+        audio
+            .link(&rec.input("audio_input_0"))
+            .expect("link audio into recorder");
+        rec.run_setups();
+
+        let gate = gst::ElementFactory::make("appsrc").build().expect("appsrc");
+        let gate_sink = gst::ElementFactory::make("fakesink")
+            .build()
+            .expect("fakesink");
+        pipeline.add_many([&gate, &gate_sink]).unwrap();
+        gate.link(&gate_sink).unwrap();
+
+        // Holds the caps back until `set_state` has returned.
+        let audio_src = audio.static_pad("src").expect("encoder src pad");
+        let block = audio_src
+            .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
+                gst::PadProbeReturn::Ok
+            })
+            .expect("block probe");
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline accepts PLAYING");
+        audio_src.remove_probe(block);
+
+        let sink = pipeline
+            .by_name(&format!("rec:{SPLITMUXSINK_SUFFIX}"))
+            .expect("recording sink");
+        // The caps probe links the pad after it has set the sink's state.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !sink.sink_pads().iter().any(|pad| pad.is_linked()) {
+            assert!(Instant::now() < deadline, "the track was never linked");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let (_, pipeline_current, pipeline_pending) = pipeline.state(gst::ClockTime::ZERO);
+        let (_, sink_current, sink_pending) = sink.state(gst::ClockTime::ZERO);
+
+        // Open the gate: EOS prerolls its sink.
+        let flow: gst::FlowReturn = gate.emit_by_name("end-of-stream", &[]);
+        let report = wait_for_eos_report(&pipeline, Duration::from_secs(30));
+        let files = recordings(tmp.path(), "rec");
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        assert_eq!(
+            (pipeline_current, pipeline_pending),
+            (gst::State::Ready, gst::State::Playing),
+            "the gate did not hold the pipeline short of PAUSED"
+        );
+        assert!(
+            sink_current != gst::State::Playing && sink_pending != gst::State::Playing,
+            "the recording sink got ahead of the pipeline: {sink_current:?} \
+             (pending {sink_pending:?})"
+        );
+        assert_eq!(flow, gst::FlowReturn::Ok, "end-of-stream on the gate");
+        if let Err(report) = report {
+            panic!("pipeline never reached EOS within 30s\n{report}");
+        }
+        assert!(total_bytes(&files) > 0, "no recording: {files:?}");
+    }
+
+    /// The stall itself is a race (about one run in twenty in CI), so the short
+    /// feed is repeated on fresh pipelines.
+    #[test]
+    fn short_audio_only_recordings_reach_eos_every_time() {
+        if !plugins_available() {
+            return;
+        }
+
+        for (container, muxer) in [
+            ("mp4", "mp4mux"),
+            ("mkv", "matroskamux"),
+            ("mpegts", "mpegtsmux"),
+        ] {
+            if !common::plugins_available(&[muxer]) {
+                continue;
+            }
+            for cycle in 1..=30 {
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let pipeline = gst::Pipeline::new();
+                let rec = add_recorder(
+                    &pipeline,
+                    "rec",
+                    tmp.path(),
+                    &[("container", PropertyValue::String(container.to_string()))],
+                );
+                audio_source(&pipeline, 50, false)
+                    .link(&rec.input("audio_input_0"))
+                    .expect("link audio into recorder");
+                rec.run_setups();
+
+                pipeline
+                    .set_state(gst::State::Playing)
+                    .expect("pipeline goes to PLAYING");
+                let report = wait_for_eos_report(&pipeline, Duration::from_secs(30));
+                let files = recordings(tmp.path(), "rec");
+                pipeline.set_state(gst::State::Null).unwrap();
+
+                if let Err(report) = report {
+                    panic!("{container}, cycle {cycle}: no EOS within 30s\n{report}");
+                }
+                assert!(
+                    total_bytes(&files) > 0,
+                    "{container}, cycle {cycle}: no recording: {files:?}"
+                );
+            }
+        }
     }
 }
 
