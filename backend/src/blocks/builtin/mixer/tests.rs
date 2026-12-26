@@ -1396,15 +1396,45 @@ fn test_unfed_channel_does_not_change_reported_latency() {
 /// `synced` is the output whose consumer syncs to the clock, `free` the one
 /// whose consumer does not; `flow_latency_ms` is the flow's latency.
 ///
-/// Writes one line per level interval of the free bus to stderr, also when the
-/// test passes, to find why the Monitor case is quiet on Linux (#1798).
+/// The run is repeated `repetitions` times, each on a fresh pipeline, and every
+/// repetition has to pass. The Monitor case was quiet on Linux in some runs
+/// and not in others, for a cause that is not known (#1798).
 fn assert_free_bus_keeps_input(
     extra: &[(&str, PropertyValue)],
     synced: &str,
     free: &str,
     flow_latency_ms: u64,
     run: Duration,
+    repetitions: usize,
 ) {
+    let mut failures = Vec::new();
+    for repetition in 1..=repetitions {
+        let label = format!("{repetition}/{repetitions}");
+        let outcome = run_free_bus(extra, synced, free, flow_latency_ms, run, &label);
+        if let Err(failure) = outcome {
+            failures.push(format!("repetition {label}: {failure}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {repetitions} repetitions failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// One run of `assert_free_bus_keeps_input` on a pipeline of its own.
+///
+/// Writes a summary line to stderr, also when it passes, and one line per level
+/// interval of the free bus when any interval was quiet.
+fn run_free_bus(
+    extra: &[(&str, PropertyValue)],
+    synced: &str,
+    free: &str,
+    flow_latency_ms: u64,
+    run: Duration,
+    label: &str,
+) -> Result<(), String> {
     let mut properties = small_mixer_props(&[
         ("ch1_aux1_level", PropertyValue::Float(1.0)),
         // Only channel 1 carries the tone: a timed-out channel then leaves
@@ -1521,28 +1551,36 @@ fn assert_free_bus_keeps_input(
     }
     // Written straight to stderr, past libtest's capture, in one piece so that
     // tests running beside this one do not split it.
+    let mut diag = format!(
+        "DIAG #1798 free={free} synced={synced} flow_latency_ms={flow_latency_ms} \
+         repetition={label}: {quiet} quiet of {checked} intervals"
+    );
+    if onset.is_none() || quiet > 0 {
+        diag.push('\n');
+        diag.push_str(&report.join("\n"));
+    }
     {
         use std::io::Write;
-        let _ = writeln!(
-            std::io::stderr(),
-            "DIAG #1798 free={free} synced={synced} flow_latency_ms={flow_latency_ms}: \
-             {quiet} quiet of {checked} intervals\n{}",
-            report.join("\n")
-        );
+        let _ = writeln!(std::io::stderr(), "{diag}");
     }
-    assert!(
-        onset.is_some(),
-        "{free} never carried the channel's tone while {synced} waited {flow_latency_ms} ms \
-         for a clock-synced consumer"
-    );
-    assert!(checked >= 10, "only {checked} level messages from {free}");
+    if onset.is_none() {
+        return Err(format!(
+            "{free} never carried the channel's tone while {synced} waited {flow_latency_ms} ms \
+             for a clock-synced consumer"
+        ));
+    }
+    if checked < 10 {
+        return Err(format!("only {checked} level messages from {free}"));
+    }
     // A blocked channel silences nearly every interval; allow a few quiet
     // ones for a scheduling stall on a busy machine.
-    assert!(
-        quiet * 5 < checked,
-        "{free} lost its input in {quiet} of {checked} intervals (at {quiet_at:?}) while \
-         {synced} waited {flow_latency_ms} ms for a clock-synced consumer"
-    );
+    if quiet * 5 >= checked {
+        return Err(format!(
+            "{free} lost its input in {quiet} of {checked} intervals (at {quiet_at:?}) while \
+             {synced} waited {flow_latency_ms} ms for a clock-synced consumer"
+        ));
+    }
+    Ok(())
 }
 
 #[test]
@@ -1553,6 +1591,7 @@ fn test_channel_keeps_feeding_aux_while_main_waits_for_its_consumer() {
         "aux0_out_tee",
         600,
         Duration::from_millis(2500),
+        1,
     );
 }
 
@@ -1564,6 +1603,7 @@ fn test_channel_keeps_feeding_main_while_aux_waits_for_its_consumer() {
         "main_out_tee",
         600,
         Duration::from_millis(2500),
+        1,
     );
 }
 
@@ -1578,6 +1618,7 @@ fn test_channel_keeps_feeding_aux_while_group_waits_for_its_consumer() {
         "aux0_out_tee",
         600,
         Duration::from_millis(2500),
+        1,
     );
 }
 
@@ -1588,12 +1629,15 @@ fn test_channel_keeps_feeding_aux_while_monitor_waits_for_its_consumer() {
     // switch is a volume gate), so this covers the PFL and the AFL send.
     // 2.5 s of flow latency holds the solo bus behind Monitor for longer than
     // the queue between them holds (1 s), so the solo bus itself falls behind.
+    // Repeated because one green run did not show this case to be stable
+    // (#1012); one repetition takes about 7 s.
     assert_free_bus_keeps_input(
         &[("ch1_pfl", PropertyValue::Bool(true))],
         "monitor_out_tee",
         "aux0_out_tee",
         2500,
         Duration::from_millis(4500),
+        25,
     );
 }
 
