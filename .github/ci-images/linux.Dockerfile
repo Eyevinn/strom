@@ -8,7 +8,8 @@
 # libegl-mesa0 and libgl1-mesa-dri give the GL tests a surfaceless EGL
 # context (llvmpipe). libsoup-3.0-0 and gsettings-desktop-schemas are what
 # souphttpsrc loads and looks up the system proxy in. zstd is what the
-# actions cache compresses with.
+# actions cache compresses with. lsp-plugins-lv2 holds the LV2 plugins behind
+# the mixer's `lsp-lv2` DSP backend, for its tests (#1802).
 FROM ubuntu:26.04
 
 RUN apt-get update -qq \
@@ -19,7 +20,7 @@ RUN apt-get update -qq \
     gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
     gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-nice gstreamer1.0-gl \
     gstreamer1.0-tools libsoup-3.0-0 gsettings-desktop-schemas libegl-mesa0 libgl1-mesa-dri \
-    zstd \
+    lsp-plugins-lv2 zstd \
  && rm -rf /var/lib/apt/lists/*
 
 # The channel rust-toolchain.toml pins (ci.yml passes it), with the rustfmt
