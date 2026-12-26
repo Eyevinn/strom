@@ -1,6 +1,8 @@
 //! ProRes 4444 as a stinger clip, in a binary of its own: on macOS it
 //! decodes through VideoToolbox, which shares GL with the process, and a GPU
-//! flow being torn down in a neighbouring test can stall it.
+//! flow being torn down in a neighbouring test can stall it. Where
+//! VideoToolbox refuses ProRes, it decodes in software
+//! (`gst/software_decoder.rs`).
 
 use crate::common;
 use crate::stinger as rig;
@@ -14,10 +16,10 @@ use rig::*;
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn prores_4444_keeps_its_alpha() {
+    // Still runs on the macOS CI job.
     if common::skip_known_ci_failure(
-        &["macos", "linux"],
-        "ProRes decode fails on the macOS runner (no VideoToolbox ProRes) \
-         and lands frames late on the loaded Linux runner, #1782, #1783",
+        &["linux"],
+        "ProRes lands frames late on the loaded Linux runner, #1783",
     ) {
         return;
     }
@@ -48,10 +50,12 @@ async fn prores_4444_keeps_its_alpha() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_prores_clip_after_another_format_still_airs() {
+    // No CI job checks this today: macOS and Linux skip it, and the Windows
+    // job does not require GL.
     if common::skip_known_ci_failure(
         &["macos", "linux"],
-        "ProRes decode fails on the macOS runner (no VideoToolbox ProRes) \
-         and lands frames late on the loaded Linux runner, #1782, #1783",
+        "on the macOS runner the ProRes take had 1 of 30 frames in time (-466 ms, da855dec), \
+         cause unknown, #1825; frames land late on the loaded Linux runner, #1783",
     ) {
         return;
     }
@@ -89,10 +93,12 @@ async fn a_prores_clip_after_another_format_still_airs() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn another_format_after_a_prores_clip_still_airs() {
+    // No CI job checks this today: macOS and Linux skip it, and the Windows
+    // job does not require GL.
     if common::skip_known_ci_failure(
         &["macos", "linux"],
-        "ProRes decode fails on the macOS runner (no VideoToolbox ProRes) \
-         and lands frames late on the loaded Linux runner, #1782, #1783",
+        "on the macOS runner the ProRes take had 0 of 30 frames in time (-579 ms, 66bbd602), \
+         cause unknown, #1825; frames land late on the loaded Linux runner, #1783",
     ) {
         return;
     }
@@ -131,10 +137,10 @@ async fn another_format_after_a_prores_clip_still_airs() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn the_stinger_source_recovers_after_a_clip_a_consumer_refused() {
+    // Still runs on the macOS CI job.
     if common::skip_known_ci_failure(
-        &["macos", "linux"],
-        "ProRes decode fails on the macOS runner (no VideoToolbox ProRes); \
-         the cut lands a few frames late on the Linux runner, #1782, #1783",
+        &["linux"],
+        "the cut lands a few frames late on the loaded Linux runner, #1783",
     ) {
         return;
     }
