@@ -2,8 +2,8 @@
 //! memory: `glvideomixerelement` puts the incoming picture over the outgoing
 //! one (its share is the pad's alpha, a wipe's edge a shader's), and a
 //! `glshader` behind it takes the result towards a colour. The output is in
-//! the memory the input was in. CUDA frames go through system memory on the
-//! way into GL and out of it (see [`transfer`]).
+//! the memory the input was in. CUDA frames enter GL through `cudadownload`
+//! and leave it through `cudaupload`, both CUDA-GL interop.
 //!
 //! One pipeline for the length of an export or a playing player, fed one pair
 //! of pictures at a time and drained of one picture for each.
@@ -28,18 +28,13 @@ const PERIOD_NS: u64 = 40_000_000;
 const GL: &str = "video/x-raw(memory:GLMemory)";
 
 /// The launch elements that take pictures in `memory` into GL, and back.
-///
-/// CUDA frames are downloaded to system memory and uploaded again, not handed
-/// to GL by CUDA-GL interop: with `cudadownload` straight to GL memory, a
-/// `glcolorconvert` here failed with "Failed to convert video buffer" (#1846).
 fn transfer(memory: FrameMemory) -> (&'static str, &'static str) {
     match memory {
         FrameMemory::System => ("glupload", "gldownload ! video/x-raw,format=NV12"),
         FrameMemory::Gl => ("glupload", "identity"),
         FrameMemory::Cuda => (
-            "cudadownload ! video/x-raw,format=NV12 ! glupload",
-            "gldownload ! video/x-raw,format=NV12 ! cudaupload ! \
-             video/x-raw(memory:CUDAMemory),format=NV12",
+            "cudadownload ! video/x-raw(memory:GLMemory)",
+            "cudaupload ! video/x-raw(memory:CUDAMemory),format=NV12",
         ),
     }
 }

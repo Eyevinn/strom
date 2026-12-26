@@ -76,6 +76,20 @@ workaround can go once we move past that version.
 
 ## Video
 
+### `glcolorconvert` fails on CUDA frames brought in through CUDA-GL interop (NVIDIA L4)
+- **Seen on:** GStreamer 1.28.2, Linux, NVIDIA L4.
+- **Symptom:** replay transitions on CUDA frames (`cudadownload !
+  video/x-raw(memory:GLMemory) ! ... glcolorconvert ! ... ! cudaupload`) fail with "Failed to
+  convert video buffer", posted by `glcolorconvert`. Measured.
+- **Repro:** not reduced. A transition in a replay playlist or export with CUDA frames.
+- **Hint:** the cause is not known; guess: CUDA-GL interop. From reading the 1.28.2 source,
+  not run: `video/x-raw` system caps do not force system memory between `gldownload` or
+  `glupload` and the CUDA elements. `gldownload` passes GL memory through and `glupload`
+  proposes a GL pool, so a route that only changes the caps still uses interop.
+- **Tests:** none (needs an NVIDIA GPU).
+- **Upstream:** not searched.
+- **Found in:** #1846. Not worked around: Strom's error now names the element that failed.
+
 ### iHD `vah264enc` on Battlemage: wrong colours when the height is not a multiple of 32
 - **Seen on:** GStreamer 1.28.2, iHD 26.4.4, kernel 7.3.10 (`xe`), Ubuntu 26.04 container, on
   Arc Pro B60 and B50 SR-IOV virtual functions. Other Battlemage cards, a whole GPU, other
