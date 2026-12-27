@@ -670,6 +670,36 @@ impl Running {
         )
     }
 
+    /// The video decoder the stinger source holds, hardware or software, and
+    /// whether the clip it holds was to be decoded in software, both as
+    /// loaded and as the analysis answers now (#1825).
+    pub fn decoder_in_use(&self) -> String {
+        use strom::blocks::builtin::mediaplayer::{
+            normalize_uri, MediaPlayerKey, MEDIA_PLAYER_REGISTRY,
+        };
+        let Some(player) = MEDIA_PLAYER_REGISTRY.get(&MediaPlayerKey {
+            flow_id: self.flow_id,
+            block_id: format!("sting-{}", self.tag),
+        }) else {
+            return "media player not registered".to_string();
+        };
+        let decoders = player
+            .internal_pipeline
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(video_decoders))
+            .unwrap_or_default();
+        let software_only_now = player.current_file().map(|file| {
+            let uri = normalize_uri(&file, &player.media_path);
+            strom::stinger::analysis::software_only(&uri)
+        });
+        format!(
+            "decoders {decoders:?}, loaded to decode in software {:?}, software_only now {:?}",
+            player.loaded_clip().map(|c| c.software),
+            software_only_now
+        )
+    }
+
     /// Wait until the take finished and its report is in.
     /// Every dist mixer sink pad: what feeds it, and its z-order, alpha and
     /// blend settings. For failure messages.
@@ -712,6 +742,34 @@ impl Running {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
+}
+
+/// Whether `factory` decodes video or images.
+fn is_picture_decoder(factory: &gst::ElementFactory) -> bool {
+    let Some(klass) = factory.metadata(gst::ELEMENT_METADATA_KLASS) else {
+        return false;
+    };
+    let has = |part: &str| klass.split('/').any(|p| p == part);
+    has("Decoder") && (has("Video") || has("Image"))
+}
+
+/// The video and image decoders anywhere in `pipeline`, by factory name.
+fn video_decoders(pipeline: &gst::Pipeline) -> Vec<String> {
+    pipeline
+        .iterate_recurse()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.factory())
+        .filter(is_picture_decoder)
+        .map(|f| {
+            let kind = if strom::gst::software_decoder::is_hardware(&f) {
+                "hardware"
+            } else {
+                "software"
+            };
+            format!("{} ({kind})", f.name())
+        })
+        .collect()
 }
 
 pub async fn start(tag: &str, backend: &str) -> Running {
@@ -878,6 +936,31 @@ pub async fn classic_take_of(r: &Running, index: usize, old: Colour, new: Colour
     let n = r.clip_frames(index).await;
     let frames = r.collect(take.take_to_air_ms as u64 + 1600).await;
 
+    // Reported before any assert on the program output, so a take that fails
+    // one still says what it measured (#1825), and past libtest's capture, so
+    // the log of a passing run has it too (#1837). The timing line gives each
+    // pad's first margins and its last: a constant offset keeps them close,
+    // lateness that grows during the take does not.
+    let report = r.wait_for_report(index).await;
+    let _ = writeln!(
+        std::io::stderr(),
+        "classic take in {}: {report:?}",
+        std::thread::current().name().unwrap_or("?")
+    );
+    let _ = writeln!(
+        std::io::stderr(),
+        "classic take decoder in {}: clip {index}: {}",
+        std::thread::current().name().unwrap_or("?"),
+        r.decoder_in_use()
+    );
+    let _ = writeln!(
+        std::io::stderr(),
+        "classic take timing in {}: {}",
+        std::thread::current().name().unwrap_or("?"),
+        strom::state::stinger_take_timing_for_tests(r.flow_id, &r.mixer())
+            .unwrap_or_else(|| "not recorded".to_string())
+    );
+
     let green: Vec<u64> = frames
         .iter()
         .filter(|(_, f)| colour(px(f, W / 4, H / 2)) == Colour::Green)
@@ -913,21 +996,6 @@ pub async fn classic_take_of(r: &Running, index: usize, old: Colour, new: Colour
         }
     }
 
-    let report = r.wait_for_report(index).await;
-    // Before the asserts and past libtest's capture, so the log of a passing
-    // run has the measurements too (#1837).
-    let _ = writeln!(
-        std::io::stderr(),
-        "classic take in {}: {report:?}",
-        std::thread::current().name().unwrap_or("?")
-    );
-    let _ = writeln!(
-        std::io::stderr(),
-        "classic take timing in {}: {}",
-        std::thread::current().name().unwrap_or("?"),
-        strom::state::stinger_take_timing_for_tests(r.flow_id, &r.mixer())
-            .unwrap_or_else(|| "not recorded".to_string())
-    );
     assert_eq!(report.frames_expected, n);
     assert_frames_arrived(&report, n);
     // On the macOS runner the clip frame due at the cut point was counted
