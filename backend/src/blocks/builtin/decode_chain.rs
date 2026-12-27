@@ -23,6 +23,123 @@ fn is_progressive(caps: Option<&gst::CapsRef>) -> bool {
     }
 }
 
+/// Let the video decoder that `decodebin` plugs see what `downstream` accepts.
+///
+/// A decoder picks its output memory before `decodebin` exposes its pad, while
+/// nothing is linked behind it. Unanswered, its caps query says "anything", and
+/// `vah264dec` settles on system memory and keeps it (#1888). `decodebin` asks
+/// its owner through `autoplug-query` meanwhile; this answers a video decoder's
+/// CAPS query with the answer of `downstream`'s sink pad, which `decodebin`'s
+/// pad is linked towards later.
+///
+/// Only a progressive stream is forwarded: an interlaced one goes through
+/// `deinterlace`, which takes system memory.
+pub(crate) fn forward_video_caps_queries(decodebin: &gst::Element, downstream: &gst::Element) {
+    let Some(sink) = downstream.static_pad("sink") else {
+        warn!(
+            "{}: no sink pad, the decoder cannot see what it accepts",
+            downstream.name()
+        );
+        return;
+    };
+    // Weak: the decodebin owns this closure (see CLAUDE.md).
+    let sink = sink.downgrade();
+    decodebin.connect("autoplug-query", false, move |values| {
+        Some(answer_autoplug_query(values, &sink).to_value())
+    });
+}
+
+/// The `autoplug-query` handler. `values` are decodebin, its pad, the element
+/// that asks, and the query. Returns whether the query was answered. Never
+/// panics: it runs in a GObject callback.
+fn answer_autoplug_query(
+    values: &[gst::glib::Value],
+    downstream: &gst::glib::WeakRef<gst::Pad>,
+) -> bool {
+    let Some(pad) = values.get(1).and_then(|v| v.get::<gst::Pad>().ok()) else {
+        return false;
+    };
+    let Some(element) = values.get(2).and_then(|v| v.get::<gst::Element>().ok()) else {
+        return false;
+    };
+    let (Some(factory), Some(query)) = (element.factory(), values.get(3)) else {
+        return false;
+    };
+    // `decodebin`'s pad has no caps until the decoder has made its choice, so
+    // what the stream is comes from what the decoder was fed.
+    let stream_caps = pad.current_caps().or_else(|| {
+        element
+            .static_pad("sink")
+            .and_then(|sink| sink.current_caps())
+    });
+    with_writable_query(query, |query| {
+        forward_caps_query(&factory, stream_caps.as_deref(), query, downstream)
+    })
+    .unwrap_or(false)
+}
+
+/// Run `f` on the query a signal argument carries, if it can be written to.
+///
+/// gstreamer-rs has no safe way to do this: a signal argument gives a shared
+/// `&QueryRef`, or an owned `Query` whose extra reference makes the query
+/// read-only for everyone, so the answer could not be written into it.
+fn with_writable_query<R>(
+    value: &gst::glib::Value,
+    f: impl FnOnce(&mut gst::QueryRef) -> R,
+) -> Option<R> {
+    use gst::glib::translate::ToGlibPtr;
+
+    if !value.is::<gst::Query>() {
+        return None;
+    }
+    let gvalue: *const gst::glib::gobject_ffi::GValue = value.to_glib_none().0;
+    // SAFETY: `value` holds a `GstQuery` (checked above), so reading its boxed
+    // pointer is valid and takes no reference. The pointer is checked for null
+    // and for writability (one reference, held by the emitter) before it is
+    // borrowed mutably. `autoplug-query` passes it with static scope, so it is
+    // the emitter's own query, alive until the emission returns; the borrow
+    // ends with `f`, which cannot keep it, and nothing is owned or freed here.
+    unsafe {
+        let query = gst::glib::gobject_ffi::g_value_get_boxed(gvalue) as *mut gst::ffi::GstQuery;
+        if query.is_null()
+            || gst::ffi::gst_mini_object_is_writable(query as *mut gst::ffi::GstMiniObject) == 0
+        {
+            return None;
+        }
+        Some(f(gst::QueryRef::from_mut_ptr(query)))
+    }
+}
+
+/// Answer `query` from `downstream` if it is a CAPS query of a video decoder
+/// whose stream is progressive. `false` leaves it to `decodebin`.
+fn forward_caps_query(
+    factory: &gst::ElementFactory,
+    stream_caps: Option<&gst::CapsRef>,
+    query: &mut gst::QueryRef,
+    downstream: &gst::glib::WeakRef<gst::Pad>,
+) -> bool {
+    let is_video_decoder = factory
+        .metadata(gst::ELEMENT_METADATA_KLASS)
+        .is_some_and(|klass| klass.contains("Decoder/Video"));
+    if !is_video_decoder
+        || query.type_() != gst::QueryType::Caps
+        || !is_progressive(stream_caps)
+    {
+        return false;
+    }
+    let Some(downstream) = downstream.upgrade() else {
+        return false;
+    };
+    let answered = downstream.query(query);
+    debug!(
+        "{}: forwarded a caps query of {} downstream, answered={}",
+        downstream.name(),
+        factory.name(),
+        answered
+    );
+    answered
+}
+
 /// Link a decoded raw-video source pad into the block's video output
 /// `identity`, deinterlacing only when the stream may need it.
 ///
@@ -183,7 +300,10 @@ pub(crate) fn link_raw_video_through_deinterlace(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::str::FromStr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     /// A bin with the block's output `identity`, and a source pad carrying
     /// `caps` as a sticky event, the way a `decodebin` pad does when added.
@@ -250,5 +370,133 @@ mod tests {
         let (bin, src, identity) = setup(None);
         link_raw_video(&bin, &src, &identity, "test", "src_0").unwrap();
         assert!(has_deinterlace(&bin));
+    }
+
+    const DMABUF: &str = "video/x-raw(memory:DMABuf), format=DMA_DRM";
+
+    /// A downstream sink pad that takes DMABuf, counting the CAPS queries that
+    /// reach it.
+    fn dmabuf_downstream() -> (gst::Pad, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let caps = gst::Caps::from_str(DMABUF).unwrap();
+        let pad = gst::Pad::builder(gst::PadDirection::Sink)
+            .name("sink")
+            .query_function(move |_pad, _parent, query| match query.view_mut() {
+                gst::QueryViewMut::Caps(q) => {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    q.set_result(&caps);
+                    true
+                }
+                _ => false,
+            })
+            .build();
+        pad.set_active(true).unwrap();
+        (pad, asked)
+    }
+
+    fn factory(name: &str) -> Option<gst::ElementFactory> {
+        gst::init().unwrap();
+        let found = gst::ElementFactory::find(name);
+        if found.is_none() {
+            // `writeln!`, so the line shows for a passing test too.
+            let _ = writeln!(std::io::stderr(), "SKIP: {} is missing", name);
+        }
+        found
+    }
+
+    fn h264(interlace_mode: &str) -> gst::Caps {
+        let caps = format!("video/x-h264, interlace-mode={}", interlace_mode);
+        gst::Caps::from_str(&caps).unwrap()
+    }
+
+    #[test]
+    fn a_video_decoders_caps_query_is_answered_by_downstream() {
+        let Some(decoder) = factory("avdec_h264") else {
+            return;
+        };
+        let (downstream, asked) = dmabuf_downstream();
+        let mut query: gst::Query = gst::query::Caps::new(None).into();
+
+        assert!(forward_caps_query(
+            &decoder,
+            Some(&h264("progressive")),
+            query.make_mut(),
+            &downstream.downgrade(),
+        ));
+
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let gst::QueryView::Caps(answer) = query.view() else {
+            panic!("not a caps query");
+        };
+        assert_eq!(
+            answer.result_owned(),
+            Some(gst::Caps::from_str(DMABUF).unwrap())
+        );
+    }
+
+    #[test]
+    fn other_queries_elements_and_streams_are_not_forwarded() {
+        let Some(decoder) = factory("avdec_h264") else {
+            return;
+        };
+        let (downstream, asked) = dmabuf_downstream();
+        let weak = downstream.downgrade();
+        let progressive = h264("progressive");
+        let caps_query = || -> gst::Query { gst::query::Caps::new(None).into() };
+
+        for name in ["identity", "avdec_aac", "h264parse", "tsdemux"] {
+            let Some(other) = factory(name) else {
+                continue;
+            };
+            let mut query = caps_query();
+            assert!(
+                !forward_caps_query(&other, Some(&progressive), query.make_mut(), &weak),
+                "{}",
+                name
+            );
+        }
+
+        let mut latency: gst::Query = gst::query::Latency::new().into();
+        assert!(!forward_caps_query(
+            &decoder,
+            Some(&progressive),
+            latency.make_mut(),
+            &weak,
+        ));
+
+        for mode in ["interleaved", "mixed"] {
+            let mut query = caps_query();
+            assert!(
+                !forward_caps_query(&decoder, Some(&h264(mode)), query.make_mut(), &weak),
+                "{}",
+                mode
+            );
+        }
+
+        let mut query = caps_query();
+        assert!(!forward_caps_query(&decoder, None, query.make_mut(), &weak));
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+        drop(downstream);
+        let mut query = caps_query();
+        assert!(!forward_caps_query(
+            &decoder,
+            Some(&progressive),
+            query.make_mut(),
+            &weak,
+        ));
+    }
+
+    /// A query someone else also holds is read-only and must be left alone.
+    #[test]
+    fn a_shared_query_is_not_borrowed_mutably() {
+        gst::init().unwrap();
+        let query: gst::Query = gst::query::Caps::new(None).into();
+        let value = query.to_value();
+        assert!(with_writable_query(&value, |_| ()).is_none());
+        drop(query);
+        assert!(with_writable_query(&value, |_| ()).is_some());
+        assert!(with_writable_query(&1i32.to_value(), |_| ()).is_none());
     }
 }

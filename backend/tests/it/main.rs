@@ -84,6 +84,7 @@ pub mod media_upload_test;
 pub mod mediaplayer_gl_context_test;
 pub mod mkv_blocks;
 pub mod mpegtssrt_absent_caller_test;
+pub mod mpegtssrt_decoder_caps_test;
 pub mod mpegtssrt_arrival_retiming_test;
 pub mod mpegtssrt_input_audio_pid_order_test;
 pub mod mpegtssrt_input_dual_audio_test;
