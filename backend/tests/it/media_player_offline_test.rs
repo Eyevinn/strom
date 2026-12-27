@@ -7,6 +7,7 @@ use crate::common::media_player::run_glib_main_loop;
 use crate::media_player_stop_test::build_player_flow;
 
 use gstreamer::prelude::*;
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,6 +26,9 @@ const CLIP_FRAMES: usize = 500;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// A control call behind a stalled consumer must take its usual time.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pauses and plays behind a stalled consumer: a `play` that did not return
+/// has been seen once (#1852).
+const PAUSE_PLAY_CYCLES: usize = 20;
 
 /// 20 s of H.264 with B-frames and 48 kHz stereo AAC in MP4, as a `file://`
 /// URI.
@@ -166,16 +170,102 @@ async fn control(
     what: &str,
     call: impl FnOnce(&MediaPlayerState) -> Result<(), String> + Send + 'static,
 ) {
-    let player = Arc::clone(player);
+    let for_call = Arc::clone(player);
     let (done, result) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let _ = done.send(call(&player));
+        let _ = done.send(call(&for_call));
     });
     tokio::time::timeout(CONTROL_TIMEOUT, result)
         .await
-        .unwrap_or_else(|_| panic!("{} did not return", what))
+        .unwrap_or_else(|_| {
+            dump_within_bound(what, player);
+            panic!("{} did not return", what)
+        })
         .unwrap_or_else(|_| panic!("{} panicked", what))
         .unwrap_or_else(|e| panic!("{} failed: {}", what, e));
+}
+
+/// [`dump_hang`] on a thread of its own: should a read in it block on what
+/// hangs, the test still fails.
+fn dump_within_bound(what: &str, player: &Arc<MediaPlayerState>) {
+    let player = Arc::clone(player);
+    let what = what.to_string();
+    let (done, dumped) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        dump_hang(&what, &player);
+        let _ = done.send(());
+    });
+    let _ = dumped.recv_timeout(Duration::from_secs(5));
+}
+
+/// Where a control call that did not return may be: waiting for the control
+/// lock, in `settle()` (`source_ready` false) or in a state change (a pending
+/// state). Takes no lock that it would have to wait for behind that call.
+fn dump_hang(what: &str, player: &MediaPlayerState) {
+    let mut out = std::io::stderr();
+    let control_held = matches!(
+        player.control.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    );
+    let source_ready = player.source_ready.try_lock().ok().map(|ready| *ready);
+    let starting = player.starting.try_lock().ok().map(|t| t.is_some());
+    let _ = writeln!(
+        out,
+        "{what} did not return: control lock held {control_held}, \
+         source_ready {source_ready:?}, going up from READY {starting:?}, \
+         is_paused {}",
+        player.is_paused.load(Ordering::SeqCst)
+    );
+
+    match player.internal_pipeline.try_read() {
+        Ok(guard) => match guard.as_ref() {
+            Some(pipeline) => dump_states(pipeline),
+            None => {
+                let _ = writeln!(out, "no internal pipeline");
+            }
+        },
+        Err(e) => {
+            let _ = writeln!(out, "internal pipeline not readable: {e}");
+        }
+    }
+
+    for appsrc in player.video_appsrcs.iter().chain(&player.audio_appsrcs) {
+        let _ = writeln!(
+            out,
+            "{}: {} of {} bytes, {} of {} ns queued",
+            appsrc.name(),
+            appsrc.current_level_bytes(),
+            appsrc.max_bytes(),
+            appsrc.property::<u64>("current-level-time"),
+            appsrc.property::<u64>("max-time")
+        );
+    }
+}
+
+/// The state of `pipeline`, and of each element in it that is not at the state
+/// the pipeline is in or on its way to.
+fn dump_states(pipeline: &gstreamer::Pipeline) {
+    let mut out = std::io::stderr();
+    let (_, current, pending) = pipeline.state(gstreamer::ClockTime::ZERO);
+    let _ = writeln!(
+        out,
+        "internal pipeline: current {current:?}, pending {pending:?}"
+    );
+    let target = if pending == gstreamer::State::VoidPending {
+        current
+    } else {
+        pending
+    };
+    for element in pipeline.iterate_recurse().into_iter().flatten() {
+        let (_, current, pending) = element.state(gstreamer::ClockTime::ZERO);
+        if current != target || pending != gstreamer::State::VoidPending {
+            let _ = writeln!(
+                out,
+                "  not at {target:?}: {} current {current:?}, pending {pending:?}",
+                element.name()
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -288,10 +378,12 @@ async fn control_calls_return_while_the_consumer_is_stalled() {
         appsrc.current_level_bytes()
     );
 
-    control(&player, "pause", |p| p.pause()).await;
-    assert_eq!(player.state(), PlayerState::Paused);
-    control(&player, "play", |p| p.play()).await;
-    fills_up(&player, "after play").await;
+    for cycle in 1..=PAUSE_PLAY_CYCLES {
+        control(&player, &format!("pause, cycle {cycle}"), |p| p.pause()).await;
+        assert_eq!(player.state(), PlayerState::Paused, "cycle {cycle}");
+        control(&player, &format!("play, cycle {cycle}"), |p| p.play()).await;
+        fills_up(&player, &format!("after play, cycle {cycle}")).await;
+    }
 
     control(&player, "seek", |p| p.seek(0)).await;
     fills_up(&player, "after the seek").await;

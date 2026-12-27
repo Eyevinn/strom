@@ -21,6 +21,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use serial_test::serial;
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::time::{Duration, Instant};
 use strom_types::stinger::{
     STINGER_MODE_PROPERTY, WEB_STINGER_CUT_POINT_PROPERTY, WEB_STINGER_DURATION_PROPERTY,
@@ -750,6 +751,45 @@ async fn restart_under_a_held_take(
         .expect("stop_flow");
 }
 
+async fn running_time_ns(r: &Running) -> u64 {
+    let pipelines = bounded("pipelines_read", r.state.pipelines_read()).await;
+    let now = pipelines
+        .get(&r.flow_id)
+        .and_then(|m| m.pipeline().current_running_time())
+        .expect("running time");
+    now.nseconds()
+}
+
+/// Splits a take's "cut at page ms" into what the take planned and when the
+/// page's clock started, to tell them apart when a cut is out (#1856). All
+/// times are in ms of running time: the planned start is the take call plus
+/// the report's `take_to_air_ms`, and a marker frame's timestamp less the
+/// page ms it shows is where the page's clock started. A value that changes
+/// within a take is a page frame that was held.
+fn late_take_timing(
+    called_ns: u64,
+    take_to_air_ms: f64,
+    frames: &[Frame],
+    page_ms: impl Fn([u8; 4]) -> Option<i64>,
+) -> String {
+    let called = called_ns as f64 / 1e6;
+    let start = called + take_to_air_ms;
+    let cut = frames.last().map(|f| (f.pts as f64 / 1e6 - start).round());
+    let zeros: Vec<i64> = frames
+        .iter()
+        .filter_map(|f| {
+            let ms = page_ms(f.marker)?;
+            Some((f.pts as f64 / 1e6 - ms as f64 - start).round() as i64)
+        })
+        .collect();
+    format!(
+        "called {} ms into an output frame, planned start {take_to_air_ms:.0} ms after the call, \
+         cut {cut:?} ms after that start, page clock zero after that start \
+         per marker frame {zeros:?}",
+        (called_ns % FRAME_NS) / 1_000_000
+    )
+}
+
 /// A page whose animation opens without changing a pixel paints its first
 /// frame 300 ms in. Anchored on that frame the cut would land 300 ms late,
 /// so the take is timed from the trigger instead. The page stamps its own
@@ -769,9 +809,12 @@ async fn a_late_painting_page_is_timed_from_the_take() {
         (b == 255 && g % 16 == 0).then(|| ((red as i64) << 4) + (g as i64) / 16)
     };
     let mut landed = Vec::new();
-    for _ in 0..takes() {
-        let (frames, _) = take(&r).await;
+    for n in 1..=takes() {
+        let called_ns = running_time_ns(&r).await;
+        let (frames, report) = take(&r).await;
         landed.push(frames.last().and_then(|f| page_ms(f.marker)));
+        let timing = late_take_timing(called_ns, report.take_to_air_ms, &frames, page_ms);
+        writeln!(std::io::stderr(), "late page take {n}: {timing}").unwrap();
     }
     bounded("stop_flow", r.state.stop_flow(&r.flow_id))
         .await
