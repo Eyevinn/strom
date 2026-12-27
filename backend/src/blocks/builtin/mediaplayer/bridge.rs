@@ -1026,6 +1026,14 @@ fn link_pad_through_clocksync(
                     builder = builder.caps(caps);
                 }
                 let push_result = appsrc.push_sample(&builder.build());
+                #[cfg(test)]
+                timing.pushes.record(timing::Push {
+                    video: media_type_owned == "video",
+                    pts: placed.running_time.max(0),
+                    at: now,
+                    resynced_after: placed.resynced_after,
+                    accepted: push_result.is_ok(),
+                });
 
                 // Don't kill the appsink on transient errors (e.g. FLUSHING while
                 // the main pipeline is still starting). Drop the sample and retry
@@ -2178,17 +2186,88 @@ mod tests {
         .unwrap();
         *state.internal_pipeline.write().unwrap() = Some(internal.clone());
         state.set_playlist(vec![uri.clone(), uri]);
-        assert!(state.follow_main_clock(&internal));
-        internal.set_state(gst::State::Playing).unwrap();
+        // Start as the block does. One change straight to PLAYING races the
+        // source setting up: decodebin3's video branch then got FLUSHING and
+        // its pad never appeared, so the flow's sinks held the audio until the
+        // next file (#1874).
+        state.start_with_flow();
 
         std::thread::sleep(std::time::Duration::from_millis(1000));
         let switched_at = main.current_running_time().unwrap().nseconds() as i64;
         state.goto(1).unwrap();
+        let returned_at = main.current_running_time().unwrap().nseconds() as i64;
         std::thread::sleep(std::time::Duration::from_millis(1500));
         let _ = internal.set_state(gst::State::Null);
         let _ = main.set_state(gst::State::Null);
 
         let arrivals = arrivals.lock().unwrap().clone();
+        // What a failure needs to say: what each output got on either side
+        // of the switch, and every buffer that was late, with when the bridge
+        // pushed it, which shows whether it was held before or after that.
+        let report = || {
+            const MS: i64 = 1_000_000;
+            let pushes: Vec<_> = state.timing.pushes.kept().collect();
+            let mut text = format!(
+                "switch from {} to {} ms, offset after it {:?} ms",
+                switched_at / MS,
+                returned_at / MS,
+                state.timing.sync_offset().map(|o| o / MS),
+            );
+            for kind in ["video", "audio"] {
+                let of_kind = || arrivals.iter().filter(|(k, _, _)| *k == kind);
+                text += &format!(
+                    "\n{}: {} buffers before the switch, {} after, first (pts, arrival) {:?} ms",
+                    kind,
+                    of_kind().filter(|(_, _, now)| *now <= switched_at).count(),
+                    of_kind().filter(|(_, _, now)| *now > switched_at).count(),
+                    of_kind().next().map(|(_, pts, now)| (pts / MS, now / MS)),
+                );
+            }
+            for (kind, pts, now) in &arrivals {
+                if now - pts <= timing::LATE_RESYNC_NS {
+                    continue;
+                }
+                text += &format!("\nlate: {} pts {} arrived {}", kind, pts / MS, now / MS);
+                let video = *kind == "video";
+                match pushes.iter().find(|p| p.video == video && p.pts == *pts) {
+                    Some(p) => {
+                        text += &format!(
+                            ", bridge pushed it at {} ({} ms after its pts, {} ms before arrival)",
+                            p.at / MS,
+                            (p.at - p.pts) / MS,
+                            (now - p.at) / MS,
+                        );
+                    }
+                    None => text += ", no bridge push recorded",
+                }
+            }
+            // A buffer the bridge got very late is re-stamped, so it does not
+            // show as late above; and one the appsrc refused never arrives.
+            for p in &pushes {
+                if p.resynced_after.is_some() || !p.accepted {
+                    text += &format!(
+                        "\nbridge: {} pts {} pushed {}, re-synced after {:?} ms, accepted {}",
+                        if p.video { "video" } else { "audio" },
+                        p.pts / MS,
+                        p.at / MS,
+                        p.resynced_after.map(|l| l / MS),
+                        p.accepted,
+                    );
+                }
+            }
+            // Every audio push: the main clock time the bridge pushed it at.
+            let audio: Vec<_> = pushes
+                .iter()
+                .filter(|p| !p.video)
+                .map(|p| (p.pts / MS, p.at / MS))
+                .collect();
+            text += &format!(
+                "\n{} pushes; audio (pts, pushed) ms: {:?}",
+                state.timing.pushes.total(),
+                audio,
+            );
+            text
+        };
         for kind in ["video", "audio"] {
             let after = arrivals
                 .iter()
@@ -2199,10 +2278,11 @@ mod tests {
             let expected = if kind == "video" { 20 } else { 40 };
             assert!(
                 after >= expected,
-                "{:?}: only {} {} buffers in 1.5 s after the switch",
+                "{:?}: only {} {} buffers in 1.5 s after the switch\n{}",
                 decoder,
                 after,
-                kind
+                kind,
+                report()
             );
         }
         // What the bridge lets a buffer run late before it re-syncs, and a
@@ -2212,10 +2292,11 @@ mod tests {
         for (kind, pts, now) in &arrivals {
             assert!(
                 *pts >= now - SLACK_NS,
-                "{:?}: a {} buffer arrived {} ms after its time in the flow",
+                "{:?}: a {} buffer arrived {} ms after its time in the flow\n{}",
                 decoder,
                 kind,
-                (now - pts) / 1_000_000
+                (now - pts) / 1_000_000,
+                report()
             );
         }
     }
@@ -2437,5 +2518,172 @@ mod tests {
             assert_eq!(sink.current_state(), gst::State::Paused, "{}", sink.name());
         }
         state.shutdown();
+    }
+
+    /// A `play` while a bridge waits for room in an appsink callback, under
+    /// the preroll lock that PAUSED to PLAYING needs (#1869, #1852). The wait
+    /// is in the preroll callback here: there it holds that lock in a PAUSED
+    /// pipeline every time, which a player's `new_sample` only does by a race.
+    ///
+    /// Repeated on fresh pipelines, as a stall-recovery test is (`CLAUDE.md`).
+    /// The scenarios run on a thread of their own: `set_state` and `play` have
+    /// no timeout, so a hung one is left behind and the test names its cycle
+    /// and stage.
+    #[test]
+    fn play_returns_while_a_bridge_waits_under_the_preroll_lock() {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        const CYCLES: u32 = 30;
+
+        /// What the scenario thread tells the test thread.
+        enum Step {
+            Ready,
+            Played(Result<(), String>),
+            /// The internal pipeline's current and pending state after `play`.
+            State(gst::State, gst::State),
+            TornDown,
+        }
+
+        fn report(line: &str) {
+            // Written directly, so that libtest does not capture it.
+            let _ = writeln!(
+                std::io::stderr(),
+                "play_returns_while_a_bridge_waits_under_the_preroll_lock: {line}"
+            );
+        }
+
+        let stage = Arc::new(std::sync::Mutex::new((0, "not started")));
+        let (step_tx, steps) = std::sync::mpsc::channel();
+        let scenario_stage = Arc::clone(&stage);
+        std::thread::spawn(move || {
+            gst::init().unwrap();
+            for cycle in 1..=CYCLES {
+                let at = |name: &'static str| {
+                    *scenario_stage.lock().unwrap() = (cycle, name);
+                    report(&format!("cycle {cycle}: {name}"));
+                };
+                at("setup");
+                let state = test_state();
+
+                // An output appsrc that stays full: its pad is blocked.
+                let main = gst::Pipeline::new();
+                let appsrc = gst_app::AppSrc::builder().max_bytes(16).build();
+                let fakesink = gst::ElementFactory::make("fakesink")
+                    .property("async", false)
+                    .build()
+                    .unwrap();
+                main.add_many([appsrc.upcast_ref::<gst::Element>(), &fakesink])
+                    .unwrap();
+                appsrc.link(&fakesink).unwrap();
+                appsrc
+                    .static_pad("src")
+                    .unwrap()
+                    .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
+                        gst::PadProbeReturn::Ok
+                    });
+                at("main pipeline to PLAYING");
+                main.set_state(gst::State::Playing).unwrap();
+                at("pushing buffers");
+                for _ in 0..3 {
+                    appsrc
+                        .push_buffer(gst::Buffer::with_size(64).unwrap())
+                        .unwrap();
+                }
+                state.main_pipeline.set(Some(&main));
+
+                let internal = gst::Pipeline::new();
+                let source = gst::ElementFactory::make("videotestsrc")
+                    .property("num-buffers", 1i32)
+                    .build()
+                    .unwrap();
+                let appsink = gst_app::AppSink::builder().build();
+                appsink.set_property("async", false);
+                // Nothing pulls from this appsink. By default it would then hold
+                // the preroll lock at EOS for good, and `play` would hang on that.
+                appsink.set_property("wait-on-eos", false);
+                internal
+                    .add_many([&source, appsink.upcast_ref::<gst::Element>()])
+                    .unwrap();
+                source.link(&appsink).unwrap();
+                let (waiting_tx, waiting) = std::sync::mpsc::channel();
+                let appsrc_weak = appsrc.downgrade();
+                let backpressure = Arc::clone(&state.backpressure);
+                let is_paused = Arc::clone(&state.is_paused);
+                appsink.set_callbacks(
+                    gst_app::AppSinkCallbacks::builder()
+                        .new_preroll(move |sink| {
+                            let appsrc = appsrc_weak.upgrade().ok_or(gst::FlowError::Eos)?;
+                            let pad = sink.static_pad("sink").ok_or(gst::FlowError::Error)?;
+                            report("preroll callback: waiting for room");
+                            let _ = waiting_tx.send(());
+                            backpressure.wait_for_room(&appsrc, &pad, &is_paused);
+                            report("preroll callback: the wait ended");
+                            Ok(gst::FlowSuccess::Ok)
+                        })
+                        .build(),
+                );
+                at("internal pipeline to PAUSED");
+                internal.set_state(gst::State::Paused).unwrap();
+                *state.internal_pipeline.write().unwrap() = Some(internal.clone());
+                at("waiting for preroll");
+                waiting
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the appsink prerolled");
+
+                at("play");
+                let _ = step_tx.send(Step::Ready);
+                let result = state.play();
+                at("play returned");
+                let _ = step_tx.send(Step::Played(result));
+                at("reading the internal pipeline state");
+                let (_, current, pending) = internal.state(gst::ClockTime::from_seconds(5));
+                let _ = step_tx.send(Step::State(current, pending));
+
+                at("release");
+                state.backpressure.release_for_good();
+                at("internal pipeline to NULL");
+                internal.set_state(gst::State::Null).unwrap();
+                at("main pipeline to NULL");
+                main.set_state(gst::State::Null).unwrap();
+                at("torn down");
+                let _ = step_tx.send(Step::TornDown);
+            }
+        });
+
+        for cycle in 1..=CYCLES {
+            let next = |bound: Duration, failure: &str| {
+                steps.recv_timeout(bound).unwrap_or_else(|e| {
+                    let (at_cycle, stage) = *stage.lock().unwrap();
+                    panic!(
+                        "cycle {cycle}: {failure}: {e}, last stage \"{stage}\" of cycle {at_cycle}"
+                    )
+                })
+            };
+            let Step::Ready = next(Duration::from_secs(60), "the setup did not finish") else {
+                panic!("the scenario skipped the setup step");
+            };
+            let Step::Played(result) = next(Duration::from_secs(10), "play did not return") else {
+                panic!("the scenario skipped the play step");
+            };
+            result.expect("play failed");
+            let Step::State(current, pending) =
+                next(Duration::from_secs(10), "the state read did not return")
+            else {
+                panic!("the scenario skipped the state step");
+            };
+            // `play` also returns `Ok` when it only prerolls, without the change
+            // to PLAYING that this test is about.
+            assert!(
+                current == gst::State::Playing || pending == gst::State::Playing,
+                "play did not take the internal pipeline to PLAYING: {current:?}, pending {pending:?}"
+            );
+            let Step::TornDown = next(
+                Duration::from_secs(60),
+                "play returned, but the teardown hung",
+            ) else {
+                panic!("the scenario skipped the teardown step");
+            };
+        }
     }
 }

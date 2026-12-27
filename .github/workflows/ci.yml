@@ -1130,9 +1130,9 @@ jobs:
     # (measured 0.00% Rust hit rate), which means clippy, the test build and the
     # release build each compile the tree from scratch — 27 minutes observed.
     # A fork's pull request has no sccache credentials at all, so it is always
-    # that number. Matches the Windows job, which sits at 45 for the same
-    # reason.
-    timeout-minutes: 45
+    # that number. 45 was not enough either: on 2026-12-27 several runs were
+    # stopped there while the tests were still running.
+    timeout-minutes: 60
     env:
       RUSTC_WRAPPER: ${{ needs.preflight.outputs.cache_ok == 'true' && 'sccache' || '' }}
     steps:

@@ -2970,6 +2970,9 @@ mod file_start_time {
         mp4_one_track_files_map_to_their_inputs: one_track_files_map_to_their_inputs("mp4");
         mkv_one_track_files_map_to_their_inputs: one_track_files_map_to_their_inputs("mkv");
         mp4_first_file_starts_at_the_earliest_track: first_file_starts_at_the_track_that_arrived_first("mp4");
+        // The later files of this recording can hold audio from before their first
+        // keyframe in that keyframe's cluster, depending on timing: seen as a start
+        // 2 ms late on macOS (#1836) and Windows (#1863).
         mkv_first_file_starts_at_the_earliest_track: first_file_starts_at_the_track_that_arrived_first("mkv");
     }
 

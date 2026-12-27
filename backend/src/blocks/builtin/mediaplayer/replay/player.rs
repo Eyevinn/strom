@@ -361,6 +361,8 @@ pub struct ReplayPlayer {
     decode_ahead_ns: i64,
     /// Most bytes of decoded frames to hold.
     decoded_budget: u64,
+    /// Bytes of decoded pictures held for transitions, part of the budget.
+    transition_bytes: Arc<AtomicU64>,
     /// Output frame rate; `None` = the source's own rate.
     output_rate: Option<(u32, u32)>,
     /// Offline: the clips to play back to back, once, on the frame counter.
@@ -456,6 +458,7 @@ impl ReplayPlayer {
                 .filter(|mb| *mb > 0)
                 .unwrap_or(DEFAULT_DECODED_BUDGET_MB)
                 .saturating_mul(1 << 20),
+            transition_bytes: Arc::default(),
             output_rate,
             clips,
             read_strip: strom_types::env::var_opt("STROM_REPLAY_BITSTRIP")
@@ -960,6 +963,13 @@ impl ReplayPlayer {
         clips
     }
 
+    /// Each of `lanes` lanes' share of the decoded budget, less what
+    /// transitions hold.
+    fn lane_budget(&self, lanes: usize) -> u64 {
+        let held = self.transition_bytes.load(Ordering::Relaxed);
+        self.decoded_budget.saturating_sub(held) / lanes as u64
+    }
+
     fn scheduler(self: Arc<Self>, tx: mpsc::Sender<DecodeJob>) {
         while self.alive() {
             self.prepare_queued();
@@ -967,7 +977,7 @@ impl ReplayPlayer {
             // The source switched to first: it is what the picture waits
             // for. Two sources share the budget.
             let lanes: Vec<Arc<Lane>> = pending.into_iter().chain([current]).collect();
-            let budget = self.decoded_budget / lanes.len() as u64;
+            let budget = self.lane_budget(lanes.len());
             if let Some((cursor, speed)) = self.timeline.cursor_now() {
                 for lane in &lanes {
                     let busy: usize = lanes.iter().map(|l| lock(&l.inflight).len()).sum();
