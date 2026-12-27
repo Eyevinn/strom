@@ -919,7 +919,9 @@ workaround can go once we move past that version.
   older buffers of other tracks after it; `matroskademux` sets a time below zero to 0
   (`matroska-demux.c`, read at 1.22.0 and 1.28.2). Strom moves a file's zero back to the
   earliest block of its first cluster.
-- **Tests:** `live_recorder_test::fragment_sink::an_mkv_file_starts_at_its_earliest_block`.
+- **Tests:** `live_recorder_test::fragment_sink::an_mkv_file_starts_at_its_earliest_block` and,
+  through `matroskamux` with late audio,
+  `live_recorder_test::file_start_time::mkv_files_with_b_frames_start_at_their_earliest_block`.
 - **Upstream:** not reported.
 - **Found in:** #1836.
 

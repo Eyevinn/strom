@@ -2804,6 +2804,146 @@ mod file_start_time {
         }
     }
 
+    /// The blocks of a Matroska file's first cluster, read from its bytes: the
+    /// cluster's stored time, and per block its stored file time (cluster time
+    /// plus relative time, both in ms), track type (1 video, 2 audio) and size.
+    fn first_cluster(file: &Path) -> (i64, Vec<(i64, u64, usize)>) {
+        let data = std::fs::read(file).unwrap();
+        let lines = mkv_blocks::block_order(&data);
+        let mut types = HashMap::new();
+        let mut track = 0u64;
+        let mut cluster = None;
+        let mut blocks = Vec::new();
+        for line in &lines {
+            assert!(!line.starts_with("parse problem"), "{file:?}: {line}");
+            let words: Vec<&str> = line.split_whitespace().collect();
+            match words.as_slice() {
+                ["TimestampScale", ns, "ns"] => assert_eq!(*ns, "1000000", "{file:?}"),
+                ["track", "number", n] => track = n.parse().unwrap(),
+                ["track", "type", t, ..] => {
+                    types.insert(track, t.parse::<u64>().unwrap());
+                }
+                ["cluster", "timestamp", t] => {
+                    if cluster.is_some() {
+                        break;
+                    }
+                    cluster = Some(t.parse::<i64>().unwrap());
+                }
+                // "SimpleBlock: track 1 relative -19 size 2 flags 0x80", or the
+                // same after "BlockGroup Block:".
+                [.., "track", n, "relative", time, "size", size, "flags", _] => {
+                    let at = cluster.expect("a block inside a cluster")
+                        + time.parse::<i64>().unwrap();
+                    let kind = types[&n.parse::<u64>().unwrap()];
+                    blocks.push((at, kind, size.parse::<usize>().unwrap()));
+                }
+                _ => {}
+            }
+        }
+        (cluster.expect("a cluster"), blocks)
+    }
+
+    /// Video with B-frames, and audio that from 1 s on reaches the recorder
+    /// 350 ms late. `matroskamux` does not wait that long, so it writes the
+    /// audio from before a keyframe into the cluster that keyframe has already
+    /// started, before the cluster's time (#1836). Each file has to start at its
+    /// earliest block, and the start it reports has to be that block's running
+    /// time.
+    #[test]
+    fn mkv_files_with_b_frames_start_at_their_earliest_block() {
+        init();
+        if gst::version() < (1, 26, 0, 0) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let events = EventBroadcaster::with_capacity(1024);
+        let mut rx = events.subscribe();
+        let rec = add_live_recorder(&pipeline, "rec", dir.path(), &props("mkv", 1, 1, 1));
+
+        // 5 s with a keyframe every second, so the recording splits.
+        let (camera, _) = flashing_video(&pipeline, 150);
+        let video_in = log_buffers(&camera);
+        // No lookahead and one thread: the encoder holds only its B-frames, so
+        // the pipeline latency stays well under the audio's lag.
+        let enc = gst::ElementFactory::make("x264enc")
+            .property("bframes", 2u32)
+            .property("b-adapt", false)
+            .property("key-int-max", 30u32)
+            .property("rc-lookahead", 0i32)
+            .property("sync-lookahead", 0i32)
+            .property("threads", 1u32)
+            .property_from_str("speed-preset", "veryfast")
+            .build()
+            .unwrap();
+        pipeline.add(&enc).unwrap();
+        camera.link(&enc).unwrap();
+        enc.link(&rec.input("video_input_0")).unwrap();
+
+        let audio_enc = recorder::audio_source(&pipeline, 215, true);
+        let audio_in = log_buffers(&audio_enc);
+        // Under the keepalive's 500 ms, so the audio never counts as quiet.
+        let late = lag_step(
+            &pipeline,
+            &audio_enc,
+            Duration::from_secs(1),
+            Duration::from_millis(350),
+        );
+        late.link(&rec.input("audio_input_0")).unwrap();
+
+        rec.run_setups_for(uuid::Uuid::new_v4(), &events);
+        pipeline.set_state(gst::State::Playing).unwrap();
+        wait_for_eos(&pipeline);
+
+        let starts = file_starts(&mut rx, dir.path());
+        let video_in = video_in.lock().unwrap().clone();
+        let audio_in = audio_in.lock().unwrap().clone();
+        // Before any assertion, so that a failing run has it all.
+        log_stored_blocks(&starts, &audio_in);
+        assert!(
+            starts.len() >= 2,
+            "wrote {} files, wanted several",
+            starts.len()
+        );
+        let mut moved = 0;
+        for (_, file) in &starts {
+            let (cluster, blocks) = first_cluster(&file.path);
+            let &(file_time, track, size) = blocks
+                .iter()
+                .min_by_key(|(t, _, _)| *t)
+                .expect("a block in the first cluster");
+            assert_eq!(
+                file_time, 0,
+                "{:?}: the earliest block of the first cluster is not at file time 0",
+                file.path
+            );
+            let at = file.start_running_time_ns as i64 + file_time * 1_000_000;
+            let inputs = if track == 2 { &audio_in } else { &video_in };
+            let nearest = inputs
+                .iter()
+                .min_by_key(|(rt, _)| (*rt as i64 - at).abs())
+                .unwrap();
+            // Video sizes change in the encoder and the parser.
+            assert!(
+                (nearest.0 as i64 - at).abs() <= TOLERANCE_NS && (track != 2 || nearest.1 == size),
+                "{:?}: the earliest block (track type {track}, {size} bytes) maps to running \
+                 time {:.3} ms, but the nearest input buffer is at {:.3} ms with {} bytes",
+                file.path,
+                at as f64 / 1e6,
+                nearest.0 as f64 / 1e6,
+                nearest.1,
+            );
+            if cluster > 0 {
+                moved += 1;
+            }
+        }
+        // Without a block older than its cluster, the above checks nothing new.
+        assert!(
+            moved > 0,
+            "no file's first cluster had a block older than itself"
+        );
+    }
+
     macro_rules! per_container {
         ($($name:ident: $check:ident($container:literal);)*) => {
             $(
