@@ -813,6 +813,211 @@ mod fragment_sink {
             .collect()
     }
 
+    /// What `matroskamux` emits, reduced to what the sink reads.
+    #[derive(Clone, Copy)]
+    enum MkvPiece {
+        /// A cluster header with this Timestamp, a cut point, pushed this many
+        /// seconds into the stream.
+        Cluster(u16, u64),
+        /// A SimpleBlock this many ms from its cluster's time.
+        Block(i16),
+        /// The operator presses split now.
+        SplitNow,
+    }
+
+    /// A file's reported start in ms, and what it stores.
+    type MkvFile = (Option<u64>, Vec<String>);
+
+    /// Push `pieces` through a Matroska sink that splits every 2 s, end with
+    /// EOS, and return the files it wrote.
+    fn write_mkv(pieces: &[MkvPiece]) -> Vec<MkvFile> {
+        init();
+        let dir = tempfile::tempdir().unwrap();
+        let location = dir.path().join("f_%05d.mkv");
+        let pipeline = gst::Pipeline::new();
+        // An empty EBML header.
+        let header = gst::Buffer::from_slice(vec![0x1A, 0x45, 0xDF, 0xA3, 0x80]);
+        let src = gst::ElementFactory::make("appsrc")
+            .property(
+                "caps",
+                gst::Caps::builder("video/x-matroska")
+                    .field("streamheader", gst::Array::new([header.to_send_value()]))
+                    .build(),
+            )
+            .property_from_str("format", "time")
+            .build()
+            .unwrap();
+        let sink = FragmentFileSink::new(
+            "sink",
+            location.to_str().unwrap(),
+            Format::Matroska,
+            SplitPolicy {
+                max_duration: Some(gst::ClockTime::from_seconds(2)),
+                max_bytes: None,
+            },
+        );
+        let starts: Arc<Mutex<Vec<Option<u64>>>> = Default::default();
+        let reported = Arc::clone(&starts);
+        sink.set_file_opened_callback(Arc::new(move |_sink, index, _path, start| {
+            let mut reported = reported.lock().unwrap();
+            assert_eq!(index as usize, reported.len(), "files reported in order");
+            reported.push(start.map(|t| t.mseconds()));
+        }));
+        pipeline.add_many([&src, sink.upcast_ref()]).unwrap();
+        src.link(&sink).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let appsrc = src.downcast_ref::<gstreamer_app::AppSrc>().unwrap();
+        let mut pts = gst::ClockTime::ZERO;
+        let push = |bytes: Vec<u8>, flags: gst::BufferFlags, pts: gst::ClockTime| {
+            let mut buffer = gst::Buffer::from_slice(bytes);
+            {
+                let b = buffer.get_mut().unwrap();
+                b.set_flags(flags);
+                b.set_pts(pts);
+            }
+            appsrc.push_buffer(buffer).unwrap();
+        };
+        for &piece in pieces {
+            match piece {
+                MkvPiece::Cluster(timestamp, seconds) => {
+                    pts = gst::ClockTime::from_seconds(seconds);
+                    let mut bytes = vec![0x1F, 0x43, 0xB6, 0x75];
+                    bytes.extend([0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+                    bytes.extend([0xE7, 0x82]);
+                    bytes.extend(timestamp.to_be_bytes());
+                    push(bytes, gst::BufferFlags::empty(), pts);
+                }
+                MkvPiece::Block(relative) => {
+                    let [high, low] = relative.to_be_bytes();
+                    // Cut inside the time, so that the sink has to join the
+                    // buffers to read it, and before the frame, as the muxer does.
+                    for bytes in [
+                        vec![0xA3, 0x86, 0x81, high],
+                        vec![low, 0x80],
+                        vec![0xAA, 0xBB],
+                    ] {
+                        push(bytes, gst::BufferFlags::DELTA_UNIT, pts);
+                    }
+                }
+                MkvPiece::SplitNow => {
+                    // Let what was pushed so far reach the sink first.
+                    std::thread::sleep(Duration::from_millis(100));
+                    sink.split_now();
+                }
+            }
+        }
+        appsrc.end_of_stream().unwrap();
+        let bus = pipeline.bus().unwrap();
+        bus.timed_pop_filtered(gst::ClockTime::from_seconds(5), &[gst::MessageType::Eos])
+            .expect("EOS");
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        let starts = starts.lock().unwrap().clone();
+        starts
+            .into_iter()
+            .enumerate()
+            .map(|(i, start)| {
+                let path = dir.path().join(format!("f_{i:05}.mkv"));
+                let data = std::fs::read(path).unwrap();
+                (start, mkv_blocks::block_order(&data))
+            })
+            .collect()
+    }
+
+    fn mkv_file(start_ms: u64, lines: &[&str]) -> MkvFile {
+        let lines = lines.iter().map(|l| l.to_string()).collect();
+        (Some(start_ms), lines)
+    }
+
+    const BEFORE: &str = "SimpleBlock: track 1 relative -19 size 2 flags 0x80";
+    const AT: &str = "SimpleBlock: track 1 relative 0 size 2 flags 0x80";
+
+    /// The file that has to start 19 ms before its first cluster's time, at
+    /// 1347 ms: the cluster is stored as 19 and the next one moves with it.
+    fn starts_at_the_earlier_block() -> MkvFile {
+        mkv_file(
+            1347,
+            &[
+                "cluster timestamp 19",
+                BEFORE,
+                AT,
+                "cluster timestamp 53",
+                AT,
+            ],
+        )
+    }
+
+    /// matroskamux writes audio from before a keyframe into the cluster the
+    /// keyframe starts, before that cluster's time. The file has to start at
+    /// that audio: a demuxer plays a block before time zero at zero (#1836).
+    #[test]
+    fn an_mkv_file_starts_at_its_earliest_block() {
+        use MkvPiece::*;
+        let files = write_mkv(&[
+            Cluster(1366, 0),
+            Block(-19),
+            Block(0),
+            Cluster(1400, 1),
+            Block(0),
+        ]);
+        assert_eq!(files, vec![starts_at_the_earlier_block()]);
+    }
+
+    /// The stream ends before a second cluster says the first one is whole.
+    #[test]
+    fn an_mkv_file_of_one_cluster_starts_at_its_earliest_block() {
+        use MkvPiece::*;
+        let files = write_mkv(&[Cluster(1366, 0), Block(-19), Block(0)]);
+        assert_eq!(
+            files,
+            vec![mkv_file(1347, &["cluster timestamp 19", BEFORE, AT])]
+        );
+    }
+
+    #[test]
+    fn an_mkv_file_after_a_time_split_starts_at_its_earliest_block() {
+        use MkvPiece::*;
+        let files = write_mkv(&[
+            Cluster(1000, 0),
+            Block(0),
+            Cluster(1366, 2),
+            Block(-19),
+            Block(0),
+            Cluster(1400, 3),
+            Block(0),
+        ]);
+        assert_eq!(
+            files,
+            vec![
+                mkv_file(1000, &["cluster timestamp 0", AT]),
+                starts_at_the_earlier_block(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_mkv_file_after_split_now_starts_at_its_earliest_block() {
+        use MkvPiece::*;
+        let files = write_mkv(&[
+            Cluster(1000, 0),
+            Block(0),
+            SplitNow,
+            Cluster(1366, 1),
+            Block(-19),
+            Block(0),
+            Cluster(1400, 1),
+            Block(0),
+        ]);
+        assert_eq!(
+            files,
+            vec![
+                mkv_file(1000, &["cluster timestamp 0", AT]),
+                starts_at_the_earlier_block(),
+            ]
+        );
+    }
+
     #[test]
     fn every_file_starts_with_the_init_segment_and_a_fragment() {
         use Piece::*;
@@ -2598,6 +2803,154 @@ mod file_start_time {
             assert_samples_are_inputs(file, "audio", &samples["audio"], &audio_in);
             assert_flashes_land(file, &flashes);
         }
+    }
+
+    /// The blocks of a Matroska file's first cluster, read from its bytes: the
+    /// cluster's stored time, and per block its stored file time (cluster time
+    /// plus relative time, both in ms), track type (1 video, 2 audio) and size.
+    fn first_cluster(file: &Path) -> (i64, Vec<(i64, u64, usize)>) {
+        let data = std::fs::read(file).unwrap();
+        let lines = mkv_blocks::block_order(&data);
+        let mut types = HashMap::new();
+        let mut track = 0u64;
+        let mut cluster = None;
+        let mut blocks = Vec::new();
+        for line in &lines {
+            assert!(!line.starts_with("parse problem"), "{file:?}: {line}");
+            let words: Vec<&str> = line.split_whitespace().collect();
+            match words.as_slice() {
+                ["TimestampScale", ns, "ns"] => assert_eq!(*ns, "1000000", "{file:?}"),
+                ["track", "number", n] => track = n.parse().unwrap(),
+                ["track", "type", t, ..] => {
+                    types.insert(track, t.parse::<u64>().unwrap());
+                }
+                ["cluster", "timestamp", t] => {
+                    if cluster.is_some() {
+                        break;
+                    }
+                    cluster = Some(t.parse::<i64>().unwrap());
+                }
+                // "SimpleBlock: track 1 relative -19 size 2 flags 0x80", or the
+                // same after "BlockGroup Block:".
+                [.., "track", n, "relative", time, "size", size, "flags", _] => {
+                    let at =
+                        cluster.expect("a block inside a cluster") + time.parse::<i64>().unwrap();
+                    let kind = types[&n.parse::<u64>().unwrap()];
+                    blocks.push((at, kind, size.parse::<usize>().unwrap()));
+                }
+                _ => {}
+            }
+        }
+        (cluster.expect("a cluster"), blocks)
+    }
+
+    /// Video with B-frames, and audio that from 1 s on reaches the recorder
+    /// 350 ms late. `matroskamux` does not wait that long, so it writes the
+    /// audio from before a keyframe into the cluster that keyframe has already
+    /// started, before the cluster's time (#1836). Each file has to start at its
+    /// earliest block, and the start it reports has to be that block's running
+    /// time.
+    #[test]
+    fn mkv_files_with_b_frames_start_at_their_earliest_block() {
+        init();
+        if gst::version() < (1, 26, 0, 0) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let events = EventBroadcaster::with_capacity(1024);
+        let mut rx = events.subscribe();
+        let rec = add_live_recorder(&pipeline, "rec", dir.path(), &props("mkv", 1, 1, 1));
+
+        // 5 s with a keyframe every second, so the recording splits.
+        let (camera, _) = flashing_video(&pipeline, 150);
+        let video_in = log_buffers(&camera);
+        // No lookahead and one thread: the encoder holds only its B-frames, so
+        // the pipeline latency stays well under the audio's lag.
+        let enc = gst::ElementFactory::make("x264enc")
+            .property("bframes", 2u32)
+            .property("b-adapt", false)
+            .property("key-int-max", 30u32)
+            .property("rc-lookahead", 0i32)
+            .property("sync-lookahead", 0i32)
+            .property("threads", 1u32)
+            .property_from_str("speed-preset", "veryfast")
+            .build()
+            .unwrap();
+        pipeline.add(&enc).unwrap();
+        camera.link(&enc).unwrap();
+        enc.link(&rec.input("video_input_0")).unwrap();
+
+        let audio_enc = recorder::audio_source(&pipeline, 215, true);
+        let audio_in = log_buffers(&audio_enc);
+        // Under the keepalive's 500 ms, so the audio never counts as quiet.
+        let late = lag_step(
+            &pipeline,
+            &audio_enc,
+            Duration::from_secs(1),
+            Duration::from_millis(350),
+        );
+        late.link(&rec.input("audio_input_0")).unwrap();
+
+        rec.run_setups_for(uuid::Uuid::new_v4(), &events);
+        pipeline.set_state(gst::State::Playing).unwrap();
+        wait_for_eos(&pipeline);
+
+        let starts = file_starts(&mut rx, dir.path());
+        let video_in = video_in.lock().unwrap().clone();
+        let audio_in = audio_in.lock().unwrap().clone();
+        // Before any assertion, so that a failing run has it all.
+        log_stored_blocks(&starts, &audio_in);
+        assert!(
+            starts.len() >= 2,
+            "wrote {} files, wanted several",
+            starts.len()
+        );
+        let mut moved = 0;
+        for (_, file) in &starts {
+            let (cluster, blocks) = first_cluster(&file.path);
+            let &(file_time, track, size) = blocks
+                .iter()
+                .min_by_key(|(t, _, _)| *t)
+                .expect("a block in the first cluster");
+            // The sink moves a file's zero back to a block older than its
+            // cluster, and that block then lands on 0 exactly. With no older
+            // block the zero stays at the cluster's time, and `matroskamux` can
+            // store the block that starts a cluster 1 ms after it: live sources
+            // start a fraction of a millisecond in, and audio first seen at
+            // 0.556 ms was stored at 1 in a cluster at 0, at 0.376 ms at 0.
+            let latest = if cluster > 0 { 0 } else { 1 };
+            assert!(
+                (0..=latest).contains(&file_time),
+                "{:?}: the earliest block of the first cluster (stored time {cluster} ms) is at \
+                 file time {file_time} ms, wanted 0 to {latest}",
+                file.path
+            );
+            let at = file.start_running_time_ns as i64 + file_time * 1_000_000;
+            let inputs = if track == 2 { &audio_in } else { &video_in };
+            let nearest = inputs
+                .iter()
+                .min_by_key(|(rt, _)| (*rt as i64 - at).abs())
+                .unwrap();
+            // Video sizes change in the encoder and the parser.
+            assert!(
+                (nearest.0 as i64 - at).abs() <= TOLERANCE_NS && (track != 2 || nearest.1 == size),
+                "{:?}: the earliest block (track type {track}, {size} bytes) maps to running \
+                 time {:.3} ms, but the nearest input buffer is at {:.3} ms with {} bytes",
+                file.path,
+                at as f64 / 1e6,
+                nearest.0 as f64 / 1e6,
+                nearest.1,
+            );
+            if cluster > 0 {
+                moved += 1;
+            }
+        }
+        // Without a block older than its cluster, the above checks nothing new.
+        assert!(
+            moved > 0,
+            "no file's first cluster had a block older than itself"
+        );
     }
 
     macro_rules! per_container {
