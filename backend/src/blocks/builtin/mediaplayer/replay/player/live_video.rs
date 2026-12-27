@@ -33,7 +33,8 @@ const TOLERANCE_NS: f64 = 5_000_000.0;
 const READ_LEAD_S: i64 = 3;
 /// The time between two reads of a recording that is still short.
 const RETRY_NS: i64 = 250_000_000;
-/// How far a lookup may be from the time it was read for: rounding.
+/// A lookup is made this much late, so that rounding does not move it to the
+/// picture before one that starts on its time.
 const SLACK_NS: i64 = 1_000;
 /// A step on the tick thread or of the reading thread that is logged by itself
 /// when it takes this long.
@@ -250,7 +251,9 @@ impl Join {
     /// its caps.
     fn other(&self, period_ns: f64) -> Option<(gst::Buffer, gst::Caps)> {
         let (edge, at) = self.other_at(self.frame, period_ns);
-        edge.pictures.at(at).zip(edge.pictures.caps_at(at))
+        edge.pictures
+            .at(at + SLACK_NS)
+            .zip(edge.pictures.caps_at(at))
     }
 
     /// Whether every picture the transition takes can be shown in the layout
@@ -916,19 +919,16 @@ impl LiveVideo {
         let (speed, phase) = request.read_at;
         let period = t.period_ns();
         let times = |speed: f64, frames: std::ops::RangeInclusive<i64>| -> Vec<i64> {
-            let mut times: Vec<i64> = frames
-                .flat_map(|f| {
-                    let at = (speed * (f as f64 * period + phase)).round() as i64;
-                    [at - SLACK_NS, at + SLACK_NS]
-                })
-                .collect();
-            // The layout held and the GL warm-up look here.
-            times.extend([-1, 0]);
-            times
+            frames
+                .map(|f| (speed * (f as f64 * period + phase)).round() as i64 + SLACK_NS)
+                .collect()
         };
         let len = request.need.len;
-        let out_times = times(speed, 0..=len);
-        let in_times = times(request.need.next.speed, -len - 1..=-1);
+        let mut out_times = times(speed, 0..=len);
+        let mut in_times = times(request.need.next.speed, -len - 1..=-1);
+        // And the pictures the GL warm-up takes.
+        out_times.push(-1);
+        in_times.push(0);
         let need_gl = gl.is_none_or(|g| !g.takes(caps));
         let caps = caps.clone();
         let fitted = fitted.cloned();
