@@ -1057,9 +1057,13 @@ fn play_once(root: &Path, extra: &serde_json::Value) -> Played {
 
 /// [`play_once`], again while the runner fell behind or the audio read at
 /// `points` has a gap, three times at most. An attempt that fell behind or has
-/// a gap anywhere is reported. Returns the last attempt and the reports of all
-/// of them.
-fn play(root: &Path, extra: &serde_json::Value, points: &[usize]) -> (Played, String) {
+/// a gap anywhere is reported.
+fn play(root: &Path, extra: &serde_json::Value, points: &[usize]) -> Played {
+    play_reported(root, extra, points).0
+}
+
+/// [`play`], with the reports of all its attempts.
+fn play_reported(root: &Path, extra: &serde_json::Value, points: &[usize]) -> (Played, String) {
     let mut attempts = Vec::new();
     loop {
         let played = play_once(root, extra);
@@ -1221,7 +1225,7 @@ fn a_player_and_an_export_give_the_same_levels() {
         // Where each clip plays alone, then the transition.
         let points = [1500, 2500, levels[0].0, levels[1].0, levels[2].0];
         let extra = serde_json::json!({ "transition": transition });
-        let (played, attempts) = play(root, &extra, &points);
+        let (played, attempts) = play_reported(root, &extra, &points);
         let (a, b) = (exported.tone(1500, HZ_A), exported.tone(2500, HZ_B));
         assert!(a > 0.3 && b > 0.3, "{what}: tones {a} and {b}");
         for (ms, old, new) in levels {
@@ -1245,10 +1249,10 @@ fn a_transition_leaves_the_pictures_and_the_events_as_they_are() {
     };
     let root = root.path();
     let points = [1950];
-    let (plain, _) = play(root, &serde_json::json!({}), &points);
+    let plain = play(root, &serde_json::json!({}), &points);
     let extra = serde_json::json!({"transition":
         {"type": "mix", "duration_ms": 200, "curve": "equal_power"}});
-    let (mixed, _) = play(root, &extra, &points);
+    let mixed = play(root, &extra, &points);
     // The second run did have the transition.
     let (without, with) = (plain.out.tone(1950, HZ_B), mixed.out.tone(1950, HZ_B));
     assert!(without < 0.03 && with > 0.1, "{} and {}", without, with);
