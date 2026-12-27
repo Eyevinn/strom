@@ -393,6 +393,8 @@ const MIN_DECODE_SHARE: u32 = 2;
 /// Hung pipelines (sessions or per-segment pipelines whose teardown has not
 /// finished) past which no new decoder is made.
 const MAX_WEDGED: usize = 4;
+/// A decoder start or teardown this slow is logged.
+pub(super) const SLOW_DECODER_STEP: Duration = Duration::from_millis(100);
 
 /// Segment bytes shared with the cache, handed to GStreamer without a copy.
 struct SharedBytes(Arc<Vec<u8>>);
@@ -502,12 +504,22 @@ impl SegmentDecoder {
                 anchor.as_ref(),
                 &self.threads,
             )?);
-            debug!(
-                "Replay: {} session ({} memory) started in {} ms",
-                self.decoder,
-                self.memory.name(),
-                started.elapsed().as_millis()
-            );
+            let took = started.elapsed();
+            if took >= SLOW_DECODER_STEP {
+                info!(
+                    "Replay: {} session ({} memory) started in {} ms",
+                    self.decoder,
+                    self.memory.name(),
+                    took.as_millis()
+                );
+            } else {
+                debug!(
+                    "Replay: {} session ({} memory) started in {} ms",
+                    self.decoder,
+                    self.memory.name(),
+                    took.as_millis()
+                );
+            }
         }
         let session = self.session.as_mut().expect("made above");
         let started = Instant::now();
@@ -1165,8 +1177,16 @@ fn retire_on_thread(name: &str, teardown: impl FnOnce() + Send + 'static) {
     let spawned = std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
+            let started = Instant::now();
             teardown();
             WEDGED.fetch_sub(1, Ordering::Relaxed);
+            let took = started.elapsed();
+            if took >= SLOW_DECODER_STEP {
+                info!(
+                    "Replay: a failed decoder pipeline was torn down after {} ms",
+                    took.as_millis()
+                );
+            }
         });
     if let Err(e) = spawned {
         WEDGED.fetch_sub(1, Ordering::Relaxed);

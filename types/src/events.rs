@@ -365,7 +365,10 @@ pub enum StromEvent {
         /// Running time, in nanoseconds, of the file's t=0: a sample at file time
         /// `t` carries running time `start_running_time_ns + t`. Reported by the
         /// Live Recorder for MP4 and MKV files; `None` for MPEG-TS and from the
-        /// Recorder block.
+        /// Recorder block. An MKV file's t=0 is the earliest block in its first
+        /// cluster. That can be before the time of the cluster its first keyframe
+        /// starts, when audio from before the keyframe is written into that
+        /// cluster.
         start_running_time_ns: Option<u64>,
         /// `start_running_time_ns` on the wall clock, in microseconds since the
         /// Unix epoch (UTC). Two recorders in one flow run map running time to
