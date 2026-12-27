@@ -533,10 +533,17 @@ mod tests {
         (bin, tee, valve)
     }
 
+    /// Add a ghost pad for a new branch of `tee`, which is already pushing.
+    /// The ghost pad is activated before it is linked: an inactive one fails a
+    /// push with `GST_FLOW_ERROR`, and the source stops for good (#1587, see
+    /// `docs/UPSTREAM_NOTES.md`).
     fn expose(bin: &gst::Bin, tee: &gst::Element) -> gst::Pad {
         let target = tee.request_pad_simple("src_%u").unwrap();
-        let ghost = gst::GhostPad::with_target(&target).unwrap();
+        let ghost = gst::GhostPad::builder(gst::PadDirection::Src)
+            .name(target.name())
+            .build();
         ghost.set_active(true).unwrap();
+        ghost.set_target(Some(&target)).unwrap();
         bin.add_pad(&ghost).unwrap();
         ghost.upcast()
     }
@@ -546,9 +553,93 @@ mod tests {
             .downcast_ref::<gst::GhostPad>()
             .and_then(|g| g.target())
             .unwrap();
+        // The tee first: it treats a released branch as not linked, while a
+        // deactivated ghost pad still on a branch returns flushing, which
+        // stops the source too.
+        tee.release_request_pad(&target);
         pad.set_active(false).unwrap();
         bin.remove_pad(pad).unwrap();
-        tee.release_request_pad(&target);
+    }
+
+    /// A tee in a playing bin that the test pushes into by hand through the
+    /// returned pad, so a buffer can arrive at a chosen point inside `expose`
+    /// or `unexpose`.
+    fn hand_fed_tee() -> (gst::Bin, gst::Element, gst::Pad) {
+        let bin = gst::Bin::new();
+        let tee = gst::ElementFactory::make("tee")
+            .property("allow-not-linked", true)
+            .build()
+            .unwrap();
+        bin.add(&tee).unwrap();
+        bin.set_state(gst::State::Playing).unwrap();
+        let feeder = gst::Pad::builder(gst::PadDirection::Src)
+            .name("feeder")
+            .build();
+        feeder.set_active(true).unwrap();
+        feeder.link(&tee.static_pad("sink").unwrap()).unwrap();
+        assert!(feeder.push_event(gst::event::StreamStart::new("feeder")));
+        let caps = gst::Caps::builder("application/x-rtp").build();
+        assert!(feeder.push_event(gst::event::Caps::new(&caps)));
+        let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+        assert!(feeder.push_event(gst::event::Segment::new(&segment)));
+        (bin, tee, feeder)
+    }
+
+    /// What each push from a signal handler returned.
+    type Pushes = Arc<Mutex<Vec<Result<gst::FlowSuccess, gst::FlowError>>>>;
+
+    /// A buffer that reaches the new branch as soon as it is linked, as one
+    /// from the live source can, must not fail (#1587).
+    #[test]
+    fn a_buffer_that_arrives_while_a_pad_is_exposed_does_not_stop_the_source() {
+        if !plugins_available() {
+            return;
+        }
+        let (bin, tee, feeder) = hand_fed_tee();
+        let pushes = Pushes::default();
+        let feeder_weak = feeder.downgrade();
+        let seen = Arc::clone(&pushes);
+        tee.connect_pad_added(move |_, branch| {
+            let feeder_weak = feeder_weak.clone();
+            let seen = Arc::clone(&seen);
+            branch.connect_linked(move |_, _| {
+                if let Some(feeder) = feeder_weak.upgrade() {
+                    let result = feeder.push(gst::Buffer::new());
+                    seen.lock().unwrap().push(result);
+                }
+            });
+        });
+
+        expose(&bin, &tee);
+
+        assert_eq!(*pushes.lock().unwrap(), [Ok(gst::FlowSuccess::Ok)]);
+        bin.set_state(gst::State::Null).unwrap();
+    }
+
+    /// The same while the pad is taken away: a buffer that arrives as the bin
+    /// drops the pad must not fail either.
+    #[test]
+    fn a_buffer_that_arrives_while_a_pad_is_unexposed_does_not_stop_the_source() {
+        if !plugins_available() {
+            return;
+        }
+        let (bin, tee, feeder) = hand_fed_tee();
+        let pad = expose(&bin, &tee);
+        assert_eq!(feeder.push(gst::Buffer::new()), Ok(gst::FlowSuccess::Ok));
+        let pushes = Pushes::default();
+        let feeder_weak = feeder.downgrade();
+        let seen = Arc::clone(&pushes);
+        bin.connect_pad_removed(move |_, _| {
+            if let Some(feeder) = feeder_weak.upgrade() {
+                let result = feeder.push(gst::Buffer::new());
+                seen.lock().unwrap().push(result);
+            }
+        });
+
+        unexpose(&bin, &tee, &pad);
+
+        assert_eq!(*pushes.lock().unwrap(), [Ok(gst::FlowSuccess::Ok)]);
+        bin.set_state(gst::State::Null).unwrap();
     }
 
     fn wait_until(what: &str, done: impl Fn() -> bool) {
@@ -938,6 +1029,14 @@ mod tests {
         if !plugins_available() {
             return;
         }
+        // The failures were intermittent (#1587): repeat on fresh pipelines.
+        for cycle in 0..30 {
+            a_stream_comes_back(cycle);
+        }
+    }
+
+    /// One run of `a_video_stream_that_comes_back_decodes_into_its_slot_again`.
+    fn a_stream_comes_back(cycle: usize) {
         let out = Output::new(Assignment::Fill, 1000);
         let (bin, source_tee, _valve) = out.add_source(320);
         let trace = Trace::watch(&out.pipeline, &source_tee);
@@ -967,7 +1066,7 @@ mod tests {
         trace.mark("second pad connected");
         let before = out.decoded();
         wait_until_or(
-            "the second stream to decode into the same slot",
+            &format!("the second stream to decode into the same slot (cycle {cycle})"),
             || out.decoded() >= before + 5,
             || out.describe(&second, before) + &trace.report(&out.pipeline),
         );
