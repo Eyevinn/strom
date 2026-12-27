@@ -490,7 +490,9 @@ mod imp {
                 return Ok(());
             };
             let earliest = mkv_cluster::earliest_block_time(&first.bytes).unwrap_or(0);
-            // Never below zero, the muxer's own zero.
+            // Only ever back: with no block before the cluster's time the zero
+            // stays there, though the muxer can store the first block 1 ms
+            // after it. And never below zero, the muxer's own zero.
             let before = u64::from(earliest.min(0).unsigned_abs());
             let base = timestamp.saturating_sub(before);
             if base == timestamp {

@@ -2912,9 +2912,17 @@ mod file_start_time {
                 .iter()
                 .min_by_key(|(t, _, _)| *t)
                 .expect("a block in the first cluster");
-            assert_eq!(
-                file_time, 0,
-                "{:?}: the earliest block of the first cluster is not at file time 0",
+            // The sink moves a file's zero back to a block older than its
+            // cluster, and that block then lands on 0 exactly. With no older
+            // block the zero stays at the cluster's time, and `matroskamux` can
+            // store the block that starts a cluster 1 ms after it: live sources
+            // start a fraction of a millisecond in, and audio first seen at
+            // 0.556 ms was stored at 1 in a cluster at 0, at 0.376 ms at 0.
+            let latest = if cluster > 0 { 0 } else { 1 };
+            assert!(
+                (0..=latest).contains(&file_time),
+                "{:?}: the earliest block of the first cluster (stored time {cluster} ms) is at \
+                 file time {file_time} ms, wanted 0 to {latest}",
                 file.path
             );
             let at = file.start_running_time_ns as i64 + file_time * 1_000_000;
