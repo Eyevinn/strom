@@ -97,7 +97,7 @@ fn onset_ns(sample: &gst::Sample) -> Option<u64> {
 ///
 /// Homebrew's GStreamer has neither `fdkaacenc` nor `voaacenc`, so macOS
 /// requires `faac`, which the block picks there (#1747).
-fn aac_encoder_available() -> bool {
+pub(crate) fn aac_encoder_available() -> bool {
     let has_encoder = ["fdkaacenc", "voaacenc", "faac"]
         .iter()
         .any(|e| gst::ElementFactory::find(e).is_some());
@@ -146,7 +146,7 @@ pub(crate) fn add_beep_source(pipeline: &gst::Pipeline) -> gstreamer_app::AppSrc
 }
 
 /// The running time of `sample`'s buffer, negative before the segment starts.
-fn frame_running_ns(sample: &gst::Sample) -> i64 {
+pub(crate) fn frame_running_ns(sample: &gst::Sample) -> i64 {
     let segment = sample
         .segment()
         .and_then(|s| s.downcast_ref::<gst::ClockTime>())
