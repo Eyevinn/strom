@@ -208,22 +208,33 @@ fn filter(name: String, caps: gst::Caps) -> Result<gst::Element, String> {
 }
 
 /// The elements of [`Adapter::GlToVa`], in link order, named after
-/// `name_prefix`. The second capsfilter keeps the consumer's `videoconvert` in
-/// passthrough: it lists system memory ahead of everything else.
+/// `name_prefix`. Built by walking [`Adapter::factories`], so that the order
+/// the tests check is the order that is linked. The second capsfilter keeps the
+/// consumer's `videoconvert` in passthrough: it lists system memory ahead of
+/// everything else.
 pub(super) fn gl_to_va_elements(name_prefix: &str) -> Result<Vec<gst::Element>, String> {
     let sink = factory_template(VA_POSTPROC_FACTORY, gst::PadDirection::Sink)
         .ok_or_else(|| format!("{} is not installed", VA_POSTPROC_FACTORY))?;
     let va_memory = gst::Caps::builder("video/x-raw")
         .features([VA_MEMORY_FEATURE])
         .build();
-    Ok(vec![
-        make(GL_SHADER_FACTORY, name_prefix)?,
-        make(GL_DOWNLOAD_FACTORY, name_prefix)?,
-        filter(
-            format!("{}_dmabuf", name_prefix),
-            gl_to_va_dmabuf_pref_caps(&sink),
-        )?,
-        make(VA_POSTPROC_FACTORY, name_prefix)?,
-        filter(format!("{}_va_memory", name_prefix), va_memory)?,
-    ])
+    // One for each `capsfilter` in the chain, in link order.
+    let mut filters = [
+        ("dmabuf", gl_to_va_dmabuf_pref_caps(&sink)),
+        ("va_memory", va_memory),
+    ]
+    .into_iter();
+    Adapter::GlToVa
+        .factories()
+        .iter()
+        .map(|&factory| {
+            if factory != "capsfilter" {
+                return make(factory, name_prefix);
+            }
+            let (suffix, caps) = filters
+                .next()
+                .ok_or_else(|| "no caps for a capsfilter in the GL to VA chain".to_string())?;
+            filter(format!("{}_{}", name_prefix, suffix), caps)
+        })
+        .collect()
 }
