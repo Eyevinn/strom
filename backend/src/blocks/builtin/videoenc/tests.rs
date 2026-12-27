@@ -2417,9 +2417,10 @@ fn qsv_rate_control_follows_the_block() {
     }
 }
 
-/// A second QSV stand-in, with `low-latency`. `qsv_stand_in` has none, so the
-/// rate control test above also covers an element without the property.
-mod qsv_low_latency_stand_in {
+/// A second QSV stand-in, with `low-latency` and a `max-bitrate` that ends at
+/// 65535, as on `qsvav1enc`. `qsv_stand_in` has neither, so the rate control
+/// test above also covers an element without them.
+mod qsv_optional_stand_in {
     use gstreamer as gst;
     use gstreamer::glib;
     use gstreamer::prelude::*;
@@ -2430,26 +2431,30 @@ mod qsv_low_latency_stand_in {
         use std::sync::{LazyLock, Mutex};
 
         #[derive(Default)]
-        pub struct QsvLowLatencyStandIn {
+        pub struct QsvOptionalStandIn {
             bitrate: Mutex<u32>,
             target_usage: Mutex<u32>,
             low_latency: Mutex<bool>,
+            max_bitrate: Mutex<u32>,
         }
 
         #[glib::object_subclass]
-        impl ObjectSubclass for QsvLowLatencyStandIn {
-            const NAME: &'static str = "StromTestQsvLowLatencyStandIn";
-            type Type = super::QsvLowLatencyStandIn;
+        impl ObjectSubclass for QsvOptionalStandIn {
+            const NAME: &'static str = "StromTestQsvOptionalStandIn";
+            type Type = super::QsvOptionalStandIn;
             type ParentType = gst::Element;
         }
 
-        impl ObjectImpl for QsvLowLatencyStandIn {
+        impl ObjectImpl for QsvOptionalStandIn {
             fn properties() -> &'static [glib::ParamSpec] {
                 static PROPS: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
                     vec![
                         glib::ParamSpecUInt::builder("bitrate").build(),
                         glib::ParamSpecUInt::builder("target-usage").build(),
                         glib::ParamSpecBoolean::builder("low-latency").build(),
+                        glib::ParamSpecUInt::builder("max-bitrate")
+                            .maximum(u32::from(u16::MAX))
+                            .build(),
                     ]
                 });
                 PROPS.as_ref()
@@ -2459,6 +2464,7 @@ mod qsv_low_latency_stand_in {
                 match pspec.name() {
                     "bitrate" => *self.bitrate.lock().unwrap() = value.get().unwrap(),
                     "target-usage" => *self.target_usage.lock().unwrap() = value.get().unwrap(),
+                    "max-bitrate" => *self.max_bitrate.lock().unwrap() = value.get().unwrap(),
                     _ => *self.low_latency.lock().unwrap() = value.get().unwrap(),
                 }
             }
@@ -2467,22 +2473,23 @@ mod qsv_low_latency_stand_in {
                 match pspec.name() {
                     "bitrate" => self.bitrate.lock().unwrap().to_value(),
                     "target-usage" => self.target_usage.lock().unwrap().to_value(),
+                    "max-bitrate" => self.max_bitrate.lock().unwrap().to_value(),
                     _ => self.low_latency.lock().unwrap().to_value(),
                 }
             }
         }
 
-        impl GstObjectImpl for QsvLowLatencyStandIn {}
-        impl ElementImpl for QsvLowLatencyStandIn {}
+        impl GstObjectImpl for QsvOptionalStandIn {}
+        impl ElementImpl for QsvOptionalStandIn {}
     }
 
     glib::wrapper! {
-        pub struct QsvLowLatencyStandIn(ObjectSubclass<imp::QsvLowLatencyStandIn>)
+        pub struct QsvOptionalStandIn(ObjectSubclass<imp::QsvOptionalStandIn>)
             @extends gst::Element, gst::Object;
     }
 
     pub fn new() -> gst::Element {
-        glib::Object::new::<QsvLowLatencyStandIn>().upcast()
+        glib::Object::new::<QsvOptionalStandIn>().upcast()
     }
 }
 
@@ -2503,7 +2510,7 @@ fn qsv_low_latency_follows_the_tune_where_the_element_has_it() {
 fn qsv_branch_sets_low_latency_from_the_tune() {
     init_gst();
     for (tune, expected) in [("zerolatency", true), ("film", false)] {
-        let encoder = qsv_low_latency_stand_in::new();
+        let encoder = qsv_optional_stand_in::new();
         encoder.set_property("low-latency", !expected);
         set_encoder_properties(
             &encoder,
@@ -2544,6 +2551,62 @@ fn qsv_elements_take_low_latency_from_the_tune() {
                     "{name} {tune}"
                 );
             }
+        }
+    }
+}
+
+/// The qsv branch caps `max-bitrate` at 1.2 times `bitrate` (#1902). A peak
+/// past the property's maximum is clamped to it, not refused.
+#[test]
+fn qsv_branch_caps_max_bitrate_at_the_burst_peak() {
+    init_gst();
+    for (bitrate, expected) in [(4000, 4800), (40_000, 48_000), (60_000, 65_535)] {
+        let encoder = qsv_optional_stand_in::new();
+        set_encoder_properties(
+            &encoder,
+            "qsvav1enc",
+            bitrate,
+            "medium",
+            "zerolatency",
+            RateControl::VBR,
+            0,
+        )
+        .expect("configure the encoder");
+        assert_eq!(
+            encoder.property::<u32>("max-bitrate"),
+            expected,
+            "{bitrate}"
+        );
+    }
+}
+
+/// The same on the real elements, where there is an Intel GPU. CI has none,
+/// so this skips there, also with `STROM_REQUIRE_GST_PLUGINS` set.
+#[test]
+fn qsv_elements_take_the_max_bitrate_cap() {
+    use std::io::Write;
+
+    init_gst();
+    for name in ["qsvh264enc", "qsvh265enc", "qsvav1enc", "qsvvp9enc"] {
+        if !is_encoder_available(name) {
+            let _ = writeln!(std::io::stderr(), "{name} not available, skipping");
+            continue;
+        }
+        let encoder = gst::ElementFactory::make(name)
+            .build()
+            .unwrap_or_else(|e| panic!("create {name}: {e}"));
+        set_encoder_properties(
+            &encoder,
+            name,
+            4000,
+            "medium",
+            "zerolatency",
+            RateControl::VBR,
+            60,
+        )
+        .expect("configure the encoder");
+        if encoder.has_property("max-bitrate") {
+            assert_eq!(encoder.property::<u32>("max-bitrate"), 4800, "{name}");
         }
     }
 }
