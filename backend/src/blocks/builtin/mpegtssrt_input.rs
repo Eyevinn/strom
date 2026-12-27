@@ -376,13 +376,6 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
                     BlockBuildError::ElementCreation(format!("video identity {}: {}", i, e))
                 })?;
 
-            // With several video outputs, which one a decoder will feed is not
-            // known until its pad is added, and it keeps the memory it picks
-            // before that. So only the single output is forwarded.
-            if decode && num_video_tracks == 1 {
-                super::decode_chain::forward_video_caps_queries(&demux_element, &identity);
-            }
-
             video_slots.push(&identity);
             elements.push((element_id, identity));
         }
