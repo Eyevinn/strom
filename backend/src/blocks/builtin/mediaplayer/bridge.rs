@@ -2438,4 +2438,85 @@ mod tests {
         }
         state.shutdown();
     }
+
+    /// A `play` while a bridge waits for room in an appsink callback, under
+    /// the preroll lock that PAUSED to PLAYING needs (#1869, #1852). The wait
+    /// is in the preroll callback here: there it holds that lock in a PAUSED
+    /// pipeline every time, which a player's `new_sample` only does by a race.
+    #[test]
+    fn play_returns_while_a_bridge_waits_under_the_preroll_lock() {
+        gst::init().unwrap();
+        let bound = std::time::Duration::from_secs(10);
+        let state = test_state();
+
+        // An output appsrc that stays full: its pad is blocked.
+        let main = gst::Pipeline::new();
+        let appsrc = gst_app::AppSrc::builder().max_bytes(16).build();
+        let fakesink = gst::ElementFactory::make("fakesink")
+            .property("async", false)
+            .build()
+            .unwrap();
+        main.add_many([appsrc.upcast_ref::<gst::Element>(), &fakesink])
+            .unwrap();
+        appsrc.link(&fakesink).unwrap();
+        appsrc
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
+                gst::PadProbeReturn::Ok
+            });
+        main.set_state(gst::State::Playing).unwrap();
+        for _ in 0..3 {
+            appsrc
+                .push_buffer(gst::Buffer::with_size(64).unwrap())
+                .unwrap();
+        }
+        state.main_pipeline.set(Some(&main));
+
+        let internal = gst::Pipeline::new();
+        let source = gst::ElementFactory::make("videotestsrc")
+            .property("num-buffers", 1i32)
+            .build()
+            .unwrap();
+        let appsink = gst_app::AppSink::builder().build();
+        appsink.set_property("async", false);
+        internal
+            .add_many([&source, appsink.upcast_ref::<gst::Element>()])
+            .unwrap();
+        source.link(&appsink).unwrap();
+        let (waiting_tx, waiting) = std::sync::mpsc::channel();
+        let appsrc_weak = appsrc.downgrade();
+        let backpressure = Arc::clone(&state.backpressure);
+        let is_paused = Arc::clone(&state.is_paused);
+        appsink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_preroll(move |sink| {
+                    let appsrc = appsrc_weak.upgrade().ok_or(gst::FlowError::Eos)?;
+                    let pad = sink.static_pad("sink").ok_or(gst::FlowError::Error)?;
+                    let _ = waiting_tx.send(());
+                    backpressure.wait_for_room(&appsrc, &pad, &is_paused);
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        internal.set_state(gst::State::Paused).unwrap();
+        *state.internal_pipeline.write().unwrap() = Some(internal.clone());
+        waiting.recv_timeout(bound).expect("the appsink prerolled");
+
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let player = Arc::clone(&state);
+        let play = std::thread::spawn(move || {
+            let _ = done_tx.send(player.play());
+        });
+        let result = done.recv_timeout(bound);
+        if result.is_err() {
+            // Let the hung change through, so that the test fails and ends.
+            state.backpressure.release_for_good();
+        }
+        play.join().unwrap();
+        state.backpressure.release_for_good();
+        internal.set_state(gst::State::Null).unwrap();
+        main.set_state(gst::State::Null).unwrap();
+        result.expect("play did not return").expect("play failed");
+    }
 }
