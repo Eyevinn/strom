@@ -3261,29 +3261,20 @@ pub(crate) mod tests {
         bus.disconnect(handler);
     }
 
-    /// A running player plays a queue of clips: the first from a `cue`, the
-    /// next on another source (`cue_next {source}`), the last on the source
-    /// then shown. Each clip is prepared while the one before plays and is
-    /// shown from the tick its turn comes: the last frame before the out,
-    /// then the next clip's in point, no frame dropped or repeated, each
-    /// frame from the right source. The last clip freezes at its out. The
-    /// white source sits 200 ms later on the group's axis (the flow's offset
-    /// for it): its clips show the frames 200 ms before their points.
-    #[test]
-    #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
-    fn a_running_player_plays_queued_clips_back_to_back() {
+    /// One attempt of `a_running_player_plays_queued_clips_back_to_back` on a
+    /// fresh pipeline and flow: every check, unless the player had late ticks
+    /// or misses in the play window. Then it skips ticks by design and the
+    /// frame list cannot be exact: the counts and what was shown come back as
+    /// the error, with nothing checked (#1443).
+    fn play_queued_clips_once(root: &std::path::Path) -> Result<(), String> {
         use strom_types::replay::ReplayEventKind;
         const BASE: u64 = 1_800_000_000_000_000_000;
         const MS: u64 = 1_000_000;
         const FRAME: u64 = 40 * MS;
-        gst::init().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        write_segments_as(root.path(), "black", "black", true);
-        write_segments_as(root.path(), "white", "white", true);
         let flow_id = Uuid::new_v4();
         source_offsets::set_flow(flow_id, &[("white".to_string(), 200)].into());
         let props = props(&[
-            ("_media_path", st(root.path().to_str().unwrap())),
+            ("_media_path", st(root.to_str().unwrap())),
             ("_flow_id", st(&flow_id.to_string())),
             (SOURCE_PROPERTY, st("black")),
             (GROUP_PROPERTY, st("g")),
@@ -3365,6 +3356,15 @@ pub(crate) mod tests {
         // d0 is 20 ms or more): the runner's speed, not the boundary rule,
         // chose the list (#1443). Ticks before `play_rt` show the cue held.
         let play_rt = timeline::tick_rt(tl.now_rt() / FRAME as i64 + 10, 25, 1);
+        // (late ticks, misses)
+        let behind = || -> (u64, u64) {
+            tl.diagnostics()
+                .angles
+                .iter()
+                .fold((0, 0), |(l, m), a| (l + a.late_ticks, m + a.misses))
+        };
+        // Counted from here to the last frame read: the play window.
+        let (late_before, misses_before) = behind();
         tl.apply_at(
             timeline::parse_command(serde_json::json!({"cmd": "play"}))
                 .unwrap()
@@ -3390,6 +3390,25 @@ pub(crate) mod tests {
             assert!(t0.elapsed().as_secs() < 20, "the queue did not play out");
             frames.push(pull().expect("no picture"));
         }
+        let (late_after, misses_after) = behind();
+        let late_ticks = late_after - late_before;
+        let misses = misses_after - misses_before;
+        if late_ticks > 0 || misses > 0 {
+            pipeline.set_state(gst::State::Null).unwrap();
+            bus.disconnect(handler);
+            source_offsets::remove_flow(flow_id);
+            // Not judged: a skipped tick can also drop the frame the list
+            // below is cut at.
+            let showed: Vec<String> = frames
+                .iter()
+                .map(|(tai, y)| format!("{}/{}", tai.saturating_sub(BASE) / MS, y))
+                .collect();
+            return Err(format!(
+                "in the play window: late_ticks={late_ticks}, misses={misses}; \
+                 shown (TAI ms/luma): {}",
+                showed.join(" ")
+            ));
+        }
         // From the first frame of a on: 0.5 s is inside the 25p frame that
         // starts at 0.48 s, which the cue held, paused, before play (so a
         // starts the frame before its second one).
@@ -3408,16 +3427,9 @@ pub(crate) mod tests {
             .take(want.len())
             .map(|(tai, y)| (*tai, *y > 200))
             .collect();
-        let late: u64 = tl
-            .diagnostics()
-            .angles
-            .iter()
-            .map(|a| a.late_ticks + a.misses)
-            .sum();
         assert_eq!(
             got, want,
-            "frames shown (tai, white) differ ({} late ticks or misses)",
-            late
+            "frames shown (tai, white) differ with no late tick or miss in the play window"
         );
         for (_, y) in &shown[..25] {
             assert!(*y < 40, "clip a not black");
@@ -3463,6 +3475,38 @@ pub(crate) mod tests {
         pipeline.set_state(gst::State::Null).unwrap();
         bus.disconnect(handler);
         source_offsets::remove_flow(flow_id);
+        Ok(())
+    }
+
+    /// A running player plays a queue of clips: the first from a `cue`, the
+    /// next on another source (`cue_next {source}`), the last on the source
+    /// then shown. Each clip is prepared while the one before plays and is
+    /// shown from the tick its turn comes: the last frame before the out,
+    /// then the next clip's in point, no frame dropped or repeated, each
+    /// frame from the right source. The last clip freezes at its out. The
+    /// white source sits 200 ms later on the group's axis (the flow's offset
+    /// for it): its clips show the frames 200 ms before their points.
+    /// An attempt in which the player fell behind is run again, three at most.
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
+    fn a_running_player_plays_queued_clips_back_to_back() {
+        use std::io::Write as _;
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_segments_as(root.path(), "black", "black", true);
+        write_segments_as(root.path(), "white", "white", true);
+        let mut attempts = Vec::new();
+        while let Err(behind) = play_queued_clips_once(root.path()) {
+            let report = format!("attempt {}: {behind}", attempts.len() + 1);
+            // Not `eprintln!`: libtest would keep it from a passing test's log.
+            writeln!(std::io::stderr(), "queued clips, {report}").unwrap();
+            attempts.push(report);
+            assert!(
+                attempts.len() < 3,
+                "the player fell behind in all 3 attempts\n{}",
+                attempts.join("\n")
+            );
+        }
     }
 
     /// Four one-second MPEG-TS segments of one continuous stream, cut by
