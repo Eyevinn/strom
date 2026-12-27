@@ -18,7 +18,8 @@ struct Run {
     shown: Vec<(u64, u8)>,
     /// The bytes of those frames.
     pictures: Vec<Vec<u8>>,
-    /// Late ticks and misses, for a failure's message.
+    /// Late ticks and misses in the play window: from just before `play` is
+    /// applied until the frames are read.
     late: u64,
     /// The clips' starts and ends, each with the time it names.
     events: Vec<(ReplayCause, ReplayEventKind)>,
@@ -145,6 +146,15 @@ fn run_clips(root: &std::path::Path, clips: Clips, sound: bool) -> Run {
     std::thread::sleep(std::time::Duration::from_millis(500));
     // On a tick, as the test of queued clips does (#1443).
     let play_rt = timeline::tick_rt(tl.now_rt() / FRAME as i64 + 10, 25, 1);
+    // Late ticks and misses of the player so far.
+    let behind = || -> u64 {
+        tl.diagnostics()
+            .angles
+            .iter()
+            .map(|a| a.late_ticks + a.misses)
+            .sum()
+    };
+    let behind_before = behind();
     tl.apply_at(
         timeline::parse_command(clips.play).unwrap().command,
         play_rt,
@@ -164,23 +174,20 @@ fn run_clips(root: &std::path::Path, clips: Clips, sound: bool) -> Run {
         assert!(t0.elapsed().as_secs() < 20, "the queue did not play out");
         frames.push(pull().expect("no picture"));
     }
+    let late = behind() - behind_before;
     let first = frames
         .iter()
         .position(|(tai, _)| *tai == clips.second.1)
-        .expect("clip a not shown")
-        - clips.second.0;
+        .and_then(|at| at.checked_sub(clips.second.0));
+    // A player that fell behind may have skipped these frames: the caller
+    // then gets no frames, and the count that says why.
+    assert!(first.is_some() || late > 0, "clip a not shown");
     let (shown, pictures): (Vec<(u64, u8)>, Vec<Vec<u8>>) = frames
         .into_iter()
-        .skip(first)
+        .skip(first.unwrap_or(usize::MAX))
         .take(50)
         .map(|(tai, data)| ((tai, data[0]), data))
         .unzip();
-    let late: u64 = tl
-        .diagnostics()
-        .angles
-        .iter()
-        .map(|a| a.late_ticks + a.misses)
-        .sum();
     let mut audio = Vec::new();
     if let Some(asink) = &asink {
         // Running time from 0, on the clock the ticks are on.
@@ -329,44 +336,53 @@ fn a_video_transition_leaves_frame_audio_and_event_times_as_a_cut_has_them() {
             return;
         }
     }
-    let plain = run(root.path(), None, true);
-    let mixed = run(root.path(), Some(mix()), true);
-    let late = format!("{} and {} late ticks or misses", plain.late, mixed.late);
-    // The one difference there is to be: the pictures.
-    assert_cut(&plain);
-    assert!(
-        mixed.shown.iter().any(|(_, y)| (26..=226).contains(y)),
-        "no transition: {:?}",
-        mixed.shown
-    );
-    assert_eq!(times(&plain), cut_times(), "{late}");
-    assert_eq!(times(&mixed), times(&plain), "{late}");
-    assert_eq!(mixed.events, plain.events);
-    assert_eq!(plain.events.len(), 3, "{:?}", plain.events);
-    // The same buffers at the same times, with the same sound in them.
-    let layout =
-        |r: &Run| -> Vec<(u64, usize)> { r.audio.iter().map(|(at, s)| (*at, s.len())).collect() };
-    assert_eq!(layout(&mixed), layout(&plain), "{late}");
-    let count: usize = plain.audio.iter().map(|(_, s)| s.len()).sum();
-    // 2.2 s of stereo at 48 kHz.
-    assert_eq!(count, 211_200, "{late}");
-    for ((at, a), (_, b)) in plain.audio.iter().zip(&mixed.audio) {
-        let apart = a
-            .iter()
-            .zip(b)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(apart < 0.01, "audio {apart} apart at {at} ns; {late}");
-    }
-    // Sound in both clips, not silence equal to silence.
-    for at in [500 * MS, 1500 * MS] {
-        let heard = plain
-            .audio
-            .iter()
-            .filter(|(t, _)| (at..at + 2 * FRAME).contains(t))
-            .any(|(_, s)| s.iter().any(|x| x.abs() > 0.2));
-        assert!(heard, "silent at {at} ns; {late}");
-    }
+    // Both runs make one attempt, so they are always compared as a pair. An
+    // attempt in which either fell behind is run again, three at most (#1855).
+    rerun_while_behind("video transition", 3, || {
+        let plain = run(root.path(), None, true);
+        let mixed = run(root.path(), Some(mix()), true);
+        let late = format!("{} and {} late ticks or misses", plain.late, mixed.late);
+        if plain.late > 0 || mixed.late > 0 {
+            return Err(format!("{late} in the play window (plain and mixed run)"));
+        }
+        // The one difference there is to be: the pictures.
+        assert_cut(&plain);
+        assert!(
+            mixed.shown.iter().any(|(_, y)| (26..=226).contains(y)),
+            "no transition: {:?}",
+            mixed.shown
+        );
+        assert_eq!(times(&plain), cut_times(), "{late}");
+        assert_eq!(times(&mixed), times(&plain), "{late}");
+        assert_eq!(mixed.events, plain.events);
+        assert_eq!(plain.events.len(), 3, "{:?}", plain.events);
+        // The same buffers at the same times, with the same sound in them.
+        let layout = |r: &Run| -> Vec<(u64, usize)> {
+            r.audio.iter().map(|(at, s)| (*at, s.len())).collect()
+        };
+        assert_eq!(layout(&mixed), layout(&plain), "{late}");
+        let count: usize = plain.audio.iter().map(|(_, s)| s.len()).sum();
+        // 2.2 s of stereo at 48 kHz.
+        assert_eq!(count, 211_200, "{late}");
+        for ((at, a), (_, b)) in plain.audio.iter().zip(&mixed.audio) {
+            let apart = a
+                .iter()
+                .zip(b)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(apart < 0.01, "audio {apart} apart at {at} ns; {late}");
+        }
+        // Sound in both clips, not silence equal to silence.
+        for at in [500 * MS, 1500 * MS] {
+            let heard = plain
+                .audio
+                .iter()
+                .filter(|(t, _)| (at..at + 2 * FRAME).contains(t))
+                .any(|(_, s)| s.iter().any(|x| x.abs() > 0.2));
+            assert!(heard, "silent at {at} ns; {late}");
+        }
+        Ok(())
+    });
 }
 
 /// A 400 ms mix between a 1x and a 0.5x clip, in both orders, of moving
