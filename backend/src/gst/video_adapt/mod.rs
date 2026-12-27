@@ -24,6 +24,8 @@
 //! | [`Consumer::Exactly`] | as above, in a pixel format the download does not take | [`Refusal::NotDownloadable`] |
 //! | [`Consumer::Exactly`] | raw video in any other memory the consumer's caps leave out | [`Refusal::UnsupportedMemory`] |
 //! | [`Consumer::Exactly`] | anything but raw video, which the consumer's caps leave out | [`Refusal::NotRawVideo`] |
+//! | [`Consumer::ExactlySubsampled`] | 8-bit RGB in GL memory only, even width and height, which [`Consumer::Exactly`] would download, GStreamer 1.24 or later | [`Adapter::GlToNv12`], [`Adapter::GlDownload`], [`Adapter::SystemMemoryPin`] |
+//! | [`Consumer::ExactlySubsampled`] | anything else | as [`Consumer::Exactly`] |
 //! | [`Consumer::SystemMemory`] | raw video in system memory | none |
 //! | [`Consumer::SystemMemory`] | raw video in GL memory only | [`Adapter::GlDownload`] |
 //! | [`Consumer::SystemMemory`] | raw video in CUDA, D3D12 or D3D11 memory only | [`Adapter::CudaDownload`], [`Adapter::D3d12Download`] or [`Adapter::D3d11Download`] |
@@ -55,6 +57,7 @@
 //! WHEP Output's corrected caps do.
 
 use gstreamer as gst;
+use gstreamer_video as gst_video;
 
 mod adapter;
 pub use adapter::*;
@@ -90,6 +93,16 @@ pub enum Consumer<'a> {
     /// type: WHEP Output's corrected caps leave out the GPU memory its sink
     /// takes, so they cannot be read this way.
     Exactly(&'a gst::CapsRef),
+    /// [`Consumer::Exactly`] for a consumer whose output is 8-bit 4:2:0
+    /// whatever arrives, such as an encoder on its default profile. 8-bit RGB
+    /// in GL memory is made NV12 on the GPU before its download: the chroma is
+    /// subsampled either way, and 1.5 bytes per pixel cross the bus instead
+    /// of 4.
+    ///
+    /// The RGBA download can also be far slower per byte: on Mesa's Intel
+    /// driver (Battlemage) a mixer feeding three encoders ran at half its
+    /// frame rate (#1718, docs/UPSTREAM_NOTES.md).
+    ExactlySubsampled(&'a gst::CapsRef),
     /// A consumer that reads frames on the CPU and takes raw video in system
     /// memory only, with no scaling of its own (WHEP Output's bridge, for
     /// its CPU path). The producer caps are the negotiated caps.
@@ -209,35 +222,19 @@ fn decide_with(
                 _ => Ok(Vec::new()),
             }
         }
-        Consumer::Exactly(takes) => {
-            if producer.is_any()
-                || producer.is_empty()
-                || takes.is_any()
-                || takes.can_intersect(producer)
+        Consumer::Exactly(takes) => exactly(producer, takes, available, templates),
+        Consumer::ExactlySubsampled(takes) => {
+            let mut adapters = exactly(producer, takes, &available, templates)?;
+            let (major, minor, _, _) = gst::version();
+            if adapters.first() == Some(&Adapter::GlDownload)
+                && gl_rgb_to_yuv_is_correct(major, minor)
+                && is_even_8bit_rgb(producer)
+                && available(Adapter::GlToNv12.factory())
+                && templates(Adapter::GlToNv12).is_some_and(|sink| producer.can_intersect(&sink))
             {
-                return Ok(Vec::new());
+                adapters.insert(0, Adapter::GlToNv12);
             }
-            if let Some(media) = offers_no_raw_video(producer) {
-                return Err(Refusal::NotRawVideo { media });
-            }
-            let download = if offers_only(producer, GL_MEMORY_FEATURE) {
-                Some(Adapter::GlDownload)
-            } else {
-                device_download(producer)
-            };
-            match download {
-                // A download produces system memory, so it helps only a
-                // consumer that takes that.
-                Some(download) if accepts_system_memory_raw_video(takes) => {
-                    pinned_download(download, producer, available, templates)
-                }
-                _ => match unreadable_memory(producer) {
-                    Some(feature) => Err(Refusal::UnsupportedMemory { feature }),
-                    // System memory the consumer does not take: a pixel
-                    // format, which a download does not change.
-                    None => Ok(Vec::new()),
-                },
-            }
+            Ok(adapters)
         }
         Consumer::ScaleConvert(output) => scale_convert(producer, output, available, templates),
         Consumer::SystemMemory => {
@@ -262,6 +259,57 @@ fn decide_with(
         }
         Consumer::OtherPipeline => Ok(Vec::new()),
     }
+}
+
+/// [`decide_with`] for [`Consumer::Exactly`].
+fn exactly(
+    producer: &gst::CapsRef,
+    takes: &gst::CapsRef,
+    available: impl Fn(&str) -> bool,
+    templates: SinkTemplates<'_>,
+) -> Result<Vec<Adapter>, Refusal> {
+    if producer.is_any() || producer.is_empty() || takes.is_any() || takes.can_intersect(producer) {
+        return Ok(Vec::new());
+    }
+    if let Some(media) = offers_no_raw_video(producer) {
+        return Err(Refusal::NotRawVideo { media });
+    }
+    let download = if offers_only(producer, GL_MEMORY_FEATURE) {
+        Some(Adapter::GlDownload)
+    } else {
+        device_download(producer)
+    };
+    match download {
+        // A download produces system memory, so it helps only a consumer that
+        // takes that.
+        Some(download) if accepts_system_memory_raw_video(takes) => {
+            pinned_download(download, producer, available, templates)
+        }
+        _ => match unreadable_memory(producer) {
+            Some(feature) => Err(Refusal::UnsupportedMemory { feature }),
+            // System memory the consumer does not take: a pixel format, which
+            // a download does not change.
+            None => Ok(Vec::new()),
+        },
+    }
+}
+
+/// True for raw video caps in one 8-bit RGB format, with or without alpha,
+/// whose width and height are even.
+fn is_even_8bit_rgb(caps: &gst::CapsRef) -> bool {
+    let Some(structure) = caps.structure(0) else {
+        return false;
+    };
+    let even = |field| structure.get::<i32>(field).is_ok_and(|size| size % 2 == 0);
+    let Some(format) = structure
+        .get::<&str>("format")
+        .ok()
+        .and_then(|f| f.parse::<gst_video::VideoFormat>().ok())
+    else {
+        return false;
+    };
+    let info = gst_video::VideoFormatInfo::from_format(format);
+    info.is_rgb() && info.depth().iter().all(|bits| *bits == 8) && even("width") && even("height")
 }
 
 /// Scale and convert `producer` where it is, for an output that takes

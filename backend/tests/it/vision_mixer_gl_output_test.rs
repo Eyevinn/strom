@@ -193,6 +193,13 @@ async fn a_video_encoder_encodes_the_gl_output() {
             encoded += 1;
         }
     }
+    // The pixel format that reaches the block's converter, after the download.
+    let downloaded = manager
+        .pipeline()
+        .by_name("enc:videoconvert")
+        .and_then(|c| c.static_pad("sink"))
+        .and_then(|p| p.current_caps())
+        .and_then(|c| c.structure(0).and_then(|s| s.get::<String>("format").ok()));
     // Each download, with the element that feeds it.
     let downloads: Vec<(String, Option<String>)> = manager
         .pipeline()
@@ -225,10 +232,26 @@ async fn a_video_encoder_encodes_the_gl_output() {
     // The linker's GL-download retry (#802) also rescues a refused link, so
     // frames alone would not show which side adapted. The block's own input
     // front has to.
+    // With the default profile the mixer's RGBA is made NV12 on the GPU first
+    // (GStreamer 1.24 or later), so the download is behind that conversion.
+    let (major, minor, _, _) = gst::version();
+    let converts = strom::gst::video_adapt::gl_rgb_to_yuv_is_correct(major, minor);
+    if converts {
+        assert_eq!(
+            downloaded.as_deref(),
+            Some("NV12"),
+            "the mixer's RGBA was downloaded as it is ({downloads:?})"
+        );
+    }
+    let feeder = if converts {
+        format!("{front}_gl_nv12")
+    } else {
+        front.clone()
+    };
     assert!(
         downloads
             .iter()
-            .any(|(_, upstream)| upstream.as_deref() == Some(front.as_str())),
+            .any(|(_, upstream)| upstream.as_deref() == Some(feeder.as_str())),
         "no download behind the Video Encoder's input front ({downloads:?}); \
          the block must adapt the GL memory itself, from the negotiated caps"
     );
