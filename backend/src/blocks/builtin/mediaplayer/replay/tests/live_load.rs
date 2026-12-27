@@ -22,11 +22,14 @@ const CLIPS: usize = 5;
 const WINDOW: u64 = 7400 * MS;
 /// A standstill a viewer sees, as the issue counts it.
 const SEEN: u64 = 200 * MS;
-/// The longest PGM may stand still here. Over [`SEEN`] for a loaded runner:
-/// neither figure has been measured yet, and the macOS and Windows runners
-/// wake a player late (#1775).
+/// The longest PGM may stand still here. Over [`SEEN`] for a loaded runner.
+/// The macOS runner wakes a player late (#1775): 400 to 880 ms (wall clock 912)
+/// in passing runs and 1240 ms (wall clock 1260) in a failed one (#1905).
+/// Windows measured 40 ms; the other bounds are not set from a measurement.
 const LIMIT: u64 = if cfg!(target_os = "linux") {
     500 * MS
+} else if cfg!(target_os = "macos") {
+    1500 * MS
 } else {
     1000 * MS
 };
