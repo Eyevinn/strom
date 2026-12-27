@@ -1217,7 +1217,9 @@ workaround can go once we move past that version.
 
 ### `uridecodebin3` started straight to PLAYING can lose its video pad
 - **Seen on:** GStreamer 1.28.10 (conda-forge), Linux, on a loaded machine. About one run in 30
-  of the test below (18 of 512).
+  of `playback_carries_on_in_time_after_a_file_switch` as it was before #1874, which started
+  the pipeline that way (18 of 512, counted with temporary tracing added to the code; 3 of 116
+  without it).
 - **Symptom:** the pipeline reaches PLAYING and audio starts, but the video pad is never added:
   none after 4 s, until the source is set up again. No error is posted. The last flow return on
   the video branch (demuxer, parsebin multiqueue, decodebin3 sink pad) is `flushing`.

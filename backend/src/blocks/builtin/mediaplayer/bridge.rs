@@ -1026,6 +1026,14 @@ fn link_pad_through_clocksync(
                     builder = builder.caps(caps);
                 }
                 let push_result = appsrc.push_sample(&builder.build());
+                #[cfg(test)]
+                timing.pushes.record(timing::Push {
+                    video: media_type_owned == "video",
+                    pts: placed.running_time.max(0),
+                    at: now,
+                    resynced_after: placed.resynced_after,
+                    accepted: push_result.is_ok(),
+                });
 
                 // Don't kill the appsink on transient errors (e.g. FLUSHING while
                 // the main pipeline is still starting). Drop the sample and retry
@@ -2194,9 +2202,11 @@ mod tests {
 
         let arrivals = arrivals.lock().unwrap().clone();
         // What a failure needs to say: what each output got on either side
-        // of the switch, and every buffer that was late, with when.
+        // of the switch, and every buffer that was late, with when the bridge
+        // pushed it, which shows whether it was held before or after that.
         let report = || {
             const MS: i64 = 1_000_000;
+            let pushes: Vec<_> = state.timing.pushes.kept().collect();
             let mut text = format!(
                 "switch from {} to {} ms, offset after it {:?} ms",
                 switched_at / MS,
@@ -2214,10 +2224,48 @@ mod tests {
                 );
             }
             for (kind, pts, now) in &arrivals {
-                if now - pts > timing::LATE_RESYNC_NS {
-                    text += &format!("\nlate: {} pts {} arrived {}", kind, pts / MS, now / MS);
+                if now - pts <= timing::LATE_RESYNC_NS {
+                    continue;
+                }
+                text += &format!("\nlate: {} pts {} arrived {}", kind, pts / MS, now / MS);
+                let video = *kind == "video";
+                match pushes.iter().find(|p| p.video == video && p.pts == *pts) {
+                    Some(p) => {
+                        text += &format!(
+                            ", bridge pushed it at {} ({} ms after its pts, {} ms before arrival)",
+                            p.at / MS,
+                            (p.at - p.pts) / MS,
+                            (now - p.at) / MS,
+                        );
+                    }
+                    None => text += ", no bridge push recorded",
                 }
             }
+            // A buffer the bridge got very late is re-stamped, so it does not
+            // show as late above; and one the appsrc refused never arrives.
+            for p in &pushes {
+                if p.resynced_after.is_some() || !p.accepted {
+                    text += &format!(
+                        "\nbridge: {} pts {} pushed {}, re-synced after {:?} ms, accepted {}",
+                        if p.video { "video" } else { "audio" },
+                        p.pts / MS,
+                        p.at / MS,
+                        p.resynced_after.map(|l| l / MS),
+                        p.accepted,
+                    );
+                }
+            }
+            // Every audio push: the main clock time the bridge pushed it at.
+            let audio: Vec<_> = pushes
+                .iter()
+                .filter(|p| !p.video)
+                .map(|p| (p.pts / MS, p.at / MS))
+                .collect();
+            text += &format!(
+                "\n{} pushes; audio (pts, pushed) ms: {:?}",
+                state.timing.pushes.total(),
+                audio,
+            );
             text
         };
         for kind in ["video", "audio"] {
