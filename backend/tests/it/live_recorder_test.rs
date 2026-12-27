@@ -5,6 +5,7 @@
 //! no data and no EOS, as when a WHIP publisher's video freezes.
 
 use crate::common;
+use crate::mkv_blocks;
 use crate::recorder;
 
 use std::collections::HashMap;
@@ -2512,6 +2513,35 @@ mod file_start_time {
         }
     }
 
+    /// Diagnostic for #1836: every audio input buffer, and for each file its
+    /// reported start and its blocks in the order stored. Written to stderr, so
+    /// that it shows in the CI log of a passing test too.
+    fn log_stored_blocks(starts: &[(String, FileStart)], audio_in: &[(u64, usize)]) {
+        let mut err = std::io::stderr().lock();
+        for (n, &(rt, size)) in audio_in.iter().enumerate() {
+            let _ = writeln!(
+                err,
+                "#1836 audio input {n}: running time {:.3} ms, {size} bytes",
+                rt as f64 / 1e6
+            );
+        }
+        for (_, file) in starts {
+            let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+            let _ = writeln!(
+                err,
+                "#1836 {name}: start_running_time_ns {}",
+                file.start_running_time_ns
+            );
+            let lines = match std::fs::read(&file.path) {
+                Ok(data) => mkv_blocks::block_order(&data),
+                Err(e) => vec![format!("parse problem: cannot read the file: {e}")],
+            };
+            for line in lines {
+                let _ = writeln!(err, "#1836 {name}: {line}");
+            }
+        }
+    }
+
     /// A recorder with a video and an audio track, where audio arrives half a
     /// second before video. The first file holds the audio from before the first
     /// video frame, so its start has to be at the audio.
@@ -2544,6 +2574,10 @@ mod file_start_time {
         wait_for_eos(&pipeline);
 
         let starts = file_starts(&mut rx, dir.path());
+        // Before any assertion, so that a failing run has it all.
+        if container == "mkv" {
+            log_stored_blocks(&starts, &audio_in.lock().unwrap());
+        }
         assert!(
             starts.len() >= 2,
             "wrote {} files, wanted several",

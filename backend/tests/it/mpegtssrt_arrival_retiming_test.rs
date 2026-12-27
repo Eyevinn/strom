@@ -20,8 +20,9 @@ use crate::common::bounded::{run_bounded, Progress};
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use strom::blocks::builtin::mpegtssrt_input::MpegTsSrtInputBuilder;
 use strom::blocks::{BlockBuildContext, BlockBuilder};
 use strom_types::PropertyValue;
@@ -82,6 +83,142 @@ struct Sample {
     lead_ms: i64,
     /// Running time minus PTS (ms): changes only when the pad offset does.
     shift_ms: i64,
+    /// Wall clock when the output probe ran.
+    out: Instant,
+    /// DTS, else PTS (ms): the buffer's own timeline, in output order.
+    ts_ms: i64,
+    /// Callers `srtsrc` had accepted by then.
+    caller: usize,
+    /// Time since the newest buffer `srtsrc` had pushed by then (ms).
+    since_src_ms: Option<i64>,
+}
+
+/// A step in a stream's DTS above this is another timeline, such as the next
+/// caller's (ms). Frames and B-frame reordering step far less.
+const TS_JUMP_MS: i64 = 500;
+
+/// What tells a late runner from media placed wrongly (#1774).
+#[derive(Default)]
+struct Timing {
+    /// Wall clock of every buffer `srtsrc` pushed.
+    arrivals: Arc<Mutex<Vec<Instant>>>,
+    /// Callers `srtsrc` has accepted.
+    callers: Arc<AtomicUsize>,
+    /// Each of the test's sleeps: asked for, and overslept by (ms).
+    sleeps: Mutex<Vec<(u128, u128)>>,
+}
+
+/// `std::thread::sleep`, returning what was asked for and the overshoot (ms).
+fn timed_sleep(wait: Duration) -> (u128, u128) {
+    let start = Instant::now();
+    std::thread::sleep(wait);
+    (
+        wait.as_millis(),
+        start.elapsed().saturating_sub(wait).as_millis(),
+    )
+}
+
+impl Timing {
+    /// One line per second (counted as in `summary`) of what `srtsrc` got and
+    /// what left the block, then the sleeps.
+    ///
+    /// `late` is how much later against the wall clock a buffer left than the
+    /// most punctual buffer of its group, going by its DTS (else PTS). A group
+    /// is one stream's buffers of one caller with no jump in DTS. A burst of
+    /// stale media counts as late too. `since srtsrc` is the time since the
+    /// newest input buffer, not since this frame's own data.
+    fn report(&self, samples: &[Sample]) -> String {
+        let Some(first) = samples.first() else {
+            return format!(
+                "no buffers out; srtsrc buffers: {}; sleeps (ms, overslept): {:?}",
+                self.arrivals.lock().unwrap().len(),
+                self.sleeps.lock().unwrap()
+            );
+        };
+        let origin = first.out;
+        let ms = |t: Instant| match t.checked_duration_since(origin) {
+            Some(after) => after.as_millis() as i64,
+            None => -(origin.duration_since(t).as_millis() as i64),
+        };
+
+        // The caller count alone does not split two callers: it is read as a
+        // buffer leaves the block, and a frame of the last caller can still be
+        // inside it when the next one connects. Counted with the new caller,
+        // that one frame became the reference for all of its video.
+        let mut last_ts: HashMap<&str, i64> = HashMap::new();
+        let mut jumps: HashMap<&str, usize> = HashMap::new();
+        let groups: Vec<_> = samples
+            .iter()
+            .map(|s| {
+                let run = jumps.entry(s.media).or_insert(0);
+                if let Some(last) = last_ts.insert(s.media, s.ts_ms) {
+                    if (s.ts_ms - last).abs() > TS_JUMP_MS {
+                        *run += 1;
+                    }
+                }
+                (s.media, s.caller, *run)
+            })
+            .collect();
+        let mut punctual: HashMap<_, i64> = HashMap::new();
+        for (s, &group) in samples.iter().zip(&groups) {
+            let behind = ms(s.out) - s.ts_ms;
+            let least = punctual.entry(group).or_insert(behind);
+            *least = (*least).min(behind);
+        }
+        // Per second and stream: buffers, most late, longest since srtsrc.
+        let mut per_second: std::collections::BTreeMap<(i64, &str), (usize, i64, Option<i64>)> =
+            Default::default();
+        for (s, group) in samples.iter().zip(&groups) {
+            let late = ms(s.out) - s.ts_ms - punctual[group];
+            let e = per_second
+                .entry((s.at_ms / 1000, s.media))
+                .or_insert((0, 0, None));
+            e.0 += 1;
+            e.1 = e.1.max(late);
+            e.2 = e.2.max(s.since_src_ms);
+        }
+
+        // Per second: buffers into srtsrc, longest gap before one of them.
+        let mut input: std::collections::BTreeMap<i64, (usize, i64)> = Default::default();
+        let arrivals = self.arrivals.lock().unwrap();
+        let mut previous = None;
+        for &t in arrivals.iter() {
+            let at = ms(t);
+            let e = input.entry(at.div_euclid(1000)).or_insert((0, 0));
+            e.0 += 1;
+            e.1 = e.1.max(at - previous.unwrap_or(at));
+            previous = Some(at);
+        }
+
+        let input = input
+            .iter()
+            .map(|(sec, (n, gap))| format!("{sec}s n={n} gap={gap}ms"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let out = per_second
+            .iter()
+            .map(|((sec, media), (n, late, since))| {
+                format!("{sec}s {media} n={n} late={late}ms since srtsrc={since:?}ms")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "srtsrc in: [{input}]; out: [{out}]; sleeps (ms, overslept): {:?}",
+            self.sleeps.lock().unwrap()
+        )
+    }
+}
+
+/// Print a case's numbers, so a passing log has them too, and return the timing
+/// part for the assert messages.
+fn print_timing(case: &str, r: &Receiver, samples: &[Sample]) -> String {
+    let timing = r.timing.report(samples);
+    let _ = writeln!(
+        std::io::stderr(),
+        "#1774 {case}: lead: {}; {timing}",
+        summary(samples)
+    );
+    timing
 }
 
 struct Receiver {
@@ -89,6 +226,15 @@ struct Receiver {
     srtsrc: gst::Element,
     samples: Arc<Mutex<Vec<Sample>>>,
     video: Arc<Mutex<VideoOut>>,
+    timing: Timing,
+}
+
+impl Receiver {
+    /// Sleep, and note the overshoot.
+    fn sleep(&self, wait: Duration) {
+        let slept = timed_sleep(wait);
+        self.timing.sleeps.lock().unwrap().push(slept);
+    }
 }
 
 /// What the block's video output carried besides timing.
@@ -157,6 +303,22 @@ fn build_receiver(port: u16, decode: bool, retiming: bool, progress: &Progress) 
 
     let srtsrc = by_id[&format!("{}:srtsrc", INSTANCE_ID)].clone();
 
+    // A buffer probe, because nothing else tells when the data arrived.
+    let timing = Timing::default();
+    let arrivals = timing.arrivals.clone();
+    srtsrc
+        .static_pad("src")
+        .expect("srtsrc source pad")
+        .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            arrivals.lock().unwrap().push(Instant::now());
+            gst::PadProbeReturn::Ok
+        });
+    let callers = timing.callers.clone();
+    srtsrc.connect("caller-added", false, move |_| {
+        callers.fetch_add(1, Ordering::Relaxed);
+        None
+    });
+
     let video: Arc<Mutex<VideoOut>> = Default::default();
     let video_pad = by_id[&format!("{}:video_output", INSTANCE_ID)]
         .static_pad("src")
@@ -208,9 +370,11 @@ fn build_receiver(port: u16, decode: bool, retiming: bool, progress: &Progress) 
         pipeline.add(&sink).unwrap();
         by_id[&id].link(&sink).expect("link output -> fakesink");
         let (samples, first_at) = (samples.clone(), first_at.clone());
+        let (arrivals, callers) = (timing.arrivals.clone(), timing.callers.clone());
         by_id[&id].static_pad("src").unwrap().add_probe(
             gst::PadProbeType::BUFFER,
             move |pad, info| {
+                let out = Instant::now();
                 // The pipeline's running time now: test code may read the
                 // clock in a buffer probe.
                 let now = pad
@@ -218,6 +382,7 @@ fn build_receiver(port: u16, decode: bool, retiming: bool, progress: &Progress) 
                     .and_then(|e| e.current_running_time())
                     .map(|t| t.nseconds() as i64);
                 let pts = info.buffer().and_then(|b| b.pts());
+                let dts = info.buffer().and_then(|b| b.dts());
                 let rt = pts.and_then(|pts| running_time(pad, pts));
                 if let (Some(now), Some(rt), Some(pts)) = (now, rt, pts) {
                     let _ = first_at.compare_exchange(
@@ -227,11 +392,20 @@ fn build_receiver(port: u16, decode: bool, retiming: bool, progress: &Progress) 
                         std::sync::atomic::Ordering::Relaxed,
                     );
                     let t0 = first_at.load(std::sync::atomic::Ordering::Relaxed);
+                    let since_src_ms = arrivals
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .map(|&t| out.saturating_duration_since(t).as_millis() as i64);
                     samples.lock().unwrap().push(Sample {
                         media,
                         at_ms: (now - t0) / 1_000_000,
                         lead_ms: (rt - now) / 1_000_000,
                         shift_ms: (rt - pts.nseconds() as i64) / 1_000_000,
+                        out,
+                        ts_ms: (dts.unwrap_or(pts).nseconds() / 1_000_000) as i64,
+                        caller: callers.load(Ordering::Relaxed),
+                        since_src_ms,
                     });
                 }
                 gst::PadProbeReturn::Ok
@@ -244,6 +418,7 @@ fn build_receiver(port: u16, decode: bool, retiming: bool, progress: &Progress) 
         srtsrc,
         samples,
         video,
+        timing,
     }
 }
 
@@ -295,7 +470,7 @@ fn stop_receiver(pipeline: &gst::Pipeline, srtsrc: &gst::Element, progress: &Pro
 fn stop_caller_then_receiver(caller: &gst::Pipeline, who: &str, r: &Receiver, progress: &Progress) {
     stop_caller(caller, who, progress);
     progress.at(format!("waiting after the {who} stopped"));
-    std::thread::sleep(Duration::from_millis(500));
+    r.sleep(Duration::from_millis(500));
     stop_receiver(&r.pipeline, &r.srtsrc, progress);
 }
 
@@ -332,20 +507,27 @@ fn early_caller_is_retimed(decode: bool, progress: &Progress) {
     let port = common::listener_port();
     let caller = start_caller(port, "caller", progress);
     progress.at("waiting while the caller runs with no listener");
-    std::thread::sleep(EARLY_START);
+    let early_sleep = timed_sleep(EARLY_START);
 
     let r = build_receiver(port, decode, true, progress);
+    r.timing.sleeps.lock().unwrap().push(early_sleep);
     play(&r, progress);
     progress.at("waiting for media from the caller");
-    std::thread::sleep(Duration::from_secs(5));
+    r.sleep(Duration::from_secs(5));
     stop_caller_then_receiver(&caller, "caller", &r, progress);
 
     let samples = r.samples.lock().unwrap().clone();
+    let case = if decode {
+        "early caller, decoded"
+    } else {
+        "early caller, passthrough"
+    };
+    let timing = print_timing(case, &r, &samples);
     let media: std::collections::HashSet<_> = samples.iter().map(|s| s.media).collect();
     assert_eq!(
         media.len(),
         2,
-        "both outputs carry media: {}",
+        "both outputs carry media: {}; {timing}",
         summary(&samples)
     );
     // Without retiming, every buffer leads by about EARLY_START (~2000 ms).
@@ -359,7 +541,7 @@ fn early_caller_is_retimed(decode: bool, progress: &Progress) {
     let after = leads_from(&samples, from_ms);
     assert!(
         !after.is_empty(),
-        "no buffers after {from_ms} ms: {}",
+        "no buffers after {from_ms} ms: {}; {timing}",
         summary(&samples)
     );
     assert!(
@@ -367,7 +549,7 @@ fn early_caller_is_retimed(decode: bool, progress: &Progress) {
             .iter()
             .all(|&l| (lowest..=TARGET_MS + 400).contains(&l)),
         "a caller that encoded {} ms before connecting is still placed off its \
-         arrival: {}",
+         arrival: {}; {timing}",
         EARLY_START.as_millis(),
         summary(&samples)
     );
@@ -422,20 +604,25 @@ fn a_clean_caller_stays_within_the_margin_scenario(progress: &Progress) {
     let r = build_receiver(port, false, true, progress);
     play(&r, progress);
     progress.at("waiting for the listener to come up");
-    std::thread::sleep(Duration::from_millis(500));
+    r.sleep(Duration::from_millis(500));
     let caller = start_caller(port, "caller", progress);
     progress.at("waiting for media from the caller");
-    std::thread::sleep(Duration::from_secs(4));
+    r.sleep(Duration::from_secs(4));
     stop_caller_then_receiver(&caller, "caller", &r, progress);
 
     let samples = r.samples.lock().unwrap().clone();
+    let timing = print_timing("clean caller", &r, &samples);
     let leads = leads_from(&samples, 500);
-    assert!(!leads.is_empty(), "no buffers: {}", summary(&samples));
+    assert!(
+        !leads.is_empty(),
+        "no buffers: {}; {timing}",
+        summary(&samples)
+    );
     assert!(
         leads
             .iter()
             .all(|&l| (-BUDGET_MS..=TARGET_MS + 200).contains(&l)),
-        "a clean caller missed its deadline or left the margin: {}",
+        "a clean caller missed its deadline or left the margin: {}; {timing}",
         summary(&samples)
     );
     let mut audio: Vec<i64> = samples
@@ -448,7 +635,7 @@ fn a_clean_caller_stays_within_the_margin_scenario(progress: &Progress) {
     assert!(
         lowest_audio <= TARGET_MS + 40,
         "the latest stream waits {lowest_audio} ms past arrival, more than the \
-         margin before its deadline ({TARGET_MS} ms): {}",
+         margin before its deadline ({TARGET_MS} ms): {}; {timing}",
         summary(&samples)
     );
 }
@@ -478,34 +665,41 @@ fn a_clean_caller_after_a_corrected_one_is_not_late_scenario(progress: &Progress
     let port = common::listener_port();
     let first = start_caller(port, "first caller", progress);
     progress.at("waiting while the first caller runs with no listener");
-    std::thread::sleep(EARLY_START);
+    let early_sleep = timed_sleep(EARLY_START);
     let r = build_receiver(port, false, true, progress);
+    r.timing.sleeps.lock().unwrap().push(early_sleep);
     play(&r, progress);
     progress.at("waiting for media from the first caller");
-    std::thread::sleep(Duration::from_secs(3));
+    r.sleep(Duration::from_secs(3));
     stop_caller(&first, "first caller", progress);
     let switch_at = r.samples.lock().unwrap().last().map_or(0, |s| s.at_ms);
     progress.at("waiting after the first caller stopped");
-    std::thread::sleep(Duration::from_millis(500));
+    r.sleep(Duration::from_millis(500));
 
     let second = start_caller(port, "second caller", progress);
     progress.at("waiting for media from the second caller");
-    std::thread::sleep(Duration::from_secs(4));
+    r.sleep(Duration::from_secs(4));
     stop_caller_then_receiver(&second, "second caller", &r, progress);
 
     let samples = r.samples.lock().unwrap().clone();
+    let timing = print_timing("clean caller after a corrected one", &r, &samples);
     let second_first = samples
         .iter()
         .find(|s| s.at_ms > switch_at + 400)
         .map(|s| s.at_ms)
-        .unwrap_or_else(|| panic!("the second caller delivered nothing: {}", summary(&samples)));
+        .unwrap_or_else(|| {
+            panic!(
+                "the second caller delivered nothing: {}; {timing}",
+                summary(&samples)
+            )
+        });
     let after = leads_from(&samples, second_first);
-    assert!(!after.is_empty(), "{}", summary(&samples));
+    assert!(!after.is_empty(), "{}; {timing}", summary(&samples));
     assert!(
         after
             .iter()
             .all(|&l| (-BUDGET_MS..=TARGET_MS + 400).contains(&l)),
-        "the second caller is placed off its arrival: {}",
+        "the second caller is placed off its arrival: {}; {timing}",
         summary(&samples)
     );
 }
@@ -536,13 +730,14 @@ fn b_frames_get_the_offset_of_every_other_stream_scenario(progress: &Progress) {
     let r = build_receiver(port, false, true, progress);
     play(&r, progress);
     progress.at("waiting for the listener to come up");
-    std::thread::sleep(Duration::from_millis(500));
+    r.sleep(Duration::from_millis(500));
     let caller = start_caller_with(port, B_FRAMES, "caller", progress);
     progress.at("waiting for media from the caller");
-    std::thread::sleep(Duration::from_secs(5));
+    r.sleep(Duration::from_secs(5));
     stop_caller_then_receiver(&caller, "caller", &r, progress);
 
     let samples = r.samples.lock().unwrap().clone();
+    let timing = print_timing("B-frames", &r, &samples);
     let of = |media: &str| -> Vec<(i64, i64)> {
         samples
             .iter()
@@ -553,7 +748,7 @@ fn b_frames_get_the_offset_of_every_other_stream_scenario(progress: &Progress) {
     let (video, audio) = (of("video"), of("audio"));
     assert!(
         !video.is_empty() && !audio.is_empty(),
-        "both outputs carry media: {}",
+        "both outputs carry media: {}; {timing}",
         summary(&samples)
     );
     let median = |v: &[(i64, i64)]| {
@@ -596,7 +791,7 @@ fn b_frames_get_the_offset_of_every_other_stream_scenario(progress: &Progress) {
         .collect();
     assert!(
         off.is_empty(),
-        "{} of {} video buffers carry another offset than audio (ms off): {:?}",
+        "{} of {} video buffers carry another offset than audio (ms off): {:?}; {timing}",
         off.len(),
         video.len(),
         &off[..off.len().min(30)]
@@ -605,7 +800,7 @@ fn b_frames_get_the_offset_of_every_other_stream_scenario(progress: &Progress) {
     let (video_median, audio_median) = (median(&video), median(&audio));
     assert!(
         (video_median - audio_median).abs() <= OFFSET_BOUND_MS,
-        "video carries a typical offset of {video_median} ms, audio {audio_median} ms"
+        "video carries a typical offset of {video_median} ms, audio {audio_median} ms; {timing}"
     );
 }
 
@@ -943,6 +1138,7 @@ fn pad_linked_after_offset_change_scenario(progress: &Progress) {
         srtsrc: by_id[&format!("{}:srtsrc", INSTANCE_ID)].clone(),
         samples: Default::default(),
         video: Default::default(),
+        timing: Default::default(),
     };
     play(&r, progress);
     progress.at("waiting for the listener to come up");

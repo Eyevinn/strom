@@ -76,6 +76,22 @@ workaround can go once we move past that version.
 
 ## Video
 
+### Replay transitions on CUDA frames fail with "Failed to convert video buffer" (NVIDIA L4)
+- **Seen on:** GStreamer 1.28.2, Linux, NVIDIA L4.
+- **Symptom:** replay transitions on CUDA frames (`cudadownload !
+  video/x-raw(memory:GLMemory) ! ... glcolorconvert ! ... ! cudaupload`) fail with "Failed to
+  convert video buffer". Measured. The element was not logged. By reading the GStreamer 1.28.2
+  source, the string is `glcolorconvert`'s (`gstglcolorconvertelement.c:233`; not measured).
+- **Repro:** not reduced. A transition in a replay playlist or export with CUDA frames.
+- **Hint:** the cause is not known; guess: CUDA-GL interop. From reading the 1.28.2 source,
+  not run: `video/x-raw` system caps do not force system memory between `gldownload` or
+  `glupload` and the CUDA elements. `gldownload` passes GL memory through and `glupload`
+  proposes a GL pool, so a route that only changes the caps would likely still use interop.
+- **Tests:** none (needs an NVIDIA GPU).
+- **Upstream:** not searched.
+- **Found in:** #1846. Not worked around: Strom's error now names the element that posts it; the
+  L4 has not yet shown which one failed.
+
 ### iHD `vah264enc` on Battlemage: wrong colours when the height is not a multiple of 32
 - **Seen on:** GStreamer 1.28.2, iHD 26.4.4, kernel 7.3.10 (`xe`), Ubuntu 26.04 container, on
   Arc Pro B60 and B50 SR-IOV virtual functions. Other Battlemage cards, a whole GPU, other
@@ -1067,6 +1083,44 @@ workaround can go once we move past that version.
 - **Tests:** `backend/tests/it/recorder_stall_test.rs`, module `reserved_header`.
 - **Upstream:** not searched.
 - **Found in:** strom#932. Workaround: the Recorder (`backend/src/blocks/builtin/recorder/reservation.rs`) sets the muxer's reservation to `max-size-time` plus one hour and puts it back from a `notify` handler whenever `splitmuxsink` lowers it. Audio-only stretches past that hour are not handled.
+
+### A bin with `async-handling` can be left short of its target state for good
+- **Seen on:** GStreamer 1.28 in CI (Linux) and 1.28.10 (conda-forge, Linux), `splitmuxsink` with
+  `async-handling=true`.
+- **Symptom:** the pipeline stays `PAUSED` with `PLAYING` pending and never posts EOS, although
+  EOS reached the file sink inside `splitmuxsink`. `splitmuxsink` is `PAUSED` with `PLAYING`
+  pending, and the pipeline posts `ASYNC_DONE` over and over (947622 of them in 30 s). About one
+  run in twenty of a 50-buffer audio-only recording in CI; within 30 recordings when the test is
+  pinned to one busy CPU. Measured.
+- **Repro:** untested, and not `gst-launch`: unlock such a bin in a pipeline still going to
+  `PAUSED` and call `gst_element_sync_state_with_parent` from a streaming thread.
+- **Hint:** measured with `GST_DEBUG=bin:5,GST_STATES:4`: the continuation is scheduled, the
+  pipeline sets the sink to `PAUSED`, then `state continue aborted due to intervening change`.
+  Read in `gstbin.c` (1.28.2): the bin takes the
+  `ASYNC_DONE` of its first preroll and queues `gst_bin_continue_func`, which returns without
+  doing anything if `state_cookie` changed, as it does when the parent asks for `PAUSED` and
+  then `PLAYING`. A later `set_state` finds a state still pending and returns `ASYNC`, so nothing
+  continues it. A parent whose child answers `ASYNC` without having posted `ASYNC_START` commits
+  and retries at once, hence the flood of `ASYNC_DONE`.
+- **Tests:** `recorder_test::activation_during_preroll`.
+- **Upstream:** not searched.
+- **Found in:** strom#1749. Workaround: the Recorder never sets its sink further than the pipeline
+  has asked of its children (`activate_recording_sink` in
+  `backend/src/blocks/builtin/recorder.rs`).
+
+### A pipeline at PLAYING can hold every sink's EOS and not post its own
+- **Seen on:** GStreamer 1.28.10 (conda-forge, Linux), test processes pinned to one busy CPU.
+- **Symptom:** pipeline and `splitmuxsink` are `PLAYING`, `splitmuxsink` has posted EOS to the
+  pipeline, and the pipeline posts none. 4 stalls in about 700 runs of up to 92 short recordings.
+  Measured.
+- **Repro:** none outside the Recorder tests. A loop with no late-joining sink, `splitmuxsink` with
+  and without `async-handling`, did not stall in about 25000 recordings each.
+- **Hint:** a guess. `gst_bin_post_message` posts a `state-changed` first and sets `posted_playing`
+  after, so an older message posted by a second state-continue thread could clear the flag that
+  `bin_do_eos` needs. The flag was not observed.
+- **Tests:** `recorder_test::activation_during_preroll` and `unfed_track` can hit it.
+- **Upstream:** not searched.
+- **Found in:** strom#1749. No workaround.
 
 ### `splitmuxsink`: a file sink that cannot open its file pauses the source behind a `tee`
 - **Seen on:** GStreamer 1.28.2 (Strom beta build at `aeaa62dc`).
