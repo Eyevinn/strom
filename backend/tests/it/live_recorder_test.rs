@@ -2045,7 +2045,7 @@ fn flow_latency(
             ts.link(&r.input("ts_input")).unwrap();
         } else {
             tee.link(&r.input("video_input_0")).unwrap();
-            let aenc = recorder::audio_source(&pipeline, -1, true);
+            let aenc = recorder::audio_source_48k(&pipeline, -1, true);
             aenc.link(&r.input("audio_input_0")).unwrap();
         }
         r.run_setups();
@@ -2142,6 +2142,11 @@ fn a_live_recorder_does_not_raise_the_flows_latency_in_any_container() {
             } else {
                 audio - video
             };
+            // Past libtest's capture, so that a passing run shows it too (#1899).
+            let _ = writeln!(
+                std::io::stderr(),
+                "{container}: first video {video}, first audio {audio}, start skew {skew}"
+            );
             assert!(
                 skew <= gst::ClockTime::from_mseconds(34),
                 "{container}: audio and video start {skew} apart, more than a frame"
