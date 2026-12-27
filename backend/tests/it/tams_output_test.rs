@@ -986,6 +986,17 @@ fn timerange_start_ns(tr: &str) -> u64 {
     s.parse::<u64>().unwrap() * 1_000_000_000 + ns.parse::<u64>().unwrap()
 }
 
+/// End of a TAMS timerange `[s:ns_s:ns)` in nanoseconds.
+fn timerange_end_ns(tr: &str) -> u64 {
+    let end = tr
+        .trim_end_matches([']', ')'])
+        .rsplit('_')
+        .next()
+        .unwrap_or("");
+    let (s, ns) = end.split_once(':').unwrap_or((end, "0"));
+    s.parse::<u64>().unwrap() * 1_000_000_000 + ns.parse::<u64>().unwrap()
+}
+
 /// Several TAMS Outputs in one pipeline must agree on where a buffer sits on the
 /// TAI timeline. Each block used to sample TAI on its own when its first segment
 /// opened, so a block whose data arrived later put the same buffers later on the
@@ -1265,17 +1276,6 @@ mod shared_timeline {
 /// duration it holds, not a full segment length.
 mod last_segment {
     use super::*;
-
-    /// End of a TAMS timerange `[s:ns_s:ns)` in nanoseconds.
-    fn timerange_end_ns(tr: &str) -> u64 {
-        let end = tr
-            .trim_end_matches([']', ')'])
-            .rsplit('_')
-            .next()
-            .unwrap_or("");
-        let (s, ns) = end.split_once(':').unwrap_or((end, "0"));
-        s.parse::<u64>().unwrap() * 1_000_000_000 + ns.parse::<u64>().unwrap()
-    }
 
     #[test]
     fn last_segment_before_eos_ends_at_its_last_frame() {
@@ -2840,6 +2840,30 @@ pub(crate) mod ts_timeline {
         counts
     }
 
+    /// The length of the segment with timerange `tr`, and the first and last
+    /// PTS of each PID in `ts`, all in 90 kHz ticks, the PTS counted from the
+    /// timerange start (negative: before it).
+    fn pts_spans(tr: &str, ts: &[u8]) -> String {
+        let start_ns = timerange_start_ns(tr);
+        let start = ticks(start_ns) % WRAP;
+        let mut spans = std::collections::BTreeMap::<u16, (i64, i64)>::new();
+        for (pid, pts, _) in pes_timestamps(ts) {
+            let after = pts.wrapping_sub(start) % WRAP;
+            let at = if after < WRAP / 2 {
+                after as i64
+            } else {
+                after as i64 - WRAP as i64
+            };
+            let span = spans.entry(pid).or_insert((at, at));
+            *span = (span.0.min(at), span.1.max(at));
+        }
+        format!(
+            "{} ticks long; first and last PTS per PID, from its start: {:?}",
+            ticks(timerange_end_ns(tr) - start_ns),
+            spans
+        )
+    }
+
     /// The first PES packet of `pid`. `what` names the segment (index and
     /// timerange) in the failure message, which also lists the PES packets per
     /// PID the segment does have (#1596: macOS segments came without PID 0x42
@@ -2965,15 +2989,23 @@ pub(crate) mod ts_timeline {
                 (tr, off, b)
             })
             .collect();
-        // Diagnostics for #1596, written on every run (stderr handle, so a
-        // passing run shows them too): each segment's PES packets per PID, so
-        // a failure on macOS says which segment lacked which PID.
+        // Diagnostics for #1596 and #1875, written on every run (stderr handle,
+        // so a passing run shows them too): each segment's PES packets per PID,
+        // so a failure on macOS says which segment lacked which PID, then its
+        // length and each PID's first and last PTS, so it says where the media
+        // of each essence stopped.
         for (i, (tr, _, b)) in segs.iter().enumerate() {
             common::skip_notice(&format!(
                 "tams ts_timeline: segment {} {}: PES packets per PID (0x41 video, 0x42 audio) {:?}",
                 i,
                 tr,
                 pes_per_pid(b)
+            ));
+            common::skip_notice(&format!(
+                "tams ts_timeline: segment {} {}: {}",
+                i,
+                tr,
+                pts_spans(tr, b)
             ));
         }
         segs
@@ -2983,7 +3015,8 @@ pub(crate) mod ts_timeline {
     /// (within a frame, modulo 2^33), the first audio PTS is within an audio
     /// frame of it, the video DTS (B-frames) is just before the PTS, and the
     /// segment is registered with the `ts_offset` that gives the start back.
-    /// Segment 0 may have no audio at all.
+    /// Segment 0 may have no audio at all, and so may a last segment no longer
+    /// than an audio frame.
     #[test]
     fn segment_timestamps_follow_the_timerange_and_come_with_ts_offset() {
         if !required() {
@@ -3007,7 +3040,16 @@ pub(crate) mod ts_timeline {
             // The first segment may open before the audio caps are known: the
             // exemption of `close_at_boundary` (`audio || i == 0`, line 1844),
             // seen on macOS in job 157380447030 (#1596).
-            if i > 0 || pes_per_pid(ts).contains_key(&AUDIO_PID) {
+            //
+            // So may the last segment, when it is no longer than an audio
+            // frame. The stop cuts it where each essence has got to and drains
+            // no encoder, so it can end up with the video frame at the split
+            // alone: 20 ms, shorter than one AAC frame (21.3 ms), on macOS in
+            // job 161118727970 (#1875). A longer last segment needs audio.
+            let has_audio = pes_per_pid(ts).contains_key(&AUDIO_PID);
+            let short_tail =
+                i + 1 == segs.len() && ticks(timerange_end_ns(tr) - start_ns) <= AUDIO_FRAME;
+            if has_audio || (i > 0 && !short_tail) {
                 let (a_pts, _) = first(ts, AUDIO_PID, &what);
                 assert!(
                     apart(a_pts, start) <= AUDIO_FRAME,
@@ -3019,7 +3061,7 @@ pub(crate) mod ts_timeline {
                 );
             } else {
                 common::skip_notice(&format!(
-                    "tams ts_timeline: {}: no audio, segment 0 audio check not made (#1596)",
+                    "tams ts_timeline: {}: no audio, audio check not made (#1596, #1875)",
                     what
                 ));
             }
