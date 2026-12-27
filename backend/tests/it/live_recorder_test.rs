@@ -2832,8 +2832,8 @@ mod file_start_time {
                 // "SimpleBlock: track 1 relative -19 size 2 flags 0x80", or the
                 // same after "BlockGroup Block:".
                 [.., "track", n, "relative", time, "size", size, "flags", _] => {
-                    let at = cluster.expect("a block inside a cluster")
-                        + time.parse::<i64>().unwrap();
+                    let at =
+                        cluster.expect("a block inside a cluster") + time.parse::<i64>().unwrap();
                     let kind = types[&n.parse::<u64>().unwrap()];
                     blocks.push((at, kind, size.parse::<usize>().unwrap()));
                 }
