@@ -357,19 +357,21 @@ fn marks(ts: &[u8]) -> Marks {
         let name = pad.name();
         let description = if name.ends_with("0041") {
             "queue ! h264parse ! avdec_h264 ! videoconvert ! video/x-raw,format=GRAY8 \
-             ! appsink name=v sync=false async=false"
+             ! appsink name=v sync=false async=false wait-on-eos=false"
                 .to_string()
         } else {
             let sink = if name.ends_with("0042") { "a0" } else { "a1" };
             format!(
                 "queue ! aacparse ! avdec_aac ! audioconvert \
                  ! audio/x-raw,format=S16LE,layout=interleaved,channels=2 \
-                 ! appsink name={sink} sync=false async=false"
+                 ! appsink name={sink} sync=false async=false wait-on-eos=false"
             )
         };
         branch(&pipeline, pad, &description);
     });
     pipeline.set_state(gst::State::Playing).unwrap();
+    // The samples are pulled after EOS. An appsink that waits on EOS holds it
+    // back until they are pulled, hence `wait-on-eos=false` above.
     let bus = pipeline.bus().unwrap();
     let message = bus.timed_pop_filtered(
         gst::ClockTime::from_seconds(20),
@@ -578,7 +580,20 @@ fn original_aac_from_an_srt_input_stays_with_the_picture_in_tams_segments() {
             );
         }
     }
+    // The median can hide a few bad segments, so the worst beep is bounded
+    // too, with the same tolerance: each beep is found with the same accuracy.
+    let worst = |offsets: &[i64]| offsets.iter().map(|ns| ns.abs()).max().unwrap();
     for track in 0..2 {
+        let worst_original = worst(&original.offsets[track]);
+        let worst_encoded = worst(&encoded.offsets[track]);
+        assert!(
+            worst_original <= worst_encoded + TOLERANCE_NS,
+            "track {}: at worst the original AAC is {:.1} ms from the picture, \
+             the AAC encoded again {:.1} ms",
+            track + 1,
+            worst_original as f64 / 1e6,
+            worst_encoded as f64 / 1e6
+        );
         let original = median(&original.offsets[track]);
         let encoded = median(&encoded.offsets[track]);
         assert!(
