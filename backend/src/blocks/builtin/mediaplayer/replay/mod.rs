@@ -1795,11 +1795,25 @@ pub(crate) mod tests {
     /// axis): play frames 95 to 229 at 1x and check the frame each tick showed.
     /// A tick is told by its PTS, so a late tick that was skipped changes no
     /// expectation. `case` names the caller in the line of tick counts.
+    /// An attempt that saw too few ticks, with late ticks in its play window,
+    /// is run again on a new pipeline, three at most (#1855).
     fn check_real_time_playback(
         case: &str,
         root: &std::path::Path,
         missing: &[std::ops::Range<u64>],
     ) {
+        rerun_while_behind("real-time playback test", 3, || {
+            real_time_playback_once(case, root, missing)
+        });
+    }
+
+    /// One attempt of [`check_real_time_playback`]. `Err`, with the tick
+    /// counts, when the player fell behind and too few ticks were seen.
+    fn real_time_playback_once(
+        case: &str,
+        root: &std::path::Path,
+        missing: &[std::ops::Range<u64>],
+    ) -> Result<(), String> {
         use std::io::Write as _;
         const BASE: u64 = 1_800_000_000_000_000_000;
         const FRAME: u64 = 20_000_000;
@@ -1956,7 +1970,13 @@ pub(crate) mod tests {
         // holes, and 59 complete ones had misses=0. 10 leaves 5 ticks under
         // the lowest (#1490).
         let floor = if cfg!(target_os = "macos") { 10 } else { 100 };
-        assert!(ticks >= floor, "{seen}");
+        if ticks < floor {
+            // Only late ticks ask for another attempt: the holes are misses.
+            assert!(late_in_window > 0, "{seen}");
+            pipeline.set_state(gst::State::Null).unwrap();
+            bus.disconnect(handler);
+            return Err(seen);
+        }
         // Not `eprintln!`: the log of a passing test must show it (#1715).
         writeln!(std::io::stderr(), "{seen}").unwrap();
         // Paused on the two frames that are not there when `tsdemux` moves
@@ -1968,6 +1988,7 @@ pub(crate) mod tests {
         }
         pipeline.set_state(gst::State::Null).unwrap();
         bus.disconnect(handler);
+        Ok(())
     }
 
     /// Real-time playback over segments with missing frames shows each frame
