@@ -218,9 +218,9 @@ fn receiver_child() {
     let received = Arc::new(Received::default());
     let totals = received.clone();
     // Test receiver: a buffer probe is how it counts what arrived.
-    sink.static_pad("sink")
-        .expect("fakesink pad")
-        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+    sink.static_pad("sink").expect("fakesink pad").add_probe(
+        gst::PadProbeType::BUFFER,
+        move |_, info| {
             if let Some(gst::PadProbeData::Buffer(ref buffer)) = info.data {
                 let size = buffer.size() as u64;
                 totals.bytes.fetch_add(size, Ordering::Relaxed);
@@ -231,7 +231,8 @@ fn receiver_child() {
                 }
             }
             gst::PadProbeReturn::Ok
-        });
+        },
+    );
     pipeline
         .set_state(gst::State::Playing)
         .expect("receiver to PLAYING");
@@ -406,8 +407,7 @@ fn apply(variant: Variant, pipeline: &gst::Pipeline, by_id: &HashMap<String, gst
                 .expect("identity");
             queue.unlink(&sink);
             pipeline.add(&split).unwrap();
-            gst::Element::link_many([&queue, &split, &sink])
-                .expect("link identity");
+            gst::Element::link_many([&queue, &split, &sink]).expect("link identity");
         }
         Variant::Alignment70 => element("mpegtsmux").set_property("alignment", 70i32),
         Variant::PlainQueue => {
