@@ -33,6 +33,8 @@ const TOLERANCE_NS: f64 = 5_000_000.0;
 const READ_LEAD_S: i64 = 3;
 /// The time between two reads of a recording that is still short.
 const RETRY_NS: i64 = 250_000_000;
+/// How far a lookup may be from the time it was read for: rounding.
+const SLACK_NS: i64 = 1_000;
 /// A step on the tick thread or of the reading thread that is logged by itself
 /// when it takes this long.
 const SLOW: Duration = Duration::from_millis(100);
@@ -112,6 +114,12 @@ impl VideoTick {
     /// The whole output frames play at `speed` takes for `ns` of media.
     fn frames(&self, ns: i64, speed: f64) -> i64 {
         (ns as f64 / (speed * self.period_ns()) + 0.01).floor() as i64
+    }
+
+    /// How long after the output frame's time, counted from `ends_at`, its
+    /// tick runs: constant while play goes on.
+    fn phase(&self, ends_at: i64) -> f64 {
+        (self.rt - ends_at) as f64 - self.to_end(ends_at) as f64 * self.period_ns()
     }
 
     /// The frame of this tick counted from the first tick at or after
@@ -602,6 +610,10 @@ struct Request {
     /// Where the read under way answers, a channel of its own for each.
     reading: Option<mpsc::Receiver<Option<Read>>>,
     held: Option<(Edge, Edge)>,
+    /// The speed and phase the latest read kept pictures for.
+    read_at: (f64, f64),
+    /// Decoders opened by the reads that have answered.
+    decoders: u32,
     /// The transition is planned, or is a cut.
     decided: bool,
     /// Set when the request is dropped, so that its thread stops early.
@@ -746,6 +758,7 @@ impl LiveVideo {
         let Some(out_uri) = out_uri() else {
             return;
         };
+        let read_at = (t.speed, t.line.ends_at.map_or(0.0, |e| t.phase(e)));
         let same = self.request.as_ref().is_some_and(|r| {
             same_video(&r.need.next, &need.next)
                 && r.out_uri == out_uri
@@ -758,6 +771,8 @@ impl LiveVideo {
                 asked_rt: t.rt,
                 reading: None,
                 held: None,
+                read_at,
+                decoders: 0,
                 decided: false,
                 given_up: Arc::default(),
             };
@@ -792,6 +807,11 @@ impl LiveVideo {
                         "replacing the GL blender or fitter",
                         started,
                     );
+                    r.decoders += [&read.outgoing, &read.incoming]
+                        .iter()
+                        .filter_map(|e| e.pictures.account.as_ref())
+                        .map(|a| a.decoders)
+                        .sum::<u32>();
                     r.held = Some((read.outgoing, read.incoming));
                 }
             }
@@ -805,12 +825,44 @@ impl LiveVideo {
                 o.pictures.media_frames(o.at, true, step) > need.len
                     && i.pictures.media_frames(i.at, false, next_step) > need.len
             });
+            // Pictures were left out, and play now takes other times than
+            // those kept: read again.
+            let thinned = r.held.as_ref().is_some_and(|(o, i)| {
+                [o, i]
+                    .iter()
+                    .filter_map(|e| e.pictures.account.as_ref())
+                    .any(|a| a.kept < a.decoded)
+            });
+            let moved = t.speed * (read_at.1 - r.read_at.1);
+            let stale = thinned
+                && ((read_at.0 - r.read_at.0).abs() > 1e-9 || moved.abs() > SLACK_NS as f64);
             let due = -need.frame <= need.len + (t.rate.0 / t.rate.1.max(1) / 5) as i64;
-            let now = steady && (complete || due);
+            let now = steady && ((complete && !stale) || due);
             if let Some((outgoing, incoming)) = r.held.as_ref().filter(|_| now) {
                 self.shaper.plan(t, &need, outgoing, incoming);
                 r.decided = true;
                 let seq = need.next.seq;
+                let side = |e: &Edge| {
+                    e.pictures
+                        .account
+                        .as_deref()
+                        .map_or((0, 0, 0), |a| (a.kept, a.decoded, a.bytes))
+                };
+                let (out, into) = (side(outgoing), side(incoming));
+                info!(
+                    "Replay {}: pictures for the transition into queued clip {}: outgoing {} \
+                     kept of {} ({} bytes), incoming {} kept of {} ({} bytes), {} decoder(s) \
+                     opened",
+                    self.block_id,
+                    seq,
+                    out.0,
+                    out.1,
+                    out.2,
+                    into.0,
+                    into.1,
+                    into.2,
+                    r.decoders
+                );
                 match self.shaper.joins.iter().find(|j| j.next.seq == seq) {
                     Some(j) => info!(
                         "Replay {}: transition into queued clip {} planned {:.0} ms before \
@@ -826,8 +878,12 @@ impl LiveVideo {
                         self.block_id, seq
                     ),
                 }
-            } else if !complete && r.reading.is_none() && t.rt - r.asked_rt >= RETRY_NS {
+            } else if (!complete || stale)
+                && r.reading.is_none()
+                && t.rt - r.asked_rt >= RETRY_NS
+            {
                 r.asked_rt = t.rt;
+                r.read_at = read_at;
                 ask(self.gl.as_ref(), &mut r);
             }
         }
@@ -855,6 +911,24 @@ impl LiveVideo {
             t.period_ns() * request.need.next.speed,
         );
         let end_tai = request.need.end_tai;
+        // The source times the transition can take, from the boundary's:
+        // the outgoing clip's from it on, the incoming one's up to it.
+        let (speed, phase) = request.read_at;
+        let period = t.period_ns();
+        let times = |speed: f64, frames: std::ops::RangeInclusive<i64>| -> Vec<i64> {
+            let mut times: Vec<i64> = frames
+                .flat_map(|f| {
+                    let at = (speed * (f as f64 * period + phase)).round() as i64;
+                    [at - SLACK_NS, at + SLACK_NS]
+                })
+                .collect();
+            // The layout held and the GL warm-up look here.
+            times.extend([-1, 0]);
+            times
+        };
+        let len = request.need.len;
+        let out_times = times(speed, 0..=len);
+        let in_times = times(request.need.next.speed, -len - 1..=-1);
         let need_gl = gl.is_none_or(|g| !g.takes(caps));
         let caps = caps.clone();
         let fitted = fitted.cloned();
@@ -874,17 +948,19 @@ impl LiveVideo {
                 }
                 Ok(())
             };
-            let read = |uri: &str, tai: i64, step: f64| -> Result<Edge, Option<String>> {
+            type Side = Result<Edge, Option<String>>;
+            let read = |uri: &str, tai: i64, step: f64, times: &[i64]| -> Side {
                 wanted()?;
                 let source = player.edge_source(open.as_ref(), uri)?;
                 let at = tai.saturating_sub(source.offset_ns());
-                let pictures =
-                    player.read_pictures(&source, at - reach(step), at + reach(step), rate)?;
+                let times: Vec<i64> = times.iter().map(|t| at + t).collect();
+                let (lo, hi) = (at - reach(step), at + reach(step));
+                let pictures = player.read_pictures(&source, lo, hi, &times, rate)?;
                 Ok(Edge { pictures, at })
             };
-            let outgoing = read(&out_uri, end_tai, out_step)?;
+            let outgoing = read(&out_uri, end_tai, out_step, &out_times)?;
             let out_done = started.elapsed();
-            let incoming = read(in_uri, need.next.start, in_step)?;
+            let incoming = read(in_uri, need.next.start, in_step, &in_times)?;
             let in_done = started.elapsed();
             wanted()?;
             let memory = caps_memory(&caps);

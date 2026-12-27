@@ -24,6 +24,7 @@ use crate::blocks::builtin::mediaplayer::replay::video_gl::{GlBlender, GlFitter}
 use crate::blocks::builtin::mediaplayer::replay::video_transition::{
     frames_of_ms, rgb, Composite, Room, VideoFade, Window,
 };
+use std::collections::BTreeSet;
 use strom_types::replay::ReplayVideoTransitionType;
 
 /// What an export does to the pictures besides showing each clip.
@@ -44,6 +45,8 @@ pub(super) struct VideoShaper {
 /// the export does not show on that frame.
 struct VideoJoin {
     window: Window,
+    /// Counts the pictures of `other` in the decoded budget.
+    _accounts: [Option<Arc<Account>>; 2],
     /// Per output frame, the picture and the caps it decoded to.
     other: HashMap<i64, (gst::Buffer, gst::Caps)>,
     /// The outgoing clip's layout on the first frame of the window, which the
@@ -61,6 +64,46 @@ pub(super) struct Pictures {
     /// The caps each segment decoded to, by the source time of its first
     /// picture: a source may change layout from one segment to the next.
     pub(super) layouts: BTreeMap<i64, gst::Caps>,
+    /// What was kept of the read, held while the pictures are.
+    pub(super) account: Option<Arc<Account>>,
+}
+
+/// What one read for a transition cost. Its bytes are taken out of the
+/// player's decoded budget until it is dropped.
+pub(super) struct Account {
+    /// Pictures decoded.
+    pub(super) decoded: usize,
+    /// Pictures kept of them.
+    pub(super) kept: usize,
+    /// Bytes of the pictures kept.
+    pub(super) bytes: u64,
+    /// Decoders opened.
+    pub(super) decoders: u32,
+    /// The player's bytes held for transitions.
+    held: Arc<AtomicU64>,
+}
+
+impl Drop for Account {
+    fn drop(&mut self) {
+        self.held.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Keep of `frames` only those [`Pictures::at`] gives for one of `times`.
+/// Applied again with more frames, it gives what it would for all of them at
+/// once.
+fn keep_shown(frames: &mut BTreeMap<i64, gst::Buffer>, times: &[i64]) {
+    let shown: BTreeSet<i64> = times
+        .iter()
+        .filter_map(|t| {
+            frames
+                .range(..=*t)
+                .next_back()
+                .or_else(|| frames.iter().next())
+                .map(|(k, _)| *k)
+        })
+        .collect();
+    frames.retain(|k, _| shown.contains(k));
 }
 
 impl Pictures {
@@ -318,21 +361,36 @@ impl ReplayPlayer {
         let outgoing = open_side(item)?;
         let out_offset = outgoing.offset_ns();
         let out_at = clip_end - out_offset;
+        // The source time each clip shows on output frame `f` where the
+        // other one plays: only those pictures are kept.
+        let out_time = |f: i64| {
+            let run = tick_rt(f, on, od) - tick_rt(k, on, od);
+            applied.tai + (applied.speed * run as f64).round() as i64 - out_offset
+        };
+        let out_times: Vec<i64> = (end..=end + len).map(out_time).collect();
         let after = self
             .read_pictures(
                 &outgoing,
                 out_at - reach(out_step),
                 out_at + reach(out_step),
+                &out_times,
                 (on, od),
             )
             .map_err(|e| e.map(fail(n)))?;
         let incoming = open_side(next)?;
         let in_at = Self::in_source_ns(&incoming, &next.clip, (on, od))?;
+        let in_time = |f: i64| {
+            let run = tick_rt(end, on, od) - tick_rt(f, on, od);
+            in_at - (next.clip.speed * run as f64).round() as i64
+        };
+        let mut in_times: Vec<i64> = ((end - len - 1).max(k)..end).map(in_time).collect();
+        in_times.push(in_at);
         let before = self
             .read_pictures(
                 &incoming,
                 in_at - reach(in_step),
                 in_at + reach(in_step),
+                &in_times,
                 (on, od),
             )
             .map_err(|e| e.map(fail(n + 1)))?;
@@ -374,13 +432,9 @@ impl ReplayPlayer {
             let (pictures, at) = if incoming_shown {
                 // The outgoing clip goes on past its Out, on the cursor it
                 // had.
-                let run = tick_rt(f, on, od) - tick_rt(k, on, od);
-                let t = applied.tai + (applied.speed * run as f64).round() as i64;
-                (&after, t - out_offset)
+                (&after, out_time(f))
             } else {
-                let run = tick_rt(end, on, od) - tick_rt(f, on, od);
-                let t = in_at - (next.clip.speed * run as f64).round() as i64;
-                (&before, t)
+                (&before, in_time(f))
             };
             let (Some(picture), Some(caps)) = (pictures.at(at), pictures.caps_at(at)) else {
                 return Ok(());
@@ -397,9 +451,29 @@ impl ReplayPlayer {
             end,
             window
         );
+        let side = |p: &Pictures| {
+            p.account
+                .as_deref()
+                .map_or((0, 0, 0, 0), |a| (a.kept, a.decoded, a.bytes, a.decoders))
+        };
+        let (out, into) = (side(&after), side(&before));
+        info!(
+            "Replay {}: pictures for the transition into clip {}: outgoing {} kept of {} \
+             ({} bytes), incoming {} kept of {} ({} bytes), {} decoder(s) opened",
+            self.block_id,
+            n + 1,
+            out.0,
+            out.1,
+            out.2,
+            into.0,
+            into.1,
+            into.2,
+            out.3 + into.3
+        );
         shaper.done = window.end;
         shaper.joins.push(VideoJoin {
             window,
+            _accounts: [after.account.clone(), before.account.clone()],
             other,
             held,
         });
@@ -407,12 +481,14 @@ impl ReplayPlayer {
     }
 
     /// Decode the pictures of the segments of `source` in `[lo, hi)` (source
-    /// time). A segment that does not decode counts as not recorded.
+    /// time) and keep those shown at `times`. A segment that does not decode
+    /// counts as not recorded.
     pub(super) fn read_pictures(
         &self,
         source: &EdgeSource,
         lo: i64,
         hi: i64,
+        times: &[i64],
         rate: (u32, u32),
     ) -> Result<Pictures, Option<String>> {
         let info = source.request(source.index.info())?;
@@ -427,7 +503,9 @@ impl ReplayPlayer {
             frames: BTreeMap::new(),
             recorded: Vec::new(),
             layouts: BTreeMap::new(),
+            account: None,
         };
+        let mut decoded_frames = 0;
         for seg in segs.iter().filter(|s| s.end_ns > lo && s.start_ns < hi) {
             if !self.alive() {
                 return Err(None);
@@ -452,7 +530,10 @@ impl ReplayPlayer {
             if let Some((first, _)) = frames.first() {
                 pictures.layouts.insert(*first, decoded.caps);
             }
+            decoded_frames += frames.len();
             pictures.frames.extend(frames);
+            // Segment by segment, so that no more than one is held whole.
+            keep_shown(&mut pictures.frames, times);
             pictures
                 .recorded
                 .push((audio::sample_of(seg.start_ns), audio::sample_of(seg.end_ns)));
@@ -467,6 +548,15 @@ impl ReplayPlayer {
                 took.as_millis()
             );
         }
+        let bytes: u64 = pictures.frames.values().map(|b| b.size() as u64).sum();
+        self.transition_bytes.fetch_add(bytes, Ordering::Relaxed);
+        pictures.account = Some(Arc::new(Account {
+            decoded: decoded_frames,
+            kept: pictures.frames.len(),
+            bytes,
+            decoders: u32::from(decoded_frames > 0),
+            held: Arc::clone(&self.transition_bytes),
+        }));
         Ok(pictures)
     }
 }
@@ -483,6 +573,119 @@ fn out_point_tai(clip: &Clip) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blocks::builtin::mediaplayer::replay::decode::PipelineThreads;
+    use crate::blocks::builtin::mediaplayer::replay::source::{self, SourceSpec};
+    use crate::blocks::builtin::mediaplayer::replay::timeline::get_or_create;
+    use crate::client_auth::AuthMethod;
+
+    const BASE: i64 = 1_800_000_000_000_000_000;
+
+    /// Two 1 s segments of 100 fps H.264 with B-frames in `root/fast`.
+    fn write_fast_source(root: &std::path::Path) {
+        let p = gst::parse::launch(
+            "videotestsrc num-buffers=100 ! video/x-raw,width=320,height=240,framerate=100/1 ! \
+             x264enc bframes=2 key-int-max=100 ! h264parse ! mpegtsmux ! \
+             appsink name=sink sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let sink = p
+            .by_name("sink")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        let mut ts = Vec::new();
+        while let Ok(s) = sink.pull_sample() {
+            ts.extend_from_slice(&s.buffer().unwrap().map_readable().unwrap());
+        }
+        p.set_state(gst::State::Null).unwrap();
+        let dir = root.join("fast");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut segments = Vec::new();
+        for i in 0..2i64 {
+            let name = format!("seg_{}.ts", i);
+            std::fs::write(dir.join(&name), &ts).unwrap();
+            segments.push(serde_json::json!({
+                "object": name,
+                "start_ns": BASE + i * S,
+                "end_ns": BASE + (i + 1) * S,
+            }));
+        }
+        let index = serde_json::json!({
+            "container": "video/mp2t",
+            "codec": "video/h264",
+            "frame_rate": {"numerator": 100, "denominator": 1},
+            "absolute_time": false,
+            "segments": segments,
+        });
+        std::fs::write(dir.join("index.json"), index.to_string()).unwrap();
+    }
+
+    /// A transition of 10 frames at 25 fps from a 100 fps source keeps the
+    /// pictures those frames show, not the three between each two, and their
+    /// bytes come out of the decoded budget while they are held (#1879).
+    #[test]
+    fn a_transition_keeps_the_pictures_the_output_shows() {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_fast_source(root.path());
+        let index = source::open(
+            &SourceSpec::Local(root.path().join("fast")),
+            AuthMethod::None,
+            root.path(),
+        )
+        .unwrap();
+        let appsrc = gst::ElementFactory::make("appsrc")
+            .build()
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let player = ReplayPlayer::new(
+            "a",
+            Arc::clone(&index),
+            get_or_create(uuid::Uuid::new_v4(), "g"),
+            &appsrc,
+            2,
+            4,
+            Output::default(),
+            PipelineThreads::Outside,
+        );
+        let open: Arc<OpenSource> = Arc::new(move |uri: &str| -> Result<OpenedSource, String> {
+            Ok(OpenedSource {
+                index: Arc::clone(&index),
+                uri: uri.to_string(),
+                ident: Default::default(),
+                media: Default::default(),
+            })
+        });
+        let edge = player.edge_source(open.as_ref(), "fast").unwrap();
+
+        // The 10 frames and one more, 5 ms into a source frame each.
+        let step = S / 25;
+        let at = BASE + 800_000_000 + 5_000_000;
+        let times: Vec<i64> = (0..11).map(|n| at + n * step).collect();
+        let whole = player.lane_budget(1);
+        let pictures = player
+            .read_pictures(&edge, at - 11 * step, at + 11 * step, &times, (25, 1))
+            .unwrap();
+
+        assert_eq!(pictures.frames.len(), times.len(), "pictures kept");
+        for t in &times {
+            let (shown, _) = pictures
+                .frames
+                .range(..=*t)
+                .next_back()
+                .expect("a picture");
+            assert!(t - shown < S / 100, "at {t}: the picture of {shown}");
+        }
+        let bytes: u64 = pictures.frames.values().map(|b| b.size() as u64).sum();
+        assert!(bytes > 0);
+        assert_eq!(player.lane_budget(1), whole - bytes);
+        drop(pictures);
+        assert_eq!(player.lane_budget(1), whole);
+    }
 
     /// Only a difference in size is fitted: other memory, another format or
     /// interlaced pictures stay a cut.

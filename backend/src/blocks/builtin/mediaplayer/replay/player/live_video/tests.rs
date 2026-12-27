@@ -85,6 +85,7 @@ fn edge(id: u8, at: i64) -> Edge {
             frames,
             recorded: vec![(0, audio::sample_of(20 * S))],
             layouts: BTreeMap::from([(first, caps)]),
+            account: None,
         },
         at,
     }
