@@ -797,6 +797,12 @@ fn set_encoder_properties(
         // QSV: target-usage for quality/speed tradeoff (1=best quality, 7=fastest)
         let target_usage = map_quality_preset_qsv(quality_preset);
         set_encoder_property(encoder, "target-usage", &target_usage.to_string())?;
+        // QSV: without low-latency the encoder holds several frames. Driven
+        // by the tune, like VideoToolbox `realtime`, not by the quality preset.
+        if let Some(low_latency) = qsv_low_latency(tune, |name| encoder.has_property(name)) {
+            let value = if low_latency { "true" } else { "false" };
+            set_encoder_property(encoder, "low-latency", value)?;
+        }
         set_listed_rate_control(encoder, encoder_name, rate_control)?;
     } else if encoder_name.starts_with("va") {
         // VA-API: bitrate in kbps. The keyframe interval goes to `key-int-max`
@@ -1179,6 +1185,12 @@ fn keyframe_interval_property(has_property: impl Fn(&str) -> bool) -> Option<&'s
     ]
     .into_iter()
     .find(|name| has_property(name))
+}
+
+/// The value for a QSV encoder's `low-latency` property, or `None` when the
+/// element has no such property and nothing is to be set.
+fn qsv_low_latency(tune: &str, has_property: impl Fn(&str) -> bool) -> Option<bool> {
+    has_property("low-latency").then(|| tune == "zerolatency")
 }
 
 /// Map quality preset to x264/x265 speed-preset enum nick (string value for enum lookup).
@@ -1581,7 +1593,7 @@ fn videoenc_definition() -> BlockDefinition {
             ExposedProperty {
                 name: "tune".to_string(),
                 label: "Tune".to_string(),
-                description: "Optimize encoder for specific use case (x264/x265). Zero latency disables look-ahead for minimal delay; on VP8 it also turns on error resilience, on VideoToolbox real-time mode, and on the software AV1 encoders live settings.".to_string(),
+                description: "Encoder tuning (x264/x265). Zero latency minimizes delay, and sets QSV low-latency, VideoToolbox real-time, live software AV1 and VP8 resilience.".to_string(),
                 property_type: PropertyType::Enum {
                     values: vec![
                         EnumValue { value: "zerolatency".to_string(), label: Some("Zero Latency (streaming/real-time)".to_string()), visible_when: None },
