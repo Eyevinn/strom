@@ -5,6 +5,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 ## [Unreleased]
 
 ### Added
+- `STROM_GL_TO_VA=on` hands GL video (a GPU Vision Mixer's output) to VA-API and Quick Sync encoders as DMABuf through `vapostproc`, with no copy through system memory. Off by default; needs GStreamer 1.24 or later. With it off, nothing changes (#1889)
 - Replay, offline export: with `layout_changes` on, a video transition between clips of different picture sizes blends instead of cutting. The output keeps the outgoing clip's size until the transition ends, with the incoming picture scaled into it and black borders (#1767)
 - Replay, real time: with `layout_changes` on, a video transition into a queued clip of another picture size blends instead of cutting, with the same size rules as the offline export (#1767)
 - Replay: video transitions in real time. `cue_next` takes an optional `video_transition` and `video_fade_out`, `cue` a `video_fade_in` and `video_fade_out`, with the values and limits of the offline export, and `features` has `video_transitions`. Left out, the pictures are as before. Additive: new optional command fields (#1767)
