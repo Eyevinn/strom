@@ -72,6 +72,7 @@ use tracing::{debug, info, warn};
 mod lane;
 mod live_transitions;
 mod live_video;
+mod stall;
 mod transitions;
 mod video;
 
@@ -1159,6 +1160,8 @@ impl ReplayPlayer {
         // The clips' transitions and fades.
         let mut transitions = live_transitions::LiveTransitions::default();
         let mut picture = live_video::LiveVideo::default();
+        // For the log: how long one picture has been going out (#1865).
+        let mut stall = stall::Stall::default();
 
         // Output tick period.
         let fd = 1e9 * od_ as f64 / on as f64;
@@ -1219,6 +1222,14 @@ impl ReplayPlayer {
             let now = now_rt(base);
             if now > rt + 2 * fd as i64 {
                 self.stats.late_ticks.fetch_add(1, Ordering::Relaxed);
+                // Long enough to be seen: nothing went out meanwhile.
+                if now - rt >= stall::SEEN_NS {
+                    info!(
+                        "Replay {}: the output tick ran {} ms late",
+                        self.block_id,
+                        (now - rt) / 1_000_000
+                    );
+                }
                 k = ((now as f64 / fd).ceil() as i64).max(0);
                 continue;
             }
@@ -1304,6 +1315,18 @@ impl ReplayPlayer {
                     None
                 }
             };
+            let shown = last.as_ref().map(|(ft, _)| *ft);
+            let misses = self.stats.misses.load(Ordering::Relaxed);
+            if let Some(s) = stall.tick(rt, shown, speed, misses) {
+                info!(
+                    "Replay {}: the same picture went out for {} ms at {}x, {} tick(s) of it \
+                     without a decoded frame",
+                    self.block_id,
+                    s.ns / 1_000_000,
+                    speed,
+                    s.misses
+                );
+            }
             if let Some((aw, ao)) = audio_out.as_mut() {
                 // Heard: the group's audio switch is on, forward at exactly
                 // 1x, and this player shows its own source (not mid-switch).

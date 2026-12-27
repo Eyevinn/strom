@@ -456,6 +456,16 @@ impl ReplayPlayer {
                 .recorded
                 .push((audio::sample_of(seg.start_ns), audio::sample_of(seg.end_ns)));
         }
+        let started = Instant::now();
+        drop(decoder);
+        let took = started.elapsed();
+        if took.as_millis() >= 100 {
+            info!(
+                "Replay {}: tearing down a transition's decoder took {} ms",
+                self.block_id,
+                took.as_millis()
+            );
+        }
         Ok(pictures)
     }
 }

@@ -33,6 +33,58 @@ const TOLERANCE_NS: f64 = 5_000_000.0;
 const READ_LEAD_S: i64 = 3;
 /// The time between two reads of a recording that is still short.
 const RETRY_NS: i64 = 250_000_000;
+/// A step on the tick thread or of the reading thread that is logged by itself
+/// when it takes this long.
+const SLOW: Duration = Duration::from_millis(100);
+
+/// Log `what` when it has taken [`SLOW`] or longer since `started`.
+fn note_slow(block_id: &str, what: &str, started: Instant) {
+    let took = started.elapsed();
+    if took >= SLOW {
+        info!("Replay {}: {} took {} ms", block_id, what, took.as_millis());
+    }
+}
+
+/// What the pictures of one transition or fade cost the tick thread.
+#[derive(Default)]
+struct Cost {
+    ticks: u32,
+    /// Ticks that took longer than one output period.
+    over_period: u32,
+    total: Duration,
+    max: Duration,
+    fit_max: Duration,
+    blend_max: Duration,
+}
+
+impl Cost {
+    fn tick(&mut self, took: Duration, period: Duration) {
+        self.ticks += 1;
+        self.over_period += u32::from(took > period);
+        self.total += took;
+        self.max = self.max.max(took);
+    }
+
+    /// Log the totals, if there are any, and start over.
+    fn report(&mut self, block_id: &str) {
+        let c = std::mem::take(self);
+        if c.ticks == 0 {
+            return;
+        }
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        info!(
+            "Replay {}: video transition or fade rendered on {} ticks: mean {:.1} ms, \
+             max {:.1} ms (fit max {:.1} ms, blend max {:.1} ms), {} over one period",
+            block_id,
+            c.ticks,
+            ms(c.total) / f64::from(c.ticks),
+            ms(c.max),
+            ms(c.fit_max),
+            ms(c.blend_max),
+            c.over_period
+        );
+    }
+}
 
 /// The group as this tick's picture sees it.
 pub(super) struct VideoTick {
@@ -572,6 +624,9 @@ pub(super) struct LiveVideo {
     fitter: Option<GlFitter>,
     /// The speed on the tick before.
     speed: f64,
+    cost: Cost,
+    /// The player's, for the log.
+    block_id: String,
 }
 
 impl LiveVideo {
@@ -588,19 +643,32 @@ impl LiveVideo {
         shown_caps: &gst::Caps,
         caps: &gst::Caps,
     ) -> (gst::Buffer, gst::Caps) {
+        if self.block_id.is_empty() {
+            self.block_id.clone_from(&player.block_id);
+        }
         self.read_ahead(player, t, caps);
         let shape = self.shaper.tick(t);
         let layout = in_layout(caps, shape.held.as_ref().unwrap_or(shown_caps), t.rate);
         if shape.op == Composite::default() && same_layout(shown_caps, &layout) {
+            // A transition holds the layout also on a frame with nothing to
+            // render: its report waits for the end.
+            if shape.held.is_none() {
+                self.cost.report(&self.block_id);
+            }
             return (shown.clone(), layout);
         }
-        match self.render(player, &shape, shown, shown_caps, &layout) {
+        let started = Instant::now();
+        let rendered = self.render(player, &shape, shown, shown_caps, &layout);
+        let period = Duration::from_nanos(t.period_ns() as u64);
+        self.cost.tick(started.elapsed(), period);
+        match rendered {
             Ok(picture) => (picture, layout),
             Err(e) => {
                 warn!(
                     "Replay {}: video transition given up, a cut: {}",
                     player.block_id, e
                 );
+                self.cost.report(&self.block_id);
                 self.shaper = LiveShaper::default();
                 self.gl = None;
                 self.fitter = None;
@@ -618,8 +686,10 @@ impl LiveVideo {
         shown_caps: &gst::Caps,
         layout: &gst::Caps,
     ) -> Result<gst::Buffer, String> {
+        let started = Instant::now();
         let shown = fit_picture(&mut self.fitter, player, shown_caps, layout, shown)?;
         if shape.op == Composite::default() {
+            self.cost.fit_max = self.cost.fit_max.max(started.elapsed());
             return Ok(shown);
         }
         let other = match shape.other.as_ref().zip(shape.other_caps.as_ref()) {
@@ -627,12 +697,16 @@ impl LiveVideo {
             None => None,
         };
         let other = other.as_ref().unwrap_or(&shown);
+        self.cost.fit_max = self.cost.fit_max.max(started.elapsed());
         let (first, second) = match shape.op.blend {
             Some(_) if shape.incoming_shown => (other, &shown),
             Some(_) => (&shown, other),
             None => (other, other),
         };
-        blend_pictures(&mut self.gl, player, layout, first, second, &shape.op)
+        let started = Instant::now();
+        let blended = blend_pictures(&mut self.gl, player, layout, first, second, &shape.op);
+        self.cost.blend_max = self.cost.blend_max.max(started.elapsed());
+        blended
     }
 
     fn read_ahead(&mut self, player: &Arc<ReplayPlayer>, t: &VideoTick, caps: &gst::Caps) {
@@ -657,7 +731,16 @@ impl LiveVideo {
         let steady = (t.speed - self.speed).abs() < 1e-9;
         self.speed = t.speed;
         let Some(need) = self.shaper.need(t) else {
-            self.request = None;
+            // Undecided: the boundary came first, or play left it.
+            if let Some(r) = self.request.take().filter(|r| !r.decided) {
+                info!(
+                    "Replay {}: transition into queued clip {} given up undecided, \
+                     {} ms after its pictures were last asked for",
+                    self.block_id,
+                    r.need.next.seq,
+                    (t.rt - r.asked_rt) / 1_000_000
+                );
+            }
             return;
         };
         let Some(out_uri) = out_uri() else {
@@ -688,12 +771,23 @@ impl LiveVideo {
             if !matches!(answer, Err(mpsc::TryRecvError::Empty)) {
                 r.reading = None;
                 if let Ok(Some(read)) = answer {
+                    info!(
+                        "Replay {}: pictures for the transition into queued clip {} are in, \
+                         {:.0} ms before the boundary and {} ms after they were asked for",
+                        self.block_id,
+                        need.next.seq,
+                        -need.frame as f64 * t.period_ns() / 1e6,
+                        (t.rt - r.asked_rt) / 1_000_000
+                    );
+                    // Replacing one tears the old one down, on this thread.
+                    let started = Instant::now();
                     if read.gl.is_some() {
                         self.gl = read.gl;
                     }
                     if read.fitter.is_some() {
                         self.fitter = read.fitter;
                     }
+                    note_slow(&self.block_id, "replacing the GL blender or fitter", started);
                     r.held = Some((read.outgoing, read.incoming));
                 }
             }
@@ -712,6 +806,22 @@ impl LiveVideo {
             if let Some((outgoing, incoming)) = r.held.as_ref().filter(|_| now) {
                 self.shaper.plan(t, &need, outgoing, incoming);
                 r.decided = true;
+                let seq = need.next.seq;
+                match self.shaper.joins.iter().find(|j| j.next.seq == seq) {
+                    Some(j) => info!(
+                        "Replay {}: transition into queued clip {} planned {:.0} ms before \
+                         the boundary: {:?}, asked for {} frames",
+                        self.block_id,
+                        seq,
+                        -need.frame as f64 * t.period_ns() / 1e6,
+                        j.window,
+                        need.len
+                    ),
+                    None => info!(
+                        "Replay {}: no video transition into queued clip {}: a cut",
+                        self.block_id, seq
+                    ),
+                }
             } else if !complete && r.reading.is_none() && t.rt - r.asked_rt >= RETRY_NS {
                 r.asked_rt = t.rt;
                 ask(self.gl.as_ref(), &mut r);
@@ -746,6 +856,7 @@ impl LiveVideo {
         let fitted = fitted.cloned();
         let given_up = Arc::clone(&request.given_up);
         let job = move || -> Result<Read, Option<String>> {
+            let started = Instant::now();
             let in_uri = need
                 .next
                 .source_for(&player.block_id)
@@ -768,7 +879,9 @@ impl LiveVideo {
                 Ok(Edge { pictures, at })
             };
             let outgoing = read(&out_uri, end_tai, out_step)?;
+            let out_done = started.elapsed();
             let incoming = read(in_uri, need.next.start, in_step)?;
+            let in_done = started.elapsed();
             wanted()?;
             let memory = caps_memory(&caps);
             let mut gl = None;
@@ -816,6 +929,15 @@ impl LiveVideo {
                     gl = Some(blender);
                 }
             }
+            info!(
+                "Replay {}: read for the transition into queued clip {}: outgoing {} ms, \
+                 incoming {} ms, GL setup {} ms",
+                player.block_id,
+                need.next.seq,
+                out_done.as_millis(),
+                (in_done - out_done).as_millis(),
+                (started.elapsed() - in_done).as_millis()
+            );
             Ok(Read {
                 outgoing,
                 incoming,

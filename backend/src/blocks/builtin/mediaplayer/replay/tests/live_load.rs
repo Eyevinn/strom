@@ -1,0 +1,333 @@
+//! PGM while something else makes video transitions too (#1865): a second
+//! player in the same flow, or offline exports. System memory and the CPU
+//! blend, at 320x240: it does not reach the GL or hardware decoder work of the
+//! host the freeze was seen on.
+//!
+//! These guard no fix. They print how long the PGM picture stood still.
+
+use super::video_transitions::play;
+use super::*;
+use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+const BASE: u64 = 1_800_000_000_000_000_000;
+const MS: u64 = 1_000_000;
+const FRAME: u64 = 40 * MS;
+/// Clips of 1.5 s, "a" and "b" in turn, with a 1000 ms mix at every change.
+const CLIPS: usize = 5;
+/// The play window: it ends before the last clip does, at 7.5 s.
+const WINDOW: u64 = 7400 * MS;
+/// A standstill a viewer sees, as the issue counts it.
+const SEEN: u64 = 200 * MS;
+/// The longest PGM may stand still here. Over [`SEEN`] for a loaded runner:
+/// neither figure has been measured yet, and the macOS and Windows runners
+/// wake a player late (#1775).
+const LIMIT: u64 = if cfg!(target_os = "linux") {
+    500 * MS
+} else {
+    1000 * MS
+};
+
+fn at(ms: u64) -> String {
+    (BASE + ms * MS).to_string()
+}
+
+fn sources() -> tempfile::TempDir {
+    gst::init().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write_segments_with(root.path(), "a", "black", true, 2);
+    write_segments_with(root.path(), "b", "white", true, 2);
+    root
+}
+
+/// The source of clip `n`.
+fn source_of(n: usize) -> &'static str {
+    ["a", "b"][n % 2]
+}
+
+fn mix() -> serde_json::Value {
+    serde_json::json!({"type": "mix", "duration_ms": 1000})
+}
+
+/// The luma of a picture that is neither clip alone.
+fn is_mixed(data: &[u8]) -> bool {
+    (40..=200).contains(&data[0])
+}
+
+/// One output picture as it reached the sink.
+struct Sample {
+    arrived: Instant,
+    pts: u64,
+    tai: u64,
+    mixed: bool,
+}
+
+/// What a player put out in the play window.
+struct Seen {
+    ticks: u64,
+    mixed: u64,
+    /// The largest step between two PTS.
+    tick_gap: u64,
+    /// The longest one picture stayed, by PTS and by the wall clock.
+    still: u64,
+    still_wall: u64,
+    /// Standstills over [`SEEN`], by PTS.
+    freezes: u64,
+    late_ticks: u64,
+    misses: u64,
+}
+
+impl Seen {
+    fn line(&self, name: &str) -> String {
+        format!(
+            "{name}: {} of {} ticks, {} mixed; longest still picture {} ms (wall clock \
+             {} ms), {} over {} ms; largest PTS step {} ms; late_ticks={}, misses={}",
+            self.ticks,
+            WINDOW / FRAME,
+            self.mixed,
+            self.still / MS,
+            self.still_wall / MS,
+            self.freezes,
+            SEEN / MS,
+            self.tick_gap / MS,
+            self.late_ticks,
+            self.misses
+        )
+    }
+}
+
+/// Read `sink` to the end of the play window from `play_rt`.
+fn watch(sink: &gst_app::AppSink, play_rt: u64) -> Vec<Sample> {
+    let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
+    let t0 = Instant::now();
+    let mut samples = Vec::new();
+    loop {
+        assert!(t0.elapsed().as_secs() < 40, "the play window did not end");
+        let s = sink
+            .try_pull_sample(gst::ClockTime::from_seconds(10))
+            .expect("no picture");
+        let arrived = Instant::now();
+        let b = s.buffer().unwrap();
+        let pts = b.pts().unwrap().nseconds();
+        if pts < play_rt {
+            continue;
+        }
+        let tai = b
+            .iter_meta::<gst::ReferenceTimestampMeta>()
+            .find(|m| m.reference().can_intersect(&tai_caps))
+            .map(|m| m.timestamp().nseconds())
+            .unwrap();
+        let mixed = is_mixed(&b.map_readable().unwrap());
+        samples.push(Sample {
+            arrived,
+            pts,
+            tai,
+            mixed,
+        });
+        if pts >= play_rt + WINDOW {
+            return samples;
+        }
+    }
+}
+
+/// The figures of `samples`, the last of which is past the window.
+fn measure(samples: &[Sample], play_rt: u64, (late_ticks, misses): (u64, u64)) -> Seen {
+    let end = play_rt + WINDOW;
+    let mut seen = Seen {
+        ticks: 0,
+        mixed: 0,
+        tick_gap: 0,
+        still: 0,
+        still_wall: 0,
+        freezes: 0,
+        late_ticks,
+        misses,
+    };
+    let mut last_pts = play_rt;
+    // The picture on air: its TAI, first PTS and arrival.
+    let mut on_air: Option<(u64, u64, Instant)> = None;
+    for s in samples {
+        let pts = s.pts.min(end);
+        seen.tick_gap = seen.tick_gap.max(pts - last_pts);
+        last_pts = pts;
+        let past = s.pts >= end;
+        if !past {
+            seen.ticks += 1;
+            seen.mixed += u64::from(s.mixed);
+        }
+        match on_air {
+            Some((tai, since, arrived)) if tai != s.tai || past => {
+                let still = pts - since;
+                seen.still = seen.still.max(still);
+                seen.freezes += u64::from(still > SEEN);
+                let wall = s.arrived.duration_since(arrived).as_nanos() as u64;
+                seen.still_wall = seen.still_wall.max(wall);
+                on_air = Some((s.tai, pts, s.arrived));
+            }
+            Some(_) => {}
+            // From the start of the window: ticks missing there count.
+            None => on_air = Some((s.tai, play_rt, s.arrived)),
+        }
+    }
+    seen
+}
+
+/// Cue the clips in one player for each of `ids`, all in one flow, and play
+/// them together. `load` runs beside the reading until the window is over.
+fn play_live(root: &std::path::Path, ids: &[&str], load: Option<&(dyn Fn() + Sync)>) -> Vec<Seen> {
+    let flow_id = Uuid::new_v4();
+    let pipeline = gst::Pipeline::new();
+    crate::gst::thread_priority::reset_streaming_threads(&pipeline);
+    let bus = pipeline.bus().unwrap();
+    let mut players = Vec::new();
+    let mut handlers = Vec::new();
+    for id in ids {
+        let group = format!("g_{id}");
+        let props = props(&[
+            ("_media_path", st(root.to_str().unwrap())),
+            ("_flow_id", st(&flow_id.to_string())),
+            (SOURCE_PROPERTY, st("a")),
+            (GROUP_PROPERTY, st(&group)),
+        ]);
+        let built = build(id, &props, SessionThreadConfig::new()).unwrap();
+        let elements = install_block(&pipeline, &built);
+        let sink = gst_app::AppSink::builder()
+            .caps(&gst::Caps::builder("video/x-raw").build())
+            .sync(false)
+            .build();
+        pipeline.add(&sink).unwrap();
+        elements[&format!("{id}:video_out")].link(&sink).unwrap();
+        handlers.push((built.bus_message_handler.unwrap())(
+            &bus,
+            flow_id,
+            crate::events::EventBroadcaster::default(),
+        ));
+        players.push((group, sink));
+    }
+    pipeline.set_state(gst::State::Playing).unwrap();
+    let timelines: Vec<_> = players
+        .iter()
+        .map(|(group, sink)| {
+            sink.try_pull_sample(gst::ClockTime::from_seconds(20))
+                .expect("no first picture");
+            timeline::get(flow_id, group).unwrap()
+        })
+        .collect();
+    for tl in &timelines {
+        let cmd = |v: serde_json::Value| {
+            tl.apply(timeline::parse_command(v).unwrap()).unwrap();
+        };
+        cmd(serde_json::json!({"cmd": "cue", "in": {"t": at(1000)}, "out": {"t": at(2500)}}));
+        for n in 1..CLIPS {
+            cmd(serde_json::json!({"cmd": "cue_next", "in": {"t": at(1000)},
+                "out": {"t": at(2500)}, "source": source_of(n),
+                "video_transition": mix()}));
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let play_rt = timeline::tick_rt(timelines[0].now_rt() / FRAME as i64 + 15, 25, 1);
+    for tl in &timelines {
+        let command = timeline::parse_command(serde_json::json!({"cmd": "play"}))
+            .unwrap()
+            .command;
+        tl.apply_at(command, play_rt).unwrap();
+    }
+    assert!(timelines[0].now_rt() < play_rt, "play was applied late");
+    let play_rt = play_rt as u64;
+    let done = AtomicBool::new(false);
+    let samples: Vec<Vec<Sample>> = std::thread::scope(|scope| {
+        if let Some(load) = load {
+            let done = &done;
+            scope.spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    load();
+                }
+            });
+        }
+        let watchers: Vec<_> = players
+            .iter()
+            .map(|(_, sink)| scope.spawn(move || watch(sink, play_rt)))
+            .collect();
+        let samples: Vec<_> = watchers.into_iter().map(|w| w.join()).collect();
+        // Before a failed watcher is raised: the load would go on for ever.
+        done.store(true, Ordering::Relaxed);
+        samples.into_iter().map(|s| s.expect("watcher")).collect()
+    });
+    let seen = samples
+        .iter()
+        .zip(&timelines)
+        .map(|(samples, tl)| {
+            let behind = tl
+                .diagnostics()
+                .angles
+                .iter()
+                .fold((0, 0), |(l, m), a| (l + a.late_ticks, m + a.misses));
+            measure(samples, play_rt, behind)
+        })
+        .collect();
+    pipeline.set_state(gst::State::Null).unwrap();
+    for handler in handlers {
+        bus.disconnect(handler);
+    }
+    seen
+}
+
+/// Print what was seen, then hold PGM to the limit.
+fn check_pgm(case: &str, pgm: &Seen, rest: &str) {
+    let report = format!("{case}: {}{rest}", pgm.line("PGM"));
+    // Not `eprintln!`: the log of a passing test must show it (#1715).
+    writeln!(std::io::stderr(), "{report}").unwrap();
+    // The macOS runner skips ticks on a late wake-up (#1775).
+    let floor = if cfg!(target_os = "linux") { 150 } else { 20 };
+    assert!(pgm.ticks >= floor, "{report}");
+    assert!(pgm.mixed >= 10, "no transitions: {report}");
+    assert!(pgm.still <= LIMIT, "PGM stood still: {report}");
+    assert!(pgm.still_wall <= LIMIT, "PGM stood still: {report}");
+}
+
+#[test]
+fn pgm_keeps_playing_while_a_second_player_mixes() {
+    let root = sources();
+    let seen = play_live(root.path(), &["pgm", "prv"], None);
+    let rest = format!("; {}", seen[1].line("PRV"));
+    check_pgm("two players", &seen[0], &rest);
+}
+
+#[test]
+fn pgm_keeps_playing_while_an_export_mixes() {
+    let root = sources();
+    let root = root.path();
+    let clips: Vec<String> = (0..CLIPS)
+        .map(|n| {
+            let transition = if n == 0 {
+                String::new()
+            } else {
+                format!(r#", "video_transition": {}"#, mix())
+            };
+            format!(
+                r#"{{"in": "{}", "out": "{}", "source": "{}"{transition}}}"#,
+                at(1000),
+                at(2500),
+                source_of(n)
+            )
+        })
+        .collect();
+    let clips = format!("[{}]", clips.join(", "));
+    // Exports one after another for as long as PGM plays: one alone is over
+    // before the first transition. `play` fails one that does not finish.
+    let exports = std::sync::Mutex::new(Vec::new());
+    let export = || {
+        let run = play(root, &clips, None, false);
+        let mixed = run.frames.iter().filter(|f| is_mixed(&f.data)).count();
+        exports.lock().unwrap().push((run.frames.len(), mixed));
+    };
+    let seen = play_live(root, &["pgm"], Some(&export));
+    let exports = exports.into_inner().unwrap();
+    let rest = format!("; exports (frames, mixed): {exports:?}");
+    check_pgm("player and export", &seen[0], &rest);
+    assert!(
+        !exports.is_empty() && exports.iter().all(|(_, mixed)| *mixed > 0),
+        "{rest}"
+    );
+}
