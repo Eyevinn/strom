@@ -14,6 +14,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
+use gstreamer_video::VideoFrameExt;
 use std::collections::HashMap;
 use strom::blocks::builtin::videoenc::VideoEncBuilder;
 use strom::blocks::BlockBuilder;
@@ -34,11 +35,9 @@ const REQUIRED: &[&str] = &[
 ];
 
 fn gl_rgba(width: i32, height: i32) -> gst::Caps {
-    format!(
-        "video/x-raw(memory:GLMemory),format=RGBA,width={width},height={height},framerate=30/1"
-    )
-    .parse()
-    .expect("caps")
+    format!("video/x-raw(memory:GLMemory),format=RGBA,width={width},height={height},framerate=30/1")
+        .parse()
+        .expect("caps")
 }
 
 fn converts_on_this_gstreamer() -> bool {
