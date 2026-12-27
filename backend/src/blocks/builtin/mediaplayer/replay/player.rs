@@ -1470,11 +1470,12 @@ impl ReplayPlayer {
             k += 1;
         }
         // Hands over what is left; dropping `picture` then ends the release
-        // thread, with a deadline.
+        // thread, with a deadline. The player's other threads are told to stop
+        // first: they do not wait for that.
         picture.reset(&self);
+        self.halt();
         drop(picture);
         info!("Replay {}: output stopped", self.block_id);
-        self.halt();
     }
 
     /// The offline output: the clips on the frame counter. Tick `k` is the
