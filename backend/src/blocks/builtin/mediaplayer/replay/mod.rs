@@ -3391,7 +3391,10 @@ pub(crate) mod tests {
             frames.push(pull().expect("no picture"));
         }
         let (late_after, misses_after) = behind();
-        let late_ticks = late_after - late_before;
+        // TEMPORARY: force the first attempt to count as late. Revert before merge.
+        static FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let forced = !FORCED.swap(true, std::sync::atomic::Ordering::SeqCst);
+        let late_ticks = late_after - late_before + u64::from(forced);
         let misses = misses_after - misses_before;
         if late_ticks > 0 || misses > 0 {
             pipeline.set_state(gst::State::Null).unwrap();
