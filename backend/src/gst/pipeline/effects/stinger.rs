@@ -120,6 +120,44 @@ pub struct StingerPads {
     pub matte: Option<gst::Pad>,
 }
 
+/// How many of a pad's first margins a take keeps.
+const TRACED_MARGINS: usize = 6;
+
+/// What one stinger pad's probe saw, to tell why frames were counted late
+/// (#1838).
+#[derive(Default)]
+struct PadTrace {
+    /// Clip buffers seen.
+    buffers: AtomicU32,
+    /// Margins of the first of them (ns).
+    first_ns: [AtomicI64; TRACED_MARGINS],
+    /// Margin of the newest one (ns).
+    last_ns: AtomicI64,
+}
+
+impl PadTrace {
+    /// Atomics only: called from a buffer probe.
+    fn record(&self, margin_ns: i64) {
+        let n = self.buffers.fetch_add(1, Ordering::Relaxed) as usize;
+        if let Some(slot) = self.first_ns.get(n) {
+            slot.store(margin_ns, Ordering::Relaxed);
+        }
+        self.last_ns.store(margin_ns, Ordering::Relaxed);
+    }
+
+    fn describe(&self) -> String {
+        let buffers = self.buffers.load(Ordering::Acquire);
+        let first: Vec<i64> = self
+            .first_ns
+            .iter()
+            .take(buffers as usize)
+            .map(|m| m.load(Ordering::Relaxed) / 1_000_000)
+            .collect();
+        let last = (buffers > 0).then(|| self.last_ns.load(Ordering::Relaxed) / 1_000_000);
+        format!("{buffers} buffers, first margins {first:?} ms, last {last:?} ms")
+    }
+}
+
 /// Clip frames reaching the mixer during a take, counted by a probe on the
 /// graphic pad. Atomics only: the probe runs per buffer.
 pub struct StingerStats {
@@ -131,6 +169,13 @@ pub struct StingerStats {
     /// `Instant` instead of reading the clock.
     epoch: Instant,
     epoch_rt: i64,
+    /// Whether the running time was known; `epoch_rt` is 0 when it was not.
+    epoch_rt_known: bool,
+    /// How far the mixer's output was behind the running time when the take
+    /// was programmed (ns).
+    mixer_lag_ns: Option<i64>,
+    /// The graphic pad, then the matte pad.
+    traces: [PadTrace; 2],
     /// Classic: the clip timestamps `[lo, hi)` of the frame on air when the
     /// program changes beneath the graphic. `hi == 0` when nothing changes
     /// beneath it (the matte variants) or there is no graphic (a mask).
@@ -170,6 +215,30 @@ impl StingerWatch {
     pub fn worst_margin_ms(&self) -> Option<f64> {
         let v = self.stats.worst_margin_ns.load(Ordering::Acquire);
         (v != i64::MAX).then_some(v as f64 / 1e6)
+    }
+
+    /// What the lateness figures were measured from, for the log.
+    /// `lag_first_ns` and `lag_max_ns` are how far the mixer's output was
+    /// behind the running time while the take was waited out. Not for use
+    /// inside a probe.
+    pub fn timing(&self, lag_first_ns: Option<i64>, lag_max_ns: Option<i64>) -> String {
+        let s = &self.stats;
+        let ms = |ns: Option<i64>| ns.map(|ns| ns / 1_000_000);
+        format!(
+            "epoch_rt {} ms (known: {}), latency {} ms, take {}..{} ms, \
+             mixer behind running time: {:?} ms at the take, {:?} ms first and \
+             {:?} ms most while waiting; fill pad: {}; matte pad: {}",
+            s.epoch_rt / 1_000_000,
+            s.epoch_rt_known,
+            s.latency_ns / 1_000_000,
+            s.start / 1_000_000,
+            s.end / 1_000_000,
+            ms(s.mixer_lag_ns),
+            ms(lag_first_ns),
+            ms(lag_max_ns),
+            s.traces[0].describe(),
+            s.traces[1].describe(),
+        )
     }
 
     /// Classic: whether the graphic frame due at the cut point arrived in
@@ -654,12 +723,20 @@ impl PipelineManager {
         } else {
             (0, 0)
         };
+        let epoch = Instant::now();
+        let running_time = self.running_time_ns();
+        let mixer_lag_ns = running_time
+            .zip(self.mixer_position_ns(block_instance_id))
+            .map(|(now, position)| now as i64 - position as i64);
         let stats = Arc::new(StingerStats {
             start: take.start,
             end: take.end,
             latency_ns,
-            epoch: Instant::now(),
-            epoch_rt: self.running_time_ns().unwrap_or(0) as i64,
+            epoch,
+            epoch_rt: running_time.unwrap_or(0) as i64,
+            epoch_rt_known: running_time.is_some(),
+            mixer_lag_ns,
+            traces: Default::default(),
             cut_frame_lo,
             cut_frame_hi,
             arrived: AtomicU32::new(0),
@@ -689,6 +766,7 @@ impl PipelineManager {
                 let arrival = counted.epoch_rt + counted.epoch.elapsed().as_nanos() as i64;
                 let margin = pts as i64 + counted.latency_ns - arrival;
                 let on_time = margin >= 0;
+                counted.traces[usize::from(!counts_frames)].record(margin);
                 if counts_frames {
                     if on_time {
                         counted.arrived.fetch_add(1, Ordering::Relaxed);

@@ -416,6 +416,12 @@ fn run(block: Block, id: &str, second: (&str, i32, i32), refused: bool) {
         .link(&under.audio_input)
         .expect("link audio tee to the block");
     (under.setups)();
+    if matches!(block, Block::LiveRecorder) {
+        let mux = pipeline
+            .by_name(&format!("{id}:mux"))
+            .expect("Live Recorder muxer");
+        crate::live_recorder_test::log_mux_intake(&mux, id);
+    }
 
     let running = Running(pipeline.clone());
     let bus = pipeline.bus().expect("pipeline bus");

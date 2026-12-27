@@ -6971,6 +6971,7 @@ dependencies = [
  "gst-plugin-webrtchttp",
  "gstreamer",
  "gstreamer-app",
+ "gstreamer-audio",
  "gstreamer-base",
  "gstreamer-controller",
  "gstreamer-gl",

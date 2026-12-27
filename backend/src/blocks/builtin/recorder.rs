@@ -105,13 +105,51 @@ fn absorb_recording_sink_async_start(splitmuxsink: &gst::Element) {
 
 /// Bring the recording sink into the running pipeline, from the caps probe of a
 /// track that is about to be linked to it. Idempotent across tracks.
+///
+/// Not `sync_state_with_parent`: the probe runs on a streaming thread, often
+/// while the pipeline is still on its way to PAUSED, and that call takes the sink
+/// straight to PLAYING. The pipeline then asks the sink for PAUSED and PLAYING
+/// again. With `async-handling`, `splitmuxsink` continues its own state change
+/// on another thread after its first preroll, and GStreamer drops that
+/// continuation if the target changed in between. The sink stays short of
+/// PLAYING for good and the pipeline never posts EOS (#1749). So the sink is
+/// never taken further than the pipeline has asked of its children.
 fn activate_recording_sink(sink: &gst::Element, instance_id: &str) {
     sink.set_locked_state(false);
-    if let Err(e) = sink.sync_state_with_parent() {
-        error!(
-            "Recorder {}: failed to sync recording sink with pipeline state: {}",
-            instance_id, e
-        );
+    let Some(parent) = sink
+        .parent()
+        .and_then(|p| p.downcast::<gst::Element>().ok())
+    else {
+        error!("Recorder {}: recording sink has no parent", instance_id);
+        return;
+    };
+    loop {
+        let target = state_for_joining_child(&parent);
+        if let Err(e) = sink.set_state(target) {
+            error!(
+                "Recorder {}: failed to bring recording sink to {:?}: {}",
+                instance_id, target, e
+            );
+            return;
+        }
+        // The pipeline may have moved on, and already passed the sink, while
+        // it was being set: then follow it.
+        if state_for_joining_child(&parent) == target {
+            return;
+        }
+    }
+}
+
+/// The state a child joining `parent` can be set to without getting ahead of it.
+///
+/// Until `parent` has reached PAUSED that is PAUSED at most, whatever its final
+/// target: its own PAUSED->PLAYING pass comes later and takes the child along.
+fn state_for_joining_child(parent: &gst::Element) -> gst::State {
+    let (_, current, pending) = parent.state(gst::ClockTime::ZERO);
+    match pending {
+        gst::State::VoidPending => current,
+        pending if current < gst::State::Paused => pending.min(gst::State::Paused),
+        pending => pending,
     }
 }
 

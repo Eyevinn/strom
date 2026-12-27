@@ -26,6 +26,28 @@ pub struct ClipVideo {
 /// A colour, 8 bits per channel.
 pub type Rgb = [u8; 3];
 
+/// A video fade of a cue or a queued clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipFade {
+    /// ms of output time.
+    pub duration_ms: i64,
+    pub color: Rgb,
+}
+
+impl ClipFade {
+    /// The fade a command gave, or why it is refused. `name` is the field.
+    pub fn checked(fade: Option<&ReplayVideoFade>, name: &str) -> Result<Option<Self>, String> {
+        let Some(f) = fade else {
+            return Ok(None);
+        };
+        f.validate(name)?;
+        Ok(Some(Self {
+            duration_ms: f.duration_ms,
+            color: rgb(f.color.as_deref()),
+        }))
+    }
+}
+
 /// The colour `text` (`#RRGGBB`) names; black without one.
 pub fn rgb(text: Option<&str>) -> Rgb {
     let (r, g, b) = text.and_then(parse_hex_rgb).unwrap_or((0.0, 0.0, 0.0));

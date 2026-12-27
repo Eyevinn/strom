@@ -35,7 +35,7 @@ The schema is in the OpenAPI spec under the `replay` tag. Every WebSocket messag
 ```json
 {
   "api_version": 2,
-  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels", "audio_tracks", "audio_out_tracks", "still", "clip_source", "clip_audio_tracks", "audio_transitions"],
+  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels", "audio_tracks", "audio_out_tracks", "still", "clip_source", "clip_audio_tracks", "audio_transitions", "video_transitions"],
   "groups": [
     {
       "flow_id": "...", "group": "r1", "time_domain": "tai", "ready": "ready",
@@ -196,7 +196,19 @@ A group that follows has the leader's cursor and speed at the same running time,
 - `rel_ms` targets count from the cursor when `cue_next` arrives. `out` not after `in`, or a speed that is not forward, is 400; a range outside the media is 409 `out_of_range`; a full queue (64 clips) is 409 `conflict`.
 - `replace: true` empties the queue before the clip is added. `clear_queue` empties it. `live` and `end` leave clip play and empty it too, and so does any command that drops the cue: `uncue`, or a `seek` or `jog` out of the cue (a queue without a clip to follow means nothing); other commands keep it (pause a clip, play on, and the queue goes on at its out).
 - Events: `ended` with the ref of the clip that ended, then `item_started` with the ref of the clip that started, both with cause `cue_end`. The state's `queue` has the clip's ref (`clip_ref`) and how many clips wait (`waiting`).
-- `play {speed}` changes the clip playing only; the next clip plays at its own `speed`. Video transitions are made by the replay player, so far in the offline export only (see [Offline export: video transitions](#offline-export-video-transitions)); in real time the picture still cuts.
+- `play {speed}` changes the clip playing only; the next clip plays at its own `speed`. Video transitions are made by the replay player, see [Video transitions](#video-transitions).
+
+### Video transitions
+
+With the feature `video_transitions`, `cue_next` takes a `video_transition` (the picture into that clip from the one before it), `cue` a `video_fade_in`, and both a `video_fade_out`. The fields, values and limits are those of the offline `clips` items (see [Offline export: video transitions](#offline-export-video-transitions)); a value outside them is 400 and changes nothing. Left out, the pictures are as without this feature. The clips' times, audio and events never change. Code is the source of truth: this may have drifted.
+
+- A cued clip that waits shows its first picture; its `video_fade_in` starts on `play`.
+- `video_fade_out` is used when nothing is queued behind the clip, and not with `end_action: loop`. The colour is held while the clip is held at its `out`; `end_action: live` cuts to live.
+- A pause holds the picture and `play` goes on with the transition.
+- A `seek`, a new `cue`, another speed, a source switch or removing the queued clip ends a transition with a cut. Queuing the same clip and transition in its place (`replace: true`) does not interrupt it. None starts while a `ramp` is changing the speed.
+- The pictures a transition needs are read ahead of the boundary. The transition is shortened when the recording has too little media beyond the clip's points or the read is late, and is a cut with none, or when the incoming clip has no picture in time.
+- Between clips of different picture sizes (`layout_changes` on) the output keeps the outgoing clip's size for the whole transition, with the incoming picture scaled into it, proportions kept and black borders. It changes to the incoming clip's size on the first frame after the transition. Interlaced pictures of different sizes cut, as do pictures in different memory or formats.
+- A group that follows another cuts.
 
 ### Audio transitions
 
@@ -348,7 +360,7 @@ The Strip Switcher block (`builtin.strip_switcher`), with `audio` on, has the sa
 
 ## Offline export: video transitions
 
-With `pacing=offline`, an item of the `clips` property can say how the picture goes from the clip before it into this one. It is set apart from the audio `transition`. Real-time play (`cue`, `cue_next`) does not take it yet. Code is the source of truth: this may have drifted.
+With `pacing=offline`, an item of the `clips` property can say how the picture goes from the clip before it into this one. It is set apart from the audio `transition`. Real-time play (`cue`, `cue_next`) takes them too, see [Video transitions](#video-transitions). Code is the source of truth: this may have drifted.
 
 ```json
 [
@@ -373,7 +385,7 @@ With `pacing=offline`, an item of the `clips` property can say how the picture g
 - The clips' times, the number of output frames, the audio and the events are the same as without.
 - The outgoing clip goes on past its `out`, and the incoming clip starts before its `in`, when the transition needs it. Where the recording has less, the transition is shortened; with none it is a cut.
 - A transition never starts before the one before it has ended: the later one is shortened. `video_fade_out` likewise waits for a fade-in or transition still running, so on a short clip it is shortened.
-- Between clips of different picture sizes (`layout_changes` on) the picture cuts.
+- Between clips of different picture sizes (`layout_changes` on) the output keeps the outgoing clip's size for the whole transition. The incoming picture is scaled into it with its proportions kept and black borders, and the output changes to the incoming clip's size on the first frame after the transition. Interlaced pictures of different sizes cut.
 - Frames in system memory are blended on the CPU, frames in GL or CUDA memory in GL.
 
 ## Offline export: audio transitions

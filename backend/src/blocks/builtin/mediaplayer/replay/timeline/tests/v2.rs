@@ -102,6 +102,8 @@ fn every_command_from_every_state_does_what_the_table_says() {
             audio_tracks: None,
             transition: None,
             fade_out_ms: None,
+            video_transition: None,
+            video_fade_out: None,
         },
         Command::ClearQueue {},
         Command::Audio {
