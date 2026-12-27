@@ -3478,6 +3478,84 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Runs `attempt` until it returns `Ok`, `max` times at most. An `Err` is
+    /// an attempt that fell behind, with its report: each is written to stderr
+    /// as it happens and returned. Panics with every report when all `max`
+    /// attempts fell behind.
+    fn rerun_while_behind(
+        what: &str,
+        max: usize,
+        mut attempt: impl FnMut() -> Result<(), String>,
+    ) -> Vec<String> {
+        use std::io::Write as _;
+        let mut attempts = Vec::new();
+        while let Err(behind) = attempt() {
+            let report = format!("attempt {}: {behind}", attempts.len() + 1);
+            // Not `eprintln!`: libtest would keep it from a passing test's log.
+            writeln!(std::io::stderr(), "{what}, {report}").unwrap();
+            attempts.push(report);
+            assert!(
+                attempts.len() < max,
+                "the player fell behind in all {max} attempts\n{}",
+                attempts.join("\n")
+            );
+        }
+        attempts
+    }
+
+    // The queue test below reruns only on a runner stall, so these show its
+    // rerun without one (#1443).
+
+    #[test]
+    fn a_late_attempt_is_reported_and_run_again() {
+        let mut calls = 0;
+        let late = rerun_while_behind("rerun helper test", 3, || {
+            calls += 1;
+            if calls == 1 {
+                Err("stall".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(late, ["attempt 1: stall".to_string()]);
+    }
+
+    #[test]
+    fn three_late_attempts_fail_with_every_report() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let mut calls = 0;
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            rerun_while_behind("rerun helper test", 3, || {
+                calls += 1;
+                Err(format!("stall {calls}"))
+            })
+        }))
+        .expect_err("three late attempts must fail");
+        assert_eq!(calls, 3);
+        let message = failed
+            .downcast_ref::<String>()
+            .expect("a formatted message");
+        for report in [
+            "attempt 1: stall 1",
+            "attempt 2: stall 2",
+            "attempt 3: stall 3",
+        ] {
+            assert!(message.contains(report), "{report} not in {message}");
+        }
+    }
+
+    #[test]
+    fn a_clean_first_attempt_runs_once() {
+        let mut calls = 0;
+        let late = rerun_while_behind("rerun helper test", 3, || {
+            calls += 1;
+            Ok(())
+        });
+        assert_eq!(calls, 1);
+        assert!(late.is_empty());
+    }
+
     /// A running player plays a queue of clips: the first from a `cue`, the
     /// next on another source (`cue_next {source}`), the last on the source
     /// then shown. Each clip is prepared while the one before plays and is
@@ -3490,23 +3568,11 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
     fn a_running_player_plays_queued_clips_back_to_back() {
-        use std::io::Write as _;
         gst::init().unwrap();
         let root = tempfile::tempdir().unwrap();
         write_segments_as(root.path(), "black", "black", true);
         write_segments_as(root.path(), "white", "white", true);
-        let mut attempts = Vec::new();
-        while let Err(behind) = play_queued_clips_once(root.path()) {
-            let report = format!("attempt {}: {behind}", attempts.len() + 1);
-            // Not `eprintln!`: libtest would keep it from a passing test's log.
-            writeln!(std::io::stderr(), "queued clips, {report}").unwrap();
-            attempts.push(report);
-            assert!(
-                attempts.len() < 3,
-                "the player fell behind in all 3 attempts\n{}",
-                attempts.join("\n")
-            );
-        }
+        rerun_while_behind("queued clips", 3, || play_queued_clips_once(root.path()));
     }
 
     /// Four one-second MPEG-TS segments of one continuous stream, cut by
