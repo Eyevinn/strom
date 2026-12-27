@@ -1,6 +1,7 @@
 //! A video transition in a running player (#1767): a real pipeline on its
 //! clock, `cue`, `cue_next`, `play`.
 
+use super::live_load::log_players;
 use super::video_transitions::{off_the_mix, play};
 use super::*;
 use strom_types::replay::{ReplayCause, ReplayEventKind};
@@ -451,6 +452,41 @@ fn a_running_player_mixes_the_frames_an_export_mixes() {
     }
 }
 
+/// A line for each frame of `got` that is not the export's, saying what it is
+/// instead: `cut` is what the same player put out with no video transition,
+/// which tells a frame that was not mixed from one mixed otherwise (#1871).
+fn off_the_export(got: &[Vec<u8>], cut: &[Vec<u8>], export: &[&[u8]]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (k, (got, want)) in got.iter().zip(export).enumerate() {
+        if got.as_slice() == *want {
+            continue;
+        }
+        let mut is = Vec::new();
+        if cut.get(k) == Some(got) {
+            is.push("the cut's frame".to_string());
+        }
+        for (j, other) in export.iter().enumerate() {
+            if got.as_slice() == *other {
+                is.push(format!("the export's frame {j}"));
+            }
+        }
+        if is.is_empty() && got.len() == want.len() {
+            let apart = got.iter().zip(*want).map(|(a, b)| a.abs_diff(*b));
+            let (bytes, most) = apart
+                .filter(|d| *d > 0)
+                .fold((0usize, 0u8), |(n, most), d| (n + 1, most.max(d)));
+            is.push(format!(
+                "neither: {bytes} of {} bytes differ, by up to {most}",
+                got.len()
+            ));
+        } else if is.is_empty() {
+            is.push(format!("{} bytes, the export's {}", got.len(), want.len()));
+        }
+        lines.push(format!("frame {k} is not the export's: {}", is.join(", ")));
+    }
+    lines
+}
+
 /// A 400 ms mix from a 320x240 clip into a 640x480 one (`layout_changes` on),
 /// of moving B-frame pictures, in a running player: every frame is the one an
 /// export of the same clip list puts out, the size changes once, on the first
@@ -460,7 +496,10 @@ fn a_running_player_mixes_the_frames_an_export_mixes() {
 #[serial_test::serial(replay_real_time)]
 #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
 fn a_running_player_mixes_two_picture_sizes_as_an_export_does() {
+    use std::io::Write as _;
     gst::init().unwrap();
+    // When the transition's pictures came and what was planned (#1871).
+    log_players();
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     write_segments_with(root, "a", "ball", true, 2);
@@ -495,9 +534,18 @@ fn a_running_player_mixes_two_picture_sizes_as_an_export_does() {
         };
         run_clips(root, clips, false)
     };
+    // The player's lines of each run follow its name.
+    let say = |line: &str| writeln!(std::io::stderr(), "two picture sizes: {line}").unwrap();
+    say("the run with a cut");
     let plain = live(None);
+    say("the run with a mix");
     let mixed = live(Some(mix()));
     let late = format!("{} and {} late ticks or misses", plain.late, mixed.late);
+    // Before any assertion, so that the first to fail does not hide the rest.
+    let export_data: Vec<&[u8]> = offline.iter().map(|f| f.data.as_slice()).collect();
+    for line in off_the_export(&mixed.pictures, &plain.pictures, &export_data) {
+        say(&line);
+    }
     let exported: Vec<u64> = offline.iter().map(|f| f.tai).collect();
     assert_eq!(times(&mixed), exported, "{late}");
     assert_eq!(times(&mixed), times(&plain), "{late}");

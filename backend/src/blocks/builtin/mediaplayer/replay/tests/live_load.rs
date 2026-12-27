@@ -41,7 +41,8 @@ const KEPT: [&str; 4] = [
     "Replay video: tearing down",
 ];
 
-/// Writes the lines of [`KEPT`] to stderr itself, which libtest does not
+/// Writes the lines of [`KEPT`], and those of the running player of
+/// `live_video` (`mix_test`, #1871), to stderr itself, which libtest does not
 /// capture: the log of a passing test must show them (#1715).
 struct PlayerLines;
 
@@ -49,7 +50,8 @@ impl std::io::Write for PlayerLines {
     /// The subscriber hands over one whole line a call.
     fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
         let text = String::from_utf8_lossy(line);
-        if KEPT.iter().any(|kept| text.contains(kept)) {
+        let mix_test = text.contains("Replay mix_test: ");
+        if mix_test || KEPT.iter().any(|kept| text.contains(kept)) {
             std::io::stderr().write_all(line)?;
         }
         Ok(line.len())
@@ -63,7 +65,7 @@ impl std::io::Write for PlayerLines {
 /// Log the replay module at `info`. The subscriber is global, because the tick,
 /// reading and streaming threads log, so it stays for the rest of the test
 /// process: [`PlayerLines`] keeps the other tests' lines out.
-fn log_players() {
+pub(super) fn log_players() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let subscriber = tracing_subscriber::fmt()
