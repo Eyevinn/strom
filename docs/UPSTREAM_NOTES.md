@@ -133,6 +133,25 @@ workaround can go once we move past that version.
 - **Upstream:** not searched, not reported.
 - **Found in:** #1718.
 
+### Two `gldownload` exporting DMABuf behind one `tee` segfault
+- **Seen on:** GStreamer 1.28.2, Mesa 26.2.4, iHD 26.4.4, Intel Arc Pro B60 (Battlemage)
+  SR-IOV virtual function, `xe` kernel driver. Measured by the reporter of #1889; other GPUs
+  and drivers not checked.
+- **Symptom:** `SIGSEGV` (exit 139) on a `queueN:src` thread. With `glshader` in front of each
+  `gldownload`, 600 of 600 frames passed (also the reporter's measurement).
+- **Repro:** not run by us. From #1889:
+  `gst-launch-1.0 -f gltestsrc num-buffers=60 ! 'video/x-raw(memory:GLMemory),format=RGBA,width=1280,height=720,framerate=60/1,texture-target=2D' ! tee name=t t. ! queue ! gldownload ! 'video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=AB24:0x0100000000000009' ! vapostproc ! 'video/x-raw(memory:VAMemory)' ! fakesink t. ! queue ! gldownload ! 'video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=AB24:0x0100000000000009' ! vapostproc ! 'video/x-raw(memory:VAMemory)' ! fakesink`
+- **Hint:** a guess from the reporter's `GST_DEBUG=gldownloadelement:7` log: each `gldownload`
+  proposes its own DMABuf-backed GL pool upstream (`gstgldownloadelement.c`), and behind a
+  `tee` the upstream element allocates from one branch's pool and hands those buffers to both
+  `gldownload` threads.
+- **Also reported:** unconstrained `gldownload ! vapostproc` picks 10-bit `AR30` for 8-bit
+  RGBA input, which was slower, less accurate in colour and crashed behind `glvideomixer`.
+- **Tests:** none; CI has no VA device. Strom puts a `glshader` in front of each `gldownload`
+  (`STROM_GL_TO_VA`), and asks for `AB24` first.
+- **Upstream:** not searched, not reported.
+- **Found in:** #1889.
+
 ### `glcolorconvert` before 1.24 converts RGB to YUV with BT.601 whatever the output says
 - **Seen on:** read in the sources of 1.22.0 and 1.24.0 (`gstglcolorconvert.c`); not run.
 - **Symptom:** expected: RGB to NV12 in HD gives BT.601 values under caps that read as BT.709,

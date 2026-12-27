@@ -210,6 +210,14 @@ render sizes rather than a bigger GPU.
   Intel oneVPL GPU runtime; without them `vah264enc` is used as before. A rank you set for
   `qsvh264enc` in `GST_PLUGIN_FEATURE_RANK` is left alone, and `STROM_QSV=off` disables it.
   H.265, AV1 and other Intel GPUs are unchanged.
+- **GL to VA without a copy is opt-in.** A GPU Vision Mixer feeding a VA-API or Quick Sync
+  encoder downloads each frame to system memory, and the encoder uploads it again. With
+  `STROM_GL_TO_VA=on` (or `enable`) the frame goes over as a DMABuf through `glshader`,
+  `gldownload` and `vapostproc` instead
+  ([issue #1889](https://github.com/Eyevinn/strom/issues/1889)). Unset, `off` or `disable`
+  keeps the download. It is off by default because a crash in this path stops every flow on
+  the instance. The chain has been reported to work on one Intel GPU (Arc Pro B60), by the
+  issue's reporter with their own build. It needs GStreamer 1.24 or later with the `va` plugin.
 - **Platforms**: on WSL2 NVENC works but CUDA-GL interop does not (the D3D layer blocks it); on
   macOS there is no NVENC/NVDEC at all, only VideoToolbox.
 - **Encoder/decoder engine utilisation is not reported** by Strom's system monitor, which covers

@@ -1,6 +1,7 @@
 //! The adapters [`super::decide`] calls for, and what they are made of: the
 //! element factories, their templates, and the elements built from them.
 
+use super::gl_to_va::{gl_to_va_elements, GL_SHADER_FACTORY, VA_POSTPROC_FACTORY};
 use gstreamer as gst;
 
 /// The caps feature that marks a buffer as living in GL memory.
@@ -69,6 +70,9 @@ pub enum Adapter {
     /// memory: goes in front of a [`Adapter::GlDownload`], so less crosses the
     /// bus. See [`super::Consumer::ExactlySubsampled`].
     GlToNv12,
+    /// `glshader ! gldownload ! capsfilter ! vapostproc ! capsfilter`: GL
+    /// memory to VA memory through DMABuf. See [`super::GL_TO_VA_ENV`].
+    GlToVa,
     /// `cudaconvertscale`: scales and converts in CUDA memory.
     CudaScale,
     /// `d3d12convert`: scales and converts in D3D12 memory.
@@ -84,12 +88,14 @@ pub enum Adapter {
 
 impl Adapter {
     /// The element factory the adapter is named after: the one it is made
-    /// from, or for [`Adapter::GlScale`] the scaler among its three.
+    /// from, for [`Adapter::GlScale`] the scaler among its three, or for
+    /// [`Adapter::GlToVa`] `vapostproc`.
     pub fn factory(self) -> &'static str {
         match self {
             Adapter::VideoScale => "videoscale",
             Adapter::GlScale => "glcolorscale",
             Adapter::GlToNv12 => GL_CONVERT_FACTORY,
+            Adapter::GlToVa => VA_POSTPROC_FACTORY,
             Adapter::CudaScale => "cudaconvertscale",
             Adapter::D3d12Scale => "d3d12convert",
             Adapter::D3d11Scale => "d3d11convert",
@@ -107,6 +113,13 @@ impl Adapter {
         match self {
             Adapter::GlScale => &[GL_CONVERT_FACTORY, "glcolorscale", GL_CONVERT_FACTORY],
             Adapter::GlToNv12 => &[GL_CONVERT_FACTORY, "capsfilter"],
+            Adapter::GlToVa => &[
+                GL_SHADER_FACTORY,
+                GL_DOWNLOAD_FACTORY,
+                "capsfilter",
+                VA_POSTPROC_FACTORY,
+                "capsfilter",
+            ],
             Adapter::GlDownload => &[GL_DOWNLOAD_FACTORY],
             Adapter::CudaDownload => &[CUDA_DOWNLOAD_FACTORY],
             Adapter::D3d12Download => &[D3D12_DOWNLOAD_FACTORY],
@@ -147,6 +160,7 @@ impl Adapter {
             | Adapter::VideoScale
             | Adapter::GlScale
             | Adapter::GlToNv12
+            | Adapter::GlToVa
             | Adapter::CudaScale
             | Adapter::D3d12Scale
             | Adapter::D3d11Scale
@@ -162,13 +176,14 @@ impl Adapter {
             Adapter::CudaDownload | Adapter::CudaScale => "nvcodec",
             Adapter::D3d12Download | Adapter::D3d12Scale => "d3d12",
             Adapter::D3d11Download | Adapter::D3d11Scale => "d3d11",
+            Adapter::GlToVa => "va",
             Adapter::VideoConvert | Adapter::VideoScale => "videoconvertscale",
             Adapter::SystemMemoryPin => "coreelements",
         }
     }
 
     /// Every adapter. `sink_template` caches one template per entry.
-    pub const ALL: [Adapter; 12] = [
+    pub const ALL: [Adapter; 13] = [
         Adapter::GlDownload,
         Adapter::CudaDownload,
         Adapter::D3d12Download,
@@ -177,6 +192,7 @@ impl Adapter {
         Adapter::VideoScale,
         Adapter::GlScale,
         Adapter::GlToNv12,
+        Adapter::GlToVa,
         Adapter::CudaScale,
         Adapter::D3d12Scale,
         Adapter::D3d11Scale,
@@ -365,6 +381,10 @@ pub fn build_elements(
             elements.push(gl_nv12_pin(name_prefix)?);
             continue;
         }
+        if *adapter == Adapter::GlToVa {
+            elements.extend(gl_to_va_elements(name_prefix)?);
+            continue;
+        }
         for factory in adapter.factories() {
             // A factory that repeats in the chain (GL scaling converts on
             // both sides) gets a count, so names stay unique.
@@ -416,7 +436,7 @@ pub fn factory_template(factory: &str, direction: gst::PadDirection) -> Option<g
 }
 
 /// An element of `factory` named `<name_prefix>_<factory>`.
-fn make(factory: &str, name_prefix: &str) -> Result<gst::Element, String> {
+pub(super) fn make(factory: &str, name_prefix: &str) -> Result<gst::Element, String> {
     gst::ElementFactory::make(factory)
         .name(format!("{}_{}", name_prefix, factory))
         .build()
