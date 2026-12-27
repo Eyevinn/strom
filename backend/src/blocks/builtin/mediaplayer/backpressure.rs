@@ -4,13 +4,14 @@
 //! `appsrc` rather than push into a full one. The wait sits in an appsink
 //! callback of the internal pipeline, where the streaming thread holds the
 //! appsink's preroll lock: a pause, a seek, a file switch or a shutdown needs
-//! that lock, and would hang behind a stalled consumer. A pause, a file switch
-//! and a shutdown call the wait off first. A seek does not: its flush marks the
-//! appsink's pad as flushing before it takes the lock, which ends the wait and
-//! drops the buffer. A waiter let go ahead of that flush placed its pre-seek
-//! buffer against the timing reset for the seek, and every later timestamp
-//! stepped back. `appsrc`'s own `block` is not used because only a flush of the
-//! flow's `appsrc` ends it.
+//! that lock, and would hang behind a stalled consumer. A play (also the start
+//! of a file, a cued clip or a player starting with its flow), a pause, a file
+//! switch and a shutdown call the wait off first. A seek does not: its flush
+//! marks the appsink's pad as flushing before it takes the lock, which ends the
+//! wait and drops the buffer. A waiter let go ahead of that flush placed its
+//! pre-seek buffer against the timing reset for the seek, and every later
+//! timestamp stepped back. `appsrc`'s own `block` is not used because only a
+//! flush of the flow's `appsrc` ends it.
 
 use crate::blocks::APPSRC_MAX_TIME;
 use gstreamer as gst;
