@@ -28,6 +28,23 @@ workaround can go once we move past that version.
 
 ## Core
 
+### An inactive ghost pad fails a push with `GST_FLOW_ERROR`, not flushing
+- **Seen on:** Strom's Linux CI, GStreamer 1.28.2.
+- **Symptom:** a source ghost pad is given a target that is already pushing, and is activated
+  afterwards. A buffer that arrives in between returns `GST_FLOW_ERROR` to the source, which
+  stops with `streaming stopped, reason error (-5)`. No other element posts an error.
+- **Repro:** not possible with `gst-launch-1.0`; the Strom test below pushes a buffer from the
+  target's `linked` signal.
+- **Hint:** read in `gstghostpad.c` and `gstpad.c` at 1.28.0, not traced: the ghost pad's
+  internal pad is not flushing from construction, so it accepts the sticky events before it
+  is activated, and passes them to the ghost pad, whose `gst_pad_push_event` returns FALSE
+  while it is inactive. `gst_pad_send_event_unchecked` turns that into `GST_FLOW_ERROR` for
+  any sticky event but caps. Activating the ghost pad before setting its target avoids it.
+- **Tests:** `a_buffer_that_arrives_while_a_pad_is_exposed_does_not_stop_the_source` in
+  `whep/input/stream.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1587](https://github.com/Eyevinn/strom/issues/1587).
+
 ### A pause sent to a changing pipeline does not reach its elements
 - **Seen on:** GStreamer 1.28.8 (Homebrew, macOS).
 - **Symptom:** `set_state(Paused)` on a pipeline that is on its way to PLAYING, or that lost
