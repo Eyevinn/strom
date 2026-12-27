@@ -915,7 +915,8 @@ workaround can go once we move past that version.
 ## Data flow
 
 ### `matroskamux` writes a block before its cluster's time, and `matroskademux` plays one before zero at zero
-- **Seen on:** GStreamer on the macOS CI runner (Homebrew, version not recorded).
+- **Seen on:** GStreamer on the macOS CI runner (Homebrew, version not recorded) and on the
+  Windows CI runner (version not recorded; -2 ms measured, #1863).
 - **Symptom:** audio from just before a video keyframe is written into the cluster the keyframe
   starts, with a negative relative time (-19 ms measured). That is valid Matroska. A file whose
   cluster times are moved so that this cluster is at 0, as when a recording is split, then holds
