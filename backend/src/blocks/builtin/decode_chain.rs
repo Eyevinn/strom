@@ -121,10 +121,7 @@ fn forward_caps_query(
     let is_video_decoder = factory
         .metadata(gst::ELEMENT_METADATA_KLASS)
         .is_some_and(|klass| klass.contains("Decoder/Video"));
-    if !is_video_decoder
-        || query.type_() != gst::QueryType::Caps
-        || !is_progressive(stream_caps)
-    {
+    if !is_video_decoder || query.type_() != gst::QueryType::Caps || !is_progressive(stream_caps) {
         return false;
     }
     let Some(downstream) = downstream.upgrade() else {

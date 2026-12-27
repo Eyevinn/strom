@@ -89,8 +89,11 @@ fn sender_flow(port: u16) -> Flow {
         .properties
         .insert("wait_for_connection".to_string(), PV::Bool(false));
     flow.blocks.push(output);
-    flow.elements
-        .push(elem("src", "videotestsrc", vec![("is-live", PV::Bool(true))]));
+    flow.elements.push(elem(
+        "src",
+        "videotestsrc",
+        vec![("is-live", PV::Bool(true))],
+    ));
     flow.elements.push(elem(
         "caps",
         "capsfilter",
@@ -110,12 +113,8 @@ fn sender_flow(port: u16) -> Flow {
 /// An MPEG-TS/SRT Input (decode on) into a GL consumer.
 fn receiver_flow(port: u16) -> Flow {
     let mut flow = Flow::new("caps_receiver".to_string());
-    flow.blocks.push(srt_block(
-        "tsin",
-        "builtin.mpegtssrt_input",
-        port,
-        "caller",
-    ));
+    flow.blocks
+        .push(srt_block("tsin", "builtin.mpegtssrt_input", port, "caller"));
     flow.elements.push(elem("upload", "glupload", vec![]));
     flow.elements.push(elem(
         "sink",
@@ -153,9 +152,7 @@ async fn the_decoder_asks_the_consumer_before_its_pad_is_added() {
         .expect("identity sink pad")
         .add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, move |_, info| {
             if let Some(gst::PadProbeData::Query(query)) = &info.data {
-                let unexposed = decodebin
-                    .upgrade()
-                    .is_some_and(|d| d.src_pads().is_empty());
+                let unexposed = decodebin.upgrade().is_some_and(|d| d.src_pads().is_empty());
                 if query.type_() == gst::QueryType::Caps && unexposed {
                     count.fetch_add(1, Ordering::Relaxed);
                 }
