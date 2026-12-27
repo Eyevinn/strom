@@ -394,7 +394,7 @@ const MIN_DECODE_SHARE: u32 = 2;
 /// finished) past which no new decoder is made.
 const MAX_WEDGED: usize = 4;
 /// A decoder start or teardown this slow is logged.
-const SLOW_DECODER_STEP: Duration = Duration::from_millis(100);
+pub(super) const SLOW_DECODER_STEP: Duration = Duration::from_millis(100);
 
 /// Segment bytes shared with the cache, handed to GStreamer without a copy.
 struct SharedBytes(Arc<Vec<u8>>);

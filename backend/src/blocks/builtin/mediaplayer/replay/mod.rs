@@ -1974,6 +1974,7 @@ pub(crate) mod tests {
     /// there is at its own time, after a hole too, and holds the picture over
     /// the missing ones (#1666).
     #[test]
+    #[serial_test::serial(replay_real_time)]
     fn real_time_playback_keeps_frame_times_behind_missing_frames() {
         gst::init().unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -1990,6 +1991,7 @@ pub(crate) mod tests {
     /// Segments with no frame missing are demuxed as they are stored, and
     /// real-time playback shows every frame at its own time.
     #[test]
+    #[serial_test::serial(replay_real_time)]
     fn real_time_playback_of_complete_segments_is_unchanged() {
         gst::init().unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -3567,6 +3569,7 @@ pub(crate) mod tests {
     /// for it): its clips show the frames 200 ms before their points.
     /// An attempt in which the player fell behind is run again, three at most.
     #[test]
+    #[serial_test::serial(replay_real_time)]
     #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
     fn a_running_player_plays_queued_clips_back_to_back() {
         gst::init().unwrap();

@@ -3,12 +3,14 @@
 //! blend, at 320x240: it does not reach the GL or hardware decoder work of the
 //! host the freeze was seen on.
 //!
-//! These guard no fix. They print how long the PGM picture stood still.
+//! These guard no fix. They print how long the PGM picture stood still, and
+//! the players' log lines.
 
 use super::video_transitions::play;
 use super::*;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 use std::time::Instant;
 
 const BASE: u64 = 1_800_000_000_000_000_000;
@@ -28,6 +30,53 @@ const LIMIT: u64 = if cfg!(target_os = "linux") {
 } else {
     1000 * MS
 };
+
+/// A log line with one of these is written out: what the players here log,
+/// what a decoder logs without a block id, and the teardown line of the
+/// export's block.
+const KEPT: [&str; 4] = [
+    "Replay pgm: ",
+    "Replay prv: ",
+    "Replay: ",
+    "Replay video: tearing down",
+];
+
+/// Writes the lines of [`KEPT`] to stderr itself, which libtest does not
+/// capture: the log of a passing test must show them (#1715).
+struct PlayerLines;
+
+impl std::io::Write for PlayerLines {
+    /// The subscriber hands over one whole line a call.
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(line);
+        if KEPT.iter().any(|kept| text.contains(kept)) {
+            std::io::stderr().write_all(line)?;
+        }
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stderr().flush()
+    }
+}
+
+/// Log the replay module at `info`. The subscriber is global, because the tick,
+/// reading and streaming threads log, so it stays for the rest of the test
+/// process: [`PlayerLines`] keeps the other tests' lines out.
+fn log_players() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("strom::blocks::builtin::mediaplayer::replay=info")
+            .with_ansi(false)
+            .with_writer(|| PlayerLines)
+            .finish();
+        if tracing::subscriber::set_global_default(subscriber).is_err() {
+            let note = "live_load: another global subscriber is set, no player log";
+            writeln!(std::io::stderr(), "{note}").unwrap();
+        }
+    });
+}
 
 fn at(ms: u64) -> String {
     (BASE + ms * MS).to_string()
@@ -176,6 +225,7 @@ fn measure(samples: &[Sample], play_rt: u64, (late_ticks, misses): (u64, u64)) -
 /// Cue the clips in one player for each of `ids`, all in one flow, and play
 /// them together. `load` runs beside the reading until the window is over.
 fn play_live(root: &std::path::Path, ids: &[&str], load: Option<&(dyn Fn() + Sync)>) -> Vec<Seen> {
+    log_players();
     let flow_id = Uuid::new_v4();
     let pipeline = gst::Pipeline::new();
     crate::gst::thread_priority::reset_streaming_threads(&pipeline);
@@ -287,6 +337,7 @@ fn check_pgm(case: &str, pgm: &Seen, rest: &str) {
 }
 
 #[test]
+#[serial_test::serial(replay_real_time)]
 fn pgm_keeps_playing_while_a_second_player_mixes() {
     let root = sources();
     let seen = play_live(root.path(), &["pgm", "prv"], None);
@@ -295,6 +346,7 @@ fn pgm_keeps_playing_while_a_second_player_mixes() {
 }
 
 #[test]
+#[serial_test::serial(replay_real_time)]
 fn pgm_keeps_playing_while_an_export_mixes() {
     let root = sources();
     let root = root.path();
