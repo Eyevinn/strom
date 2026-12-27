@@ -1,17 +1,5 @@
-//! The video decoder in an MPEG-TS/SRT Input sees what its consumer accepts
-//! (#1888).
-//!
-//! `decodebin` plugs the decoder, which picks its output memory before its pad
-//! is added. Until then the block answers the decoder's caps query from behind
-//! its `video_output`. The sign of that here is a CAPS query arriving there
-//! while `decodebin` has no source pad yet: nothing else asks then, since
-//! nothing is linked into that pad.
-//!
-//! CI has no VA-API, so this does not show DMABuf being negotiated. It shows
-//! that the query is forwarded, and that software decoding into a GL consumer
-//! still delivers frames with it.
-
-use crate::common;
+//! An MPEG-TS/SRT sender and an MPEG-TS/SRT Input (decode on) into a GL
+//! consumer, for the two tests of what the input's video decoder sees (#1888).
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -21,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use strom_types::{BlockInstance, Flow, PropertyValue as PV};
 
-/// Elements the flows use beyond core GStreamer and GL.
-const REQUIRED: &[&str] = &[
+/// Elements the flows use beyond core GStreamer, GL and the video decoder.
+pub const REQUIRED: &[&str] = &[
     "videotestsrc",
     "capsfilter",
     "x264enc",
@@ -32,7 +20,6 @@ const REQUIRED: &[&str] = &[
     "srtsrc",
     "decodebin",
     "tsdemux",
-    "avdec_h264",
     "fakesink",
 ];
 
@@ -126,44 +113,27 @@ fn receiver_flow(port: u16) -> Flow {
     flow
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(gl)]
-#[serial_test::serial(srt)]
-async fn the_decoder_asks_the_consumer_before_its_pad_is_added() {
-    if !common::gl_available(&["glupload"]) || !common::plugins_available(REQUIRED) {
-        return;
-    }
-    let port = common::listener_port();
-    let mut sender = common::manager::build(&sender_flow(port)).expect("sender builds");
-    let mut receiver = common::manager::build(&receiver_flow(port)).expect("receiver builds");
+/// What the receiver's consumer got.
+pub struct Delivery {
+    pub frames: u64,
+    pub sender_error: Option<String>,
+    pub receiver_error: Option<String>,
+}
 
-    let by_name = |name: &str| {
-        receiver
-            .pipeline()
-            .by_name(name)
-            .unwrap_or_else(|| panic!("no element {name}"))
-    };
-
-    let early_queries = Arc::new(AtomicU64::new(0));
-    let count = early_queries.clone();
-    let decodebin = by_name("tsin:decodebin").downgrade();
-    by_name("tsin:video_output")
-        .static_pad("sink")
-        .expect("identity sink pad")
-        .add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, move |_, info| {
-            if let Some(gst::PadProbeData::Query(query)) = &info.data {
-                let unexposed = decodebin.upgrade().is_some_and(|d| d.src_pads().is_empty());
-                if query.type_() == gst::QueryType::Caps && unexposed {
-                    count.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            gst::PadProbeReturn::Ok
-        });
+/// Run both flows until the GL consumer has 10 frames, or for 20 seconds.
+pub async fn run_into_gl() -> Delivery {
+    let port = crate::common::listener_port();
+    let mut sender = crate::common::manager::build(&sender_flow(port)).expect("sender builds");
+    let mut receiver =
+        crate::common::manager::build(&receiver_flow(port)).expect("receiver builds");
 
     let frames = Arc::new(AtomicU64::new(0));
     let count = frames.clone();
     // Counts buffers into the test's own sink only.
-    by_name("sink")
+    receiver
+        .pipeline()
+        .by_name("sink")
+        .expect("fakesink")
         .static_pad("sink")
         .expect("fakesink sink pad")
         .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
@@ -178,21 +148,20 @@ async fn the_decoder_asks_the_consumer_before_its_pad_is_added() {
     while frames.load(Ordering::Relaxed) < 10 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let delivered = frames.load(Ordering::Relaxed);
-    let sender_error = common::bus::first_error(&sender.pipeline().bus().unwrap(), Duration::ZERO);
-    let receiver_error =
-        common::bus::first_error(&receiver.pipeline().bus().unwrap(), Duration::ZERO);
+    let delivery = Delivery {
+        frames: frames.load(Ordering::Relaxed),
+        sender_error: crate::common::bus::first_error(
+            &sender.pipeline().bus().unwrap(),
+            Duration::ZERO,
+        )
+        .map(|e| format!("{e:?}")),
+        receiver_error: crate::common::bus::first_error(
+            &receiver.pipeline().bus().unwrap(),
+            Duration::ZERO,
+        )
+        .map(|e| format!("{e:?}")),
+    };
     let _ = receiver.stop();
     let _ = sender.stop();
-
-    assert!(
-        delivered >= 10,
-        "the GL consumer must get frames, got {delivered} (sender error: {sender_error:?}, \
-         receiver error: {receiver_error:?})"
-    );
-    assert!(
-        early_queries.load(Ordering::Relaxed) > 0,
-        "no caps query reached the block's video output while decodebin had no source pad: \
-         the decoder cannot have seen what the consumer accepts"
-    );
+    delivery
 }
