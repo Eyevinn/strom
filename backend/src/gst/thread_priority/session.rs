@@ -43,6 +43,19 @@ struct ConfigSlot {
     early: Vec<EarlyThread>,
 }
 
+/// See [`SessionThreadConfig::enter_block_thread`].
+#[must_use]
+pub struct BlockThread {
+    setup: Arc<ThreadSetup>,
+    name: String,
+}
+
+impl Drop for BlockThread {
+    fn drop(&mut self) {
+        self.setup.leave(&self.name, &self.name);
+    }
+}
+
 /// A thread held for [`SessionThreadConfig::populate`], captured on itself.
 pub(super) struct EarlyThread {
     handle: ThreadHandle,
@@ -114,6 +127,19 @@ impl SessionThreadConfig {
         for thread in early {
             setup.adopt(thread);
         }
+    }
+
+    /// Give the calling thread the flow's settings, and register it: a
+    /// thread block `block_id` runs itself, not a GStreamer streaming thread.
+    /// Dropping what is returned, on that thread, takes them back. `None`
+    /// when the flow has none.
+    pub fn enter_block_thread(&self, name: &str, block_id: &str) -> Option<BlockThread> {
+        let setup = self.setup().filter(|s| s.is_active())?;
+        setup.enter(name, Some(block_id), name);
+        Some(BlockThread {
+            setup,
+            name: name.to_string(),
+        })
     }
 
     /// Returns true if thread priority or registration is configured.

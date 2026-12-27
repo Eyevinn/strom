@@ -72,7 +72,11 @@ use tracing::{debug, info, warn};
 mod lane;
 mod live_transitions;
 mod live_video;
+mod release;
+#[cfg(test)]
+pub(super) mod slow_release;
 mod stall;
+mod tick_times;
 mod transitions;
 mod video;
 
@@ -1172,6 +1176,8 @@ impl ReplayPlayer {
         let mut picture = live_video::LiveVideo::default();
         // For the log: how long one picture has been going out (#1865).
         let mut stall = stall::Stall::default();
+        // For the log: when a slow tick was last reported.
+        let mut slow_tick_logged = None;
 
         // Output tick period.
         let fd = 1e9 * od_ as f64 / on as f64;
@@ -1243,6 +1249,7 @@ impl ReplayPlayer {
                 k = ((now as f64 / fd).ceil() as i64).max(0);
                 continue;
             }
+            let mut times = tick_times::TickTimes::start();
 
             // The group's time at this tick, and this angle's frame for it.
             // And the queued clip that plays then (0: none), and the audio
@@ -1337,6 +1344,7 @@ impl ReplayPlayer {
                     s.misses
                 );
             }
+            times.cursor = times.lap();
             if let Some((aw, ao)) = audio_out.as_mut() {
                 // Heard: the group's audio switch is on, forward at exactly
                 // 1x, and this player shows its own source (not mid-switch).
@@ -1402,6 +1410,7 @@ impl ReplayPlayer {
                     }
                 }
             }
+            times.audio = times.lap();
             if let Some((shown_tai, b)) = &last {
                 if let Some(c) = last_caps.as_ref().filter(|c| **c != clip_caps) {
                     video_info = gst_video::VideoInfo::from_caps(c).ok();
@@ -1428,10 +1437,12 @@ impl ReplayPlayer {
                         &out_caps,
                     ),
                     None => {
-                        picture = Default::default();
+                        picture.reset(&self);
                         (b.clone(), in_layout(&out_caps, &clip_caps, (on, od_)))
                     }
                 };
+                times.lap();
+                times.picture = picture.times();
                 // The source shown is of another size than the output so far
                 // (a switch between cameras, or a queued clip of another
                 // size): the output goes on in the new layout from this
@@ -1446,6 +1457,7 @@ impl ReplayPlayer {
                 }
                 let out = out_buffer(&b, rt, fd as i64, *shown_tai, &grid, &tai_caps);
                 let pushed = appsrc.push_buffer(out);
+                times.push = times.lap();
                 if let Some(t) = hit {
                     self.timeline.note_pushed(rt, t.saturating_add(offset));
                 }
@@ -1454,10 +1466,16 @@ impl ReplayPlayer {
                     break;
                 }
             }
+            times.report(&self.block_id, fd, &mut slow_tick_logged);
             k += 1;
         }
-        info!("Replay {}: output stopped", self.block_id);
+        // Hands over what is left; dropping `picture` then ends the release
+        // thread, with a deadline. The player's other threads are told to stop
+        // first: they do not wait for that.
+        picture.reset(&self);
         self.halt();
+        drop(picture);
+        info!("Replay {}: output stopped", self.block_id);
     }
 
     /// The offline output: the clips on the frame counter. Tick `k` is the
