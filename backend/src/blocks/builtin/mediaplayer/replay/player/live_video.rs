@@ -835,8 +835,8 @@ impl LiveVideo {
                 self.retired.push(Box::new(old));
             }
         }
-        let replaced = shape.op != Composite::default()
-            && self.gl.as_ref().is_some_and(|g| !g.takes(layout));
+        let replaced =
+            shape.op != Composite::default() && self.gl.as_ref().is_some_and(|g| !g.takes(layout));
         if let Some(old) = self.gl.take_if(|_| replaced) {
             self.retired.push(Box::new(old));
         }
