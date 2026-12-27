@@ -500,7 +500,11 @@ fn a_running_player_mixes_two_picture_sizes_as_an_export_does() {
     assert_eq!(mixed.pictures.len(), 50, "{late}");
     for (k, (got, want)) in mixed.pictures.iter().zip(&offline).enumerate() {
         let (width, height) = if k < 30 { (320, 240) } else { (640, 480) };
-        assert_eq!(got.len(), width * height * 3 / 2, "size of frame {k}: {late}");
+        assert_eq!(
+            got.len(),
+            width * height * 3 / 2,
+            "size of frame {k}: {late}"
+        );
         assert!(*got == want.data, "frame {k} is not the export's: {late}");
     }
     let both = mixed.pictures.iter().zip(&plain.pictures);

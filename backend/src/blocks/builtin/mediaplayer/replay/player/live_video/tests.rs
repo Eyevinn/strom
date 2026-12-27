@@ -376,7 +376,7 @@ fn the_colour_of_a_fade_out_is_held_at_the_out() {
 /// outgoing clip has past its out, after pictures that fit.
 #[test]
 fn a_transition_holds_the_outgoing_size_and_another_format_is_a_cut() {
-    use gst_video::VideoFormat::{I420, Nv12};
+    use gst_video::VideoFormat::{Nv12, I420};
     gst::init().unwrap();
     let small = caps_of(Nv12, 16, 8);
     let big = caps_of(Nv12, 32, 16);

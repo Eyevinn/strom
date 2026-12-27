@@ -523,7 +523,10 @@ impl LiveShaper {
         if !join.fits(period) {
             return;
         }
-        debug!("Replay: video transition into a queued clip: {:?}", join.window);
+        debug!(
+            "Replay: video transition into a queued clip: {:?}",
+            join.window
+        );
         self.joins.push(join);
     }
 }
