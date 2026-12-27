@@ -24,11 +24,15 @@ const CLIPS: usize = 5;
 const WINDOW: u64 = 7400 * MS;
 /// A standstill a viewer sees, as the issue counts it.
 const SEEN: u64 = 200 * MS;
-/// The longest PGM may stand still here. Over [`SEEN`] for a loaded runner:
-/// neither figure has been measured yet, and the macOS and Windows runners
-/// wake a player late (#1775).
+/// The longest PGM may stand still here. Over [`SEEN`] for a loaded runner.
+/// The macOS runner wakes a player late (#1775): 18 jobs measured 400 to
+/// 1240 ms, wall clock up to 1377 ms (#1905). Its bound is that worst wall
+/// clock and 240 ms more, rounded up to a whole frame.
+/// Windows measured 40 ms; the other bounds are not set from a measurement.
 const LIMIT: u64 = if cfg!(target_os = "linux") {
     500 * MS
+} else if cfg!(target_os = "macos") {
+    1640 * MS
 } else {
     1000 * MS
 };
@@ -391,7 +395,8 @@ fn pgm_keeps_playing_while_an_export_mixes() {
 
 /// A stand-in for GPU pictures, which take long to free in numbers: each
 /// picture read for a transition takes 25 ms. One 1000 ms mix holds 40 or
-/// more, over [`LIMIT`] when the output tick frees them.
+/// more: 1000 ms or more on the output tick, if it frees them. That is over
+/// [`LIMIT`] on Linux but not on macOS, where `on_tick` is what catches it.
 #[test]
 #[serial_test::serial(replay_real_time)]
 fn pictures_slow_to_free_do_not_hold_back_the_output() {
