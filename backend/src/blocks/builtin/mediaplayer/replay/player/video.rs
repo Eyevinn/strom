@@ -80,7 +80,7 @@ pub(super) struct Account {
     /// Decoders opened.
     pub(super) decoders: u32,
     /// The player's bytes held for transitions.
-    held: Arc<AtomicU64>,
+    pub(super) held: Arc<AtomicU64>,
 }
 
 impl Drop for Account {
@@ -673,11 +673,7 @@ mod tests {
 
         assert_eq!(pictures.frames.len(), times.len(), "pictures kept");
         for t in &times {
-            let (shown, _) = pictures
-                .frames
-                .range(..=*t)
-                .next_back()
-                .expect("a picture");
+            let (shown, _) = pictures.frames.range(..=*t).next_back().expect("a picture");
             assert!(t - shown < S / 100, "at {t}: the picture of {shown}");
         }
         let bytes: u64 = pictures.frames.values().map(|b| b.size() as u64).sum();

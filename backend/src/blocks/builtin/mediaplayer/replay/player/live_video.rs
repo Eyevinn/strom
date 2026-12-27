@@ -613,8 +613,10 @@ struct Request {
     /// Where the read under way answers, a channel of its own for each.
     reading: Option<mpsc::Receiver<Option<Read>>>,
     held: Option<(Edge, Edge)>,
-    /// The speed and phase the latest read kept pictures for.
+    /// The speed and phase the latest read asked for keeps pictures for.
     read_at: (f64, f64),
+    /// The same for the read `held` came from.
+    held_at: (f64, f64),
     /// Decoders opened by the reads that have answered.
     decoders: u32,
     /// The transition is planned, or is a cut.
@@ -775,6 +777,7 @@ impl LiveVideo {
                 reading: None,
                 held: None,
                 read_at,
+                held_at: read_at,
                 decoders: 0,
                 decided: false,
                 given_up: Arc::default(),
@@ -816,6 +819,7 @@ impl LiveVideo {
                         .map(|a| a.decoders)
                         .sum::<u32>();
                     r.held = Some((read.outgoing, read.incoming));
+                    r.held_at = r.read_at;
                 }
             }
         }
@@ -829,16 +833,24 @@ impl LiveVideo {
                     && i.pictures.media_frames(i.at, false, next_step) > need.len
             });
             // Pictures were left out, and play now takes other times than
-            // those kept: read again.
+            // those kept in the ones held: read again, and wait for that
+            // read until the transition must be planned.
             let thinned = r.held.as_ref().is_some_and(|(o, i)| {
                 [o, i]
                     .iter()
                     .filter_map(|e| e.pictures.account.as_ref())
                     .any(|a| a.kept < a.decoded)
             });
-            let moved = t.speed * (read_at.1 - r.read_at.1);
+            let moved = t.speed * (read_at.1 - r.held_at.1);
             let stale = thinned
-                && ((read_at.0 - r.read_at.0).abs() > 1e-9 || moved.abs() > SLACK_NS as f64);
+                && ((read_at.0 - r.held_at.0).abs() > 1e-9 || moved.abs() > SLACK_NS as f64);
+            // Pictures thinned for a speed that is still changing would not
+            // be used: wait for a steady one.
+            let again = if thinned {
+                steady && (!complete || stale)
+            } else {
+                !complete
+            };
             let due = -need.frame <= need.len + (t.rate.0 / t.rate.1.max(1) / 5) as i64;
             let now = steady && ((complete && !stale) || due);
             if let Some((outgoing, incoming)) = r.held.as_ref().filter(|_| now) {
@@ -856,15 +868,7 @@ impl LiveVideo {
                     "Replay {}: pictures for the transition into queued clip {}: outgoing {} \
                      kept of {} ({} bytes), incoming {} kept of {} ({} bytes), {} decoder(s) \
                      opened",
-                    self.block_id,
-                    seq,
-                    out.0,
-                    out.1,
-                    out.2,
-                    into.0,
-                    into.1,
-                    into.2,
-                    r.decoders
+                    self.block_id, seq, out.0, out.1, out.2, into.0, into.1, into.2, r.decoders
                 );
                 match self.shaper.joins.iter().find(|j| j.next.seq == seq) {
                     Some(j) => info!(
@@ -881,10 +885,7 @@ impl LiveVideo {
                         self.block_id, seq
                     ),
                 }
-            } else if (!complete || stale)
-                && r.reading.is_none()
-                && t.rt - r.asked_rt >= RETRY_NS
-            {
+            } else if again && r.reading.is_none() && t.rt - r.asked_rt >= RETRY_NS {
                 r.asked_rt = t.rt;
                 r.read_at = read_at;
                 ask(self.gl.as_ref(), &mut r);
