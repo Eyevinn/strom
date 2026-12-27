@@ -467,6 +467,13 @@ pub fn build_whipserversrc(
                         }
                     });
 
+                // The decoder picks its memory before the pad below is added,
+                // so let it ask what the tee's consumers accept.
+                crate::blocks::builtin::decode_chain::forward_video_caps_queries(
+                    &decodebin,
+                    &video_out_tee,
+                );
+
                 // clocksync → decodebin
                 internal_links.push((
                     ElementPadRef::pad(&appsrc_id, "src"),
