@@ -22,6 +22,8 @@ use gstreamer_app as gst_app;
 use serial_test::serial;
 use std::collections::HashMap;
 use std::io::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use strom_types::stinger::{
     STINGER_MODE_PROPERTY, WEB_STINGER_CUT_POINT_PROPERTY, WEB_STINGER_DURATION_PROPERTY,
@@ -389,6 +391,112 @@ fn histogram<T: Ord + Copy + std::fmt::Debug>(values: &[T]) -> String {
         .join(", ")
 }
 
+/// A page buffer as it left `cefsrc`, or as it reached the mixer's graphic pad.
+struct PageBuffer {
+    at_mixer: bool,
+    pts: u64,
+    /// Running time when the pad saw it.
+    seen: u64,
+    /// At `cefsrc`: new memory, not a repeat of the buffer before.
+    fresh: bool,
+    /// At `cefsrc`: the blue marker is in it.
+    blue: bool,
+}
+
+/// Record every page buffer at both ends of the stinger input, and print the
+/// pipeline's latency. A probe per buffer, for the length of the test: the
+/// program frames alone do not show whether a page frame that aired late was
+/// painted late or reached the mixer after its output frame (#1858).
+async fn watch_page_buffers(r: &Running) -> mpsc::Receiver<PageBuffer> {
+    let pipelines = bounded("pipelines_read", r.state.pipelines_read()).await;
+    let pipeline = pipelines.get(&r.flow_id).expect("the flow").pipeline();
+    let mut latency = gst::query::Latency::new();
+    if pipeline.query(&mut latency) {
+        let (live, min, max) = latency.result();
+        let _ = writeln!(
+            std::io::stderr(),
+            "  pipeline latency: live {live}, min {min}, max {max:?}"
+        );
+    }
+    let cefsrc = pipeline
+        .by_name("web:cefsrc")
+        .and_then(|e| e.static_pad("src"))
+        .expect("the page's cefsrc");
+    // The element before the graphic pad: the GPU's, or the CPU's.
+    let mixer = pipeline
+        .by_name(&format!("{VM}:queue_stinger_fill"))
+        .or_else(|| pipeline.by_name(&format!("{VM}:videocrop_stinger")))
+        .and_then(|e| e.static_pad("src"))
+        .and_then(|p| p.peer())
+        .expect("the mixer's graphic pad");
+    let (tx, rx) = mpsc::channel();
+    for (pad, at_mixer) in [(cefsrc, false), (mixer, true)] {
+        let tx = tx.clone();
+        let last_memory = AtomicUsize::new(0);
+        let probe = pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let seen = pad.parent_element().and_then(|e| e.current_running_time());
+            if let (Some(buffer), Some(seen)) = (info.buffer(), seen) {
+                let (mut fresh, mut blue) = (false, false);
+                // Only `cefsrc`'s buffers are read: the mixer's may be on the GPU.
+                if !at_mixer && buffer.n_memory() > 0 {
+                    let memory = buffer.peek_memory(0).as_ptr() as usize;
+                    fresh = last_memory.swap(memory, Ordering::Relaxed) != memory;
+                    let marker = (11 * W + 20) * 4;
+                    blue = buffer.map_readable().is_ok_and(|map| {
+                        // BGRA.
+                        map.get(marker..marker + 3)
+                            .is_some_and(|p| p[0] > 200 && p[1] < 60 && p[2] < 60)
+                    });
+                }
+                if let Some(pts) = buffer.pts() {
+                    let _ = tx.send(PageBuffer {
+                        at_mixer,
+                        pts: pts.nseconds(),
+                        seen: seen.nseconds(),
+                        fresh,
+                        blue,
+                    });
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+        assert!(probe.is_some(), "could not watch the page's buffers");
+    }
+    rx
+}
+
+/// Print the page buffers around the output frame a take was planned from,
+/// which is the cut point before the cut. Times are ms from that frame.
+fn print_page_buffers(buffers: &mpsc::Receiver<PageBuffer>, cut_ns: u64) {
+    let planned = cut_ns as i64 - CUT_MS as i64 * 1_000_000;
+    let ms = |t: u64| (t as i64 - planned) as f64 / 1e6;
+    let (at_mixer, at_page): (Vec<_>, Vec<_>) = buffers.try_iter().partition(|b| b.at_mixer);
+    let frame_ms = FRAME_NS as f64 / 1e6;
+    let near = at_page
+        .iter()
+        .filter(|b| (-frame_ms..2.0 * frame_ms).contains(&ms(b.pts)))
+        .map(|b| {
+            let mixer = at_mixer
+                .iter()
+                .find(|m| m.pts == b.pts)
+                .map(|m| format!("{:.1}", ms(m.seen)));
+            format!(
+                "pts {:.1} out {:.1} mixer {}{}{}",
+                ms(b.pts),
+                ms(b.seen),
+                mixer.as_deref().unwrap_or("never"),
+                if b.fresh { " fresh" } else { "" },
+                if b.blue { " blue" } else { "" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let _ = writeln!(
+        std::io::stderr(),
+        "  page buffers, ms from the planned frame at {planned} ns: {near}"
+    );
+}
+
 /// The program changes on the frame the cut point names, counted from the
 /// page's first frame on air: 500 ms at 30 fps is 15 frames.
 async fn cuts_on_the_frame_its_cut_point_names(backend: &str, page_fps: u64) {
@@ -402,6 +510,7 @@ async fn cuts_on_the_frame_its_cut_point_names(backend: &str, page_fps: u64) {
     )
     .await;
     let blue = |p: [u8; 4]| p[2] > 200 && p[0] < 60 && p[1] < 60;
+    let page_buffers = watch_page_buffers(&r).await;
     let mut landed = Vec::new();
     let mut reports = Vec::new();
     for _ in 0..takes() {
@@ -423,6 +532,9 @@ async fn cuts_on_the_frame_its_cut_point_names(backend: &str, page_fps: u64) {
             );
             n
         });
+        if let Some(c) = cut {
+            print_page_buffers(&page_buffers, frames[c].pts);
+        }
         landed.push(n);
         reports.push(report);
     }
