@@ -409,7 +409,8 @@ struct PageBuffer {
 /// painted late or reached the mixer after its output frame (#1858).
 async fn watch_page_buffers(r: &Running) -> mpsc::Receiver<PageBuffer> {
     let pipelines = bounded("pipelines_read", r.state.pipelines_read()).await;
-    let pipeline = pipelines.get(&r.flow_id).expect("the flow").pipeline();
+    let manager = pipelines.get(&r.flow_id).expect("the flow");
+    let pipeline = manager.pipeline();
     let mut latency = gst::query::Latency::new();
     if pipeline.query(&mut latency) {
         let (live, min, max) = latency.result();
@@ -418,16 +419,16 @@ async fn watch_page_buffers(r: &Running) -> mpsc::Receiver<PageBuffer> {
             "  pipeline latency: live {live}, min {min}, max {max:?}"
         );
     }
-    let cefsrc = pipeline
-        .by_name("web:cefsrc")
+    // Found as the stinger code finds them: `cefsrc` by its element id (it
+    // is not reachable by name from the pipeline), the graphic pad by what
+    // feeds it.
+    let cefsrc = manager
+        .find_gst_element("web:cefsrc")
         .and_then(|e| e.static_pad("src"))
         .expect("the page's cefsrc");
-    // The element before the graphic pad: the GPU's, or the CPU's.
-    let mixer = pipeline
-        .by_name(&format!("{VM}:queue_stinger_fill"))
-        .or_else(|| pipeline.by_name(&format!("{VM}:videocrop_stinger")))
-        .and_then(|e| e.static_pad("src"))
-        .and_then(|p| p.peer())
+    let mixer = manager
+        .stinger_pads(VM)
+        .map(|pads| pads.fill)
         .expect("the mixer's graphic pad");
     let (tx, rx) = mpsc::channel();
     for (pad, at_mixer) in [(cefsrc, false), (mixer, true)] {
