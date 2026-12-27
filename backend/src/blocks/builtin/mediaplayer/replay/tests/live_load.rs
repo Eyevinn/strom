@@ -3,11 +3,13 @@
 //! blend, at 320x240: it does not reach the GL or hardware decoder work of the
 //! host the freeze was seen on.
 //!
-//! These guard no fix. They print how long the PGM picture stood still, and
-//! the players' log lines.
+//! The two tests with a load guard no fix: they print how long the PGM picture
+//! stood still, and the players' log lines. The one with pictures that are
+//! slow to free guards that the output tick does not free them.
 
 use super::video_transitions::play;
 use super::*;
+use crate::blocks::builtin::mediaplayer::replay::player::slow_release;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
@@ -34,9 +36,10 @@ const LIMIT: u64 = if cfg!(target_os = "linux") {
 /// A log line with one of these is written out: what the players here log,
 /// what a decoder logs without a block id, and the teardown line of the
 /// export's block.
-const KEPT: [&str; 4] = [
+const KEPT: [&str; 5] = [
     "Replay pgm: ",
     "Replay prv: ",
+    "Replay slow: ",
     "Replay: ",
     "Replay video: tearing down",
 ];
@@ -382,4 +385,22 @@ fn pgm_keeps_playing_while_an_export_mixes() {
         !exports.is_empty() && exports.iter().all(|(_, mixed)| *mixed > 0),
         "{rest}"
     );
+}
+
+/// A stand-in for GPU pictures, which take long to free in numbers: each
+/// picture read for a transition takes 25 ms. One 1000 ms mix holds 40 or
+/// more, over [`LIMIT`] when the output tick frees them.
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn pictures_slow_to_free_do_not_hold_back_the_output() {
+    let root = sources();
+    let freed = slow_release::slow("slow", std::time::Duration::from_millis(25));
+    let seen = play_live(root.path(), &["slow"], None);
+    let (all, on_tick) = freed.counts();
+    let case = format!("slow to free ({all} freed, {on_tick} on the tick)");
+    check_pgm(&case, &seen[0], "");
+    assert!(seen[0].tick_gap <= LIMIT, "ticks missing: {case}");
+    // Three of the four mixes, at the least: the stand-in was in use.
+    assert!(all >= 100, "{case}");
+    assert_eq!(on_tick, 0, "{case}");
 }
