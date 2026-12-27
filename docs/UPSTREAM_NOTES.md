@@ -98,7 +98,7 @@ workaround can go once we move past that version.
 - **Symptom:** inside `decodebin` with nothing answering `autoplug-query`, `vah264dec` sees ANY downstream caps and outputs system-memory NV12. After the pad is linked to `glupload`, the RECONFIGURE does not move it to `memory:DMABuf`; the log says "Input state hasn't changed, no need to (re-)open the decoder".
 - **Repro:** `videotestsrc num-buffers=10 ! video/x-raw,format=NV12,width=1280,height=720 ! x264enc ! h264parse ! mpegtsmux ! decodebin ! identity ! queue ! glupload ! fakesink`, then read the `vah264dec` source caps (from the report).
 - **Hint:** `gst_va_base_dec_negotiate` in `gstvabasedec.c`.
-- **Tests:** none runs VA-API. `mpegtssrt_decoder_caps_test` checks that Strom forwards the query.
+- **Tests:** none runs VA-API. `mpegtssrt_decoder_caps_test` checks, with a stand-in decoder, that Strom forwards the query.
 - **Upstream:** not searched.
 - **Found in:** #1888.
 
