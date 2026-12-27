@@ -241,6 +241,8 @@ async fn a_downgraded_mask_never_shows_its_matte() {
         return;
     }
     let r = start("cpu-mask", "cpu").await;
+    // Black start frames are accepted (#1805, BLOCK_GUIDELINES "Mixer Start-Up Frames").
+    r.wait_for_program(Colour::Red).await;
     r.drain().await;
     let take = r
         .state
