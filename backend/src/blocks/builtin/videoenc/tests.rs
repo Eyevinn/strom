@@ -2611,6 +2611,106 @@ fn qsv_elements_take_the_max_bitrate_cap() {
     }
 }
 
+/// The va branch writes `target-usage` from the quality preset (#1903).
+#[test]
+fn va_branch_sets_target_usage_from_the_quality_preset() {
+    init_gst();
+    for (preset, expected) in [
+        ("ultrafast", 7),
+        ("fast", 5),
+        ("medium", 4),
+        ("slow", 2),
+        ("veryslow", 1),
+    ] {
+        let encoder = qsv_optional_stand_in::new();
+        set_encoder_properties(
+            &encoder,
+            "vah264enc",
+            4000,
+            preset,
+            "zerolatency",
+            RateControl::VBR,
+            0,
+        )
+        .expect("configure the encoder");
+        assert_eq!(
+            encoder.property::<u32>("target-usage"),
+            expected,
+            "{preset}"
+        );
+    }
+}
+
+/// A va encoder without `target-usage`, such as `vavp8enc`, is configured as
+/// before. `x264enc` stands in: it has `bitrate` and no `target-usage`.
+#[test]
+fn va_branch_accepts_an_encoder_without_target_usage() {
+    if !require_element("x264enc") {
+        return;
+    }
+    let encoder = gst::ElementFactory::make("x264enc").build().unwrap();
+    assert!(!encoder.has_property("target-usage"));
+    set_encoder_properties(
+        &encoder,
+        "vavp8enc",
+        4000,
+        "ultrafast",
+        "zerolatency",
+        RateControl::VBR,
+        0,
+    )
+    .expect("configure the encoder");
+    assert_eq!(encoder.property::<u32>("bitrate"), 4000);
+}
+
+/// The same on the real elements, where there is a VA-API device. CI has none,
+/// so this skips there, also with `STROM_REQUIRE_GST_PLUGINS` set.
+#[test]
+fn va_elements_take_target_usage_from_the_quality_preset() {
+    use std::io::Write;
+
+    init_gst();
+    for name in [
+        "vah264enc",
+        "vah264lpenc",
+        "vah265enc",
+        "vah265lpenc",
+        "vaav1enc",
+        "vaav1lpenc",
+        "vavp9enc",
+        "vavp9lpenc",
+        "vavp8enc",
+        "vavp8lpenc",
+    ] {
+        if !is_encoder_available(name) {
+            let _ = writeln!(std::io::stderr(), "{name} not available, skipping");
+            continue;
+        }
+        for (preset, expected) in [("ultrafast", 7), ("veryslow", 1)] {
+            let encoder = gst::ElementFactory::make(name)
+                .build()
+                .unwrap_or_else(|e| panic!("create {name}: {e}"));
+            set_encoder_properties(
+                &encoder,
+                name,
+                4000,
+                preset,
+                "zerolatency",
+                RateControl::VBR,
+                60,
+            )
+            .expect("configure the encoder");
+            if encoder.has_property("target-usage") {
+                assert_eq!(
+                    encoder.property::<u32>("target-usage"),
+                    expected,
+                    "{name} {preset}"
+                );
+            }
+        }
+    }
+}
+
 /// The va encoders take the keyframe interval as `key-int-max`, which the
 /// shared keyframe step sets.
 #[test]

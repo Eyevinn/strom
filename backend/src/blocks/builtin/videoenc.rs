@@ -807,6 +807,12 @@ fn set_encoder_properties(
         // VA-API: bitrate in kbps. The keyframe interval goes to `key-int-max`
         // below, as for every encoder that names it so.
         set_encoder_property(encoder, "bitrate", &bitrate_str)?;
+        // VA-API: the same 1-7 `target-usage` scale as QSV (#1903). Not every
+        // va encoder has it.
+        if encoder.has_property("target-usage") {
+            let target_usage = map_quality_preset_qsv(quality_preset);
+            set_encoder_property(encoder, "target-usage", &target_usage.to_string())?;
+        }
         set_listed_rate_control(encoder, encoder_name, rate_control)?;
     } else if encoder_name.starts_with("amf") {
         // AMD AMF: bitrate in kbps
