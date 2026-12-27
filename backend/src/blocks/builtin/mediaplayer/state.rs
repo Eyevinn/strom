@@ -788,9 +788,6 @@ impl MediaPlayerState {
             );
             return Ok(());
         }
-        // A bridge may already wait for room in an appsink callback, holding
-        // the preroll lock this change needs (#1869): see `backpressure`.
-        let _released = self.backpressure.release();
         pipeline.set_state(gst::State::Playing).map_err(fail)?;
         Ok(())
     }
