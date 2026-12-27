@@ -98,6 +98,37 @@ workaround can go once we move past that version.
   flow's GL inputs; not yet confirmed on the L4. The way out (`glcolorconvert ! cudaupload`) is
   unchanged: the failing runs did not get that far.
 
+### `gldownload` of RGBA is slow on Mesa's Intel driver
+- **Seen on:** GStreamer 1.28.2, Mesa 26.2.4, Intel Arc Pro B60 (Battlemage) SR-IOV virtual
+  function, `xe` kernel driver, Ubuntu 26.04. Measured by the reporter of #1718; other GPUs not
+  checked.
+- **Symptom:** downloading one 1280x720 RGBA frame takes 13.5 ms (29.9 ms at 1920x1080).
+  Converted to NV12 with `glcolorconvert` first, conversion and download take 1.8 ms (3.4 ms).
+  The CPU stays mostly idle and nothing warns.
+- **Repro:** not run by us. Compare the running time of
+  `gst-launch-1.0 gltestsrc num-buffers=600 ! 'video/x-raw(memory:GLMemory),format=RGBA,width=1280,height=720' ! gldownload ! video/x-raw ! fakesink sync=false`
+  with and without `glcolorconvert ! 'video/x-raw(memory:GLMemory),format=NV12' !` in front of
+  `gldownload`.
+- **Hint:** a guess: RGBA textures are read back through a slower path than the one- and
+  two-channel textures of NV12.
+- **Tests:** none for the speed. `videoenc_gl_nv12_test` checks that the Video Encoder converts
+  first.
+- **Upstream:** not searched, not reported.
+- **Found in:** #1718.
+
+### `glcolorconvert` before 1.24 converts RGB to YUV with BT.601 whatever the output says
+- **Seen on:** read in the sources of 1.22.0 and 1.24.0 (`gstglcolorconvert.c`); not run.
+- **Symptom:** expected: RGB to NV12 in HD gives BT.601 values under caps that read as BT.709,
+  so colours shift.
+- **Repro:** untested. On 1.22, convert HD colour bars with `glcolorconvert` to NV12 and compare
+  with `videoconvert`.
+- **Hint:** 1.22 picks the RGB to YUV matrix from the *input* colorimetry, which for RGB is
+  never BT.709. 1.24 picks it from the output colorimetry.
+- **Tests:** `videoenc_gl_nv12_test` compares the colours; Strom does not convert RGB to NV12
+  in GL below 1.24.
+- **Upstream:** fixed in 1.24.
+- **Found in:** #1718.
+
 ### iHD `vah264enc` on Battlemage: wrong colours when the height is not a multiple of 32
 - **Seen on:** GStreamer 1.28.2, iHD 26.4.4, kernel 7.3.10 (`xe`), Ubuntu 26.04 container, on
   Arc Pro B60 and B50 SR-IOV virtual functions. Other Battlemage cards, a whole GPU, other

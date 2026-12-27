@@ -771,6 +771,7 @@ fn every_adapter_is_listed_in_all() {
             | Adapter::CudaScale
             | Adapter::D3d12Scale
             | Adapter::D3d11Scale
+            | Adapter::GlToNv12
             | Adapter::SystemMemoryPin => {}
         }
     }
@@ -897,4 +898,73 @@ fn every_adapter_is_made_from_its_factory() {
     }
     assert_eq!(Adapter::D3d12Download.factory(), "d3d12download");
     assert_eq!(Adapter::D3d11Download.factory(), "d3d11download");
+}
+
+/// For a consumer that ends in 8-bit 4:2:0, 8-bit RGB in GL memory is made
+/// NV12 before its download; nothing else changes.
+#[test]
+fn only_even_8bit_rgb_is_converted_before_a_gl_download() {
+    let _ = gst::init();
+    let (major, minor, _, _) = gst::version();
+    if !factory_available(GL_CONVERT_FACTORY)
+        || !factory_available(GL_DOWNLOAD_FACTORY)
+        || !gl_rgb_to_yuv_is_correct(major, minor)
+    {
+        return;
+    }
+    let encoder = caps(SOFTWARE_ENCODER);
+    let gl = |format: &str, width: i32| {
+        caps(&format!(
+            "video/x-raw(memory:GLMemory), format={format}, width={width}, height=720"
+        ))
+    };
+    let pinned = Ok(vec![Adapter::GlDownload, Adapter::SystemMemoryPin]);
+    let subsampled = |producer: &gst::Caps, consumer: &gst::Caps| {
+        decide(
+            producer,
+            Consumer::ExactlySubsampled(consumer),
+            factory_available,
+        )
+    };
+    for format in ["RGBA", "BGRA", "RGBx"] {
+        assert_eq!(
+            subsampled(&gl(format, 1280), &encoder),
+            Ok(vec![
+                Adapter::GlToNv12,
+                Adapter::GlDownload,
+                Adapter::SystemMemoryPin
+            ]),
+            "{format}"
+        );
+        assert_eq!(
+            decide(
+                &gl(format, 1280),
+                Consumer::Exactly(&encoder),
+                factory_available
+            ),
+            pinned,
+            "{format}: a consumer that may keep full chroma"
+        );
+    }
+    for format in ["NV12", "I420", "Y444", "RGBA64_LE", "RGB10A2_LE"] {
+        assert_eq!(subsampled(&gl(format, 1280), &encoder), pinned, "{format}");
+    }
+    assert_eq!(
+        subsampled(&gl("RGBA", 1281), &encoder),
+        pinned,
+        "an odd width"
+    );
+    let lists_gl = caps("video/x-raw(memory:GLMemory); video/x-raw");
+    assert_eq!(
+        subsampled(&gl("RGBA", 1280), &lists_gl),
+        Ok(vec![]),
+        "an encoder that takes GL memory"
+    );
+}
+
+#[test]
+fn gl_conversion_needs_gstreamer_1_24() {
+    assert!(!gl_rgb_to_yuv_is_correct(1, 22));
+    assert!(gl_rgb_to_yuv_is_correct(1, 24));
+    assert!(gl_rgb_to_yuv_is_correct(1, 28));
 }

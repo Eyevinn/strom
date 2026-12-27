@@ -18,7 +18,8 @@
 //!
 //! The block creates a chain: input -> videoconvert -> [rawcaps] -> encoder -> [parser] -> capsfilter
 //! - input: `identity` whose sink pad adapts the memory that arrives to what the
-//!   encoder takes, from the negotiated caps (see `gst::download_front`)
+//!   encoder takes, from the negotiated caps (see `gst::download_front`). With an
+//!   8-bit 4:2:0 profile, RGB in GL memory is made NV12 before it is downloaded
 //! - videoconvert: Ensures compatible pixel format for the encoder. Plain
 //!   `videoconvert`, never `autovideoconvert`: it passes GPU memory the encoder
 //!   takes straight through, and converts system memory on the CPU
@@ -159,7 +160,14 @@ impl BlockBuilder for VideoEncBuilder {
 
         // What arrives depends on the producer, often a decoder `decodebin`
         // picks at runtime, so the memory is adapted from the negotiated caps.
-        let front = download_front::convert_front(
+        // With an 8-bit 4:2:0 output, RGB from the GPU may be subsampled
+        // before it is downloaded.
+        let convert_front = if encodes_8bit_420(profile) {
+            download_front::convert_front_subsampled
+        } else {
+            download_front::convert_front
+        };
+        let front = convert_front(
             &input_id,
             &convert_id,
             &format!("Video Encoder ({})", encoder_name),
@@ -1323,6 +1331,21 @@ fn pinned_profile(codec: Codec, profile: Profile) -> Option<&'static str> {
         profile
     };
     effective.as_caps_str()
+}
+
+/// True for the profiles whose output is 8-bit 4:2:0: [`Profile::Auto`] and
+/// the 8-bit 4:2:0 ones. False for [`Profile::None`], where the encoder follows
+/// its input, and for the 10-bit, 4:2:2 and 4:4:4 profiles.
+fn encodes_8bit_420(profile: Profile) -> bool {
+    matches!(
+        profile,
+        Profile::Auto
+            | Profile::ConstrainedBaseline
+            | Profile::Baseline
+            | Profile::Main
+            | Profile::High
+            | Profile::MainStillPicture
+    )
 }
 
 /// 8-bit 4:2:0 raw formats: the input that gives VP9 profile 0 and AV1 Main.

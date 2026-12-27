@@ -2533,3 +2533,23 @@ fn the_environment_default_only_changes_auto() {
         SoftwareOnly
     );
 }
+
+#[test]
+fn only_8bit_420_profiles_allow_subsampling_before_the_encoder() {
+    let subsampled: Vec<Profile> = Profile::ALL
+        .iter()
+        .copied()
+        .filter(|p| encodes_8bit_420(*p))
+        .collect();
+    assert_eq!(
+        subsampled,
+        [
+            Profile::Auto,
+            Profile::ConstrainedBaseline,
+            Profile::Baseline,
+            Profile::Main,
+            Profile::High,
+            Profile::MainStillPicture,
+        ]
+    );
+}
