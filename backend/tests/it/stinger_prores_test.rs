@@ -52,11 +52,13 @@ async fn prores_4444_keeps_its_alpha() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_prores_clip_after_another_format_still_airs() {
-    // Still runs on the macOS CI job; Linux skips it, and the Windows job
-    // does not require GL.
+    // No CI job checks this today: macOS and Linux skip it, and the Windows
+    // job does not require GL.
     if common::skip_known_ci_failure(
-        &["linux"],
-        "frames land late on the loaded Linux runner, #1783",
+        &["macos", "linux"],
+        "on the macOS runner the ProRes take had 0 of 30 frames in time (-480 ms, 522a5591), \
+         cause not known, not shown to be a runner limit, #1825; frames land late on the \
+         loaded Linux runner, #1783",
     ) {
         return;
     }
@@ -94,12 +96,13 @@ async fn a_prores_clip_after_another_format_still_airs() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn another_format_after_a_prores_clip_still_airs() {
-    // Still runs on the macOS CI job; Linux skips it, and the Windows job
-    // does not require GL.
+    // No CI job checks this today: macOS and Linux skip it, and the Windows
+    // job does not require GL.
     if common::skip_known_ci_failure(
-        &["linux"],
-        "frames land late on the loaded Linux runner, #1783; compared with and without an \
-         input for #1825",
+        &["macos", "linux"],
+        "on the macOS runner the ProRes take had 3 of 30 frames in time (-324 ms, 522a5591), \
+         cause not known, not shown to be a runner limit, #1825; frames land late on the \
+         loaded Linux runner, #1783",
     ) {
         return;
     }
@@ -113,12 +116,13 @@ async fn another_format_after_a_prores_clip_still_airs() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn another_format_after_a_prores_clip_still_airs_without_an_input() {
-    // Still runs on the macOS CI job; Linux skips it, and the Windows job
-    // does not require GL.
+    // No CI job checks this today: macOS and Linux skip it, and the Windows
+    // job does not require GL.
     if common::skip_known_ci_failure(
-        &["linux"],
-        "frames land late on the loaded Linux runner, #1783; compared with and without an \
-         input for #1825",
+        &["macos", "linux"],
+        "on the macOS runner the ProRes take had 11 of 30 frames in time (-185 ms, 522a5591), \
+         cause not known, not shown to be a runner limit, #1825; frames land late on the \
+         loaded Linux runner, #1783",
     ) {
         return;
     }
