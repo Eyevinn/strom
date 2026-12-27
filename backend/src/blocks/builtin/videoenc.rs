@@ -766,11 +766,7 @@ fn set_encoder_properties(
         // - vbv-buffer-size (kbits): one VBV window of target bitrate,
         //   bounding how large any single frame can get
         let limits = BurstLimits::for_bitrate_kbps(bitrate);
-        if encoder.has_property("max-bitrate") {
-            let max_bitrate =
-                clamp_to_property_range(encoder, "max-bitrate", limits.peak_bits_per_sec / 1000);
-            set_encoder_property(encoder, "max-bitrate", &max_bitrate.to_string())?;
-        }
+        set_peak_bitrate_cap(encoder, limits)?;
         if encoder.has_property("vbv-buffer-size") {
             let vbv_size =
                 clamp_to_property_range(encoder, "vbv-buffer-size", limits.vbv_bits / 1000);
@@ -797,6 +793,15 @@ fn set_encoder_properties(
         // QSV: target-usage for quality/speed tradeoff (1=best quality, 7=fastest)
         let target_usage = map_quality_preset_qsv(quality_preset);
         set_encoder_property(encoder, "target-usage", &target_usage.to_string())?;
+        // QSV: without low-latency the encoder holds several frames. Driven
+        // by the tune, like VideoToolbox `realtime`, not by the quality preset.
+        if let Some(low_latency) = qsv_low_latency(tune, |name| encoder.has_property(name)) {
+            let value = if low_latency { "true" } else { "false" };
+            set_encoder_property(encoder, "low-latency", value)?;
+        }
+        // QSV: `max-bitrate` is 0 unless set, which leaves VBR peaks
+        // uncapped (#1902). Same peak as NVENC.
+        set_peak_bitrate_cap(encoder, BurstLimits::for_bitrate_kbps(bitrate))?;
         set_listed_rate_control(encoder, encoder_name, rate_control)?;
     } else if encoder_name.starts_with("va") {
         // VA-API: bitrate in kbps. The keyframe interval goes to `key-int-max`
@@ -1153,6 +1158,21 @@ impl BurstLimits {
     }
 }
 
+/// Write the VBR peak of `limits` to `max-bitrate` (kbit/s), where the element
+/// has that property. The peak is derived from `bitrate`, so it is clamped to
+/// the property's range rather than refused.
+fn set_peak_bitrate_cap(
+    encoder: &gst::Element,
+    limits: BurstLimits,
+) -> Result<(), BlockBuildError> {
+    if encoder.has_property("max-bitrate") {
+        let max_bitrate =
+            clamp_to_property_range(encoder, "max-bitrate", limits.peak_bits_per_sec / 1000);
+        set_encoder_property(encoder, "max-bitrate", &max_bitrate.to_string())?;
+    }
+    Ok(())
+}
+
 /// The encoded media type `codec` produces, as it appears in an encoder's
 /// source pad template.
 fn codec_media_type(codec: Codec) -> &'static str {
@@ -1179,6 +1199,12 @@ fn keyframe_interval_property(has_property: impl Fn(&str) -> bool) -> Option<&'s
     ]
     .into_iter()
     .find(|name| has_property(name))
+}
+
+/// The value for a QSV encoder's `low-latency` property, or `None` when the
+/// element has no such property and nothing is to be set.
+fn qsv_low_latency(tune: &str, has_property: impl Fn(&str) -> bool) -> Option<bool> {
+    has_property("low-latency").then(|| tune == "zerolatency")
 }
 
 /// Map quality preset to x264/x265 speed-preset enum nick (string value for enum lookup).
@@ -1581,7 +1607,7 @@ fn videoenc_definition() -> BlockDefinition {
             ExposedProperty {
                 name: "tune".to_string(),
                 label: "Tune".to_string(),
-                description: "Optimize encoder for specific use case (x264/x265). Zero latency disables look-ahead for minimal delay; on VP8 it also turns on error resilience, on VideoToolbox real-time mode, and on the software AV1 encoders live settings.".to_string(),
+                description: "Encoder tuning (x264/x265). Zero latency minimizes delay, and sets QSV low-latency, VideoToolbox real-time, live software AV1 and VP8 resilience.".to_string(),
                 property_type: PropertyType::Enum {
                     values: vec![
                         EnumValue { value: "zerolatency".to_string(), label: Some("Zero Latency (streaming/real-time)".to_string()), visible_when: None },
