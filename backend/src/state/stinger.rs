@@ -46,6 +46,9 @@ struct MixerStinger {
     /// The stinger source of the take on air; `None` for a classic claim.
     source: Option<String>,
     last_take: Option<StingerTakeReport>,
+    /// What `last_take`'s lateness was measured from
+    /// ([`StingerWatch::timing`]).
+    last_timing: Option<String>,
     last_cue_ms: Option<u64>,
 }
 
@@ -65,6 +68,13 @@ static RELOADING: LazyLock<Mutex<HashSet<(FlowId, String)>>> =
 fn with_mixer<T>(flow: FlowId, block: &str, f: impl FnOnce(&mut MixerStinger) -> T) -> T {
     let mut map = MIXERS.lock().unwrap_or_else(|p| p.into_inner());
     f(map.entry((flow, block.to_string())).or_default())
+}
+
+/// What the last finished take's frame lateness was measured from, so a test
+/// can print it (#1838).
+#[doc(hidden)]
+pub fn stinger_take_timing_for_tests(flow: FlowId, block: &str) -> Option<String> {
+    with_mixer(flow, block, |s| s.last_timing.clone())
 }
 
 /// Whether a stinger is on air on this mixer. Other takes wait for it.
@@ -1394,18 +1404,26 @@ impl AppState {
             + Duration::from_nanos(take.end.saturating_sub(take.start))
             + Duration::from_millis(1_000)
             + FINISH_GRACE;
+        // How far the mixer's output runs behind the running time (ns).
+        let (mut lag_first, mut lag_max) = (None, None);
         loop {
             if !still_ours(flow, &mixer, token) {
                 debug!("Stinger on {}: flow stopped during the take", mixer);
                 return;
             }
-            let position = self
+            let (position, now) = self
                 .inner
                 .pipelines
                 .read()
                 .await
                 .get(&flow)
-                .and_then(|m| m.mixer_position_ns(&mixer));
+                .map(|m| (m.mixer_position_ns(&mixer), m.running_time_ns()))
+                .unwrap_or_default();
+            if let (Some(position), Some(now)) = (position, now) {
+                let lag = now as i64 - position as i64;
+                lag_first.get_or_insert(lag);
+                lag_max = lag_max.max(Some(lag));
+            }
             if position.is_some_and(|p| p >= target) {
                 break;
             }
@@ -1434,6 +1452,8 @@ impl AppState {
         report.frames_arrived = watch.stats.arrived.load(Ordering::Acquire);
         report.frames_late = watch.stats.late.load(Ordering::Acquire);
         report.worst_margin_ms = watch.worst_margin_ms();
+        let timing = watch.timing(lag_first, lag_max);
+        debug!("Stinger on {}: take timing: {}", mixer, timing);
         if watch.cut_covered() == Some(false) {
             report.warning = Some(
                 "the clip frame due at the cut point reached the mixer late: the program changed with no graphic over it"
@@ -1482,6 +1502,7 @@ impl AppState {
                 s.source = None;
             }
             s.last_take = Some(report.clone());
+            s.last_timing = Some(timing);
             if let Some((true, cue_ms)) = parked {
                 s.last_cue_ms = Some(cue_ms);
             }
