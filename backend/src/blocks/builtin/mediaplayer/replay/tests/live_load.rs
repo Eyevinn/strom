@@ -396,7 +396,25 @@ fn pictures_slow_to_free_do_not_hold_back_the_output() {
     let root = sources();
     let freed = slow_release::slow("slow", std::time::Duration::from_millis(25));
     let seen = play_live(root.path(), &["slow"], None);
-    let (all, on_tick) = freed.counts();
+    // The release thread may still be freeing when the play window ends: a
+    // batch took 4.6 to 6.0 s on the macOS runner against about 1.3 s on Linux
+    // and Windows (job 161272394590, PR #1893). Wait until it has gone quiet.
+    let started = Instant::now();
+    let mut changed = started;
+    let (mut all, mut on_tick) = freed.counts();
+    while all < 100 || changed.elapsed() < std::time::Duration::from_secs(1) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "pictures_slow_to_free_do_not_hold_back_the_output: timed out waiting \
+             for the pictures to be freed ({all} freed, {on_tick} on the tick)"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let now = freed.counts();
+        if now.0 != all {
+            changed = Instant::now();
+        }
+        (all, on_tick) = now;
+    }
     let case = format!("slow to free ({all} freed, {on_tick} on the tick)");
     check_pgm(&case, &seen[0], "");
     assert!(seen[0].tick_gap <= LIMIT, "ticks missing: {case}");
