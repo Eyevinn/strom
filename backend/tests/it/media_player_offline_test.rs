@@ -247,10 +247,7 @@ fn dump_hang(what: &str, player: &MediaPlayerState) {
 fn dump_states(pipeline: &gstreamer::Pipeline) {
     let mut out = std::io::stderr();
     let (_, current, pending) = pipeline.state(gstreamer::ClockTime::ZERO);
-    let _ = writeln!(
-        out,
-        "internal pipeline: current {current:?}, pending {pending:?}"
-    );
+    let _ = writeln!(out, "internal pipeline: current {current:?}, pending {pending:?}");
     let target = if pending == gstreamer::State::VoidPending {
         current
     } else {
