@@ -3,11 +3,12 @@
 //! Include it as `pub mod common;`. The `pub` is what keeps the helpers a given
 //! test binary does not call from being reported as dead code.
 
-#[cfg(unix)]
 pub mod abort_trace;
 pub mod block;
 pub mod bounded;
 pub mod bus;
+#[cfg(windows)]
+pub mod crash_trace_windows;
 pub mod download;
 pub mod latency;
 pub mod manager;
@@ -115,8 +116,9 @@ pub fn require_elements(required: &[&str]) {
 /// TAMS parking limits off (see the call below). Safe to call
 /// repeatedly, from any thread.
 ///
-/// On Unix each call also lists the calling thread for the SIGABRT report of
-/// [`abort_trace`], so a test that aborts the process is named.
+/// Each call also lists the calling thread for the crash report of
+/// [`abort_trace`] (SIGABRT on Unix, an access violation on Windows), so a test
+/// that takes the process down is named.
 ///
 /// Every test registers static plugins through here, never with a plugin's own
 /// `plugin_register_static()`: the integration tests share one process, and
@@ -133,7 +135,6 @@ pub fn require_elements(required: &[&str]) {
 pub fn init_static_plugins() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
-    #[cfg(unix)]
     abort_trace::watch_this_thread();
     ONCE.call_once(|| {
         gst::init().expect("GStreamer initialises");

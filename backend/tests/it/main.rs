@@ -41,6 +41,8 @@ pub mod bus_message_redaction_test;
 pub mod capabilities_api_test;
 pub mod compositor_cpu_input_memory_test;
 pub mod cors_expose_headers_test;
+#[cfg(windows)]
+pub mod crash_trace_windows_test;
 pub mod debug_fault_injection_test;
 pub mod decklink_output_audio_test;
 pub mod decklink_output_input_test;

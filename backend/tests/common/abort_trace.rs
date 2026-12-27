@@ -1,6 +1,8 @@
 //! Diagnostic for #1814 and #1691: when a test binary dies of SIGABRT, say
 //! which tests were running and print the aborting thread's backtrace, then die
-//! of SIGABRT as before.
+//! of SIGABRT as before. The list of running tests is shared with the Windows
+//! report of an access violation, `crash_trace_windows` (#1918); the rest of
+//! this file about signals is Unix-only.
 //!
 //! libtest prints a test's name only when it ends, so a GLib assertion that
 //! aborts the shared `it` process does not say which test it was.
@@ -17,25 +19,30 @@
 //! in a test. [`ABORT_HEADER`] is written before the first allocation, so an
 //! abort raised with the allocator's lock held still says that it happened.
 
+#[cfg(unix)]
 use std::backtrace::Backtrace;
 use std::cell::OnceCell;
 use std::fmt::Write as _;
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
+#[cfg(unix)]
+use std::io::Write as _;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Mutex, Once, TryLockError};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 /// First line of the report.
+#[cfg(unix)]
 pub const ABORT_HEADER: &str = "SIGABRT: a test binary is aborting";
 
 /// How long the handler may take before SIGALRM ends the process: a handler
 /// stuck on a lock must not turn an abort into a job that runs to its timeout.
+#[cfg(unix)]
 const HANDLER_SECONDS: libc::c_uint = 60;
 
-/// How long [`run_until_abort`] waits for its child. Longer than
-/// [`HANDLER_SECONDS`], so a hung handler is reported by the signal that ended
-/// it.
+/// How long [`run_until_abort`] waits for its child. Longer than the 60 s a
+/// report handler may take on either platform, so a hung handler is reported
+/// by how it ended the child.
 const CHILD_DEADLINE: Duration = Duration::from_secs(120);
 
 /// The listed threads that are running, by name.
@@ -61,10 +68,15 @@ thread_local! {
 pub(super) fn watch_this_thread() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        let handler = on_abort as extern "C" fn(libc::c_int) as *const () as libc::sighandler_t;
-        // SAFETY: `handler` has the signature `signal` expects and lives for
-        // the whole process.
-        unsafe { libc::signal(libc::SIGABRT, handler) };
+        #[cfg(unix)]
+        {
+            let handler = on_abort as extern "C" fn(libc::c_int) as *const () as libc::sighandler_t;
+            // SAFETY: `handler` has the signature `signal` expects and lives
+            // for the whole process.
+            unsafe { libc::signal(libc::SIGABRT, handler) };
+        }
+        #[cfg(windows)]
+        super::crash_trace_windows::install();
     });
     THIS_THREAD.with(|this| {
         this.get_or_init(|| {
@@ -77,6 +89,26 @@ pub(super) fn watch_this_thread() {
     });
 }
 
+/// Append the list of running threads to a report. Never waits for the list:
+/// the crashing thread may be the one holding it.
+pub(super) fn list_running(report: &mut String) {
+    let running = match RUNNING.try_lock() {
+        Ok(running) => Some(running),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    };
+    match running {
+        Some(running) => {
+            report.push_str("Threads of `init_static_plugins` callers still running:\n");
+            for (_, name) in running.iter() {
+                let _ = writeln!(report, "  running: {name}");
+            }
+        }
+        None => report.push_str("Threads still running: the list is locked\n"),
+    }
+}
+
+#[cfg(unix)]
 extern "C" fn on_abort(signal: libc::c_int) {
     // SAFETY: restores the default action, so a second abort from within this
     // handler ends the process instead of entering it again. The default action
@@ -98,21 +130,7 @@ extern "C" fn on_abort(signal: libc::c_int) {
         "SIGABRT on thread: {}\n",
         thread::current().name().unwrap_or("<unnamed>")
     );
-    // Never wait here: the aborting thread may be the one holding the list.
-    let running = match RUNNING.try_lock() {
-        Ok(running) => Some(running),
-        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
-    };
-    match running {
-        Some(running) => {
-            report.push_str("Threads of `init_static_plugins` callers still running:\n");
-            for (_, name) in running.iter() {
-                let _ = writeln!(report, "  running: {name}");
-            }
-        }
-        None => report.push_str("Threads still running: the list is locked\n"),
-    }
+    list_running(&mut report);
     // Before the backtrace, which is the part most likely to crash or hang.
     let _ = std::io::stderr().write_all(report.as_bytes());
     let backtrace = format!(
@@ -125,8 +143,9 @@ extern "C" fn on_abort(signal: libc::c_int) {
 }
 
 /// Run this test binary again with only `test` and with `child_env` set, for
-/// the test that guards the report: how the child ended and what it wrote to
-/// stderr. Panics if the child does not end within [`CHILD_DEADLINE`].
+/// the test that guards a report (SIGABRT here, an access violation on
+/// Windows): how the child ended and what it wrote to stderr. Panics if the
+/// child does not end within [`CHILD_DEADLINE`].
 pub fn run_until_abort(test: &str, child_env: &str) -> (ExitStatus, String) {
     let mut child = Command::new(std::env::current_exe().expect("path of this test binary"))
         .args([test, "--exact", "--nocapture", "--test-threads=1"])
