@@ -391,9 +391,19 @@ fn histogram<T: Ord + Copy + std::fmt::Debug>(values: &[T]) -> String {
         .join(", ")
 }
 
-/// A page buffer as it left `cefsrc`, or as it reached the mixer's graphic pad.
+/// The pad a [`PageBuffer`] was seen on.
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    Cefsrc,
+    GraphicPad,
+    /// The mixer's output: a program frame, not a page buffer.
+    MixerOutput,
+}
+
+/// A page buffer as it left `cefsrc` or reached the mixer's graphic pad, or
+/// an output frame as it left the mixer.
 struct PageBuffer {
-    at_mixer: bool,
+    at: At,
     pts: u64,
     /// Running time when the pad saw it.
     seen: u64,
@@ -403,22 +413,14 @@ struct PageBuffer {
     blue: bool,
 }
 
-/// Record every page buffer at both ends of the stinger input, and print the
-/// pipeline's latency. A probe per buffer, for the length of the test: the
-/// program frames alone do not show whether a page frame that aired late was
-/// painted late or reached the mixer after its output frame (#1858).
+/// Record every page buffer at both ends of the stinger input and every
+/// frame the mixer puts out, and print the mixer's latency. A probe per
+/// buffer, for the length of the test: the program frames alone do not show
+/// whether a page frame that aired late was painted late or reached the mixer
+/// after its output frame (#1858).
 async fn watch_page_buffers(r: &Running) -> mpsc::Receiver<PageBuffer> {
     let pipelines = bounded("pipelines_read", r.state.pipelines_read()).await;
     let manager = pipelines.get(&r.flow_id).expect("the flow");
-    let pipeline = manager.pipeline();
-    let mut latency = gst::query::Latency::new();
-    if pipeline.query(&mut latency) {
-        let (live, min, max) = latency.result();
-        let _ = writeln!(
-            std::io::stderr(),
-            "  pipeline latency: live {live}, min {min}, max {max:?}"
-        );
-    }
     // Found as the stinger code finds them: `cefsrc` by its element id (it
     // is not reachable by name from the pipeline), the graphic pad by what
     // feeds it.
@@ -430,8 +432,19 @@ async fn watch_page_buffers(r: &Running) -> mpsc::Receiver<PageBuffer> {
         .stinger_pads(VM)
         .map(|pads| pads.fill)
         .expect("the mixer's graphic pad");
+    let vm_mixer = mixer.parent_element().expect("the mixer");
+    if vm_mixer.find_property("latency").is_some() {
+        if let Ok(latency) = vm_mixer.property_value("latency").get::<u64>() {
+            let _ = writeln!(std::io::stderr(), "  mixer latency: {latency} ns");
+        }
+    }
+    let output = vm_mixer.static_pad("src").expect("the mixer's output pad");
     let (tx, rx) = mpsc::channel();
-    for (pad, at_mixer) in [(cefsrc, false), (mixer, true)] {
+    for (pad, at) in [
+        (cefsrc, At::Cefsrc),
+        (mixer, At::GraphicPad),
+        (output, At::MixerOutput),
+    ] {
         let tx = tx.clone();
         let last_memory = AtomicUsize::new(0);
         let probe = pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
@@ -439,7 +452,7 @@ async fn watch_page_buffers(r: &Running) -> mpsc::Receiver<PageBuffer> {
             if let (Some(buffer), Some(seen)) = (info.buffer(), seen) {
                 let (mut fresh, mut blue) = (false, false);
                 // Only `cefsrc`'s buffers are read: the mixer's may be on the GPU.
-                if !at_mixer && buffer.n_memory() > 0 {
+                if at == At::Cefsrc && buffer.n_memory() > 0 {
                     let memory = buffer.peek_memory(0).as_ptr() as usize;
                     fresh = last_memory.swap(memory, Ordering::Relaxed) != memory;
                     let marker = (11 * W + 20) * 4;
@@ -451,7 +464,7 @@ async fn watch_page_buffers(r: &Running) -> mpsc::Receiver<PageBuffer> {
                 }
                 if let Some(pts) = buffer.pts() {
                     let _ = tx.send(PageBuffer {
-                        at_mixer,
+                        at,
                         pts: pts.nseconds(),
                         seen: seen.nseconds(),
                         fresh,
@@ -467,18 +480,18 @@ async fn watch_page_buffers(r: &Running) -> mpsc::Receiver<PageBuffer> {
 }
 
 /// Print the page buffers around the output frame a take was planned from,
-/// which is the cut point before the cut. Times are ms from that frame.
+/// which is the cut point before the cut, and when that frame left the mixer.
+/// Times are ms from that frame.
 fn print_page_buffers(buffers: &mpsc::Receiver<PageBuffer>, cut_ns: u64) {
     let planned = cut_ns as i64 - CUT_MS as i64 * 1_000_000;
     let ms = |t: u64| (t as i64 - planned) as f64 / 1e6;
-    let (at_mixer, at_page): (Vec<_>, Vec<_>) = buffers.try_iter().partition(|b| b.at_mixer);
+    let seen: Vec<_> = buffers.try_iter().collect();
+    let on = |at: At| seen.iter().filter(move |b| b.at == at);
     let frame_ms = FRAME_NS as f64 / 1e6;
-    let near = at_page
-        .iter()
+    let near = on(At::Cefsrc)
         .filter(|b| (-frame_ms..2.0 * frame_ms).contains(&ms(b.pts)))
         .map(|b| {
-            let mixer = at_mixer
-                .iter()
+            let mixer = on(At::GraphicPad)
                 .find(|m| m.pts == b.pts)
                 .map(|m| format!("{:.1}", ms(m.seen)));
             format!(
@@ -495,6 +508,14 @@ fn print_page_buffers(buffers: &mpsc::Receiver<PageBuffer>, cut_ns: u64) {
     let _ = writeln!(
         std::io::stderr(),
         "  page buffers, ms from the planned frame at {planned} ns: {near}"
+    );
+    let left = on(At::MixerOutput)
+        .find(|b| ms(b.pts).abs() < frame_ms / 2.0)
+        .map(|b| format!("at running time {} ns ({:.1} ms)", b.seen, ms(b.seen)));
+    let _ = writeln!(
+        std::io::stderr(),
+        "  planned output frame left the mixer {}",
+        left.as_deref().unwrap_or("never")
     );
 }
 
