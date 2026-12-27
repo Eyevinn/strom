@@ -20,6 +20,8 @@
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tracing::{debug, info};
@@ -68,6 +70,98 @@ pub struct Timing {
     /// A stinger clip source: its first frame parks until a take pins where
     /// it goes, so it needs no offset of its own and must never be dropped.
     parks: bool,
+    /// What the bridge pushed, for a test's failure report. Here because the
+    /// bridge callback and the test both hold the `Timing`.
+    #[cfg(test)]
+    pub pushes: PushLog,
+}
+
+/// The buffers a [`PushLog`] keeps; later ones are counted only.
+#[cfg(test)]
+const PUSH_LOG_LEN: usize = 1024;
+
+/// One buffer the bridge pushed into an output `appsrc`. Times are in ns of
+/// the main pipeline's running time.
+#[cfg(test)]
+pub struct Push {
+    pub video: bool,
+    /// The time it was stamped with.
+    pub pts: i64,
+    /// When the bridge placed it, just before the push.
+    pub at: i64,
+    /// How late it was, if that made it re-sync.
+    pub resynced_after: Option<i64>,
+    /// Whether the `appsrc` took it.
+    pub accepted: bool,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct PushSlot {
+    video: AtomicBool,
+    pts: AtomicI64,
+    at: AtomicI64,
+    /// [`UNSET`] when the buffer did not re-sync.
+    resynced_after: AtomicI64,
+    accepted: AtomicBool,
+}
+
+/// Preallocated and atomic, so recording neither locks nor allocates on the
+/// streaming thread. Read it once the streaming threads have stopped.
+#[cfg(test)]
+pub struct PushLog {
+    next: AtomicUsize,
+    slots: Box<[PushSlot]>,
+}
+
+#[cfg(test)]
+impl Default for PushLog {
+    fn default() -> Self {
+        Self {
+            next: AtomicUsize::new(0),
+            slots: (0..PUSH_LOG_LEN).map(|_| PushSlot::default()).collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl PushLog {
+    pub fn record(&self, push: Push) {
+        let index = self.next.fetch_add(1, Ordering::Relaxed);
+        let Some(slot) = self.slots.get(index) else {
+            return;
+        };
+        slot.video.store(push.video, Ordering::Relaxed);
+        slot.pts.store(push.pts, Ordering::Relaxed);
+        slot.at.store(push.at, Ordering::Relaxed);
+        let after = push.resynced_after.unwrap_or(UNSET);
+        slot.resynced_after.store(after, Ordering::Relaxed);
+        slot.accepted.store(push.accepted, Ordering::Relaxed);
+    }
+
+    /// How many were recorded, including any past the ones kept.
+    pub fn total(&self) -> usize {
+        self.next.load(Ordering::Relaxed)
+    }
+
+    pub fn kept(&self) -> impl Iterator<Item = Push> + '_ {
+        let total = self.total();
+        self.slots.iter().take(total).map(PushSlot::read)
+    }
+}
+
+#[cfg(test)]
+impl PushSlot {
+    fn read(&self) -> Push {
+        let after = self.resynced_after.load(Ordering::Relaxed);
+        Push {
+            video: self.video.load(Ordering::Relaxed),
+            pts: self.pts.load(Ordering::Relaxed),
+            at: self.at.load(Ordering::Relaxed),
+            resynced_after: Some(after).filter(|&v| v != UNSET),
+            accepted: self.accepted.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// Where a buffer goes in the main pipeline.
@@ -89,6 +183,8 @@ impl Timing {
             start_at: AtomicI64::new(UNSET),
             release_ahead: 0,
             parks: false,
+            #[cfg(test)]
+            pushes: PushLog::default(),
         }
     }
 

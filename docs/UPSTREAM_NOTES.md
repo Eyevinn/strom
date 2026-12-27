@@ -1215,6 +1215,23 @@ workaround can go once we move past that version.
 
 ## Playback
 
+### `uridecodebin3` started straight to PLAYING can lose its video pad
+- **Seen on:** GStreamer 1.28.10 (conda-forge), Linux, on a loaded machine. About one run in 30
+  of `playback_carries_on_in_time_after_a_file_switch` as it was before #1874, which started
+  the pipeline that way (18 of 512, counted with temporary tracing added to the code; 3 of 116
+  without it).
+- **Symptom:** the pipeline reaches PLAYING and audio starts, but the video pad is never added:
+  none after 4 s, until the source is set up again. No error is posted. The last flow return on
+  the video branch (demuxer, parsebin multiqueue, decodebin3 sink pad) is `flushing`.
+- **Repro:** a Matroska file with raw video and audio, `uridecodebin3` in a pipeline, one
+  `set_state(PLAYING)` from NULL, with all CPU cores busy. Untested as `gst-launch`.
+- **Hint:** guess: the PAUSED-to-PLAYING pass runs while the source is still setting up.
+- **Tests:** none for the upstream behaviour. The Media Player starts to PAUSED, waits for the
+  source and then goes to PLAYING.
+- **Upstream:** not searched.
+- **Found in:** #1874, in a test that started the player's pipeline without going through the
+  player.
+
 ### GL window of a `vtdec` context is never released in a process with no main run loop
 - **Seen on:** GStreamer 1.28.6 (Homebrew, macOS). Linux is flat (measured, GStreamer 1.24.2).
   Windows was not measured.
