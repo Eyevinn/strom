@@ -2525,12 +2525,16 @@ mod tests {
     /// is in the preroll callback here: there it holds that lock in a PAUSED
     /// pipeline every time, which a player's `new_sample` only does by a race.
     ///
-    /// The scenario runs on a thread of its own: `set_state` and `play` have
-    /// no timeout, so a hung one is left behind and the test names its stage.
+    /// Repeated on fresh pipelines, as a stall-recovery test is (`CLAUDE.md`).
+    /// The scenarios run on a thread of their own: `set_state` and `play` have
+    /// no timeout, so a hung one is left behind and the test names its cycle
+    /// and stage.
     #[test]
     fn play_returns_while_a_bridge_waits_under_the_preroll_lock() {
         use std::io::Write as _;
         use std::time::Duration;
+
+        const CYCLES: u32 = 30;
 
         /// What the scenario thread tells the test thread.
         enum Step {
@@ -2549,131 +2553,137 @@ mod tests {
             );
         }
 
-        let stage = Arc::new(std::sync::Mutex::new("not started"));
+        let stage = Arc::new(std::sync::Mutex::new((0, "not started")));
         let (step_tx, steps) = std::sync::mpsc::channel();
         let scenario_stage = Arc::clone(&stage);
         std::thread::spawn(move || {
-            let at = |name: &'static str| {
-                *scenario_stage.lock().unwrap() = name;
-                report(name);
-            };
-            at("setup");
             gst::init().unwrap();
-            let state = test_state();
+            for cycle in 1..=CYCLES {
+                let at = |name: &'static str| {
+                    *scenario_stage.lock().unwrap() = (cycle, name);
+                    report(&format!("cycle {cycle}: {name}"));
+                };
+                at("setup");
+                let state = test_state();
 
-            // An output appsrc that stays full: its pad is blocked.
-            let main = gst::Pipeline::new();
-            let appsrc = gst_app::AppSrc::builder().max_bytes(16).build();
-            let fakesink = gst::ElementFactory::make("fakesink")
-                .property("async", false)
-                .build()
-                .unwrap();
-            main.add_many([appsrc.upcast_ref::<gst::Element>(), &fakesink])
-                .unwrap();
-            appsrc.link(&fakesink).unwrap();
-            appsrc
-                .static_pad("src")
-                .unwrap()
-                .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
-                    gst::PadProbeReturn::Ok
-                });
-            at("main pipeline to PLAYING");
-            main.set_state(gst::State::Playing).unwrap();
-            at("pushing buffers");
-            for _ in 0..3 {
-                appsrc
-                    .push_buffer(gst::Buffer::with_size(64).unwrap())
+                // An output appsrc that stays full: its pad is blocked.
+                let main = gst::Pipeline::new();
+                let appsrc = gst_app::AppSrc::builder().max_bytes(16).build();
+                let fakesink = gst::ElementFactory::make("fakesink")
+                    .property("async", false)
+                    .build()
                     .unwrap();
+                main.add_many([appsrc.upcast_ref::<gst::Element>(), &fakesink])
+                    .unwrap();
+                appsrc.link(&fakesink).unwrap();
+                appsrc
+                    .static_pad("src")
+                    .unwrap()
+                    .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
+                        gst::PadProbeReturn::Ok
+                    });
+                at("main pipeline to PLAYING");
+                main.set_state(gst::State::Playing).unwrap();
+                at("pushing buffers");
+                for _ in 0..3 {
+                    appsrc
+                        .push_buffer(gst::Buffer::with_size(64).unwrap())
+                        .unwrap();
+                }
+                state.main_pipeline.set(Some(&main));
+
+                let internal = gst::Pipeline::new();
+                let source = gst::ElementFactory::make("videotestsrc")
+                    .property("num-buffers", 1i32)
+                    .build()
+                    .unwrap();
+                let appsink = gst_app::AppSink::builder().build();
+                appsink.set_property("async", false);
+                // Nothing pulls from this appsink. By default it would then hold
+                // the preroll lock at EOS for good, and `play` would hang on that.
+                appsink.set_property("wait-on-eos", false);
+                internal
+                    .add_many([&source, appsink.upcast_ref::<gst::Element>()])
+                    .unwrap();
+                source.link(&appsink).unwrap();
+                let (waiting_tx, waiting) = std::sync::mpsc::channel();
+                let appsrc_weak = appsrc.downgrade();
+                let backpressure = Arc::clone(&state.backpressure);
+                let is_paused = Arc::clone(&state.is_paused);
+                appsink.set_callbacks(
+                    gst_app::AppSinkCallbacks::builder()
+                        .new_preroll(move |sink| {
+                            let appsrc = appsrc_weak.upgrade().ok_or(gst::FlowError::Eos)?;
+                            let pad = sink.static_pad("sink").ok_or(gst::FlowError::Error)?;
+                            report("preroll callback: waiting for room");
+                            let _ = waiting_tx.send(());
+                            backpressure.wait_for_room(&appsrc, &pad, &is_paused);
+                            report("preroll callback: the wait ended");
+                            Ok(gst::FlowSuccess::Ok)
+                        })
+                        .build(),
+                );
+                at("internal pipeline to PAUSED");
+                internal.set_state(gst::State::Paused).unwrap();
+                *state.internal_pipeline.write().unwrap() = Some(internal.clone());
+                at("waiting for preroll");
+                waiting
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the appsink prerolled");
+
+                at("play");
+                let _ = step_tx.send(Step::Ready);
+                let result = state.play();
+                at("play returned");
+                let _ = step_tx.send(Step::Played(result));
+                at("reading the internal pipeline state");
+                let (_, current, pending) = internal.state(gst::ClockTime::from_seconds(5));
+                let _ = step_tx.send(Step::State(current, pending));
+
+                at("release");
+                state.backpressure.release_for_good();
+                at("internal pipeline to NULL");
+                internal.set_state(gst::State::Null).unwrap();
+                at("main pipeline to NULL");
+                main.set_state(gst::State::Null).unwrap();
+                at("torn down");
+                let _ = step_tx.send(Step::TornDown);
             }
-            state.main_pipeline.set(Some(&main));
-
-            let internal = gst::Pipeline::new();
-            let source = gst::ElementFactory::make("videotestsrc")
-                .property("num-buffers", 1i32)
-                .build()
-                .unwrap();
-            let appsink = gst_app::AppSink::builder().build();
-            appsink.set_property("async", false);
-            // Nothing pulls from this appsink. By default it would then hold
-            // the preroll lock at EOS for good, and `play` would hang on that.
-            appsink.set_property("wait-on-eos", false);
-            internal
-                .add_many([&source, appsink.upcast_ref::<gst::Element>()])
-                .unwrap();
-            source.link(&appsink).unwrap();
-            let (waiting_tx, waiting) = std::sync::mpsc::channel();
-            let appsrc_weak = appsrc.downgrade();
-            let backpressure = Arc::clone(&state.backpressure);
-            let is_paused = Arc::clone(&state.is_paused);
-            appsink.set_callbacks(
-                gst_app::AppSinkCallbacks::builder()
-                    .new_preroll(move |sink| {
-                        let appsrc = appsrc_weak.upgrade().ok_or(gst::FlowError::Eos)?;
-                        let pad = sink.static_pad("sink").ok_or(gst::FlowError::Error)?;
-                        report("preroll callback: waiting for room");
-                        let _ = waiting_tx.send(());
-                        backpressure.wait_for_room(&appsrc, &pad, &is_paused);
-                        report("preroll callback: the wait ended");
-                        Ok(gst::FlowSuccess::Ok)
-                    })
-                    .build(),
-            );
-            at("internal pipeline to PAUSED");
-            internal.set_state(gst::State::Paused).unwrap();
-            *state.internal_pipeline.write().unwrap() = Some(internal.clone());
-            at("waiting for preroll");
-            waiting
-                .recv_timeout(Duration::from_secs(10))
-                .expect("the appsink prerolled");
-
-            at("play");
-            let _ = step_tx.send(Step::Ready);
-            let result = state.play();
-            at("play returned");
-            let _ = step_tx.send(Step::Played(result));
-            at("reading the internal pipeline state");
-            let (_, current, pending) = internal.state(gst::ClockTime::from_seconds(5));
-            let _ = step_tx.send(Step::State(current, pending));
-
-            at("release");
-            state.backpressure.release_for_good();
-            at("internal pipeline to NULL");
-            internal.set_state(gst::State::Null).unwrap();
-            at("main pipeline to NULL");
-            main.set_state(gst::State::Null).unwrap();
-            at("torn down");
-            let _ = step_tx.send(Step::TornDown);
         });
 
-        let next = |bound: Duration, failure: &str| {
-            steps.recv_timeout(bound).unwrap_or_else(|e| {
-                let stage = *stage.lock().unwrap();
-                panic!("{failure}: {e}, last stage \"{stage}\"")
-            })
-        };
-        let Step::Ready = next(Duration::from_secs(60), "the setup did not finish") else {
-            panic!("the scenario skipped the setup step");
-        };
-        let Step::Played(result) = next(Duration::from_secs(10), "play did not return") else {
-            panic!("the scenario skipped the play step");
-        };
-        result.expect("play failed");
-        let Step::State(current, pending) =
-            next(Duration::from_secs(10), "the state read did not return")
-        else {
-            panic!("the scenario skipped the state step");
-        };
-        // `play` also returns `Ok` when it only prerolls, without the change
-        // to PLAYING that this test is about.
-        assert!(
-            current == gst::State::Playing || pending == gst::State::Playing,
-            "play did not take the internal pipeline to PLAYING: {current:?}, pending {pending:?}"
-        );
-        let Step::TornDown = next(
-            Duration::from_secs(60),
-            "play returned, but the teardown hung",
-        ) else {
-            panic!("the scenario skipped the teardown step");
-        };
+        for cycle in 1..=CYCLES {
+            let next = |bound: Duration, failure: &str| {
+                steps.recv_timeout(bound).unwrap_or_else(|e| {
+                    let (at_cycle, stage) = *stage.lock().unwrap();
+                    panic!(
+                        "cycle {cycle}: {failure}: {e}, last stage \"{stage}\" of cycle {at_cycle}"
+                    )
+                })
+            };
+            let Step::Ready = next(Duration::from_secs(60), "the setup did not finish") else {
+                panic!("the scenario skipped the setup step");
+            };
+            let Step::Played(result) = next(Duration::from_secs(10), "play did not return") else {
+                panic!("the scenario skipped the play step");
+            };
+            result.expect("play failed");
+            let Step::State(current, pending) =
+                next(Duration::from_secs(10), "the state read did not return")
+            else {
+                panic!("the scenario skipped the state step");
+            };
+            // `play` also returns `Ok` when it only prerolls, without the change
+            // to PLAYING that this test is about.
+            assert!(
+                current == gst::State::Playing || pending == gst::State::Playing,
+                "play did not take the internal pipeline to PLAYING: {current:?}, pending {pending:?}"
+            );
+            let Step::TornDown = next(
+                Duration::from_secs(60),
+                "play returned, but the teardown hung",
+            ) else {
+                panic!("the scenario skipped the teardown step");
+            };
+        }
     }
 }
