@@ -350,6 +350,11 @@ path = "tests/vision_mixer_input_format_test.rs"
 name = "vision_mixer_multiview_containment_test"
 path = "tests/vision_mixer_multiview_containment_test.rs"
 
+# Measures the CPU use of its own process and threads (#1876).
+[[test]]
+name = "srt_output_cpu_bench"
+path = "tests/srt_output_cpu_bench.rs"
+
 # Measures its own process's CPU use.
 [[test]]
 name = "whep_fanout_bench"
