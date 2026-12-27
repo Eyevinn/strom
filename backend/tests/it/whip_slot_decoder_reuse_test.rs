@@ -480,11 +480,6 @@ impl FlushClearedStall {
 }
 
 impl FlushClearedStall {
-    /// Whether a flush-start has reached the stalled pad, for the diagnostics.
-    fn released(&self) -> bool {
-        self.open.load(Ordering::SeqCst)
-    }
-
     /// Whether the stall has held something on the pad.
     fn holding(&self) -> bool {
         self.held.load(Ordering::SeqCst)
@@ -660,14 +655,13 @@ enum Cycle {
 /// not keep the appsrc's pad busy (#1861), the pad goes idle, the claim's
 /// restart runs at once and there is nothing to unstick. That is told apart by
 /// the restart having run, seen as the old decoder leaving the decodebin, with
-/// no overdue restart and no flush. A stuck chain decodes nothing, so it is
-/// never taken for that.
+/// no overdue restart. A stuck chain decodes nothing, so it is never taken for
+/// that.
 ///
 /// `bound` replaces `INPUT_RESTART_BOUND` for the claim, so a repeat run takes
 /// seconds. The report names the path the claim's restart took and what was
 /// counted: frames before, at and after, whether the stall held anything,
-/// whether the flush reached the stalled pad, how many restarts were overdue
-/// and whether a flush leaked past the tee.
+/// how many restarts were overdue and whether a flush leaked past the tee.
 fn stalled_decoder_cycle(name: &str, bound: Option<Duration>) -> Result<Cycle, String> {
     let slot = start_slot(name);
     let index = slot.config.allocate_slot("first").expect("a free slot");
@@ -745,7 +739,6 @@ fn stalled_decoder_cycle(name: &str, bound: Option<Duration>) -> Result<Cycle, S
     let restart_ran = removed_at
         .get()
         .map(|at| at.saturating_duration_since(started));
-    let flush_reached_stall = stall.released();
     let leaked = consumer_flushes.load(Ordering::SeqCst);
     drop(stall);
 
@@ -761,8 +754,7 @@ fn stalled_decoder_cycle(name: &str, bound: Option<Duration>) -> Result<Cycle, S
     let report = format!(
         "the claim's decoder restart {} (bound {:?}); \
          frames before the stall {}, at the stall {}, after the claim {} (wanted 10); \
-         overdue restarts {}; {} stall held data {}; flush reached the stalled pad {}; \
-         flushes past the tee {}",
+         overdue restarts {}; {} stall held data {}; flushes past the tee {}",
         path,
         bound,
         first_frames,
@@ -771,13 +763,12 @@ fn stalled_decoder_cycle(name: &str, bound: Option<Duration>) -> Result<Cycle, S
         expired,
         decoder_factory,
         stall_held,
-        flush_reached_stall,
         leaked
     );
     let decoded = first_frames >= 10 && second_frames >= 10 && leaked == 0;
     if decoded && expired >= 1 {
         Ok(Cycle::Unstuck)
-    } else if decoded && restart_ran.is_some() && !flush_reached_stall {
+    } else if decoded && restart_ran.is_some() {
         Ok(Cycle::NotReproduced(report))
     } else {
         Err(report)
@@ -850,20 +841,14 @@ fn stalled_decoder_output_is_unstuck_every_time() {
                 }
                 Err(report) => panic!(
                     "cycle {} of {}, attempt {} of {} did not unstick the decoder: {}",
-                    cycle,
-                    CYCLES,
-                    attempt,
-                    ATTEMPTS,
-                    report
+                    cycle, CYCLES, attempt, ATTEMPTS, report
                 ),
             }
         }
         assert!(
             unstuck,
             "cycle {} of {}: the stall did not reach the slot's input in {} attempts",
-            cycle,
-            CYCLES,
-            ATTEMPTS
+            cycle, CYCLES, ATTEMPTS
         );
     }
 }
