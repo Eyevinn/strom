@@ -12,8 +12,9 @@
 //! the slot: the kept one refused it with `not-negotiated`.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -406,6 +407,8 @@ fn watch_consumer_flushes(slot: &Slot, instance_id: &str) -> Arc<AtomicUsize> {
 struct FlushClearedStall {
     pad: gst::Pad,
     open: Arc<AtomicBool>,
+    /// Set once the stall has held something on the pad.
+    held: Arc<AtomicBool>,
     probes: Vec<gst::PadProbeId>,
 }
 
@@ -413,7 +416,10 @@ impl FlushClearedStall {
     fn install(pad: gst::Pad) -> Self {
         let open = Arc::new(AtomicBool::new(false));
         let open_for_buffers = open.clone();
+        let held = Arc::new(AtomicBool::new(false));
+        let held_for_buffers = held.clone();
         let hold = pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            held_for_buffers.store(true, Ordering::SeqCst);
             // Bounded, so a broken run cannot keep a thread for ever.
             let give_up = Instant::now() + Duration::from_secs(120);
             while !open_for_buffers.load(Ordering::SeqCst) && Instant::now() < give_up {
@@ -433,6 +439,7 @@ impl FlushClearedStall {
         Self {
             pad,
             open,
+            held,
             probes: hold.into_iter().chain(watch).collect(),
         }
     }
@@ -446,6 +453,8 @@ impl FlushClearedStall {
     fn install_block(pad: gst::Pad) -> Self {
         let open = Arc::new(AtomicBool::new(false));
         let open_for_probe = open.clone();
+        let held = Arc::new(AtomicBool::new(false));
+        let held_for_probe = held.clone();
         let block = pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, move |_, info| {
             if let Some(gst::PadProbeData::Event(event)) = &info.data {
                 if event.type_() == gst::EventType::FlushStart {
@@ -456,6 +465,7 @@ impl FlushClearedStall {
             if open_for_probe.load(Ordering::SeqCst) {
                 gst::PadProbeReturn::Pass
             } else {
+                held_for_probe.store(true, Ordering::SeqCst);
                 // Ok keeps the pad blocked.
                 gst::PadProbeReturn::Ok
             }
@@ -463,15 +473,16 @@ impl FlushClearedStall {
         Self {
             pad,
             open,
+            held,
             probes: block.into_iter().collect(),
         }
     }
 }
 
 impl FlushClearedStall {
-    /// Whether a flush-start has reached the stalled pad, for the diagnostics.
-    fn released(&self) -> bool {
-        self.open.load(Ordering::SeqCst)
+    /// Whether the stall has held something on the pad.
+    fn holding(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
     }
 }
 
@@ -623,18 +634,35 @@ fn stall_past_the_tee_is_reported_and_leaves_the_consumer_alone() {
     );
 }
 
+/// How a stall-and-claim cycle ended when nothing was wrong.
+enum Cycle {
+    /// The claim's decoder restart was overdue, and the claim still ended with
+    /// decoded video.
+    Unstuck,
+    /// The stall did not keep the slot's input busy: the restart ran without
+    /// the overdue path and the second session decoded. The cycle says nothing
+    /// about unsticking. Holds what was counted.
+    NotReproduced(String),
+}
+
 /// One cycle of the issue's repro on a fresh pipeline: a `BLOCK_DOWNSTREAM`
 /// probe on the video decoder's source pad holds the decoder's streaming thread,
 /// so the slot's appsrc pad never goes idle when the next session claims the
 /// slot. The flush that the timer sends through the decodebin must reach the
 /// blocked pad, and the claim must end with decoded video from a fresh decoder.
 ///
+/// The probe holds the thread that pushes out of the decoder. Where that did
+/// not keep the appsrc's pad busy (#1861), the pad goes idle, the claim's
+/// restart runs at once and there is nothing to unstick. That is told apart by
+/// the restart having run, seen as the old decoder leaving the decodebin, with
+/// no overdue restart. A stuck chain decodes nothing, so it is never taken for
+/// that.
+///
 /// `bound` replaces `INPUT_RESTART_BOUND` for the claim, so a repeat run takes
-/// seconds. Returns `Err` with what was counted, so a failure says which step
-/// did not happen: frames before, whether the flush reached the stalled pad,
-/// how many restarts were overdue, whether a flush leaked past the tee, frames
-/// after.
-fn stalled_decoder_cycle(name: &str, bound: Option<Duration>) -> Result<(), String> {
+/// seconds. The report names the path the claim's restart took and what was
+/// counted: frames before, at and after, whether the stall held anything,
+/// how many restarts were overdue and whether a flush leaked past the tee.
+fn stalled_decoder_cycle(name: &str, bound: Option<Duration>) -> Result<Cycle, String> {
     let slot = start_slot(name);
     let index = slot.config.allocate_slot("first").expect("a free slot");
     let publisher = start_publisher(slot.config.slot_video_appsrcs[index].clone(), H264);
@@ -643,12 +671,36 @@ fn stalled_decoder_cycle(name: &str, bound: Option<Duration>) -> Result<(), Stri
     // A consumer of the slot's tee, to see whether a flush reaches it.
     let consumer_flushes = watch_consumer_flushes(&slot, name);
     let decoder = video_decoder(&slot.decodebin).expect("the first session plugged a decoder");
+    let decoder_factory = decoder
+        .factory()
+        .map(|factory| factory.name().to_string())
+        .unwrap_or_default();
+
+    // When the claim's restart takes the old decoder out of the decodebin.
+    let removed_at = Arc::new(OnceLock::<Instant>::new());
+    let removed_at_for_signal = removed_at.clone();
+    let decoder_name = decoder.name();
+    slot.decodebin
+        .downcast_ref::<gst::Bin>()
+        .expect("decodebin is a bin")
+        .connect_deep_element_removed(move |_, _, element| {
+            if element.name() == decoder_name {
+                let _ = removed_at_for_signal.set(Instant::now());
+            }
+        });
+
     let stall = FlushClearedStall::install_block(
         decoder
             .static_pad("src")
             .expect("the video decoder has a src pad"),
     );
     std::thread::sleep(Duration::from_millis(500));
+    // A loaded runner can take longer than that to bring the next frame.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !stall.holding() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stall_held = stall.holding();
     let stalled_at = slot.frames.load(Ordering::Relaxed);
 
     // The first session leaves with its media in flight, the next one claims.
@@ -684,17 +736,40 @@ fn stalled_decoder_cycle(name: &str, bound: Option<Duration>) -> Result<(), Stri
         .set_state(gst::State::Null)
         .expect("publisher stops");
     let expired = slot.config.slot_input_work[again].video.expired_restarts();
-    let flush_reached_stall = stall.released();
+    let restart_ran = removed_at
+        .get()
+        .map(|at| at.saturating_duration_since(started));
     let leaked = consumer_flushes.load(Ordering::SeqCst);
     drop(stall);
 
+    let path = match (expired, restart_ran) {
+        (0, Some(after)) => format!("ran {:?} after the claim, never overdue", after),
+        (0, None) => "had not run, and was not reported overdue".to_string(),
+        (_, Some(after)) => format!(
+            "was queued past the bound (overdue path) and ran {:?} after the claim",
+            after
+        ),
+        (_, None) => "was queued past the bound (overdue path) and had not run".to_string(),
+    };
     let report = format!(
-        "frames before the stall {}, at the stall {}, after the claim {} (wanted 10); \
-         overdue restarts {}; flush reached the stalled pad {}; flushes past the tee {}",
-        first_frames, stalled_at, second_frames, expired, flush_reached_stall, leaked
+        "the claim's decoder restart {} (bound {:?}); \
+         frames before the stall {}, at the stall {}, after the claim {} (wanted 10); \
+         overdue restarts {}; {} stall held data {}; flushes past the tee {}",
+        path,
+        bound,
+        first_frames,
+        stalled_at,
+        second_frames,
+        expired,
+        decoder_factory,
+        stall_held,
+        leaked
     );
-    if first_frames >= 10 && expired >= 1 && leaked == 0 && second_frames >= 10 {
-        Ok(())
+    let decoded = first_frames >= 10 && second_frames >= 10 && leaked == 0;
+    if decoded && expired >= 1 {
+        Ok(Cycle::Unstuck)
+    } else if decoded && restart_ran.is_some() {
+        Ok(Cycle::NotReproduced(report))
     } else {
         Err(report)
     }
@@ -712,8 +787,12 @@ fn stalled_decoder_output_is_unstuck_for_a_new_session() {
         eprintln!("skipping: required GStreamer elements missing");
         return;
     }
-    if let Err(report) = stalled_decoder_cycle("whip_stalled_dec", None) {
-        panic!("a stalled decoder output was not unstuck: {}", report);
+    match stalled_decoder_cycle("whip_stalled_dec", None) {
+        Ok(Cycle::Unstuck) => {}
+        Ok(Cycle::NotReproduced(report)) => {
+            panic!("the stall did not reach the slot's input: {}", report)
+        }
+        Err(report) => panic!("a stalled decoder output was not unstuck: {}", report),
     }
 }
 
@@ -723,7 +802,13 @@ fn stalled_decoder_output_is_unstuck_for_a_new_session() {
 /// to keep it near a minute and a half, and names the cycle and the counts of
 /// the one that fails.
 ///
-/// Fails without the fix, in the first cycle, for the reason above.
+/// Every cycle must unstick a stall. An attempt whose stall did not reach the
+/// slot's input (`Cycle::NotReproduced`) is written to stderr and run again on
+/// a fresh pipeline, `ATTEMPTS` times at most. A stuck chain that was not
+/// unstuck fails at once.
+///
+/// Fails without the fix, in the first attempt that reproduces the stall, for
+/// the reason above.
 #[test]
 fn stalled_decoder_output_is_unstuck_every_time() {
     gst::init().expect("gstreamer init");
@@ -732,15 +817,38 @@ fn stalled_decoder_output_is_unstuck_every_time() {
         return;
     }
     const CYCLES: usize = 30;
-    for cycle in 0..CYCLES {
-        let name = format!("whip_stalled_rep{}", cycle);
-        if let Err(report) = stalled_decoder_cycle(&name, Some(Duration::from_millis(300))) {
-            panic!(
-                "cycle {} of {} did not unstick the decoder: {}",
-                cycle + 1,
-                CYCLES,
-                report
-            );
+    const ATTEMPTS: usize = 3;
+    for cycle in 1..=CYCLES {
+        let mut unstuck = false;
+        for attempt in 1..=ATTEMPTS {
+            let name = format!("whip_stalled_rep{}_{}", cycle, attempt);
+            match stalled_decoder_cycle(&name, Some(Duration::from_millis(300))) {
+                Ok(Cycle::Unstuck) => {
+                    unstuck = true;
+                    break;
+                }
+                Ok(Cycle::NotReproduced(report)) => {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "cycle {} of {}, attempt {} of {}: the stall did not reach the \
+                         slot's input: {}",
+                        cycle,
+                        CYCLES,
+                        attempt,
+                        ATTEMPTS,
+                        report
+                    );
+                }
+                Err(report) => panic!(
+                    "cycle {} of {}, attempt {} of {} did not unstick the decoder: {}",
+                    cycle, CYCLES, attempt, ATTEMPTS, report
+                ),
+            }
         }
+        assert!(
+            unstuck,
+            "cycle {} of {}: the stall did not reach the slot's input in {} attempts",
+            cycle, CYCLES, ATTEMPTS
+        );
     }
 }
