@@ -787,7 +787,11 @@ impl LiveVideo {
                     if read.fitter.is_some() {
                         self.fitter = read.fitter;
                     }
-                    note_slow(&self.block_id, "replacing the GL blender or fitter", started);
+                    note_slow(
+                        &self.block_id,
+                        "replacing the GL blender or fitter",
+                        started,
+                    );
                     r.held = Some((read.outgoing, read.incoming));
                 }
             }
