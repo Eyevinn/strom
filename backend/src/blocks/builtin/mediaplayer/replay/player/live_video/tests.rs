@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::audio;
+use crate::blocks::builtin::mediaplayer::replay::player::video::Account;
 use crate::blocks::builtin::mediaplayer::replay::timeline::{
     get_or_create, parse_command, tick_rt, PlayerConfig, PlayerStats, Region, ReplayTimeline,
 };
@@ -85,6 +86,7 @@ fn edge(id: u8, at: i64) -> Edge {
             frames,
             recorded: vec![(0, audio::sample_of(20 * S))],
             layouts: BTreeMap::from([(first, caps)]),
+            account: None,
         },
         at,
     }
@@ -722,6 +724,131 @@ fn a_speed_ramp_reads_the_pictures_of_a_transition_once() {
     }
     assert_eq!(asked, 1, "reads");
     assert_eq!(video.shaper.joins.len(), 1, "not planned after the ramp");
+}
+
+/// A read for `request` whose pictures were thinned, with those of source
+/// `id` as the outgoing ones.
+fn thinned_read(request: &Request, id: u8) -> Read {
+    let need = &request.need;
+    let side = |id: u8, at: i64| {
+        let mut e = recorded(id, at, 10 * S, 10 * S);
+        e.pictures.account = Some(Arc::new(Account {
+            decoded: 4 * e.pictures.frames.len(),
+            kept: e.pictures.frames.len(),
+            bytes: 0,
+            decoders: 1,
+            held: Arc::default(),
+        }));
+        e
+    };
+    Read {
+        outgoing: side(id, need.end_tai),
+        incoming: side(2, need.next.start),
+        gl: None,
+        fitter: None,
+    }
+}
+
+/// The source of the outgoing pictures of each transition planned.
+fn planned_with(video: &LiveVideo) -> Vec<u8> {
+    video
+        .shaper
+        .joins
+        .iter()
+        .filter_map(|j| j.outgoing.pictures.frames.values().next())
+        .map(|b| source_frame(b).0)
+        .collect()
+}
+
+/// A speed change after the pictures were asked for: the read at the new
+/// speed is waited for until the transition must be planned, and only without
+/// it are the pictures there planned with (#1879).
+#[test]
+fn a_speed_change_waits_for_the_pictures_read_at_the_new_speed() {
+    for answered in [true, false] {
+        let group = Group::new(25);
+        group.cue(json!({}));
+        group.cue_next(
+            10 * S,
+            2 * S,
+            json!({"video_transition": {"type": "mix", "duration_ms": 400}}),
+        );
+        group.cmd(10, json!({"cmd": "play"}));
+        let mut video = LiveVideo::default();
+        let mut asked = 0;
+        let mut second = None;
+        // The boundary is about tick 72, and the plan is due from tick 57.
+        for k in 10..=60 {
+            if k == 11 {
+                // The first pictures, read for 1x, are in on this tick.
+                group.cmd(11, json!({"cmd": "speed", "speed": 0.8}));
+            }
+            if k == 30 && answered {
+                let (tx, read): (mpsc::SyncSender<_>, _) = second.take().expect("not read again");
+                let _ = tx.send(Some(read));
+            }
+            let t = group.video_tick(k);
+            video.plan_ahead(
+                &t,
+                || Some("cam".into()),
+                |_, request| {
+                    asked += 1;
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    if asked == 1 {
+                        let _ = tx.send(Some(thinned_read(request, 1)));
+                    } else {
+                        second = Some((tx, thinned_read(request, 3)));
+                    }
+                    request.reading = Some(rx);
+                },
+            );
+            video.shaper.tick(&t);
+            if k < 30 {
+                assert!(planned_with(&video).is_empty(), "old pictures, tick {k}");
+            }
+        }
+        assert_eq!(asked, 2, "reads");
+        let want = if answered { 3 } else { 1 };
+        assert_eq!(planned_with(&video), [want], "answered: {answered}");
+    }
+}
+
+/// Thinned pictures are not read again while the speed changes, only once it
+/// is steady, and the transition is planned with that read (#1879).
+#[test]
+fn a_speed_ramp_reads_thinned_pictures_again_once_it_is_over() {
+    let group = Group::new(25);
+    group.cue(json!({}));
+    group.cue_next(
+        10 * S,
+        2 * S,
+        json!({"video_transition": {"type": "mix", "duration_ms": 400}}),
+    );
+    group.cmd(10, json!({"cmd": "play"}));
+    // 1x to 0.5x over ticks 10 to 35.
+    group.cmd(10, json!({"cmd": "ramp", "to": 0.5, "duration_ms": 1000}));
+    let mut video = LiveVideo::default();
+    let mut asked = 0;
+    for k in 10..60 {
+        let t = group.video_tick(k);
+        video.plan_ahead(
+            &t,
+            || Some("cam".into()),
+            |_, request| {
+                asked += 1;
+                let (tx, rx) = mpsc::sync_channel(1);
+                let id = if asked == 1 { 1 } else { 3 };
+                let _ = tx.send(Some(thinned_read(request, id)));
+                request.reading = Some(rx);
+            },
+        );
+        video.shaper.tick(&t);
+        if k <= 35 {
+            assert!(asked <= 1, "read again on the ramp, tick {k}");
+        }
+    }
+    assert_eq!(asked, 2, "reads");
+    assert_eq!(planned_with(&video), [3], "not planned with the new read");
 }
 
 #[test]
