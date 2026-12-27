@@ -921,6 +921,13 @@ pub async fn classic_take_of(r: &Running, index: usize, old: Colour, new: Colour
         "classic take in {}: {report:?}",
         std::thread::current().name().unwrap_or("?")
     );
+    let _ = writeln!(
+        std::io::stderr(),
+        "classic take timing in {}: {}",
+        std::thread::current().name().unwrap_or("?"),
+        strom::state::stinger_take_timing_for_tests(r.flow_id, &r.mixer())
+            .unwrap_or_else(|| "not recorded".to_string())
+    );
     assert_eq!(report.frames_expected, n);
     assert_frames_arrived(&report, n);
     // On the macOS runner the clip frame due at the cut point was counted

@@ -748,6 +748,36 @@ fn a_mix_between_picture_sizes_fits_the_incoming_picture() {
     }
 }
 
+/// The outgoing source changes size just past the clip's Out, inside what the
+/// transition reads. Each picture is fitted by its own size, and the output
+/// keeps the size the clip has. Fails when the size of the last segment read
+/// is taken for the outgoing clip's: the output changes on frame 25.
+#[test]
+fn a_size_change_inside_the_reach_is_fitted_picture_by_picture() {
+    let root = sized_sources();
+    let root = root.path();
+    // "a" from 2 s on: the blue 640x480 of "big".
+    std::fs::copy(root.join("big/seg_2.ts"), root.join("a/seg_2.ts")).unwrap();
+    let mix = r#", "video_transition": {"type": "mix", "duration_ms": 400}"#;
+    let mixed = sized_pair(root, "big", mix).frames;
+    assert_eq!(mixed.len(), 50);
+    let (red, blue) = (sample(&mixed[10], 120), sample(&mixed[40], 240));
+    assert!((red[1] - blue[1]).abs() > 100.0, "{red:?} {blue:?}");
+    for (k, frame) in mixed.iter().enumerate() {
+        let size = if k < 30 { (320, 240) } else { (640, 480) };
+        assert_eq!(picture_size(frame), size, "frame {k}");
+    }
+    for (k, frame) in mixed.iter().enumerate().take(30).skip(20) {
+        let t = (k - 19) as f64 / 11.0;
+        // From the boundary on, both clips are blue.
+        let from = if k < 25 { red } else { blue };
+        for row in [4, 120, 235] {
+            let what = format!("frame {k}, row {row}");
+            assert_shares(sample(frame, row), from, blue, t, &what);
+        }
+    }
+}
+
 /// A 16:9 picture into a 4:3 output is not stretched: 30 rows of black above
 /// and below it, mixed with the outgoing picture as the rest is.
 #[test]
