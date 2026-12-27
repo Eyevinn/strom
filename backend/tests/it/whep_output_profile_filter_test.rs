@@ -26,7 +26,7 @@ use crate::common;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -318,8 +318,106 @@ impl Viewer {
 }
 
 /// How long a viewer may take to get its first payloaded buffer. Returns as
-/// soon as one arrives, so only a failing run waits this long.
-const PAYLOAD_WAIT: Duration = Duration::from_secs(30);
+/// soon as one arrives, so only a failing run waits this long. It ends before
+/// the block's 30 s `CONNECT_TIMEOUT`, at which the unconnected-viewer reaper
+/// ends the session: no peer ever connects here. A failing run can then still
+/// read the session's payloader (#1890).
+const PAYLOAD_WAIT: Duration = Duration::from_secs(28);
+
+/// Buffers seen at one point in front of the viewer's payloader. Atomics only:
+/// the probe that fills it runs per buffer.
+struct BufferCount {
+    buffers: AtomicUsize,
+    keyframes: AtomicUsize,
+    discont: AtomicUsize,
+    /// When the first buffer passed, in ns since the helper's start;
+    /// `u64::MAX` until then.
+    first_ns: AtomicU64,
+}
+
+impl BufferCount {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            buffers: AtomicUsize::new(0),
+            keyframes: AtomicUsize::new(0),
+            discont: AtomicUsize::new(0),
+            first_ns: AtomicU64::new(u64::MAX),
+        })
+    }
+
+    /// Count the buffers that pass `pad`.
+    fn watch(self: &Arc<Self>, pad: &gst::Pad, t0: Instant) {
+        let count = self.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(gst::PadProbeData::Buffer(buffer)) = info.data.as_ref() {
+                let flags = buffer.flags();
+                count.buffers.fetch_add(1, Ordering::Relaxed);
+                if !flags.contains(gst::BufferFlags::DELTA_UNIT) {
+                    count.keyframes.fetch_add(1, Ordering::Relaxed);
+                }
+                if flags.contains(gst::BufferFlags::DISCONT) {
+                    count.discont.fetch_add(1, Ordering::Relaxed);
+                }
+                if count.first_ns.load(Ordering::Relaxed) == u64::MAX {
+                    let now = t0.elapsed().as_nanos() as u64;
+                    count.first_ns.store(now, Ordering::Relaxed);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+
+    fn describe(&self) -> String {
+        let first = match self.first_ns.load(Ordering::Relaxed) {
+            u64::MAX => "never".to_string(),
+            ns => format!("+{:.3?}", Duration::from_nanos(ns)),
+        };
+        format!(
+            "{} buffers ({} keyframes, {} with DISCONT), first at {}",
+            self.buffers.load(Ordering::Relaxed),
+            self.keyframes.load(Ordering::Relaxed),
+            self.discont.load(Ordering::Relaxed),
+            first
+        )
+    }
+}
+
+/// The payloader's caps and its session pipeline's state, for a failing run.
+fn describe_payloader(payloader: Option<gst::Element>) -> String {
+    let Some(payloader) = payloader else {
+        return "no viewer payloader left to read (none created, or its session \
+                pipeline is gone)"
+            .to_string();
+    };
+    let caps = |pad: &str| {
+        payloader
+            .static_pad(pad)
+            .and_then(|pad| pad.current_caps())
+            .map(|caps| caps.to_string())
+    };
+    let pipeline = payloader
+        .parent()
+        .and_then(|parent| parent.downcast::<gst::Pipeline>().ok());
+    let state = match pipeline {
+        Some(pipeline) => {
+            let (_, current, pending) = pipeline.state(gst::ClockTime::ZERO);
+            format!(
+                "{} state {:?} pending {:?}",
+                pipeline.name(),
+                current,
+                pending
+            )
+        }
+        None => "none".to_string(),
+    };
+    format!(
+        "payloader {}: sink caps {:?}, src caps {:?}, session pipeline: {}",
+        payloader.name(),
+        caps("sink"),
+        caps("src"),
+        state
+    )
+}
 
 /// What reaches the WHEP Output block's video input.
 enum Input<'a> {
@@ -431,6 +529,16 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
 
     // Count what the viewer's payloader emits. A buffer out of the payloader
     // means the chain in front of it negotiated.
+    //
+    // For a run where none comes out, also count what goes in, on both sides
+    // of the block's keyframe gate (#1890). The gate is a probe on the
+    // payloader's sink pad, added by a handler connected before this one, so a
+    // probe added here to that pad sees only what the gate passed. The pad
+    // linked to it sees every buffer, the dropped ones too.
+    let t0 = Instant::now();
+    let before_gate = BufferCount::new();
+    let past_gate = BufferCount::new();
+    let before_gate_watched = Arc::new(AtomicBool::new(false));
     let payloaded = Arc::new(AtomicUsize::new(0));
     let payloaders = Arc::new(Mutex::new(Vec::<gst::glib::WeakRef<gst::Element>>::new()));
     let problems = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -438,11 +546,21 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
     {
         let payloaded = payloaded.clone();
         let payloaders = payloaders.clone();
+        let before_gate = before_gate.clone();
+        let past_gate = past_gate.clone();
+        let before_gate_watched = before_gate_watched.clone();
         sink.connect("payloader-setup", false, move |values| {
             let consumer_id = values[1].get::<String>().unwrap_or_default();
             let payloader = values[3].get::<gst::Element>().expect("payloader");
             if consumer_id != "discovery" {
                 payloaders.lock().unwrap().push(payloader.downgrade());
+                if let Some(input) = payloader.static_pad("sink") {
+                    past_gate.watch(&input, t0);
+                    if let Some(upstream) = input.peer() {
+                        before_gate.watch(&upstream, t0);
+                        before_gate_watched.store(true, Ordering::SeqCst);
+                    }
+                }
                 let payloaded = payloaded.clone();
                 payloader
                     .static_pad("src")
@@ -463,7 +581,6 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
     // teardown is told apart from one removed while the test still waits (#1500).
     let tearing_down = Arc::new(AtomicBool::new(false));
     let removed_early = Arc::new(AtomicBool::new(false));
-    let t0 = Instant::now();
     {
         let problems = problems.clone();
         let tearing_down = tearing_down.clone();
@@ -542,6 +659,33 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
             current,
             pending
         ));
+        let payloader = payloaders
+            .lock()
+            .unwrap()
+            .first()
+            .and_then(|payloader| payloader.upgrade());
+        // Read before `problems` is locked: the signal handlers lock it too.
+        let payloader_line = describe_payloader(payloader);
+        let mut problems = problems.lock().unwrap();
+        problems.push(format!(
+            "into the payloader, before the keyframe gate (watched: {}): {}",
+            before_gate_watched.load(Ordering::SeqCst),
+            before_gate.describe()
+        ));
+        problems.push(format!(
+            "into the payloader, past the keyframe gate: {}",
+            past_gate.describe()
+        ));
+        problems.push(payloader_line);
+        // webrtcsink's bus sync handler on the session pipeline drops every
+        // message, so its errors and warnings cannot be read from that bus.
+        problems.push(
+            "session bus not readable here; webrtcsink ends a session on an error \
+             (a removal while the test was still waiting). A removal about 30 s \
+             after the answer is the unconnected-viewer reaper's (CONNECT_TIMEOUT), \
+             not a cause"
+                .to_string(),
+        );
     }
 
     let payloader_caps = payloaders
