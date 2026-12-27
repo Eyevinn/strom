@@ -2,8 +2,8 @@
 //! memory: `glvideomixerelement` puts the incoming picture over the outgoing
 //! one (its share is the pad's alpha, a wipe's edge a shader's), and a
 //! `glshader` behind it takes the result towards a colour. The output is in
-//! the memory the input was in. CUDA frames enter GL through `cudadownload`
-//! and leave it through `cudaupload`, both CUDA-GL interop.
+//! the memory the input was in. CUDA frames enter GL through `cudadownload !
+//! glupload` and leave it through `cudaupload`.
 //!
 //! One pipeline for the length of an export or a playing player, fed one pair
 //! of pictures at a time and drained of one picture for each.
@@ -32,8 +32,11 @@ fn transfer(memory: FrameMemory) -> (&'static str, &'static str) {
     match memory {
         FrameMemory::System => ("glupload", "gldownload ! video/x-raw,format=NV12"),
         FrameMemory::Gl => ("glupload", "identity"),
+        // What `cudadownload` puts out need not be GL memory, whatever the
+        // caps say, and a GL filter takes nothing else (#1846). `glupload`
+        // goes between, as on a flow's GL inputs (`gst::gl_input_front`).
         FrameMemory::Cuda => (
-            "cudadownload ! video/x-raw(memory:GLMemory)",
+            "cudadownload ! glupload",
             "cudaupload ! video/x-raw(memory:CUDAMemory),format=NV12",
         ),
     }
@@ -45,6 +48,38 @@ fn colorimetry_field(caps: &gst::Caps) -> String {
         .and_then(|s| s.get::<&str>("colorimetry").ok())
         .map(|c| format!(",colorimetry=(string){c}"))
         .unwrap_or_default()
+}
+
+/// The blend pipeline for pictures in `memory`. `colorimetry` is the output's,
+/// from [`colorimetry_field`].
+fn blend_launch(memory: FrameMemory, colorimetry: &str) -> String {
+    let (upload, download) = transfer(memory);
+    format!(
+        "appsrc name=a format=time ! {upload} ! glcolorconvert name=convert_a ! \
+         {GL},format=RGBA ! mix.sink_0 \
+         appsrc name=b format=time ! {upload} ! glcolorconvert name=convert_b ! \
+         {GL},format=RGBA ! \
+         glshader name=wipe ! mix.sink_1 \
+         glvideomixerelement name=mix ! {GL},format=RGBA ! glshader name=tint ! \
+         glcolorconvert name=convert_out ! {GL},format=NV12{colorimetry} ! {download} ! \
+         appsink name=out sync=false"
+    )
+}
+
+/// The fit pipeline for pictures in `memory`, into `width` x `height`.
+/// `colorimetry` is as for [`blend_launch`].
+fn fit_launch(memory: FrameMemory, colorimetry: &str, width: u32, height: u32) -> String {
+    let (upload, download) = transfer(memory);
+    // Square pixels inside: the fitted area already counts the pixel aspect
+    // ratios, and the mixer would apply them again.
+    format!(
+        "appsrc name=a format=time ! {upload} ! glcolorconvert name=convert_in ! \
+         {GL},format=RGBA ! mix.sink_0 \
+         glvideomixerelement name=mix background=black ! \
+         {GL},format=RGBA,width={width},height={height},pixel-aspect-ratio=1/1 ! \
+         glcolorconvert name=convert_out ! {GL},format=NV12{colorimetry} ! {download} ! \
+         appsink name=out sync=false"
+    )
 }
 
 fn parse(launch: &str) -> Result<gst::Pipeline, String> {
@@ -157,19 +192,8 @@ impl GlBlender {
         flow_element: Option<&gst::Element>,
         threads: &PipelineThreads,
     ) -> Result<Self, String> {
-        let (upload, download) = transfer(memory);
         // The output keeps the input's colorimetry.
-        let colorimetry = colorimetry_field(caps);
-        let launch = format!(
-            "appsrc name=a format=time ! {upload} ! glcolorconvert name=convert_a ! \
-             {GL},format=RGBA ! mix.sink_0 \
-             appsrc name=b format=time ! {upload} ! glcolorconvert name=convert_b ! \
-             {GL},format=RGBA ! \
-             glshader name=wipe ! mix.sink_1 \
-             glvideomixerelement name=mix ! {GL},format=RGBA ! glshader name=tint ! \
-             glcolorconvert name=convert_out ! {GL},format=NV12{colorimetry} ! {download} ! \
-             appsink name=out sync=false"
-        );
+        let launch = blend_launch(memory, &colorimetry_field(caps));
         let pipeline = parse(&launch)?;
         let sources = [source(&pipeline, "a")?, source(&pipeline, "b")?];
         let mut caps_in = caps.clone();
@@ -274,18 +298,11 @@ impl GlFitter {
         };
         let (from_info, to_info) = (info(from)?, info(to)?);
         let rect = video_blend::fitted_rect(&from_info, &to_info);
-        let (upload, download) = transfer(memory);
-        let colorimetry = colorimetry_field(to);
-        let (width, height) = (to_info.width(), to_info.height());
-        // Square pixels inside: the fitted area already counts the pixel
-        // aspect ratios, and the mixer would apply them again.
-        let launch = format!(
-            "appsrc name=a format=time ! {upload} ! glcolorconvert name=convert_in ! \
-             {GL},format=RGBA ! mix.sink_0 \
-             glvideomixerelement name=mix background=black ! \
-             {GL},format=RGBA,width={width},height={height},pixel-aspect-ratio=1/1 ! \
-             glcolorconvert name=convert_out ! {GL},format=NV12{colorimetry} ! {download} ! \
-             appsink name=out sync=false"
+        let launch = fit_launch(
+            memory,
+            &colorimetry_field(to),
+            to_info.width(),
+            to_info.height(),
         );
         let pipeline = parse(&launch)?;
         let appsrc = source(&pipeline, "a")?;
@@ -384,6 +401,24 @@ mod tests {
             return false;
         }
         true
+    }
+
+    /// CUDA frames reach the first GL converter of each input, of the blend
+    /// and of the fit, through `glupload` (#1846). Reads the descriptions
+    /// only: CI has no nvcodec.
+    #[test]
+    fn cuda_frames_enter_gl_through_glupload() {
+        let blend = blend_launch(FrameMemory::Cuda, "");
+        let fit = fit_launch(FrameMemory::Cuda, "", 64, 64);
+        for (launch, inputs) in [(blend, 2), (fit, 1)] {
+            let chains: Vec<&str> = launch.split("appsrc ").skip(1).collect();
+            assert_eq!(chains.len(), inputs, "{launch}");
+            for chain in chains {
+                let route: Vec<&str> = chain.split(" ! ").skip(1).take(3).collect();
+                assert_eq!(route[..2], ["cudadownload", "glupload"], "{launch}");
+                assert!(route[2].starts_with("glcolorconvert "), "{launch}");
+            }
+        }
     }
 
     /// A failure names the element that posted the error and keeps its debug
