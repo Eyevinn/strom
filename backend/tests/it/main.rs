@@ -24,6 +24,8 @@ pub mod stinger;
 
 pub mod aac_delay_outputs_test;
 pub mod aac_delay_srt_output_test;
+#[cfg(unix)]
+pub mod abort_trace_test;
 pub mod aes67_buffersplit_queue_test;
 pub mod api_not_found_test;
 pub mod audio_mixer_output_containment_test;
@@ -80,6 +82,7 @@ pub mod media_player_stop_test;
 pub mod media_player_unwired_output_test;
 pub mod media_upload_test;
 pub mod mediaplayer_gl_context_test;
+pub mod mkv_blocks;
 pub mod mpegtssrt_absent_caller_test;
 pub mod mpegtssrt_arrival_retiming_test;
 pub mod mpegtssrt_input_audio_pid_order_test;

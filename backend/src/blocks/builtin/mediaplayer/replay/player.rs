@@ -71,6 +71,7 @@ use tracing::{debug, info, warn};
 
 mod lane;
 mod live_transitions;
+mod live_video;
 mod transitions;
 mod video;
 
@@ -1139,6 +1140,9 @@ impl ReplayPlayer {
         let mut video_info = gst_video::VideoInfo::from_caps(&caps).ok();
         appsrc.set_caps(Some(&caps));
         let mut out_caps = caps.clone();
+        // The layout of the clip's own picture: the output's, except during
+        // a transition between two picture sizes.
+        let mut clip_caps = caps.clone();
         info!(
             "Replay {}: output running, source {}/{} fps, caps {}",
             self.block_id, grid.fps_n, grid.fps_d, caps
@@ -1154,6 +1158,7 @@ impl ReplayPlayer {
         let mut track_out = self.track_appsrcs.get().map(|a| TrackOutputs::new(a));
         // The clips' transitions and fades.
         let mut transitions = live_transitions::LiveTransitions::default();
+        let mut picture = live_video::LiveVideo::default();
 
         // Output tick period.
         let fd = 1e9 * od_ as f64 / on as f64;
@@ -1365,22 +1370,48 @@ impl ReplayPlayer {
                 }
             }
             if let Some((shown_tai, b)) = &last {
+                if let Some(c) = last_caps.as_ref().filter(|c| **c != clip_caps) {
+                    video_info = gst_video::VideoInfo::from_caps(c).ok();
+                    clip_caps = c.clone();
+                }
+                // The transition or fade of this tick, if any, and the layout
+                // its picture is in. `last` keeps the clip's own picture.
+                let line = want_group.zip(self.timeline.audio_line(rt));
+                let (b, layout) = match line {
+                    Some((tai, line)) => picture.apply(
+                        &self,
+                        &live_video::VideoTick {
+                            rt,
+                            rate: (on, od_),
+                            tai,
+                            speed,
+                            seq: item,
+                            switching,
+                            has_picture: hit.is_some(),
+                            line,
+                        },
+                        b,
+                        &clip_caps,
+                        &out_caps,
+                    ),
+                    None => {
+                        picture = Default::default();
+                        (b.clone(), in_layout(&out_caps, &clip_caps, (on, od_)))
+                    }
+                };
                 // The source shown is of another size than the output so far
-                // (a switch between cameras of different sizes): the output
-                // goes on in the new layout from this picture.
-                if let Some(lc) = last_caps.as_ref().filter(|lc| !same_layout(&out_caps, lc)) {
-                    let mut next = lc.clone();
-                    next.make_mut()
-                        .set("framerate", gst::Fraction::new(on as i32, od_ as i32));
+                // (a switch between cameras, or a queued clip of another
+                // size): the output goes on in the new layout from this
+                // picture, or after the transition that fits the two.
+                if !same_layout(&out_caps, &layout) {
                     info!(
                         "Replay {}: output changes layout, {} -> {}",
-                        self.block_id, out_caps, next
+                        self.block_id, out_caps, layout
                     );
-                    appsrc.set_caps(Some(&next));
-                    video_info = gst_video::VideoInfo::from_caps(&next).ok();
-                    out_caps = next;
+                    appsrc.set_caps(Some(&layout));
+                    out_caps = layout;
                 }
-                let out = out_buffer(b, rt, fd as i64, *shown_tai, &grid, &tai_caps);
+                let out = out_buffer(&b, rt, fd as i64, *shown_tai, &grid, &tai_caps);
                 let pushed = appsrc.push_buffer(out);
                 if let Some(t) = hit {
                     self.timeline.note_pushed(rt, t.saturating_add(offset));
@@ -1500,6 +1531,9 @@ impl ReplayPlayer {
         let mut video_info = gst_video::VideoInfo::from_caps(&caps).ok();
         appsrc()?.set_caps(Some(&caps));
         let mut out_caps = caps.clone();
+        // The layout of the clip's own picture: the output's, except during
+        // a transition between two picture sizes.
+        let mut clip_caps = caps.clone();
         // The audio output, if the block has one: one buffer per tick, the
         // sample clock running on across the clips.
         let mut audio_out = self.audio_appsrc.get().and_then(|w| w.upgrade()).map(|a| {
@@ -1634,7 +1668,8 @@ impl ReplayPlayer {
                 }
                 // A clip from a source of another size (`layout_changes`
                 // on; off, the preflight refused it): the output goes on in
-                // the new layout from this picture, as in playback.
+                // the new layout from this picture, as in playback, or after
+                // the transition that fits the two.
                 let shown_caps = {
                     let cur = self.current();
                     let d = lock(&cur.decoded);
@@ -1643,21 +1678,25 @@ impl ReplayPlayer {
                     d.caps_at(ft)
                         .or_else(|| (!repeat).then(|| lock(&cur.caps).clone()).flatten())
                 };
+                if let Some(c) = shown_caps.filter(|c| *c != clip_caps) {
+                    video_info = gst_video::VideoInfo::from_caps(&c).ok();
+                    clip_caps = c;
+                }
+                let wanted = picture.layout(k).unwrap_or(&clip_caps);
                 let mut changed: Option<gst::Caps> = None;
-                if let Some(lc) = shown_caps.filter(|lc| !same_layout(&out_caps, lc)) {
-                    let mut next = lc;
+                if !same_layout(&out_caps, wanted) {
+                    let mut next = wanted.clone();
                     next.make_mut()
                         .set("framerate", gst::Fraction::new(on as i32, od as i32));
                     info!(
                         "Replay {}: output changes layout, {} -> {}",
                         self.block_id, out_caps, next
                     );
-                    video_info = gst_video::VideoInfo::from_caps(&next).ok();
                     out_caps = next.clone();
                     changed = Some(next);
                 }
                 // The transition or fade of this output frame, if any.
-                let b = picture.apply(self, k, &b, &out_caps)?;
+                let b = picture.apply(self, k, &b, &clip_caps, &out_caps)?;
                 let out = out_buffer(&b, rt, duration, ft, &grid, &tai_caps);
                 // Blocks while downstream is full: the backpressure that
                 // paces the export. The new caps travel with the first
@@ -2075,6 +2114,18 @@ fn same_layout(a: &gst::Caps, b: &gst::Caps) -> bool {
         }
         _ => a == b,
     }
+}
+
+/// The caps of an output of `rate` in the layout of `wanted`: `out`, the
+/// output's caps so far, when it has that layout already.
+fn in_layout(out: &gst::Caps, wanted: &gst::Caps, (num, den): (u32, u32)) -> gst::Caps {
+    if same_layout(out, wanted) {
+        return out.clone();
+    }
+    let mut next = wanted.clone();
+    next.make_mut()
+        .set("framerate", gst::Fraction::new(num as i32, den as i32));
+    next
 }
 
 /// Whether a frame captured at `captured` (TAI) with period `period` is the

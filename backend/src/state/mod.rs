@@ -56,7 +56,7 @@ pub use crate::gst::pipeline::effects::stinger::fail_stinger_programming_for_tes
 #[doc(hidden)]
 pub use stinger::{
     hold_page_triggers_for_tests, hold_takes_for_tests, page_triggers_held_for_tests,
-    takes_held_for_tests,
+    stinger_take_timing_for_tests, takes_held_for_tests,
 };
 
 /// Shared application state.

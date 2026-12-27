@@ -3,6 +3,7 @@
 //! cue, live and ramp).
 
 use super::super::grid::FrameGrid;
+use super::super::video_transition::ClipFade;
 use super::{
     clip_fade_ms, clip_track_mask, covering_frame_start, eval, frame_centre, frame_in, lock,
     ms_to_ns, nearest_frame_start, ramp_view, Anchor, Applied, Bounds, Clip, EndAction, Ramp,
@@ -12,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 use strom_types::replay::{
     ReplayCause, ReplayErrorCode, ReplayEventKind, ReplayMark, ReplayMarkAngle, ReplayTarget,
-    MAX_CLIENT_REF_LEN, MAX_LIVE_MARGIN_SET_MS, MAX_MARK_LABEL_LEN,
+    ReplayVideoFade, MAX_CLIENT_REF_LEN, MAX_LIVE_MARGIN_SET_MS, MAX_MARK_LABEL_LEN,
 };
 use strom_types::tai::{parse_utc, utc_to_tai_ns};
 
@@ -475,6 +476,8 @@ impl ReplayTimeline {
                         let tracks = held.and_then(|h| h.tracks);
                         let (fade_in_ms, fade_out_ms) =
                             held.map_or((0, 0), |h| (h.fade_in_ms, h.fade_out_ms));
+                        let video_fade_in = held.and_then(|h| h.video_fade_in);
+                        let video_fade_out = held.and_then(|h| h.video_fade_out);
                         let r = if forward {
                             if until <= cur {
                                 return Err(conflict("play: until is not ahead of the cursor"));
@@ -487,6 +490,8 @@ impl ReplayTimeline {
                                 tracks,
                                 fade_in_ms,
                                 fade_out_ms,
+                                video_fade_in,
+                                video_fade_out,
                             }
                         } else {
                             if until >= cur {
@@ -500,6 +505,8 @@ impl ReplayTimeline {
                                 tracks,
                                 fade_in_ms,
                                 fade_out_ms,
+                                video_fade_in,
+                                video_fade_out,
                             }
                         };
                         if r.start >= b.end || r.end <= b.start {
@@ -547,6 +554,8 @@ impl ReplayTimeline {
                                     tracks: next.tracks,
                                     fade_in_ms: 0,
                                     fade_out_ms: next.fade_out_ms,
+                                    video_fade_in: None,
+                                    video_fade_out: next.video_fade_out,
                                 };
                                 let from = next.start.clamp(clamp.start, clamp.end - 1);
                                 started = Some((next, waiting));
@@ -590,11 +599,18 @@ impl ReplayTimeline {
                 audio_tracks,
                 fade_in_ms,
                 fade_out_ms,
+                video_fade_in,
+                video_fade_out,
                 ..
             } => {
                 let tracks = clip_track_mask("cue", audio_tracks.as_deref())?;
                 let fade_in_ms = clip_fade_ms("cue", "fade_in_ms", *fade_in_ms)?;
                 let fade_out_ms = clip_fade_ms("cue", "fade_out_ms", *fade_out_ms)?;
+                let video = |f: Option<&ReplayVideoFade>, name: &str| {
+                    ClipFade::checked(f, name).map_err(|e| invalid(format!("cue: {}", e)))
+                };
+                let video_fade_in = video(video_fade_in.as_ref(), "video_fade_in")?;
+                let video_fade_out = video(video_fade_out.as_ref(), "video_fade_out")?;
                 let start = resolve(in_point, "cue in")?;
                 let end = resolve(out, "cue out")?;
                 if end <= start {
@@ -611,6 +627,8 @@ impl ReplayTimeline {
                     tracks,
                     fade_in_ms,
                     fade_out_ms,
+                    video_fade_in,
+                    video_fade_out,
                 };
                 (r.start, 0.0, Cue::Set(r))
             }
@@ -762,6 +780,8 @@ impl ReplayTimeline {
                 audio_tracks: None,
                 fade_in_ms: None,
                 fade_out_ms: None,
+                video_fade_in: None,
+                video_fade_out: None,
             },
             rt,
         )?;
