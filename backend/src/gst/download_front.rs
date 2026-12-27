@@ -20,6 +20,8 @@
 //!   format the encoder takes. For a consumer whose output is 8-bit 4:2:0
 //!   anyway ([`convert_front_subsampled`]), 8-bit RGB in GL memory is made
 //!   NV12 on the GPU first, so less is downloaded;
+//! * with `STROM_GL_TO_VA` on, GL memory into a consumer that takes VA memory
+//!   goes through [`Adapter::GlToVa`] instead, and stays on the GPU;
 //! * memory nothing here downloads, a download that is not installed, or
 //!   encoded video, fail the flow with an element error that names what
 //!   arrived, the consumer, and what is missing.

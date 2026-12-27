@@ -766,11 +766,7 @@ fn set_encoder_properties(
         // - vbv-buffer-size (kbits): one VBV window of target bitrate,
         //   bounding how large any single frame can get
         let limits = BurstLimits::for_bitrate_kbps(bitrate);
-        if encoder.has_property("max-bitrate") {
-            let max_bitrate =
-                clamp_to_property_range(encoder, "max-bitrate", limits.peak_bits_per_sec / 1000);
-            set_encoder_property(encoder, "max-bitrate", &max_bitrate.to_string())?;
-        }
+        set_peak_bitrate_cap(encoder, limits)?;
         if encoder.has_property("vbv-buffer-size") {
             let vbv_size =
                 clamp_to_property_range(encoder, "vbv-buffer-size", limits.vbv_bits / 1000);
@@ -803,11 +799,20 @@ fn set_encoder_properties(
             let value = if low_latency { "true" } else { "false" };
             set_encoder_property(encoder, "low-latency", value)?;
         }
+        // QSV: `max-bitrate` is 0 unless set, which leaves VBR peaks
+        // uncapped (#1902). Same peak as NVENC.
+        set_peak_bitrate_cap(encoder, BurstLimits::for_bitrate_kbps(bitrate))?;
         set_listed_rate_control(encoder, encoder_name, rate_control)?;
     } else if encoder_name.starts_with("va") {
         // VA-API: bitrate in kbps. The keyframe interval goes to `key-int-max`
         // below, as for every encoder that names it so.
         set_encoder_property(encoder, "bitrate", &bitrate_str)?;
+        // VA-API: the same 1-7 `target-usage` scale as QSV (#1903). Not every
+        // va encoder has it.
+        if encoder.has_property("target-usage") {
+            let target_usage = map_quality_preset_qsv(quality_preset);
+            set_encoder_property(encoder, "target-usage", &target_usage.to_string())?;
+        }
         set_listed_rate_control(encoder, encoder_name, rate_control)?;
     } else if encoder_name.starts_with("amf") {
         // AMD AMF: bitrate in kbps
@@ -1157,6 +1162,21 @@ impl BurstLimits {
             vbv_bits: bits_per_sec * BURST_VBV_WINDOW_MS / 1000,
         }
     }
+}
+
+/// Write the VBR peak of `limits` to `max-bitrate` (kbit/s), where the element
+/// has that property. The peak is derived from `bitrate`, so it is clamped to
+/// the property's range rather than refused.
+fn set_peak_bitrate_cap(
+    encoder: &gst::Element,
+    limits: BurstLimits,
+) -> Result<(), BlockBuildError> {
+    if encoder.has_property("max-bitrate") {
+        let max_bitrate =
+            clamp_to_property_range(encoder, "max-bitrate", limits.peak_bits_per_sec / 1000);
+        set_encoder_property(encoder, "max-bitrate", &max_bitrate.to_string())?;
+    }
+    Ok(())
 }
 
 /// The encoded media type `codec` produces, as it appears in an encoder's

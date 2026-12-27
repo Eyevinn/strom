@@ -24,6 +24,7 @@
 //! | [`Consumer::Exactly`] | as above, in a pixel format the download does not take | [`Refusal::NotDownloadable`] |
 //! | [`Consumer::Exactly`] | raw video in any other memory the consumer's caps leave out | [`Refusal::UnsupportedMemory`] |
 //! | [`Consumer::Exactly`] | anything but raw video, which the consumer's caps leave out | [`Refusal::NotRawVideo`] |
+//! | [`Consumer::Exactly`] or [`Consumer::ExactlySubsampled`] | raw video in GL memory only, consumer takes VA memory and no GL memory, [`GL_TO_VA_ENV`] on, GStreamer 1.24 or later, `glshader` takes it and `vapostproc` bridges DMABuf to the consumer's VA memory | [`Adapter::GlToVa`] in place of what the other rows give |
 //! | [`Consumer::ExactlySubsampled`] | 8-bit RGB in GL memory only, even width and height, which [`Consumer::Exactly`] would download, GStreamer 1.24 or later | [`Adapter::GlToNv12`], [`Adapter::GlDownload`], [`Adapter::SystemMemoryPin`] |
 //! | [`Consumer::ExactlySubsampled`] | anything else | as [`Consumer::Exactly`] |
 //! | [`Consumer::SystemMemory`] | raw video in system memory | none |
@@ -61,6 +62,9 @@ use gstreamer_video as gst_video;
 
 mod adapter;
 pub use adapter::*;
+mod gl_to_va;
+use gl_to_va::VaBridge;
+pub use gl_to_va::*;
 
 #[cfg(test)]
 mod tests;
@@ -176,16 +180,38 @@ pub fn decide(
     consumer: Consumer<'_>,
     available: impl Fn(&str) -> bool,
 ) -> Result<Vec<Adapter>, Refusal> {
-    decide_with(producer, consumer, available, &|adapter| {
-        adapter.sink_template().cloned()
-    })
+    decide_with_gl_to_va(
+        producer,
+        consumer,
+        available,
+        &|adapter| adapter.sink_template().cloned(),
+        &VaBridge::from_process(),
+    )
+}
+
+/// [`decide_with`], with [`Adapter::GlToVa`] put in place of its answer where
+/// `bridge` picks it.
+fn decide_with_gl_to_va(
+    producer: &gst::CapsRef,
+    consumer: Consumer<'_>,
+    available: impl Fn(&str) -> bool,
+    templates: SinkTemplates<'_>,
+    bridge: &VaBridge,
+) -> Result<Vec<Adapter>, Refusal> {
+    if let Consumer::Exactly(takes) | Consumer::ExactlySubsampled(takes) = consumer {
+        if bridge.picks(producer, takes, &available, templates) {
+            return Ok(vec![Adapter::GlToVa]);
+        }
+    }
+    decide_with(producer, consumer, available, templates)
 }
 
 /// What an adapter's first element takes, in the adapter's own memory for a
 /// scaler: [`Adapter::sink_template`], or a stand-in in tests.
 type SinkTemplates<'a> = &'a dyn Fn(Adapter) -> Option<gst::Caps>;
 
-/// [`decide`], with the adapters' sink templates from `templates`.
+/// [`decide`] without the GL to VA bridge, with the adapters' sink templates
+/// from `templates`.
 fn decide_with(
     producer: &gst::CapsRef,
     consumer: Consumer<'_>,
