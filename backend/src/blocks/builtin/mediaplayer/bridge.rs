@@ -2178,17 +2178,48 @@ mod tests {
         .unwrap();
         *state.internal_pipeline.write().unwrap() = Some(internal.clone());
         state.set_playlist(vec![uri.clone(), uri]);
-        assert!(state.follow_main_clock(&internal));
-        internal.set_state(gst::State::Playing).unwrap();
+        // Start as the block does. One change straight to PLAYING races the
+        // source setting up: decodebin3's video branch then got FLUSHING and
+        // its pad never appeared, so the flow's sinks held the audio until the
+        // next file (#1874).
+        state.start_with_flow();
 
         std::thread::sleep(std::time::Duration::from_millis(1000));
         let switched_at = main.current_running_time().unwrap().nseconds() as i64;
         state.goto(1).unwrap();
+        let returned_at = main.current_running_time().unwrap().nseconds() as i64;
         std::thread::sleep(std::time::Duration::from_millis(1500));
         let _ = internal.set_state(gst::State::Null);
         let _ = main.set_state(gst::State::Null);
 
         let arrivals = arrivals.lock().unwrap().clone();
+        // What a failure needs to say: what each output got on either side
+        // of the switch, and every buffer that was late, with when.
+        let report = || {
+            const MS: i64 = 1_000_000;
+            let mut text = format!(
+                "switch from {} to {} ms, offset after it {:?} ms",
+                switched_at / MS,
+                returned_at / MS,
+                state.timing.sync_offset().map(|o| o / MS),
+            );
+            for kind in ["video", "audio"] {
+                let of_kind = || arrivals.iter().filter(|(k, _, _)| *k == kind);
+                text += &format!(
+                    "\n{}: {} buffers before the switch, {} after, first (pts, arrival) {:?} ms",
+                    kind,
+                    of_kind().filter(|(_, _, now)| *now <= switched_at).count(),
+                    of_kind().filter(|(_, _, now)| *now > switched_at).count(),
+                    of_kind().next().map(|(_, pts, now)| (pts / MS, now / MS)),
+                );
+            }
+            for (kind, pts, now) in &arrivals {
+                if now - pts > timing::LATE_RESYNC_NS {
+                    text += &format!("\nlate: {} pts {} arrived {}", kind, pts / MS, now / MS);
+                }
+            }
+            text
+        };
         for kind in ["video", "audio"] {
             let after = arrivals
                 .iter()
@@ -2199,10 +2230,11 @@ mod tests {
             let expected = if kind == "video" { 20 } else { 40 };
             assert!(
                 after >= expected,
-                "{:?}: only {} {} buffers in 1.5 s after the switch",
+                "{:?}: only {} {} buffers in 1.5 s after the switch\n{}",
                 decoder,
                 after,
-                kind
+                kind,
+                report()
             );
         }
         // What the bridge lets a buffer run late before it re-syncs, and a
@@ -2212,10 +2244,11 @@ mod tests {
         for (kind, pts, now) in &arrivals {
             assert!(
                 *pts >= now - SLACK_NS,
-                "{:?}: a {} buffer arrived {} ms after its time in the flow",
+                "{:?}: a {} buffer arrived {} ms after its time in the flow\n{}",
                 decoder,
                 kind,
-                (now - pts) / 1_000_000
+                (now - pts) / 1_000_000,
+                report()
             );
         }
     }
