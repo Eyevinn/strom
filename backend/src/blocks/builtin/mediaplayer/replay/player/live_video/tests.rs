@@ -59,6 +59,14 @@ fn item(kind: Type, seq: u64, speed: f64) -> Arc<QueueItem> {
     })
 }
 
+fn caps_of(format: gst_video::VideoFormat, width: u32, height: u32) -> gst::Caps {
+    gst_video::VideoInfo::builder(format, width, height)
+        .build()
+        .unwrap()
+        .to_caps()
+        .unwrap()
+}
+
 /// Pictures of source `id` around `at`.
 fn edge(id: u8, at: i64) -> Edge {
     gst::init().unwrap();
@@ -70,16 +78,13 @@ fn edge(id: u8, at: i64) -> Edge {
             )
         })
         .collect();
-    let caps = gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, 16, 8)
-        .build()
-        .unwrap()
-        .to_caps()
-        .unwrap();
+    let caps = caps_of(gst_video::VideoFormat::Nv12, 16, 8);
+    let first = (at / FRAME - 30) * FRAME;
     Edge {
         pictures: Pictures {
             frames,
             recorded: vec![(0, audio::sample_of(20 * S))],
-            caps: Some(caps),
+            layouts: BTreeMap::from([(first, caps)]),
         },
         at,
     }
@@ -366,6 +371,52 @@ fn the_colour_of_a_fade_out_is_held_at_the_out() {
     );
 }
 
+/// Between two picture sizes the outgoing one is held until the transition
+/// has ended. A picture of another format is a cut, also one that only the
+/// outgoing clip has past its out, after pictures that fit.
+#[test]
+fn a_transition_holds_the_outgoing_size_and_another_format_is_a_cut() {
+    use gst_video::VideoFormat::{Nv12, I420};
+    gst::init().unwrap();
+    let small = caps_of(Nv12, 16, 8);
+    let big = caps_of(Nv12, 32, 16);
+    let other_format = caps_of(I420, 32, 16);
+    // Plan with `past_out` for the outgoing pictures from its out on and
+    // `incoming` for the incoming ones.
+    let planned = |past_out: &gst::Caps, incoming: &gst::Caps| {
+        let mut play = Play::new(Type::Mix, 25, 1.0);
+        let t = play.tick(-3, 0);
+        let need = play.shaper.need(&t).unwrap();
+        let mut a = edge(1, need.end_tai);
+        a.pictures.layouts.insert(a.at, past_out.clone());
+        let mut b = edge(2, need.next.start);
+        for caps in b.pictures.layouts.values_mut() {
+            *caps = incoming.clone();
+        }
+        play.shaper.plan(&t, &need, &a, &b);
+        play
+    };
+    let mut play = planned(&small, &big);
+    let t = play.tick(-3, 0);
+    let shape = play.shaper.tick(&t);
+    assert!(shape.op.blend.is_some());
+    assert_eq!(shape.held, Some(small.clone()));
+    assert_eq!(shape.other_caps, Some(big.clone()));
+    let held: Vec<bool> = (-2..=10)
+        .map(|n| {
+            let t = play.tick(n, 0);
+            play.shaper.tick(&t).held.is_some()
+        })
+        .collect();
+    // From frame -2: still held after the boundary, let go after the end.
+    assert!(held[..4].iter().all(|h| *h), "{held:?}");
+    assert!(!held[12], "{held:?}");
+    for (past_out, incoming) in [(&small, &other_format), (&other_format, &small)] {
+        let play = planned(past_out, incoming);
+        assert!(play.shaper.joins.is_empty(), "{past_out} {incoming}");
+    }
+}
+
 #[test]
 fn features_list_video_transitions() {
     assert!(REPLAY_FEATURES.contains(&"video_transitions"));
@@ -635,6 +686,7 @@ fn answer(request: &mut Request) {
         outgoing: recorded(1, need.end_tai, 10 * S, 10 * S),
         incoming: recorded(2, need.next.start, 10 * S, 10 * S),
         gl: None,
+        fitter: None,
     }));
     request.reading = Some(rx);
 }

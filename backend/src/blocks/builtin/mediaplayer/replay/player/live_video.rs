@@ -8,15 +8,19 @@
 //!
 //! The pictures the player does not show by itself (the incoming clip's before
 //! its In, the outgoing one's after its Out) are decoded ahead of the boundary
-//! on a thread of its own, where the GL blender is also made for pictures in
-//! device memory. A transition is shortened when they come late, and is a cut
+//! on a thread of its own, where the GL blender and fitter are also made for
+//! pictures in device memory. A transition is shortened when they come late, and is a cut
 //! when they do not come at all.
+//!
+//! Where the two clips differ in picture size only, the output stays in the
+//! outgoing clip's layout for the whole transition and the incoming pictures
+//! are fitted into it, as in an export.
 
 use super::transitions::clip_ticks;
-use super::video::{blend_pictures, caps_memory, Pictures};
+use super::video::{blend_pictures, caps_memory, fit_picture, fits_into, Pictures};
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::timeline::{AudioLine, EndAction, QueueItem};
-use crate::blocks::builtin::mediaplayer::replay::video_gl::GlBlender;
+use crate::blocks::builtin::mediaplayer::replay::video_gl::{GlBlender, GlFitter};
 use crate::blocks::builtin::mediaplayer::replay::video_transition::{
     frames_of_ms, Blend, Composite, Room, VideoFade, Window,
 };
@@ -110,6 +114,9 @@ struct Join {
     phase: f64,
     outgoing: Edge,
     incoming: Edge,
+    /// The outgoing clip's layout on the first frame of the window, which the
+    /// output keeps for the whole window.
+    held: gst::Caps,
     /// The frame of the latest tick, and that tick.
     frame: i64,
     seen: (i64, i64),
@@ -167,16 +174,40 @@ impl Join {
         self.frame < self.window.end
     }
 
-    /// The picture of the clip the player does not show on this frame.
-    fn other(&self, period_ns: f64) -> Option<gst::Buffer> {
-        let from_boundary = self.frame as f64 * period_ns + self.phase;
-        let (edge, speed) = if self.frame >= 0 {
+    /// The pictures of the clip the player does not show on `frame`, and the
+    /// source time of the one it needs there.
+    fn other_at(&self, frame: i64, period_ns: f64) -> (&Edge, i64) {
+        let from_boundary = frame as f64 * period_ns + self.phase;
+        let (edge, speed) = if frame >= 0 {
             (&self.outgoing, self.out_speed)
         } else {
             (&self.incoming, self.next.speed)
         };
-        edge.pictures
-            .at(edge.at + (speed * from_boundary).round() as i64)
+        (edge, edge.at + (speed * from_boundary).round() as i64)
+    }
+
+    /// The picture of the clip the player does not show on this frame, and
+    /// its caps.
+    fn other(&self, period_ns: f64) -> Option<(gst::Buffer, gst::Caps)> {
+        let (edge, at) = self.other_at(self.frame, period_ns);
+        edge.pictures.at(at).zip(edge.pictures.caps_at(at))
+    }
+
+    /// Whether every picture the transition takes can be shown in the layout
+    /// held.
+    fn fits(&self, period_ns: f64) -> bool {
+        let fits = |caps: Option<gst::Caps>| caps.is_some_and(|c| fits_into(&self.held, &c));
+        fits(self.incoming.pictures.caps_at(self.incoming.at))
+            && (self.window.start..self.window.end)
+                .filter(|&f| {
+                    self.window
+                        .composite(f)
+                        .is_some_and(|op| op.blend.is_some() || op.incoming != (f >= 0))
+                })
+                .all(|f| {
+                    let (edge, at) = self.other_at(f, period_ns);
+                    fits(edge.pictures.caps_at(at))
+                })
     }
 }
 
@@ -198,8 +229,12 @@ pub(super) struct Shape {
     pub op: Composite,
     /// The clip the player does not show, when `op` needs it.
     pub other: Option<gst::Buffer>,
+    /// The caps of `other`.
+    pub other_caps: Option<gst::Caps>,
     /// The picture shown is the incoming clip's.
     pub incoming_shown: bool,
+    /// The layout a transition holds the output in.
+    pub held: Option<gst::Caps>,
 }
 
 /// Which pictures a transition needs.
@@ -252,12 +287,18 @@ impl LiveShaper {
             let need = op.blend.is_some() || op.incoming != incoming_shown;
             let other = need.then(|| j.other(t.period_ns())).flatten();
             if !need || other.is_some() {
+                let (other, other_caps) = other.unzip();
                 shape = Shape {
                     op,
                     other,
+                    other_caps,
                     incoming_shown,
+                    held: None,
                 };
             }
+            // Also on a frame with nothing to blend: the size does not change
+            // inside a transition.
+            shape.held = Some(j.held.clone());
         }
         // The cue's own fade goes on top of a transition's.
         shape.op.tints[1] = [&self.fade_out, &self.fade_in]
@@ -439,11 +480,6 @@ impl LiveShaper {
         ) else {
             return;
         };
-        // Pictures of two layouts are not blended: a cut.
-        match (&outgoing.pictures.caps, &incoming.pictures.caps) {
-            (Some(a), Some(b)) if same_layout(a, b) => {}
-            _ => return,
-        }
         let (on, od) = t.rate;
         let next = &need.next;
         let period = t.period_ns();
@@ -462,21 +498,36 @@ impl LiveShaper {
         let Some(window) = Window::new(spec, 0, room, t.rate) else {
             return;
         };
-        debug!("Replay: video transition into a queued clip: {:?}", window);
-        self.joins.push(Join {
+        let phase = (t.rt - ends_at) as f64 - need.frame as f64 * period;
+        let first = (t.speed * (window.start as f64 * period + phase)).round() as i64;
+        let Some(held) = outgoing.pictures.caps_at(outgoing.at + first.min(-1)) else {
+            return;
+        };
+        let join = Join {
             window,
             next: Arc::clone(next),
             from: t.seq,
             out_end: region.end,
             end_tai: need.end_tai,
             out_speed: t.speed,
-            phase: (t.rt - ends_at) as f64 - need.frame as f64 * period,
+            phase,
             outgoing: outgoing.clone(),
             incoming: incoming.clone(),
+            held,
             frame: need.frame,
             seen: (t.rt, t.tai),
             crossed: false,
-        });
+        };
+        // Pictures that differ in more than their size are not blended: a
+        // cut.
+        if !join.fits(period) {
+            return;
+        }
+        debug!(
+            "Replay: video transition into a queued clip: {:?}",
+            join.window
+        );
+        self.joins.push(join);
     }
 }
 
@@ -486,6 +537,8 @@ struct Read {
     incoming: Edge,
     /// Made and warmed up there, for pictures in device memory.
     gl: Option<GlBlender>,
+    /// The same, for incoming pictures of another size.
+    fitter: Option<GlFitter>,
 }
 
 /// The pictures asked for one [`Need`].
@@ -509,41 +562,40 @@ impl Drop for Request {
     }
 }
 
-/// The shaper of a playing player, the reading of the pictures it needs and
-/// the blender.
+/// The shaper of a playing player, the reading of the pictures it needs, the
+/// blender and the fitter.
 #[derive(Default)]
 pub(super) struct LiveVideo {
     shaper: LiveShaper,
     request: Option<Request>,
     gl: Option<GlBlender>,
+    fitter: Option<GlFitter>,
     /// The speed on the tick before.
     speed: f64,
 }
 
 impl LiveVideo {
-    /// The picture to push on this tick, of which `shown` (in `caps`) is what
-    /// the clip playing has. Never waits for the source: the reading is on a
-    /// thread of its own.
+    /// The picture to push on this tick, of which `shown` (in `shown_caps`)
+    /// is what the clip playing has, and the caps it is in: those of the
+    /// output so far (`caps`) when the layout stays. During a transition the
+    /// layout is the outgoing clip's. Never waits for the source: the reading
+    /// is on a thread of its own.
     pub(super) fn apply(
         &mut self,
         player: &Arc<ReplayPlayer>,
         t: &VideoTick,
         shown: &gst::Buffer,
+        shown_caps: &gst::Caps,
         caps: &gst::Caps,
-    ) -> gst::Buffer {
+    ) -> (gst::Buffer, gst::Caps) {
         self.read_ahead(player, t, caps);
         let shape = self.shaper.tick(t);
-        if shape.op == Composite::default() {
-            return shown.clone();
+        let layout = in_layout(caps, shape.held.as_ref().unwrap_or(shown_caps), t.rate);
+        if shape.op == Composite::default() && same_layout(shown_caps, &layout) {
+            return (shown.clone(), layout);
         }
-        let other = shape.other.as_ref().unwrap_or(shown);
-        let (first, second) = match shape.op.blend {
-            Some(_) if shape.incoming_shown => (other, shown),
-            Some(_) => (shown, other),
-            None => (other, other),
-        };
-        match blend_pictures(&mut self.gl, player, caps, first, second, &shape.op) {
-            Ok(picture) => picture,
+        match self.render(player, &shape, shown, shown_caps, &layout) {
+            Ok(picture) => (picture, layout),
             Err(e) => {
                 warn!(
                     "Replay {}: video transition given up, a cut: {}",
@@ -551,17 +603,45 @@ impl LiveVideo {
                 );
                 self.shaper = LiveShaper::default();
                 self.gl = None;
-                shown.clone()
+                self.fitter = None;
+                (shown.clone(), in_layout(caps, shown_caps, t.rate))
             }
         }
     }
 
+    /// The picture `shape` makes of `shown`, in `layout`.
+    fn render(
+        &mut self,
+        player: &ReplayPlayer,
+        shape: &Shape,
+        shown: &gst::Buffer,
+        shown_caps: &gst::Caps,
+        layout: &gst::Caps,
+    ) -> Result<gst::Buffer, String> {
+        let shown = fit_picture(&mut self.fitter, player, shown_caps, layout, shown)?;
+        if shape.op == Composite::default() {
+            return Ok(shown);
+        }
+        let other = match shape.other.as_ref().zip(shape.other_caps.as_ref()) {
+            Some((b, from)) => Some(fit_picture(&mut self.fitter, player, from, layout, b)?),
+            None => None,
+        };
+        let other = other.as_ref().unwrap_or(&shown);
+        let (first, second) = match shape.op.blend {
+            Some(_) if shape.incoming_shown => (other, &shown),
+            Some(_) => (&shown, other),
+            None => (other, other),
+        };
+        blend_pictures(&mut self.gl, player, layout, first, second, &shape.op)
+    }
+
     fn read_ahead(&mut self, player: &Arc<ReplayPlayer>, t: &VideoTick, caps: &gst::Caps) {
+        let fitted = self.fitter.as_ref().map(GlFitter::caps);
         self.plan_ahead(
             t,
             // The source of the clip playing: the one shown.
             || player.current().uri.clone(),
-            |gl, request| Self::ask(gl, player, request, t, caps),
+            |gl, request| Self::ask(gl, fitted.as_ref(), player, request, t, caps),
         );
     }
 
@@ -611,6 +691,9 @@ impl LiveVideo {
                     if read.gl.is_some() {
                         self.gl = read.gl;
                     }
+                    if read.fitter.is_some() {
+                        self.fitter = read.fitter;
+                    }
                     r.held = Some((read.outgoing, read.incoming));
                 }
             }
@@ -640,6 +723,7 @@ impl LiveVideo {
     /// Read the pictures of `request` on a thread of its own.
     fn ask(
         gl: Option<&GlBlender>,
+        fitted: Option<&(gst::Caps, gst::Caps)>,
         player: &Arc<ReplayPlayer>,
         request: &mut Request,
         t: &VideoTick,
@@ -659,6 +743,7 @@ impl LiveVideo {
         let end_tai = request.need.end_tai;
         let need_gl = gl.is_none_or(|g| !g.takes(caps));
         let caps = caps.clone();
+        let fitted = fitted.cloned();
         let given_up = Arc::clone(&request.given_up);
         let job = move || -> Result<Read, Option<String>> {
             let in_uri = need
@@ -687,30 +772,55 @@ impl LiveVideo {
             wanted()?;
             let memory = caps_memory(&caps);
             let mut gl = None;
-            if need_gl && memory != FrameMemory::System {
+            let mut fitter = None;
+            if memory != FrameMemory::System {
+                // The layout the transition holds the output in.
+                let held = outgoing.pictures.caps_at(outgoing.at - 1);
+                let layout = held.map_or_else(|| caps.clone(), |h| in_layout(&caps, &h, rate));
                 let anchor = player.appsrc.upgrade().ok_or(None)?;
-                let mut blender =
-                    GlBlender::new(&caps, memory, Some(anchor.upcast_ref()), &player.threads)
-                        .map_err(Some)?;
-                // The first blend sets up textures and shaders: done here,
-                // not on a tick.
-                let pictures = (
-                    outgoing.pictures.at(outgoing.at),
-                    incoming.pictures.at(incoming.at),
-                );
-                if let (Some(a), Some(b)) = pictures {
-                    let op = Composite {
-                        blend: Some(Blend::Mix(0.5)),
-                        ..Default::default()
-                    };
-                    blender.blend(&a, &b, &op).map_err(Some)?;
+                // The first use of each sets up textures and shaders: done
+                // here, not on a tick.
+                let from = incoming.pictures.caps_at(incoming.at).filter(|from| {
+                    !same_layout(from, &layout)
+                        && fits_into(&layout, from)
+                        && fitted
+                            .as_ref()
+                            .is_none_or(|(f, to)| f != from || *to != layout)
+                });
+                if let Some(from) = from {
+                    let mut new = GlFitter::new(
+                        &from,
+                        &layout,
+                        memory,
+                        Some(anchor.upcast_ref()),
+                        &player.threads,
+                    )
+                    .map_err(Some)?;
+                    if let Some(picture) = incoming.pictures.at(incoming.at) {
+                        new.fit(&picture).map_err(Some)?;
+                    }
+                    fitter = Some(new);
                 }
-                gl = Some(blender);
+                if need_gl || layout != caps {
+                    let mut blender =
+                        GlBlender::new(&layout, memory, Some(anchor.upcast_ref()), &player.threads)
+                            .map_err(Some)?;
+                    // The outgoing picture twice: it is in the layout held.
+                    if let Some(a) = outgoing.pictures.at(outgoing.at - 1) {
+                        let op = Composite {
+                            blend: Some(Blend::Mix(0.5)),
+                            ..Default::default()
+                        };
+                        blender.blend(&a, &a, &op).map_err(Some)?;
+                    }
+                    gl = Some(blender);
+                }
             }
             Ok(Read {
                 outgoing,
                 incoming,
                 gl,
+                fitter,
             })
         };
         let (tx, rx) = mpsc::sync_channel(1);
