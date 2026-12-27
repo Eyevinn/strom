@@ -56,8 +56,9 @@ async fn a_prores_clip_after_another_format_still_airs() {
     // job does not require GL.
     if common::skip_known_ci_failure(
         &["macos", "linux"],
-        "on the macOS runner the ProRes take had 1 of 30 frames in time (-466 ms, da855dec), \
-         cause unknown, #1825; frames land late on the loaded Linux runner, #1783",
+        "on the macOS runner the ProRes take had 0 of 30 frames in time (-480 ms, 522a5591), \
+         cause not known, not shown to be a runner limit, #1825; frames land late on the \
+         loaded Linux runner, #1783",
     ) {
         return;
     }
@@ -99,11 +100,37 @@ async fn another_format_after_a_prores_clip_still_airs() {
     // job does not require GL.
     if common::skip_known_ci_failure(
         &["macos", "linux"],
-        "on the macOS runner the ProRes take had 0 of 30 frames in time (-579 ms, 66bbd602), \
-         cause unknown, #1825; frames land late on the loaded Linux runner, #1783",
+        "on the macOS runner the ProRes take had 3 of 30 frames in time (-324 ms, 522a5591), \
+         cause not known, not shown to be a runner limit, #1825; frames land late on the \
+         loaded Linux runner, #1783",
     ) {
         return;
     }
+    prores_first("switchback", stinger_also_on_an_input).await;
+}
+
+/// [`another_format_after_a_prores_clip_still_airs`] with the stinger source
+/// feeding the stinger input only, to tell whether the second consumer is
+/// what makes the ProRes take late (#1825).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
+#[serial_test::serial(stinger)]
+async fn another_format_after_a_prores_clip_still_airs_without_an_input() {
+    // No CI job checks this today: macOS and Linux skip it, and the Windows
+    // job does not require GL.
+    if common::skip_known_ci_failure(
+        &["macos", "linux"],
+        "on the macOS runner the ProRes take had 11 of 30 frames in time (-185 ms, 522a5591), \
+         cause not known, not shown to be a runner limit, #1825; frames land late on the \
+         loaded Linux runner, #1783",
+    ) {
+        return;
+    }
+    prores_first("switchbackalone", |_| {}).await;
+}
+
+/// ProRes, the PNG clip, ProRes again, on a flow changed by `edit`.
+async fn prores_first(tag: &str, edit: fn(&mut strom_types::Flow)) {
     if !common::gl_available(GL_ELEMENTS)
         || !common::plugins_available(CODEC_ELEMENTS)
         || !common::plugins_available(&["avenc_prores_ks", "avdec_prores"])
@@ -115,14 +142,7 @@ async fn another_format_after_a_prores_clip_still_airs() {
     let png = dir.path().join("classic.mov");
     prores_classic_clip(&prores);
     classic_clip(&png);
-    let r = start_edited(
-        "switchback",
-        "gpu",
-        dir,
-        vec![prores, png],
-        stinger_also_on_an_input,
-    )
-    .await;
+    let r = start_edited(tag, "gpu", dir, vec![prores, png], edit).await;
 
     classic_take_of(&r, 0, Colour::Red, Colour::Blue).await;
     r.wait_until_parked().await;
