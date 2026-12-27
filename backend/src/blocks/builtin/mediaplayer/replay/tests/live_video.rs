@@ -260,6 +260,7 @@ fn pictures() -> tempfile::TempDir {
 }
 
 #[test]
+#[serial_test::serial(replay_real_time)]
 #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
 fn a_running_player_mixes_into_a_queued_clip() {
     let root = pictures();
@@ -294,6 +295,7 @@ fn a_running_player_mixes_into_a_queued_clip() {
 }
 
 #[test]
+#[serial_test::serial(replay_real_time)]
 #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
 fn a_cut_with_a_duration_stays_a_cut_in_a_running_player() {
     let root = pictures();
@@ -312,6 +314,7 @@ fn a_cut_with_a_duration_stays_a_cut_in_a_running_player() {
 }
 
 #[test]
+#[serial_test::serial(replay_real_time)]
 #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
 fn a_video_transition_leaves_frame_audio_and_event_times_as_a_cut_has_them() {
     gst::init().unwrap();
@@ -372,6 +375,7 @@ fn a_video_transition_leaves_frame_audio_and_event_times_as_a_cut_has_them() {
 /// the frames the two clips show there by themselves: each its own, at its own
 /// speed.
 #[test]
+#[serial_test::serial(replay_real_time)]
 #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
 fn a_running_player_mixes_the_frames_an_export_mixes() {
     gst::init().unwrap();
@@ -453,6 +457,7 @@ fn a_running_player_mixes_the_frames_an_export_mixes() {
 /// frame after the transition, and the frame times and events are those of a
 /// cut. Fails without the fit: the picture cuts on frame 25.
 #[test]
+#[serial_test::serial(replay_real_time)]
 #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
 fn a_running_player_mixes_two_picture_sizes_as_an_export_does() {
     gst::init().unwrap();

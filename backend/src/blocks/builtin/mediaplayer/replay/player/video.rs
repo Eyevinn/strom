@@ -15,6 +15,7 @@
 
 use super::transitions::{clip_ticks, EdgeSource, PREROLL_LIST_NS};
 use super::*;
+use crate::blocks::builtin::mediaplayer::replay::decode::SLOW_DECODER_STEP;
 use crate::blocks::builtin::mediaplayer::replay::grid::FrameGrid;
 use crate::blocks::builtin::mediaplayer::replay::timeline::Applied;
 use crate::blocks::builtin::mediaplayer::replay::transition::recorded_beyond;
@@ -455,6 +456,16 @@ impl ReplayPlayer {
             pictures
                 .recorded
                 .push((audio::sample_of(seg.start_ns), audio::sample_of(seg.end_ns)));
+        }
+        let started = Instant::now();
+        drop(decoder);
+        let took = started.elapsed();
+        if took >= SLOW_DECODER_STEP {
+            info!(
+                "Replay {}: tearing down a transition's decoder took {} ms",
+                self.block_id,
+                took.as_millis()
+            );
         }
         Ok(pictures)
     }
