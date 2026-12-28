@@ -401,7 +401,9 @@ fn streaming_thread_ticks(returns: usize) -> (u64, usize) {
     std::thread::sleep(MEASURE);
     let used = ticks().saturating_sub(before);
     let count = threads.lock().unwrap().len();
-    pipeline.set_state(gst::State::Null).expect("stop the mixer");
+    pipeline
+        .set_state(gst::State::Null)
+        .expect("stop the mixer");
     (used, count)
 }
 

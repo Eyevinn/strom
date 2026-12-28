@@ -245,8 +245,8 @@ impl ReturnTaps {
         let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         routes.insert(element_id.to_string(), open);
         let to_main = format!("{}:to_main_vol_{}", instance_id, channel);
-        let to_groups = (0..MAX_GROUPS)
-            .map(|group| format!("{}:to_grp{}_vol_{}", instance_id, group, channel));
+        let to_groups =
+            (0..MAX_GROUPS).map(|group| format!("{}:to_grp{}_vol_{}", instance_id, group, channel));
         let mut on_programme = false;
         for gate in std::iter::once(to_main).chain(to_groups) {
             let Some(element) = elements.get(&gate) else {
