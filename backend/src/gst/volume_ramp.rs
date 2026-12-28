@@ -172,11 +172,7 @@ impl VolumeRampManager {
         // just attached, so the first ramp away from 1.0 could be skipped up
         // to the next buffer (#1993). A start just off 1.0 makes the element
         // leave passthrough on its own streaming thread.
-        let start = if start == 1.0 {
-            NEAR_UNITY
-        } else {
-            start
-        };
+        let start = if start == 1.0 { NEAR_UNITY } else { start };
 
         // Reset accumulated keyframes to keep memory bounded across drags.
         cs.unset_all();

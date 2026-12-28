@@ -494,11 +494,12 @@ async fn each_return_holds_the_programme_without_its_own_channel() {
 
 /// Tones for the step measurement: low frequencies, so that a tone itself
 /// changes its slope very little, and most of the level on channel 3, which is
-/// the one switched. Their sum stays below full scale.
-const STEP_TONES: [(f64, f64); 3] = [(0.05, 300.0), (0.3, 200.0), (0.6, 100.0)];
+/// the one switched. Their peaks add up to 0.65, below the -3 dB (0.708)
+/// limiter on Main and the returns, so limiting hides no level change.
+const STEP_TONES: [(f64, f64); 3] = [(0.05, 300.0), (0.25, 200.0), (0.35, 100.0)];
 
 /// The largest second difference that is not a step. The tones give less than
-/// 0.0005, and the corner of a 20 ms ramp of the loudest one about 0.001.
+/// 0.0005, and the corner of a 20 ms ramp of the loudest one about 0.0004.
 const MAX_SECOND_DIFFERENCE: f32 = 0.01;
 
 /// The left channel of everything a consumer got.
@@ -547,9 +548,13 @@ fn rms_db(samples: &[f32]) -> f32 {
     10.0 * (squares / samples.len().max(1) as f32).log10()
 }
 
+/// The consumers a step measurement records, in the order of its results.
+const OUTPUTS: [&str; 2] = ["Main", "return 1"];
+
 /// Start a fresh flow, make `writes` on it and return, for each write, the
-/// largest second difference in Main and in return 1.
-fn steps_of_writes(writes: &[(&str, PV)], offset: Duration) -> Vec<[f32; 2]> {
+/// largest second difference in each of `OUTPUTS`. Each write must change the
+/// level in Main, and in return 1 too if `in_return`.
+fn steps_of_writes(writes: &[(&str, PV)], in_return: bool, offset: Duration) -> Vec<[f32; 2]> {
     let mut flow = returns_flow();
     for (index, (amplitude, frequency)) in STEP_TONES.iter().enumerate() {
         let id = format!("tone{}", index + 1);
@@ -609,18 +614,24 @@ fn steps_of_writes(writes: &[(&str, PV)], offset: Duration) -> Vec<[f32; 2]> {
             std::thread::sleep(Duration::from_millis(300));
             write_property(&started.manager, name, value.clone());
             std::thread::sleep(Duration::from_millis(500));
-            recordings.each_ref().map(|recording| {
+            let mut largest = [0.0_f32; 2];
+            for (index, recording) in recordings.iter().enumerate() {
+                let output = OUTPUTS[index];
                 let samples = recording.lock().unwrap().clone();
-                assert!(samples.len() > 24_000, "{name}: too little audio");
-                // A write that did nothing would show no step either.
-                let before = rms_db(&samples[..9600]);
-                let after = rms_db(&samples[samples.len() - 9600..]);
-                assert!(
-                    (before - after).abs() > 0.5,
-                    "{name}: level did not change, {before:.2} to {after:.2} dB"
-                );
-                largest_second_difference(&samples)
-            })
+                assert!(samples.len() > 24_000, "{name}, {output}: too short");
+                // A write that did nothing would show no step either. A group
+                // control does not reach a return, so only Main changes then.
+                if index == 0 || in_return {
+                    let before = rms_db(&samples[..9600]);
+                    let after = rms_db(&samples[samples.len() - 9600..]);
+                    assert!(
+                        (before - after).abs() > 0.5,
+                        "{name}, {output}: level did not change, {before:.2} to {after:.2} dB"
+                    );
+                }
+                largest[index] = largest_second_difference(&samples);
+            }
+            largest
         })
         .collect()
 }
@@ -638,21 +649,23 @@ async fn the_first_change_after_a_start_makes_no_step() {
         return;
     }
     let mute = |on| ("group1_mute", PV::Bool(on));
-    // Group mute is reported and not asserted: its `mute` toggle is timed by
-    // the wall clock, apart from the ramp.
+    // Each case: the writes, whether they reach return 1, and whether a step
+    // fails the test. Group mute is reported and not asserted: its `mute`
+    // toggle is timed by the wall clock, apart from the ramp.
     let cases = [
-        (vec![("ch3_to_main", PV::Bool(false))], true),
-        (vec![("ch3_fader", PV::Float(0.25))], true),
+        (vec![("ch3_to_main", PV::Bool(false))], true, true),
+        (vec![("ch3_fader", PV::Float(0.25))], true, true),
         (
             [true, false, true, false, true, false].map(mute).to_vec(),
+            false,
             false,
         ),
     ];
     let mut failures = Vec::new();
-    for (writes, asserted) in cases {
+    for (writes, in_return, asserted) in cases {
         for run in 0..4_u32 {
             let offset = Duration::from_micros(2700) * run;
-            let steps = steps_of_writes(&writes, offset);
+            let steps = steps_of_writes(&writes, in_return, offset);
             for (index, ((name, _), [main, ret])) in writes.iter().zip(steps).enumerate() {
                 let line = format!(
                     "first ramp: run {run}, write {index} {name}: \
