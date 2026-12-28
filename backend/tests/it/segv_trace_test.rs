@@ -68,7 +68,10 @@ fn a_stack_overflow_is_still_reported() {
     // alternate stack, and where that is too small for it the process dies of
     // the fault instead. SIGALRM would mean a handler hung.
     assert!(
-        matches!(status.signal(), Some(libc::SIGABRT | libc::SIGSEGV | libc::SIGBUS)),
+        matches!(
+            status.signal(),
+            Some(libc::SIGABRT | libc::SIGSEGV | libc::SIGBUS)
+        ),
         "the child must die of a signal: {status}\n{stderr}"
     );
     assert!(
