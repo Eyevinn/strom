@@ -1393,7 +1393,10 @@ pub(crate) mod tests {
         if frames != wanted && known_ci_failure(&["macos"]) {
             return;
         }
-        assert_eq!(frames, wanted, "frames that reached the flow's sink: {report}");
+        assert_eq!(
+            frames, wanted,
+            "frames that reached the flow's sink: {report}"
+        );
     }
 
     #[test]
