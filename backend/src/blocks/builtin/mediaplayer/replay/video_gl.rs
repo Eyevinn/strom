@@ -19,6 +19,8 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use strom_types::replay::ReplayWipeDirection;
 
 /// How long one blended picture may take.
@@ -26,6 +28,39 @@ const TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(20);
 /// The blend pipeline's own frame period; the player restamps the pictures.
 const PERIOD_NS: u64 = 40_000_000;
 const GL: &str = "video/x-raw(memory:GLMemory)";
+
+type Entries = Arc<Mutex<Vec<(u64, String)>>>;
+
+/// The blenders and fitters alive that were listed here, each with its caps,
+/// for a player's log (#1939).
+#[derive(Clone, Default)]
+pub struct GlList(Entries);
+
+/// One entry of a [`GlList`], until dropped.
+struct Listed(Entries, u64);
+
+impl GlList {
+    fn add(&self, line: String) -> Listed {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut entries = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        entries.push((id, line));
+        Listed(Arc::clone(&self.0), id)
+    }
+
+    /// A line for each one alive.
+    pub fn lines(&self) -> Vec<String> {
+        let entries = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        entries.iter().map(|(_, line)| line.clone()).collect()
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        let mut entries = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        entries.retain(|(id, _)| *id != self.1);
+    }
+}
 
 /// The launch elements that take pictures in `memory` into GL, and back.
 fn transfer(memory: FrameMemory) -> (&'static str, &'static str) {
@@ -180,6 +215,8 @@ pub struct GlBlender {
     sink: gst_app::AppSink,
     caps: gst::Caps,
     frames: u64,
+    /// Gone after the pipeline: fields drop after [`Drop::drop`].
+    listed: Option<Listed>,
 }
 
 impl GlBlender {
@@ -225,12 +262,18 @@ impl GlBlender {
             sink,
             caps: caps.clone(),
             frames: 0,
+            listed: None,
         };
         blender
             .pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| format!("GL blend: {e}"))?;
         Ok(blender)
+    }
+
+    /// Show this blender in `list` for as long as it is alive.
+    pub fn list_in(&mut self, list: &GlList) {
+        self.listed = Some(list.add(format!("blender {}", self.caps)));
     }
 
     /// Whether this blender takes pictures in `caps`.
@@ -280,6 +323,8 @@ pub struct GlFitter {
     from: gst::Caps,
     to: gst::Caps,
     frames: u64,
+    /// As [`GlBlender`]'s.
+    listed: Option<Listed>,
 }
 
 impl GlFitter {
@@ -329,12 +374,18 @@ impl GlFitter {
             from: from.clone(),
             to: to.clone(),
             frames: 0,
+            listed: None,
         };
         fitter
             .pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| format!("GL fit: {e}"))?;
         Ok(fitter)
+    }
+
+    /// Show this fitter in `list` for as long as it is alive.
+    pub fn list_in(&mut self, list: &GlList) {
+        self.listed = Some(list.add(format!("fitter {} -> {}", self.from, self.to)));
     }
 
     /// Whether this fitter takes pictures in `from` into `to`.
@@ -419,6 +470,19 @@ mod tests {
                 assert!(route[2].starts_with("glcolorconvert "), "{launch}");
             }
         }
+    }
+
+    /// A blender or fitter is in the list for as long as it is alive (#1939).
+    #[test]
+    fn a_listed_entry_goes_when_it_is_dropped() {
+        let list = GlList::default();
+        let first = list.add("blender a".into());
+        let second = list.add("fitter b".into());
+        assert_eq!(list.lines(), ["blender a", "fitter b"]);
+        drop(first);
+        assert_eq!(list.lines(), ["fitter b"]);
+        drop(second);
+        assert!(list.lines().is_empty());
     }
 
     /// A failure names the element that posted the error and keeps its debug

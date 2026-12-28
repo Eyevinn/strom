@@ -779,6 +779,7 @@ impl LiveVideo {
         let started = Instant::now();
         self.hand_over(player);
         self.times.hand_over = started.elapsed();
+        self.say_busy(player);
         out
     }
 
@@ -799,6 +800,14 @@ impl LiveVideo {
         self.cost = Cost::default();
         self.times = PictureTimes::default();
         self.hand_over(player);
+        self.say_busy(player);
+    }
+
+    /// Say whether a transition, or a request for one, is held. After
+    /// [`Self::hand_over`], so that what it gave away is counted there.
+    fn say_busy(&self, player: &ReplayPlayer) {
+        let busy = !self.shaper.joins.is_empty() || self.request.is_some();
+        player.holding.busy.store(busy, Ordering::Release);
     }
 
     fn retire_request(&mut self, request: Request) {
@@ -834,7 +843,8 @@ impl LiveVideo {
         }
         let batch = std::mem::take(&mut self.retired);
         if self.releaser.is_none() {
-            match Releaser::new(&player.block_id, &player.threads) {
+            let waiting = &player.holding.release_waiting;
+            match Releaser::new(&player.block_id, &player.threads, waiting) {
                 Ok(r) => self.releaser = Some(r),
                 Err(e) => warn!(
                     "Replay {}: no thread to free a transition's pictures: {}",
@@ -1283,6 +1293,7 @@ impl LiveVideo {
                         &player.threads,
                     )
                     .map_err(Some)?;
+                    new.list_in(&player.holding.gl);
                     if let Some(picture) = incoming.pictures.at(incoming.at) {
                         new.fit(&picture).map_err(Some)?;
                     }
@@ -1292,6 +1303,7 @@ impl LiveVideo {
                     let mut blender =
                         GlBlender::new(&layout, memory, Some(anchor.upcast_ref()), &player.threads)
                             .map_err(Some)?;
+                    blender.list_in(&player.holding.gl);
                     // The outgoing picture twice: it is in the layout held.
                     if let Some(a) = outgoing.pictures.at(outgoing.at - 1) {
                         let op = Composite {

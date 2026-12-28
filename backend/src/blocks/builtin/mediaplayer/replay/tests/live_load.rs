@@ -50,6 +50,8 @@ const KEPT: [&str; 5] = [
 
 /// The transition lines of `mix_test`, for [`take_mix_lines`].
 static MIX_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The `held` lines of `idle_holds`, for [`take_held_lines`].
+static HELD_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Set when [`log_players`] could not set its subscriber.
 static NO_PLAYER_LOG: AtomicBool = AtomicBool::new(false);
 
@@ -67,7 +69,12 @@ impl std::io::Write for PlayerLines {
             let mut lines = MIX_LINES.lock().unwrap_or_else(|p| p.into_inner());
             lines.push(text.trim_end().to_string());
         }
-        if mix_test || KEPT.iter().any(|kept| text.contains(kept)) {
+        let held = text.contains("Replay held_rounds: ");
+        if held {
+            let mut lines = HELD_LINES.lock().unwrap_or_else(|p| p.into_inner());
+            lines.push(text.trim_end().to_string());
+        }
+        if mix_test || held || KEPT.iter().any(|kept| text.contains(kept)) {
             std::io::stderr().write_all(line)?;
         }
         Ok(line.len())
@@ -101,6 +108,13 @@ pub(super) fn log_players() {
 /// when [`log_players`] could not set the log that collects them.
 pub(super) fn take_mix_lines() -> Option<Vec<String>> {
     let lines = std::mem::take(&mut *MIX_LINES.lock().unwrap_or_else(|p| p.into_inner()));
+    (!NO_PLAYER_LOG.load(Ordering::Relaxed)).then_some(lines)
+}
+
+/// What `held_rounds` has logged since the last call; `None` as for
+/// [`take_mix_lines`].
+pub(super) fn take_held_lines() -> Option<Vec<String>> {
+    let lines = std::mem::take(&mut *HELD_LINES.lock().unwrap_or_else(|p| p.into_inner()));
     (!NO_PLAYER_LOG.load(Ordering::Relaxed)).then_some(lines)
 }
 
