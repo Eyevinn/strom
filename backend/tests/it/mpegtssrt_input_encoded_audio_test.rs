@@ -54,15 +54,15 @@ fn upstream(element: &gst::Element) -> Vec<String> {
 fn watch_stream_id(element: &gst::Element) -> Arc<Mutex<String>> {
     let seen = Arc::new(Mutex::new(String::new()));
     let writer = seen.clone();
-    element
-        .static_pad("src")
-        .unwrap()
-        .add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+    element.static_pad("src").unwrap().add_probe(
+        gst::PadProbeType::EVENT_DOWNSTREAM,
+        move |_, info| {
             if let Some(gst::EventView::StreamStart(start)) = info.event().map(|e| e.view()) {
                 *writer.lock().unwrap() = start.stream_id().to_string();
             }
             gst::PadProbeReturn::Ok
-        });
+        },
+    );
     seen
 }
 
@@ -162,7 +162,11 @@ fn check_outputs(receiver: &Receiver) {
             assert!(id.ends_with(&pid), "track {k}: stream-id {id}, not {pid}");
         }
         let chain = upstream(&receiver.original_inputs[k]);
-        assert_eq!(chain.last().map(String::as_str), Some("srtsrc"), "{chain:?}");
+        assert_eq!(
+            chain.last().map(String::as_str),
+            Some("srtsrc"),
+            "{chain:?}"
+        );
         assert!(
             !chain.iter().any(|f| f.contains("enc")),
             "an encoder feeds the recording of the sound as it arrived: {chain:?}"
