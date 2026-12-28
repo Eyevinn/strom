@@ -27,6 +27,8 @@ mod builder;
 mod definition;
 mod elements;
 pub(crate) mod geometry;
+#[cfg(test)]
+mod golden_layout_tests;
 pub(crate) mod layout;
 pub mod overlay;
 pub(crate) mod properties;
