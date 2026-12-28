@@ -105,19 +105,30 @@ fn covering_page() -> String {
 /// Opens on 300 ms that change no pixel (its panel moves in from off
 /// frame), then covers the frame with a hole showing the program. A marker
 /// top left carries the page's own elapsed ms: R = ms >> 4,
-/// G = (ms & 15) * 16, B = 255.
+/// G = (ms & 15) * 16, B = 255. The boxes beside it carry the wall-clock
+/// stamps [`page_stamps`] reads, and are painted only along with the marker,
+/// so the first 300 ms still change no pixel.
 fn late_painting_page() -> String {
     data_url(
         "<!doctype html><html><body style=\"margin:0;background:transparent;overflow:hidden\">\
         <div id=\"panel\" style=\"position:absolute;left:0;top:0;width:640px;height:360px;background:rgb(255,255,0);\
           clip-path:polygon(0 0,100% 0,100% 320px,600px 320px,600px 100%,0 100%);transform:translateX(-200%)\"></div>\
         <div id=\"mk\" style=\"position:absolute;left:0;top:0;width:80px;height:45px;visibility:hidden\"></div>\
+        <div id=\"st\" style=\"visibility:hidden\">\
+        <div style=\"position:absolute;left:100px;top:0;width:80px;height:45px\"></div>\
+        <div style=\"position:absolute;left:200px;top:0;width:80px;height:45px\"></div>\
+        <div style=\"position:absolute;left:300px;top:0;width:80px;height:45px\"></div>\
+        <div style=\"position:absolute;left:400px;top:0;width:80px;height:45px\"></div>\
+        </div>\
         <script>\
         const panel = document.getElementById('panel'), mk = document.getElementById('mk');\
-        let t0 = 0;\
+        const st = document.getElementById('st');\
+        let t0 = 0, popped = 0, stamps = [0, 0, 0, 0];\
+        function rgb(v) { return `rgb(${(v >> 16) & 255},${(v >> 8) & 255},${v & 255})`; }\
         function frame(now) {\
+          if (stamps[2] === 0) stamps[2] = Date.now();\
           const e = now - t0;\
-          if (e >= 1300) { panel.style.transform = 'translateX(-200%)'; mk.style.visibility = 'hidden'; return; }\
+          if (e >= 1300) { panel.style.transform = 'translateX(-200%)'; mk.style.visibility = 'hidden'; st.style.visibility = 'hidden'; return; }\
           if (e < 300) {\
             panel.style.transform = `translateX(${-200 + 50 * e / 300}%)`;\
           } else {\
@@ -125,10 +136,18 @@ fn late_painting_page() -> String {
             const ms = Math.floor(e);\
             mk.style.background = `rgb(${(ms >> 4) & 255},${(ms & 15) * 16},255)`;\
             mk.style.visibility = 'visible';\
+            stamps.forEach((v, i) => { st.children[i].style.background = rgb(v % 16777216); });\
+            st.style.visibility = 'visible';\
           }\
           requestAnimationFrame(frame);\
         }\
-        addEventListener('hashchange', () => { t0 = performance.now(); requestAnimationFrame(frame); });\
+        addEventListener('popstate', () => { popped = Date.now(); });\
+        addEventListener('hashchange', () => {\
+          t0 = performance.now();\
+          stamps = [popped, Date.now(), 0, Math.floor(performance.timeOrigin)];\
+          popped = 0;\
+          requestAnimationFrame(frame);\
+        });\
         </script></body></html>",
     )
 }
@@ -924,6 +943,47 @@ fn late_take_timing(
     )
 }
 
+/// Wall-clock ms since the epoch, the clock a page's `Date.now()` reads.
+fn wall_ms() -> u64 {
+    std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64
+}
+
+/// When the late page was triggered and started, by its own wall clock
+/// (#1856): `popstate` (the navigation reached the document), `hashchange`
+/// (the page's clock started) and its first animation frame, in ms after the
+/// take call at `called_wall_ms`, and how long before the call the document
+/// was created (a same-document navigation keeps it). Read from the frames
+/// still queued after the cut, so a page that started too late to show its
+/// marker before the cut is still read.
+fn page_stamps(
+    r: &Running,
+    called_wall_ms: u64,
+    page_ms: impl Fn([u8; 4]) -> Option<i64>,
+) -> String {
+    const WRAP: i64 = 1 << 24;
+    let mut stamps = None;
+    while let Some(sample) = r.tap.try_pull_sample(gst::ClockTime::from_mseconds(1)) {
+        if stamps.is_none() && page_ms(rgba(&sample, 20, 11)).is_some() {
+            stamps = Some([140, 240, 340, 440].map(|x| {
+                let [red, g, b, _] = rgba(&sample, x, 22);
+                (i64::from(red) << 16) | (i64::from(g) << 8) | i64::from(b)
+            }));
+        }
+    }
+    let Some(stamps) = stamps else {
+        return "no marker frame after the cut either".to_string();
+    };
+    // The page sends each stamp modulo 2^24; 0 is one it never took.
+    let [popstate, hashchange, first_frame, created] = stamps.map(|v| {
+        (v != 0).then(|| (v - called_wall_ms as i64 + WRAP / 2).rem_euclid(WRAP) - WRAP / 2)
+    });
+    format!(
+        "ms after the take call: popstate {popstate:?}, hashchange {hashchange:?}, \
+         first animation frame {first_frame:?}; document created {:?} ms before the call",
+        created.map(|ms| -ms)
+    )
+}
+
 /// A page whose animation opens without changing a pixel paints its first
 /// frame 300 ms in. Anchored on that frame the cut would land 300 ms late,
 /// so the take is timed from the trigger instead. The page stamps its own
@@ -945,10 +1005,13 @@ async fn a_late_painting_page_is_timed_from_the_take() {
     let mut landed = Vec::new();
     for n in 1..=takes() {
         let called_ns = running_time_ns(&r).await;
+        let called_wall_ms = wall_ms();
         let (frames, report) = take(&r).await;
         landed.push(frames.last().and_then(|f| page_ms(f.marker)));
         let timing = late_take_timing(called_ns, report.take_to_air_ms, &frames, page_ms);
         writeln!(std::io::stderr(), "late page take {n}: {timing}").unwrap();
+        let stamps = page_stamps(&r, called_wall_ms, page_ms);
+        writeln!(std::io::stderr(), "late page take {n} stamps: {stamps}").unwrap();
     }
     bounded("stop_flow", r.state.stop_flow(&r.flow_id))
         .await
