@@ -12,6 +12,9 @@
 //! size, so neither bus's `glfit` gets new caps. A failure there does not come
 //! from the bus scalers.
 //!
+//! One run makes the program the size of one of the two sizes, so that a bus
+//! scaler goes into passthrough and out of it again.
+//!
 //! CUDA input is not covered: CI has no `cudadownload`, so the adapter named in
 //! #1938's log is not in these pipelines.
 //!
@@ -59,6 +62,10 @@ const UNCHANGING: [usize; 2] = [0, 1];
 const LARGE: (i32, i32) = (1920, 1080);
 const SMALL: (i32, i32) = (320, 240);
 const KEPT: (i32, i32) = (640, 360);
+/// The program size of the runs in which no input has it on a bus that changes.
+const PROGRAM: &str = "640x360";
+/// The program size at which the small size passes through the bus scaler.
+const SMALL_PROGRAM: &str = "320x240";
 const FRAME: Duration = Duration::from_millis(40);
 /// How long a size lasts before the next one.
 const ROUND: Duration = Duration::from_millis(400);
@@ -100,7 +107,7 @@ fn inputs_changing_size_together_stop_no_input_on_the_gpu_backend() {
         return;
     }
     run_within(LIMIT, |progress| {
-        scenario(progress, "gpu", Memory::System, CHANGING)
+        scenario(progress, "gpu", Memory::System, CHANGING, PROGRAM)
     });
 }
 
@@ -111,7 +118,7 @@ fn gl_inputs_changing_size_together_stop_no_input_on_the_gpu_backend() {
         return;
     }
     run_within(LIMIT, |progress| {
-        scenario(progress, "gpu", Memory::Gl, CHANGING)
+        scenario(progress, "gpu", Memory::Gl, CHANGING, PROGRAM)
     });
 }
 
@@ -122,7 +129,7 @@ fn control_inputs_off_the_buses_change_size_on_the_gpu_backend() {
         return;
     }
     run_within(LIMIT, |progress| {
-        scenario(progress, "gpu", Memory::System, UNCHANGING)
+        scenario(progress, "gpu", Memory::System, UNCHANGING, PROGRAM)
     });
 }
 
@@ -133,7 +140,18 @@ fn control_gl_inputs_off_the_buses_change_size_on_the_gpu_backend() {
         return;
     }
     run_within(LIMIT, |progress| {
-        scenario(progress, "gpu", Memory::Gl, UNCHANGING)
+        scenario(progress, "gpu", Memory::Gl, UNCHANGING, PROGRAM)
+    });
+}
+
+#[test]
+#[serial_test::serial(gl)]
+fn inputs_changing_to_and_from_the_program_size_on_the_gpu_backend() {
+    if !common::gl_available(GL_ELEMENTS) {
+        return;
+    }
+    run_within(LIMIT, |progress| {
+        scenario(progress, "gpu", Memory::System, CHANGING, SMALL_PROGRAM)
     });
 }
 
@@ -145,7 +163,7 @@ fn inputs_changing_size_together_stop_no_input_on_the_cpu_backend() {
         return;
     }
     run_within(LIMIT, |progress| {
-        scenario(progress, "cpu", Memory::System, CHANGING)
+        scenario(progress, "cpu", Memory::System, CHANGING, PROGRAM)
     });
 }
 
@@ -171,8 +189,12 @@ fn count(pad: &gst::Pad, name: String) -> (String, Arc<AtomicUsize>) {
 }
 
 /// The block on `backend` in a pipeline, with its outputs in sinks and the
-/// inputs `buses` on program and preview.
-fn block_pipeline(backend: &str, buses: [usize; 2]) -> (gst::Pipeline, Vec<(String, String)>) {
+/// inputs `buses` on program and preview, at the program size `program`.
+fn block_pipeline(
+    backend: &str,
+    buses: [usize; 2],
+    program: &str,
+) -> (gst::Pipeline, Vec<(String, String)>) {
     let properties: HashMap<String, PV> = [
         ("backend", PV::String(backend.to_string())),
         ("num_inputs", PV::UInt(INPUTS as u64)),
@@ -182,7 +204,7 @@ fn block_pipeline(backend: &str, buses: [usize; 2]) -> (gst::Pipeline, Vec<(Stri
         ("preview", PV::UInt(buses[1] as u64)),
         ("tile_width", PV::UInt(64)),
         ("tile_height", PV::UInt(36)),
-        ("pgm_resolution", PV::String("640x360".to_string())),
+        ("pgm_resolution", PV::String(program.to_string())),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -384,12 +406,15 @@ fn capture_debug() {
 
 /// The last debug lines of `element` and its pads.
 fn debug_lines(element: &str) -> String {
+    // A pad is `element:pad`, the element itself its name, bracketed or not.
     let (of_element, of_pad) = (format!("{}>", element), format!("{}:", element));
     let mut lines: Vec<(u64, String)> = DEBUG_LOG
         .lock()
         .unwrap()
         .iter()
-        .filter(|(object, _)| object.contains(&of_element) || object.contains(&of_pad))
+        .filter(|(object, _)| {
+            object.as_str() == element || object.contains(&of_element) || object.contains(&of_pad)
+        })
         .flat_map(|(_, lines)| lines.iter().cloned())
         .collect();
     lines.sort_by_key(|(number, _)| *number);
@@ -476,15 +501,15 @@ fn report(counters: &[(String, Arc<AtomicUsize>)]) -> String {
         .join(", ")
 }
 
-fn scenario(progress: &Progress, backend: &str, memory: Memory, buses: [usize; 2]) {
+fn scenario(progress: &Progress, backend: &str, memory: Memory, buses: [usize; 2], program: &str) {
     let what = format!(
-        "{} backend, {:?} memory inputs, program and preview on {:?}",
-        backend, memory, buses
+        "{} backend, {:?} memory inputs, program and preview on {:?} at {}",
+        backend, memory, buses, program
     );
     capture_debug();
     DEBUG_LOG.lock().unwrap().clear();
     progress.at("build");
-    let (pipeline, mixer_pads) = block_pipeline(backend, buses);
+    let (pipeline, mixer_pads) = block_pipeline(backend, buses, program);
     progress.on_timeout(pipeline_report(&pipeline));
     // A fallback to the CPU chain must not pass as the GPU one.
     assert_eq!(
