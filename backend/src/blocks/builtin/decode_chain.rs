@@ -538,11 +538,14 @@ mod tests {
     }
 
     /// The caps `h264parse` gives a decoder for what `x264enc` makes of
-    /// `source`.
+    /// `source`, after MPEG-TS. Linked directly to the encoder, `h264parse`
+    /// keeps the `interlace-mode` the encoder set, which an MPEG-TS input does
+    /// not have (#1971).
     fn parsed_h264_caps(source: &str) -> gst::Caps {
         let pipeline = gst::parse::launch(&format!(
-            "videotestsrc num-buffers=10 ! video/x-raw,format=I420,width=320,height=240 \
-             ! {} ! h264parse ! fakesink name=sink",
+            "videotestsrc num-buffers=30 ! video/x-raw,format=I420,width=320,height=240 \
+             ! {} ! video/x-h264,stream-format=byte-stream ! mpegtsmux ! tsdemux \
+             ! h264parse ! fakesink name=sink",
             source
         ))
         .unwrap()
@@ -593,6 +596,8 @@ mod tests {
             "videotestsrc",
             "interlace",
             "x264enc",
+            "mpegtsmux",
+            "tsdemux",
             "h264parse",
             "avdec_h264",
         ]) {
@@ -601,6 +606,7 @@ mod tests {
         let decoder = gst::ElementFactory::find("avdec_h264").unwrap();
         let caps = parsed_h264_caps("interlace field-pattern=2:2 ! x264enc interlaced=true");
         let structure = caps.structure(0).unwrap();
+        assert!(!structure.has_field("interlace-mode"), "{}", caps);
         assert_eq!(
             structure.get::<&str>("coded-picture-structure").ok(),
             Some("field"),
@@ -614,12 +620,20 @@ mod tests {
     /// The counterpart: a progressive stream keeps the forwarding (#1888).
     #[test]
     fn a_progressive_stream_from_h264parse_is_forwarded() {
-        if !require_elements(&["videotestsrc", "x264enc", "h264parse", "avdec_h264"]) {
+        if !require_elements(&[
+            "videotestsrc",
+            "x264enc",
+            "mpegtsmux",
+            "tsdemux",
+            "h264parse",
+            "avdec_h264",
+        ]) {
             return;
         }
         let decoder = gst::ElementFactory::find("avdec_h264").unwrap();
         let caps = parsed_h264_caps("x264enc");
         let structure = caps.structure(0).unwrap();
+        assert!(!structure.has_field("interlace-mode"), "{}", caps);
         assert_eq!(
             structure.get::<&str>("coded-picture-structure").ok(),
             Some("frame"),
