@@ -23,25 +23,6 @@ fn is_progressive(caps: Option<&gst::CapsRef>) -> bool {
     }
 }
 
-/// Whether the caps a video decoder works from say the stream is progressive.
-///
-/// Raw caps, which the pad has once the decoder has chosen, follow
-/// [`is_progressive`]. Encoded caps must say so: `h264parse` never writes
-/// `interlace-mode`, it writes `coded-picture-structure=frame` or `field`, so
-/// there a missing `interlace-mode` says nothing (#1971).
-fn decoder_stream_is_progressive(caps: Option<&gst::CapsRef>) -> bool {
-    let Some(structure) = caps.and_then(|c| c.structure(0)) else {
-        return false;
-    };
-    if structure.name() == "video/x-raw" || structure.has_field("interlace-mode") {
-        return is_progressive(caps);
-    }
-    matches!(
-        structure.get::<&str>("coded-picture-structure"),
-        Ok("frame")
-    )
-}
-
 /// Let the video decoder that `decodebin` plugs see what `downstream` accepts.
 ///
 /// A decoder picks its output memory before `decodebin` exposes its pad, while
@@ -140,10 +121,7 @@ fn forward_caps_query(
     let is_video_decoder = factory
         .metadata(gst::ELEMENT_METADATA_KLASS)
         .is_some_and(|klass| klass.contains("Decoder/Video"));
-    if !is_video_decoder
-        || query.type_() != gst::QueryType::Caps
-        || !decoder_stream_is_progressive(stream_caps)
-    {
+    if !is_video_decoder || query.type_() != gst::QueryType::Caps || !is_progressive(stream_caps) {
         return false;
     }
     let Some(downstream) = downstream.upgrade() else {
