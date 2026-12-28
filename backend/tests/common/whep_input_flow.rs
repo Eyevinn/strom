@@ -179,16 +179,62 @@ impl WhepInputFlow {
             }
             if start.elapsed() >= bound {
                 return Err(format!(
-                    "no media after {:?}: video {} (from {}), tone {} (from {}), auto-tees {:?}",
+                    "no media after {:?}: video {} (from {}), tone {} (from {}), auto-tees {:?}\n{}",
                     bound,
                     video,
                     from.0,
                     tone,
                     from.1,
-                    self.auto_tees()
+                    self.auto_tees(),
+                    self.pad_report()
                 ));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Where the flow stands when media did not arrive (#1990): for every pad
+    /// that runs or paused a task, is unlinked, returned an error, or sits on a
+    /// block element or a stream identity, its peer, task state and last flow
+    /// return. A ghost pad the block's bin never added shows as a peer with no
+    /// parent. Reads pad state only, with no probe.
+    fn pad_report(&self) -> String {
+        let mut lines = Vec::new();
+        let elements = self.manager.pipeline().iterate_recurse();
+        for element in elements.into_iter().flatten() {
+            let name = element.name();
+            let own = name.starts_with("cli:");
+            for pad in element.pads() {
+                let peer = pad.peer();
+                let flow = pad.last_flow_result();
+                let task = pad.task_state();
+                let failed = flow.is_err() && flow != Err(gst::FlowError::Flushing);
+                if !own && peer.is_some() && task == gst::TaskState::Stopped && !failed {
+                    continue;
+                }
+                let peer = match peer {
+                    None => "unlinked".to_string(),
+                    Some(peer) => format!(
+                        "{}:{}",
+                        peer.parent()
+                            .map(|p| p.name().to_string())
+                            .unwrap_or_else(|| "(no parent)".to_string()),
+                        peer.name()
+                    ),
+                };
+                lines.push(format!(
+                    "{}:{} ({:?}) peer {}, task {:?}, flow {:?}, eos {}, element {:?}",
+                    name,
+                    pad.name(),
+                    pad.direction(),
+                    peer,
+                    task,
+                    flow,
+                    pad.pad_flags().contains(gst::PadFlags::EOS),
+                    element.current_state()
+                ));
+            }
+        }
+        lines.join("\n")
     }
 }

@@ -824,13 +824,30 @@ fn relink(identity: &gst::Element, target: &gst::Element, done: impl FnOnce() + 
             let _ = src.unlink(&peer);
         }
         if let Err(e) = src.link(&sink) {
-            error!("WHEP: failed to relink video stream: {:?}", e);
+            // Both ends, so that a `WasLinked` says which pad was taken and
+            // by what (#1990).
+            error!(
+                "WHEP: failed to relink video stream: {:?} ({} to {}; source linked to {}, target linked to {})",
+                e,
+                pad_label(src),
+                pad_label(&sink),
+                src.peer().map_or_else(|| "nothing".to_string(), |p| pad_label(&p)),
+                sink.peer().map_or_else(|| "nothing".to_string(), |p| pad_label(&p)),
+            );
         }
         if let Some(done) = done.lock().unwrap().take() {
             done();
         }
         gst::PadProbeReturn::Remove
     });
+}
+
+/// `element:pad`, for a log line.
+fn pad_label(pad: &gst::Pad) -> String {
+    match pad.parent() {
+        Some(parent) => format!("{}:{}", parent.name(), pad.name()),
+        None => format!("(no parent):{}", pad.name()),
+    }
 }
 
 fn remove_element(pipeline: &gst::Pipeline, element: &gst::Element) {
