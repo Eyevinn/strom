@@ -28,7 +28,7 @@ use strom::blocks::builtin::tams_output::TamsOutputBuilder;
 use strom::blocks::{BlockBuildContext, BlockBuilder};
 use strom_types::PropertyValue;
 
-const REQUIRED: &[&str] = &[
+pub(crate) const REQUIRED: &[&str] = &[
     "srtsrc",
     "srtsink",
     "tsdemux",
@@ -48,20 +48,20 @@ const REQUIRED: &[&str] = &[
     "avdec_aac",
 ];
 
-const RATE: u64 = 48_000;
-const FPS: u64 = 25;
+pub(crate) const RATE: u64 = 48_000;
+pub(crate) const FPS: u64 = 25;
 const WIDTH: usize = 160;
 const HEIGHT: usize = 90;
 /// How long the caller sends. With 2 s segments, several whole ones.
-const SECONDS: u64 = 12;
+pub(crate) const SECONDS: u64 = 12;
 /// Video and the two audio tracks, on the PIDs TAMS Output gives them.
-const PIDS: [u16; 3] = [0x41, 0x42, 0x43];
+pub(crate) const PIDS: [u16; 3] = [0x41, 0x42, 0x43];
 /// The caller's own `avenc_aac` delay, 1024 samples, which it cancels, so that
 /// what it sends is in sync.
 const SOURCE_AAC_DELAY_NS: i64 = 1024 * 1_000_000_000 / RATE as i64;
 /// How much further from the picture the original AAC may be than the AAC
 /// encoded again: the accuracy of finding where a decoded beep starts.
-const TOLERANCE_NS: i64 = 5_000_000;
+pub(crate) const TOLERANCE_NS: i64 = 5_000_000;
 
 fn appsrc(caps: gst::Caps) -> gstreamer_app::AppSrc {
     gst::ElementFactory::make("appsrc")
@@ -75,13 +75,13 @@ fn appsrc(caps: gst::Caps) -> gstreamer_app::AppSrc {
 }
 
 /// The SRT caller: its pipeline, video source and two audio sources.
-struct Caller {
-    pipeline: gst::Pipeline,
+pub(crate) struct Caller {
+    pub(crate) pipeline: gst::Pipeline,
     video: gstreamer_app::AppSrc,
     audio: [gstreamer_app::AppSrc; 2],
 }
 
-fn caller(port: u16) -> Caller {
+pub(crate) fn caller(port: u16) -> Caller {
     let pipeline = gst::Pipeline::new();
     let mux = gst::ElementFactory::make("mpegtsmux")
         .property("alignment", 7i32)
@@ -150,7 +150,7 @@ fn caller(port: u16) -> Caller {
 impl Caller {
     /// Push video frame `n`: white on each whole second but the first, else
     /// black.
-    fn push_frame(&self, n: u64) {
+    pub(crate) fn push_frame(&self, n: u64) {
         let white = n > 0 && n.is_multiple_of(FPS);
         let luma = if white { 235u8 } else { 16 };
         let mut data = vec![128u8; WIDTH * HEIGHT * 3 / 2];
@@ -165,7 +165,7 @@ impl Caller {
 
     /// Push 1024 samples of both tracks from sample `at`: a 100 ms beep from
     /// each whole second but the first, else silence.
-    fn push_audio(&self, at: u64) {
+    pub(crate) fn push_audio(&self, at: u64) {
         for (src, freq) in self.audio.iter().zip([1_000.0, 2_000.0]) {
             let mut data = Vec::with_capacity(1024 * 4);
             for n in at..at + 1024 {
@@ -201,7 +201,7 @@ fn push(src: &gstreamer_app::AppSrc, data: Vec<u8>, pts_ns: u64, duration_ns: u6
 
 /// A TAMS Output with one video and two audio tracks in `pipeline`. Returns its
 /// video input and audio inputs.
-fn add_tams_output(
+pub(crate) fn add_tams_output(
     pipeline: &gst::Pipeline,
     ctx: &BlockBuildContext,
     name: &str,
@@ -235,14 +235,14 @@ fn add_tams_output(
     )
 }
 
-fn queue(pipeline: &gst::Pipeline) -> gst::Element {
+pub(crate) fn queue(pipeline: &gst::Pipeline) -> gst::Element {
     let queue = gst::ElementFactory::make("queue").build().unwrap();
     pipeline.add(&queue).unwrap();
     queue
 }
 
 /// A `tee` in `pipeline` fed by `from`.
-fn tee_after(pipeline: &gst::Pipeline, from: &gst::Element) -> gst::Element {
+pub(crate) fn tee_after(pipeline: &gst::Pipeline, from: &gst::Element) -> gst::Element {
     let tee = gst::ElementFactory::make("tee").build().unwrap();
     pipeline.add(&tee).unwrap();
     from.link(&tee).unwrap();
@@ -311,7 +311,7 @@ fn receiver(port: u16, ctx: &BlockBuildContext, gateways: [&str; 2]) -> gst::Pip
     pipeline
 }
 
-fn assert_no_error(pipeline: &gst::Pipeline, what: &str) {
+pub(crate) fn assert_no_error(pipeline: &gst::Pipeline, what: &str) {
     let bus = pipeline.bus().unwrap();
     if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
         panic!("the {what} pipeline posted an error: {msg:?}");
@@ -431,15 +431,15 @@ fn marks(ts: &[u8]) -> Marks {
 }
 
 /// What one TAMS Output stored.
-struct Stored {
+pub(crate) struct Stored {
     /// PES packets per PID, by segment.
-    pes: Vec<std::collections::BTreeMap<u16, usize>>,
+    pub(crate) pes: Vec<std::collections::BTreeMap<u16, usize>>,
     /// Beep start minus white frame (ns), per audio track.
-    offsets: [Vec<i64>; 2],
+    pub(crate) offsets: [Vec<i64>; 2],
 }
 
 /// Read every segment back and print what it holds.
-fn read_back<B: AsRef<[u8]>>(what: &str, segments: &[(String, B)]) -> Stored {
+pub(crate) fn read_back<B: AsRef<[u8]>>(what: &str, segments: &[(String, B)]) -> Stored {
     let mut stored = Stored {
         pes: Vec::new(),
         offsets: Default::default(),
@@ -478,7 +478,7 @@ fn read_back<B: AsRef<[u8]>>(what: &str, segments: &[(String, B)]) -> Stored {
     stored
 }
 
-fn median(values: &[i64]) -> i64 {
+pub(crate) fn median(values: &[i64]) -> i64 {
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
     sorted[sorted.len() / 2]
