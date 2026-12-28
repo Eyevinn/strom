@@ -1281,6 +1281,37 @@ workaround can go once we move past that version.
 
 ## Switching
 
+### `glcolorscale` in passthrough offers only the downstream size, and refuses new input caps
+- **Seen on:** GStreamer 1.28.2, `Check (Linux)`, surfaceless EGL (llvmpipe). Other versions not checked.
+- **Symptom:** `glcolorscale ! capsfilter` with a fixed size, its input already at that size. A CAPS
+  query at the sink pad returns that size only. Behind a `tee`, another branch's source then fails
+  to renegotiate to any other size: `not negotiated` from `gst_base_transform_reconfigure_unlocked`
+  (measured). By reading, new input caps of another size are also refused when the capsfilter has
+  already taken its new size (not run without the workaround).
+- **Repro:** the Strom test below. Not reduced to `gst-launch`.
+- **Hint:** read in the 1.28.2 source. `gst_gl_filter_transform_caps` returns the caps unchanged
+  while `gst_base_transform_is_passthrough`, and `glcolorscale` sets `passthrough_on_same_caps`.
+  `GstBaseTransform` updates passthrough only when it configures new caps, after
+  `find_transform` has used the old value.
+- **Tests:** `strip_switcher_size_change_test` (the control runs and the program-size run).
+- **Upstream:** not searched.
+- **Found in:** strom#1938. Workaround: `gl_bus` in the Strip Switcher answers the query and turns
+  passthrough off before new caps.
+
+### A CAPS query through a `capsfilter` whose caps change meanwhile can come back empty
+- **Seen on:** not measured by itself. GStreamer 1.28.2 source.
+- **Symptom:** (guess) an upstream `GstBaseTransform` that renegotiates while another thread sets
+  the capsfilter's `caps` posts `not negotiated`, although both the old and the new caps would do
+  through the scaler in front of the filter.
+- **Repro:** none.
+- **Hint:** `gst_base_transform_query_caps` asks its peer with a filter and then transforms the
+  answer. A capsfilter reads its `filter_caps` once for each of the two transforms, so a change in
+  between intersects the old size with the new one.
+- **Tests:** `strip_switcher_size_change_test` (the runs with changing inputs on the buses) failed
+  in CI without the workaround; that this race is why is not shown.
+- **Upstream:** not searched.
+- **Found in:** strom#1938. Workaround: queries from the inputs do not reach the capsfilter.
+
 ### `input-selector`: a cut deadlocks when an upstream event meets a push held under the reader lock
 - **Seen on:** GStreamer 1.28.9 (Homebrew, macOS, Apple M5). Linux not tried.
 - **Symptom:** `PATCH` of a Strip Switcher's `program`/`preview` and every later read of the
