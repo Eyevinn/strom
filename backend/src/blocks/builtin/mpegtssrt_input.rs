@@ -346,7 +346,8 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
             });
 
             if encoded_audio {
-                encoded_audio::stop_at_encoded_audio(&element);
+                // TEMPORARY revert check for #1942: decodebin is not stopped at the encoded audio.
+                let _ = encoded_audio::stop_at_encoded_audio as fn(&gst::Element);
             }
             prepare_idle_decodebin(&element);
             activate_decodebin_on_first_data(&srtsrc, &element, instance_id);
