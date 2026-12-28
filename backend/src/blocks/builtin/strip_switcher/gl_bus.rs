@@ -36,9 +36,21 @@
 //! set in `<bus>_glfit` when a CAPS event reaches `<bus>_glscale` ([`install`]),
 //! which happens on every cut to an input of another size.
 //!
+//! # The bus does not limit what an input may be (#1938)
+//!
+//! Every input's tee feeds both buses, so a CAPS query from any input, on
+//! program or not, arrives at each `<bus>_glscale`. Left to GStreamer, the
+//! answer depends on the bus: a `glcolorscale` in passthrough answers with the
+//! size in `<bus>_glfit`, and a query made while `<bus>_glfit` changes size can
+//! get an empty answer (`docs/UPSTREAM_NOTES.md`). Either one stops an input
+//! with `not-negotiated`. The scaler takes any size, so a query probe on its
+//! sink pad says so and the query goes no further ([`answer_any_size`]).
+//! Passthrough also makes the scaler refuse new input caps of its own, so the
+//! CAPS probe turns it off before the scaler negotiates them.
+//!
 //! The CAPS probe is an event probe, not a buffer probe: it runs once per caps
-//! change and takes no lock of its own. The only lock it touches is the
-//! capsfilter's object lock for the length of a property set. It runs on the
+//! change and takes no lock of its own. The only locks it touches are GStreamer
+//! object locks, for a property read or set. It runs on the
 //! streaming thread behind `selector_q`, so it never runs under the selector's
 //! lock or the lock `InputGates::cut` holds, and nothing a streaming thread takes
 //! while a cut holds a lock was added (#1585).
@@ -49,6 +61,7 @@ use crate::gst::gl_input_front;
 use crate::gst::thumbnail_tap::fit_size;
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_base::prelude::BaseTransformExt;
 use strom_types::element::ElementPadRef;
 
 /// The GL chain of one input, behind `input` (its `input_<i>`): `glupload`,
@@ -152,6 +165,7 @@ pub(super) fn scale_and_download(
         .property("caps", gl_caps(None))
         .build()
         .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", fit_id, e)))?;
+    answer_any_size(&scale);
     install(&scale, &fit, bounds);
     let download = make("gldownload", &down_id)?;
     elements.push((scale_id.clone(), scale));
@@ -173,17 +187,56 @@ fn gl_caps(size: Option<(u32, u32, bool)>) -> gst::Caps {
     builder.build()
 }
 
+/// Answer CAPS queries at `scale`'s sink pad with every size in RGBA GL memory,
+/// without asking downstream (see the module documentation). A query probe: it
+/// runs per query, never per buffer, and holds no element.
+fn answer_any_size(scale: &gst::Element) {
+    let Some(sink) = scale.static_pad("sink") else {
+        return;
+    };
+    let any_size = sink.pad_template_caps().intersect(&gl_caps(None));
+    sink.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, move |_, info| {
+        let Some(gst::PadProbeData::Query(query)) = &mut info.data else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let gst::QueryViewMut::Caps(q) = query.view_mut() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let result = match q.filter_owned() {
+            Some(filter) => filter.intersect_with_mode(&any_size, gst::CapsIntersectMode::First),
+            None => any_size.clone(),
+        };
+        q.set_result(&result);
+        gst::PadProbeReturn::Handled
+    });
+}
+
 /// Set `fit`'s caps to the aspect-keeping size when a CAPS event reaches
-/// `scale`'s sink pad, before `scale` negotiates its output. The probe holds the
-/// capsfilter weakly (ADR-003).
+/// `scale`'s sink pad, before `scale` negotiates its output, and take `scale`
+/// out of passthrough when the caps are new: in passthrough it offers its input
+/// caps as its only output, which `fit` refuses at its new size. It goes back
+/// into passthrough by itself when input and output turn out equal. The probe
+/// holds the capsfilter weakly (ADR-003) and reaches `scale` through its pad.
 fn install(scale: &gst::Element, fit: &gst::Element, bounds: (u32, u32)) {
     let Some(sink) = scale.static_pad("sink") else {
         return;
     };
     let fit = fit.downgrade();
-    sink.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+    sink.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |pad, info| {
         if let Some(gst::PadProbeData::Event(event)) = &info.data {
             if let gst::EventView::Caps(c) = event.view() {
+                // The pad still holds the caps before these.
+                if pad
+                    .current_caps()
+                    .is_some_and(|old| old.as_ref() != c.caps())
+                {
+                    if let Some(scale) = pad
+                        .parent_element()
+                        .and_then(|e| e.downcast::<gstreamer_base::BaseTransform>().ok())
+                    {
+                        scale.set_passthrough(false);
+                    }
+                }
                 if let (Some(fit), Some(size)) = (fit.upgrade(), size_for(c.caps(), bounds)) {
                     fit.set_property("caps", gl_caps(Some(size)));
                 }

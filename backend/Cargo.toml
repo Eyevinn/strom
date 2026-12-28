@@ -307,6 +307,12 @@ path = "tests/stinger_software_decode_test.rs"
 name = "start_error_gpu_cause_test"
 path = "tests/start_error_gpu_cause_test.rs"
 
+# Replaces GStreamer's log function and raises debug thresholds, both process-wide, so that a
+# negotiation failure names its cause (#1938).
+[[test]]
+name = "strip_switcher_size_change_test"
+path = "tests/strip_switcher_size_change_test.rs"
+
 # Registers a cudadownload stand-in under the real name.
 [[test]]
 name = "thumbnail_tap_cuda_test"
