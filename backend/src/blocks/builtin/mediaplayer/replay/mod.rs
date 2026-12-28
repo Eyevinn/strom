@@ -845,6 +845,25 @@ pub(crate) fn skip_for_missing_elements(what: &str) {
     eprintln!("no {}: skipped", what);
 }
 
+/// True when a test that comes up short is to report it and pass: it fails on
+/// the CI runner for this platform. The lib-side twin of
+/// `skip_known_ci_failure` in `backend/tests/common/mod.rs`, which lib tests
+/// cannot reach. `STROM_SKIP_KNOWN_CI_FAILURES` is set by the CI jobs and not
+/// locally; `platforms` are named as `std::env::consts::OS` names them.
+#[cfg(test)]
+pub(crate) fn known_ci_failure(platforms: &[&str]) -> bool {
+    is_known_ci_failure(
+        strom_types::env::var_opt("STROM_SKIP_KNOWN_CI_FAILURES").as_deref(),
+        std::env::consts::OS,
+        platforms,
+    )
+}
+
+#[cfg(test)]
+fn is_known_ci_failure(var: Option<&str>, os: &str, platforms: &[&str]) -> bool {
+    var.is_some() && platforms.contains(&os)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     mod idle_holds;
@@ -854,6 +873,15 @@ pub(crate) mod tests {
     mod video_transitions;
 
     use super::*;
+
+    #[test]
+    fn a_known_ci_failure_needs_the_variable_and_a_listed_platform() {
+        let listed = ["macos"];
+        assert!(!is_known_ci_failure(None, "macos", &listed));
+        assert!(is_known_ci_failure(Some("1"), "macos", &listed));
+        assert!(!is_known_ci_failure(Some("1"), "linux", &listed));
+        assert!(!is_known_ci_failure(Some("1"), "windows", &listed));
+    }
 
     #[test]
     fn live_margin_ms_is_refused_over_the_limit_of_the_live_command() {
@@ -1199,7 +1227,6 @@ pub(crate) mod tests {
     /// Runs only where `vtdec_hw` exists, the one decoder that outputs GL
     /// memory (macOS: this runs in the macOS CI job); skipped elsewhere.
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1495")]
     fn gl_frames_from_the_decode_pipeline_convert_in_the_flow() {
         use std::io::Write as _;
         use std::sync::atomic::Ordering;
@@ -1341,13 +1368,16 @@ pub(crate) mod tests {
             at_sink.load(Ordering::Relaxed),
             element_states(&pipeline)
         );
-        if frames != 50 {
+        let report = format!(
+            "ended by {ended} after {elapsed_ms} ms, first PTS {first_pts:?}, \
+             last PTS {last_pts:?}, bus warnings {warnings:?}, {stopped_at}"
+        );
+        // [1 s, 3 s) of 25p: 50 frames, then end of stream.
+        let wanted = 50;
+        if frames != wanted {
             // Said before the teardown, which may hang on a stalled element,
             // and past libtest's capture.
-            let _ = writeln!(
-                std::io::stderr(),
-                "#1495 {frames} of 50 frames: {stopped_at}"
-            );
+            let _ = writeln!(std::io::stderr(), "#1495 {frames} of 50 frames: {report}");
         }
         pipeline.set_state(gst::State::Null).unwrap();
         bus.disconnect(handler);
@@ -1357,13 +1387,13 @@ pub(crate) mod tests {
             "the flow's GL converter failed on the player's frames: {:?}",
             error
         );
-        // [1 s, 3 s) of 25p: 50 frames, then end of stream.
-        assert_eq!(
-            frames, 50,
-            "frames that reached the flow's sink: ended by {ended} after {elapsed_ms} ms, \
-             first PTS {first_pts:?}, last PTS {last_pts:?}, \
-             bus warnings {warnings:?}, {stopped_at}"
-        );
+        // On the macOS CI runner a short count is reported above and passes
+        // (#1495). The count is still asserted on a Mac without
+        // STROM_SKIP_KNOWN_CI_FAILURES; in no CI job.
+        if frames != wanted && known_ci_failure(&["macos"]) {
+            return;
+        }
+        assert_eq!(frames, wanted, "frames that reached the flow's sink: {report}");
     }
 
     #[test]
