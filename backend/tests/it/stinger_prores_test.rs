@@ -16,12 +16,12 @@ use rig::*;
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn prores_4444_keeps_its_alpha() {
-    // No CI job checks this today: macOS and Linux skip it, and the Windows
-    // job does not require GL.
+    // Runs on the Linux CI job. macOS skips it, and the Windows job does not
+    // require GL.
     if common::skip_known_ci_failure(
-        &["macos", "linux"],
+        &["macos"],
         "on the macOS runner the ProRes take had 0 of 30 frames in time (-5417 ms, 24698433), \
-         cause unknown, #1838; frames land late on the loaded Linux runner, #1783",
+         cause unknown, #1838",
     ) {
         return;
     }
@@ -52,13 +52,12 @@ async fn prores_4444_keeps_its_alpha() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_prores_clip_after_another_format_still_airs() {
-    // No CI job checks this today: macOS and Linux skip it, and the Windows
-    // job does not require GL.
+    // Runs on the Linux CI job. macOS skips it, and the Windows job does not
+    // require GL.
     if common::skip_known_ci_failure(
-        &["macos", "linux"],
+        &["macos"],
         "on the macOS runner the ProRes take had 0 of 30 frames in time (-480 ms, 522a5591), \
-         cause not known, not shown to be a runner limit, #1825; frames land late on the \
-         loaded Linux runner, #1783",
+         cause not known, not shown to be a runner limit, #1825",
     ) {
         return;
     }
@@ -96,13 +95,12 @@ async fn a_prores_clip_after_another_format_still_airs() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn another_format_after_a_prores_clip_still_airs() {
-    // No CI job checks this today: macOS and Linux skip it, and the Windows
-    // job does not require GL.
+    // Runs on the Linux CI job. macOS skips it, and the Windows job does not
+    // require GL.
     if common::skip_known_ci_failure(
-        &["macos", "linux"],
+        &["macos"],
         "on the macOS runner the ProRes take had 3 of 30 frames in time (-324 ms, 522a5591), \
-         cause not known, not shown to be a runner limit, #1825; frames land late on the \
-         loaded Linux runner, #1783",
+         cause not known, not shown to be a runner limit, #1825",
     ) {
         return;
     }
@@ -116,13 +114,12 @@ async fn another_format_after_a_prores_clip_still_airs() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn another_format_after_a_prores_clip_still_airs_without_an_input() {
-    // No CI job checks this today: macOS and Linux skip it, and the Windows
-    // job does not require GL.
+    // Runs on the Linux CI job. macOS skips it, and the Windows job does not
+    // require GL.
     if common::skip_known_ci_failure(
-        &["macos", "linux"],
+        &["macos"],
         "on the macOS runner the ProRes take had 11 of 30 frames in time (-185 ms, 522a5591), \
-         cause not known, not shown to be a runner limit, #1825; frames land late on the \
-         loaded Linux runner, #1783",
+         cause not known, not shown to be a runner limit, #1825",
     ) {
         return;
     }
@@ -159,13 +156,6 @@ async fn prores_first(tag: &str, edit: fn(&mut strom_types::Flow)) {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn the_stinger_source_recovers_after_a_clip_a_consumer_refused() {
-    // Still runs on the macOS CI job.
-    if common::skip_known_ci_failure(
-        &["linux"],
-        "the cut lands a few frames late on the loaded Linux runner, #1783",
-    ) {
-        return;
-    }
     if !common::gl_available(GL_ELEMENTS)
         || !common::plugins_available(CODEC_ELEMENTS)
         || !common::plugins_available(&["avenc_prores_ks", "avdec_prores"])
