@@ -9,6 +9,7 @@ pub(crate) mod control_bindings;
 pub(crate) mod crop;
 pub mod discovery;
 pub mod download_front;
+pub(crate) mod error_text;
 pub mod flow_error;
 pub mod frame_rate;
 pub mod gl_input_front;

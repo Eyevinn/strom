@@ -10,10 +10,10 @@
 //!
 //! Many elements put the cause only in the message's debug string, so its
 //! reason is kept too (#1682). Both texts reach API clients and the log, so
-//! `describe` passes them through [`crate::redact::text`].
+//! `describe` builds them with [`with_reason`], which redacts them.
 
 use crate::gpu::is_nvcodec_element;
-use crate::redact;
+use crate::gst::error_text::with_reason;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -143,32 +143,6 @@ fn owner_name(source: &gst::Object) -> String {
     source.name().to_string()
 }
 
-/// Whether `line` is what GStreamer puts in front of an element's debug text:
-/// `file(line): function (): /GstPipeline:...:`.
-fn is_source_location(line: &str) -> bool {
-    let Some((location, rest)) = line.split_once("): ") else {
-        return false;
-    };
-    let numbered = location.rsplit_once('(').is_some_and(|(file, number)| {
-        !file.is_empty() && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
-    });
-    numbered && rest.contains(" (): /")
-}
-
-/// The part of a debug string that says why: what follows the source location
-/// and element path, or all of it when it has no such first line. `None` when
-/// nothing is left.
-fn reason(debug: &str) -> Option<&str> {
-    let (first, rest) = debug.split_once('\n').unwrap_or((debug, ""));
-    let kept = if is_source_location(first) {
-        rest
-    } else {
-        debug
-    };
-    let kept = kept.trim();
-    (!kept.is_empty()).then_some(kept)
-}
-
 /// The text `start()` appends to its error, or `None` when no error was posted.
 /// One entry per distinct error, as `block 'id': text`, `element 'id': text`,
 /// or, for an nvcodec element, `block 'id': could not open a GPU session: text`.
@@ -184,10 +158,7 @@ pub(super) fn describe(errors: &[StartError]) -> Option<String> {
             },
             None => "pipeline".to_string(),
         };
-        let mut text = redact::text(&error.text).into_owned();
-        if let Some(reason) = error.debug.as_deref().and_then(reason) {
-            text = format!("{text}: {}", redact::text(reason));
-        }
+        let text = with_reason(&error.text, error.debug.as_deref());
         let part = if error.nvcodec {
             format!("{who}: could not open a GPU session: {text}")
         } else {

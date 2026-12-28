@@ -1,6 +1,7 @@
 //! GStreamer texts may quote a URI with its passphrase. The flow's bus handler
 //! masks them before they are sent as `PipelineError`, `PipelineWarning` and
-//! `PipelineInfo` (#1728).
+//! `PipelineInfo` (#1728). An error's reason, from its debug string, follows
+//! its text in `PipelineError` and is masked too (#1766).
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -79,6 +80,7 @@ async fn bus_texts_are_sent_without_the_srt_passphrase() {
     bus.post(
         gst::message::Error::builder(gst::ResourceError::OpenRead, &quoting("error"))
             .src(&sink)
+            .debug(&quoting("reason"))
             .build(),
     )
     .expect("post error");
@@ -102,7 +104,11 @@ async fn bus_texts_are_sent_without_the_srt_passphrase() {
     main_loop_thread.join().unwrap();
 
     received.unwrap_or_else(|_| panic!("waiting for the bus events, got {texts:?}"));
-    for what in ["info", "warning", "error"] {
+    for what in ["info", "warning"] {
         assert_eq!(texts[what], shown(what));
     }
+    assert_eq!(
+        texts["error"],
+        format!("{}: {}", shown("error"), shown("reason"))
+    );
 }
