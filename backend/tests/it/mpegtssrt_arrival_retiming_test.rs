@@ -533,7 +533,17 @@ fn early_caller_is_retimed(decode: bool, progress: &Progress) {
     // Without retiming, every buffer leads by about EARLY_START (~2000 ms).
     // Decoded output is measured after the decoder, so its lead also loses the
     // decode time, which varies with load.
-    let lowest = if decode { TARGET_MS - 250 } else { -BUDGET_MS };
+    // macOS (#1774): the runner gets the data into srtsrc in bursts 150 to
+    // 240 ms apart (Linux: 33 ms). Lowest lead measured there: -261 ms
+    // passthrough (job 160169019128), -327 ms decoded (job 160674999149).
+    // About 140 ms of headroom. An unretimed caller leads by about +2000 ms,
+    // which the upper bound still catches.
+    let lowest = match (cfg!(target_os = "macos"), decode) {
+        (true, false) => -400,
+        (true, true) => -475,
+        (false, false) => -BUDGET_MS,
+        (false, true) => TARGET_MS - 250,
+    };
     // The stale head (the encode before the connect) is late by design. Decoded,
     // its last frames can leave the decoder after 1.5 s under load (seen at
     // 1.54 s with the integration suite in parallel), so look from 2.5 s.
@@ -558,24 +568,12 @@ fn early_caller_is_retimed(decode: bool, progress: &Progress) {
 #[test]
 #[serial_test::serial(srt)]
 fn a_caller_that_encoded_before_connecting_is_retimed_passthrough() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the arrival retiming suite fails on the macOS runner, #1774",
-    ) {
-        return;
-    }
     run_bounded(|progress| early_caller_is_retimed(false, progress));
 }
 
 #[test]
 #[serial_test::serial(srt)]
 fn a_caller_that_encoded_before_connecting_is_retimed_decoded() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the arrival retiming suite fails on the macOS runner, #1774",
-    ) {
-        return;
-    }
     run_bounded(|progress| early_caller_is_retimed(true, progress));
 }
 
@@ -586,12 +584,6 @@ fn a_caller_that_encoded_before_connecting_is_retimed_decoded() {
 #[test]
 #[serial_test::serial(srt)]
 fn a_clean_caller_stays_within_the_margin() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the arrival retiming suite fails on the macOS runner, #1774",
-    ) {
-        return;
-    }
     run_bounded(a_clean_caller_stays_within_the_margin_scenario);
 }
 
@@ -613,6 +605,13 @@ fn a_clean_caller_stays_within_the_margin_scenario(progress: &Progress) {
     let samples = r.samples.lock().unwrap().clone();
     let timing = print_timing("clean caller", &r, &samples);
     let leads = leads_from(&samples, 500);
+    // macOS (#1774): input bursts 140 to 220 ms apart on the runner, lowest
+    // lead measured -231 ms (job 160674999149). About 140 ms of headroom.
+    let lowest = if cfg!(target_os = "macos") {
+        -375
+    } else {
+        -BUDGET_MS
+    };
     assert!(
         !leads.is_empty(),
         "no buffers: {}; {timing}",
@@ -621,7 +620,7 @@ fn a_clean_caller_stays_within_the_margin_scenario(progress: &Progress) {
     assert!(
         leads
             .iter()
-            .all(|&l| (-BUDGET_MS..=TARGET_MS + 200).contains(&l)),
+            .all(|&l| (lowest..=TARGET_MS + 200).contains(&l)),
         "a clean caller missed its deadline or left the margin: {}; {timing}",
         summary(&samples)
     );
@@ -648,12 +647,6 @@ fn a_clean_caller_stays_within_the_margin_scenario(progress: &Progress) {
 #[test]
 #[serial_test::serial(srt)]
 fn a_clean_caller_after_a_corrected_one_is_not_late() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the arrival retiming suite fails on the macOS runner, #1774",
-    ) {
-        return;
-    }
     run_bounded(a_clean_caller_after_a_corrected_one_is_not_late_scenario);
 }
 
@@ -695,10 +688,17 @@ fn a_clean_caller_after_a_corrected_one_is_not_late_scenario(progress: &Progress
         });
     let after = leads_from(&samples, second_first);
     assert!(!after.is_empty(), "{}; {timing}", summary(&samples));
+    // macOS (#1774): input bursts 155 to 240 ms apart on the runner, lowest
+    // lead measured -248 ms (job 160674999149). About 150 ms of headroom.
+    let lowest = if cfg!(target_os = "macos") {
+        -400
+    } else {
+        -BUDGET_MS
+    };
     assert!(
         after
             .iter()
-            .all(|&l| (-BUDGET_MS..=TARGET_MS + 400).contains(&l)),
+            .all(|&l| (lowest..=TARGET_MS + 400).contains(&l)),
         "the second caller is placed off its arrival: {}; {timing}",
         summary(&samples)
     );
@@ -712,9 +712,12 @@ fn a_clean_caller_after_a_corrected_one_is_not_late_scenario(progress: &Progress
 #[test]
 #[serial_test::serial(srt)]
 fn b_frames_get_the_offset_of_every_other_stream() {
+    // Runs on Linux and Windows. On macOS it once found 31 of 62 video buffers
+    // off audio's offset (job 160169019128) and once passed (job
+    // 160674999149). The arrival and sleep timings do not explain that (#1774).
     if common::skip_known_ci_failure(
         &["macos"],
-        "the arrival retiming suite fails on the macOS runner, #1774",
+        "B-frame video got another offset than audio on the macOS runner, cause unknown, #1774",
     ) {
         return;
     }
