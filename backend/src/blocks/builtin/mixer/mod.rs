@@ -40,7 +40,7 @@
 //! `monitor_level`, `auxN_level`, `groupN_level`) sit on the bus output,
 //! post-master.
 //!
-//! In a `force_live` mixer each send to a group, an aux bus and solo has a
+//! In a `force_live` mixer each send to a group or an aux bus has a
 //! `valve` between its `volume` and its queue, closed while the send is at 0.
 //!
 //! Every bus mixer (main, monitor, solo, aux, group) is followed by a

@@ -87,6 +87,7 @@ These are rules, not a description of the code. The code is the source of truth 
 
 ## Idle Sends In A Mixer
 - **A send that nothing is heard through passes no buffers to its queue** (#1977). A closed send that was only a `volume` at 0 still cost a queue thread and a mixer input per channel and bus. The audio mixer puts a `valve` between the send's `volume` and its `queue`; the bus mixers keep producing, silence included, so nothing is added, removed or relinked at runtime.
+- The solo (PFL and AFL) sends are not gated. With every closed send gated, an aux output went silent while Monitor waited for a clock-synced consumer (#1982, `test_channel_keeps_feeding_aux_while_monitor_waits_for_its_consumer`). That the solo gates were the cause is inferred, not isolated.
 - The `valve` goes after the `volume`, which must keep seeing buffers: the volume ramp starts from the element's stream position. It opens before the ramp up is laid out, and closes only when that position has passed the end of the ramp down, not after a wall-clock delay. `drop-mode=forward-sticky-events`, so that the bus pad still gets caps.
 - Only where the bus is `force-live`: a bus that is not live waits for data on every pad.
 - A bus pad that has had data and then stops is waited for until the bus's deadline, as for a channel whose input stops. A pad that never had any is ignored (`ignore-inactive-pads`).

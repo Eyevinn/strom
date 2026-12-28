@@ -1,5 +1,6 @@
-//! The audio mixer passes no buffers into a send that is closed, and a send
-//! opened or closed on a running flow does so without a click (#1977).
+//! The audio mixer passes no buffers into a group or aux send that is closed,
+//! and a send opened or closed on a running flow does so without a click
+//! (#1977).
 //!
 //! The mixer is built by the real `MixerBuilder` in a flow run by a real
 //! `PipelineManager`, so live writes take the volume ramp. The send queues and
@@ -190,21 +191,15 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// The queue of every send of a 12 channel, 2 group, 2 aux mixer to a group,
-/// an aux bus or solo.
+/// The queue of every send of a 12 channel, 2 group, 2 aux mixer to a group
+/// or an aux bus. The solo sends are not gated.
 fn send_queues() -> Vec<String> {
     let mut ids = Vec::new();
     for ch in 0..12 {
-        ids.push(format!("mix:pfl_queue_{ch}"));
-        ids.push(format!("mix:afl_queue_{ch}"));
         for bus in 0..2 {
             ids.push(format!("mix:to_grp{bus}_queue_{ch}"));
             ids.push(format!("mix:aux_queue_{ch}_{bus}"));
         }
-    }
-    for bus in 0..2 {
-        ids.push(format!("mix:group{bus}_afl_queue"));
-        ids.push(format!("mix:aux{bus}_afl_queue"));
     }
     ids
 }
