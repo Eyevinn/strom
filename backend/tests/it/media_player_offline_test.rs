@@ -111,8 +111,30 @@ fn count(pipeline: &gstreamer::Bin, sink: &str, delay: Duration) -> Arc<Received
     received
 }
 
+/// The video frames in the file, one per access unit, counted without
+/// decoding.
+fn written(uri: &str) -> usize {
+    let (path, _) = gstreamer::glib::filename_from_uri(uri).unwrap();
+    let reader = gstreamer::parse::launch(
+        "filesrc name=src ! qtdemux name=d \
+         d. ! video/x-h264 ! h264parse ! video/x-h264,alignment=au \
+         ! fakesink name=vsink",
+    )
+    .expect("qtdemux and h264parse are installed in CI");
+    let bin = reader.downcast_ref::<gstreamer::Bin>().unwrap();
+    bin.by_name("src").unwrap().set_property("location", &path);
+    let video = count(bin, "vsink", Duration::ZERO);
+    run_to_eos(&reader);
+    video.buffers()
+}
+
 /// What the file decodes to, with the decoder the player uses: video frames
 /// and bytes of audio.
+///
+/// Prints the video decoder, the frames it gave and their first and last PTS,
+/// next to the frames the file holds: macOS CI once decoded 499 of 500, and
+/// the log did not say whether the writer or the decoder was short, or which
+/// decoder ran (#1796).
 fn decoded(uri: &str) -> (usize, usize) {
     let reader = gstreamer::parse::launch(
         "uridecodebin3 name=d \
@@ -124,8 +146,54 @@ fn decoded(uri: &str) -> (usize, usize) {
     bin.by_name("d").unwrap().set_property("uri", uri);
     let video = count(bin, "vsink", Duration::ZERO);
     let audio = count(bin, "asink", Duration::ZERO);
+    let decoders = video_decoders(bin);
+    let stamps = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&stamps);
+    bin.by_name("vsink")
+        .unwrap()
+        .static_pad("sink")
+        .unwrap()
+        .add_probe(gstreamer::PadProbeType::BUFFER, move |_, info| {
+            if let Some(gstreamer::PadProbeData::Buffer(buffer)) = info.data.as_ref() {
+                seen.lock().unwrap().extend(buffer.pts());
+            }
+            gstreamer::PadProbeReturn::Ok
+        });
     run_to_eos(&reader);
+    let stamps = stamps.lock().unwrap();
+    // Past libtest's capture, so that a passing run shows it too.
+    let _ = writeln!(
+        std::io::stderr(),
+        "offline clip: {} frames in the file, {} decoded by {:?}, PTS {:?} to {:?}",
+        written(uri),
+        video.buffers(),
+        decoders.lock().unwrap(),
+        stamps.iter().min(),
+        stamps.iter().max()
+    );
     (video.buffers(), audio.bytes())
+}
+
+/// The factory names of the video decoders that get added to `bin`.
+fn video_decoders(bin: &gstreamer::Bin) -> Arc<Mutex<Vec<String>>> {
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let added = Arc::clone(&names);
+    bin.connect("deep-element-added", false, move |values| {
+        let factory = values
+            .get(2)
+            .and_then(|value| value.get::<gstreamer::Element>().ok())
+            .and_then(|element| element.factory());
+        if let Some(factory) = factory {
+            let video_decoder = factory
+                .metadata("klass")
+                .is_some_and(|klass| klass.contains("Decoder") && klass.contains("Video"));
+            if let (true, Ok(mut names)) = (video_decoder, added.lock()) {
+                names.push(factory.name().to_string());
+            }
+        }
+        None
+    });
+    names
 }
 
 /// A running flow with a player, `sync` off, that does not loop.
