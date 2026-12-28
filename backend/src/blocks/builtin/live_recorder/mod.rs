@@ -44,7 +44,7 @@ pub use keepalive::NO_DATA_TIMEOUT;
 use keepalive::{Track, TrackKind};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use strom_types::{block::*, PropertyValue, *};
 use tracing::{debug, error, info, warn};
 
@@ -280,14 +280,20 @@ impl BlockBuilder for LiveRecorderBuilder {
         ];
 
         let mut tracks: Vec<Arc<Track>> = Vec::new();
+        // The same list, for a refusal to see what else is recording.
+        let all_tracks: Arc<OnceLock<Vec<Arc<Track>>>> = Arc::default();
         for (kind, count) in [(TrackKind::Video, num_video), (TrackKind::Audio, num_audio)] {
             for index in 0..count {
-                let (input, queue, track) = build_track(instance_id, container, kind, index, &mux)?;
+                let (input, queue, track) =
+                    build_track(instance_id, container, kind, index, &mux, &all_tracks)?;
                 elements.push((input.name().to_string(), input));
                 elements.push((queue.name().to_string(), queue));
                 tracks.push(track);
             }
         }
+
+        // Set once, here: nothing else writes it.
+        let _ = all_tracks.set(tracks.clone());
 
         info!(
             "Live Recorder {}: built with {} video and {} audio track(s), writing {}",
@@ -376,6 +382,7 @@ fn build_track(
     kind: TrackKind,
     index: usize,
     mux: &gst::Element,
+    all_tracks: &Arc<OnceLock<Vec<Arc<Track>>>>,
 ) -> Result<(gst::Element, gst::Element, Arc<Track>), BlockBuildError> {
     let label = format!("{} {}", kind.name(), index);
     // The input is a branch guard, not an `identity`: a muxer or file sink that
@@ -403,10 +410,11 @@ fn build_track(
     track.install_probes();
     if kind == TrackKind::Video {
         // A codec change needs another parser and another file. The track is
-        // refused with a message and ended in the muxer (#931).
+        // refused with a message and taken out of the recording (#931).
         let refused_track = Arc::clone(&track);
+        let all_tracks = Arc::clone(all_tracks);
         refuse_video_codec_change(&input, BLOCK_NAME, &track.label, move |_input| {
-            refused_track.end_in_muxer();
+            refused_track.end_refused(all_tracks.get().map(Vec::as_slice).unwrap_or_default());
         });
     }
 
