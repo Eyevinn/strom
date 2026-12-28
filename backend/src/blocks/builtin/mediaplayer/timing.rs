@@ -85,6 +85,8 @@ const PUSH_LOG_LEN: usize = 1024;
 #[cfg(test)]
 pub struct Push {
     pub video: bool,
+    /// Its PTS in the internal pipeline, or its DTS when it has none.
+    pub src: i64,
     /// The time it was stamped with.
     pub pts: i64,
     /// When the bridge placed it, just before the push.
@@ -99,6 +101,7 @@ pub struct Push {
 #[derive(Default)]
 struct PushSlot {
     video: AtomicBool,
+    src: AtomicI64,
     pts: AtomicI64,
     at: AtomicI64,
     /// [`UNSET`] when the buffer did not re-sync.
@@ -132,6 +135,7 @@ impl PushLog {
             return;
         };
         slot.video.store(push.video, Ordering::Relaxed);
+        slot.src.store(push.src, Ordering::Relaxed);
         slot.pts.store(push.pts, Ordering::Relaxed);
         slot.at.store(push.at, Ordering::Relaxed);
         let after = push.resynced_after.unwrap_or(UNSET);
@@ -156,6 +160,7 @@ impl PushSlot {
         let after = self.resynced_after.load(Ordering::Relaxed);
         Push {
             video: self.video.load(Ordering::Relaxed),
+            src: self.src.load(Ordering::Relaxed),
             pts: self.pts.load(Ordering::Relaxed),
             at: self.at.load(Ordering::Relaxed),
             resynced_after: Some(after).filter(|&v| v != UNSET),
