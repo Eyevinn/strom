@@ -73,8 +73,10 @@ workaround can go once we move past that version.
 - **Found in:** #1341.
 
 ### A relink from an IDLE probe can lose the sticky event that was being pushed
-- **Seen on:** Strom's Linux CI (GStreamer 1.28). Read in the 1.22.0 and 1.28.0 source; not
-  measured on 1.22.
+- **Seen on:** Strom's Linux CI (GStreamer 1.28.2). Not reproduced on 1.28.10 (Homebrew,
+  macOS CI), where the new peer gets the caps event
+  ([#1962](https://github.com/Eyevinn/strom/issues/1962)). Read in the 1.22.0 and 1.28.0
+  source; not measured on 1.22.
 - **Symptom:** a source pad is moved to a new peer from an `IDLE` probe while it pushes a
   sticky event. The new peer never gets that event, though the source pad still holds it. In
   WHEP Input the event was caps: the new `decodebin` got stream-start and 136 buffers but no
@@ -90,7 +92,11 @@ workaround can go once we move past that version.
   `schedule_events` does not change `events_cookie`, so nothing notices.
 - **Tests:** `a_decoder_linked_during_the_caps_push_still_decodes` in
   `whep/input/stream.rs`.
-- **Upstream:** not searched, not reported.
+- **Upstream:** fixed in 1.28.5 by commit `f5fd830c`, "pad: Implement sticky event resending
+  on linking" ([MR 11948](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/merge_requests/11948)):
+  a relink during the push makes the pad send its sticky events again to the new peer. Not on
+  the 1.26 branch. From reading the upstream commit, tags and branches, not measured; the
+  1.28.10 result above agrees with it.
 - **Found in:** [#1338](https://github.com/Eyevinn/strom/issues/1338).
 
 ## Clocks

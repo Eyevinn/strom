@@ -29,24 +29,29 @@ async fn call(
             None => Body::empty(),
         })
         .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
+    let what = format!("{method} {uri}");
+    let response = bounded(&what, app.clone().oneshot(request)).await.unwrap();
     let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX);
+    let bytes = bounded(&what, body).await.unwrap();
     let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, value)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
-async fn the_library_is_edited_on_the_mixer_and_guarded_by_file() {
+fn the_library_is_edited_on_the_mixer_and_guarded_by_file() {
+    run_scenario(the_library_is_edited_on_the_mixer_and_guarded_by_file_body);
+}
+
+async fn the_library_is_edited_on_the_mixer_and_guarded_by_file_body() {
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
-    let r = start("api-lib", "cpu").await;
-    let app = strom::create_app_with_state(r.state.app()).await;
+    let r = bounded_for("start", START_LIMIT, start("api-lib", "cpu")).await;
+    let app = strom::create_app_with_state(r.state.app());
+    let app = bounded("create_app", app).await;
     let base = format!("/api/flows/{}/blocks/{}/stinger", r.flow_id, r.mixer());
     let (_, state) = call(&app, "GET", &base, None).await;
     let files: Vec<String> = state["clips"]
@@ -141,7 +146,7 @@ async fn the_library_is_edited_on_the_mixer_and_guarded_by_file() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    r.state.stop_flow(&r.flow_id).await.unwrap();
+    r.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -226,11 +231,9 @@ async fn a_take_is_followed_by_its_id() {
 async fn take_cued_and_watch(r: &Running) -> (String, bool, bool) {
     r.wait_until_parked().await;
     r.drain().await;
-    let take = r
-        .state
-        .stinger_take(&r.flow_id, &r.mixer(), None, None)
-        .await
-        .expect("take");
+    let mixer = r.mixer();
+    let call = r.state.stinger_take(&r.flow_id, &mixer, None, None);
+    let take = bounded("stinger_take", call).await.expect("take");
     let frames = r.collect(take.take_to_air_ms as u64 + 1600).await;
     let marker = frames
         .iter()
@@ -244,17 +247,22 @@ async fn take_cued_and_watch(r: &Running) -> (String, bool, bool) {
 
 /// Removing the cued clip cues the one that takes its place: the next take
 /// plays that clip, not the removed one still parked in the player.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
-async fn removing_the_cued_clip_parks_its_successor() {
+fn removing_the_cued_clip_parks_its_successor() {
+    run_scenario(removing_the_cued_clip_parks_its_successor_body);
+}
+
+async fn removing_the_cued_clip_parks_its_successor_body() {
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
-    let r = start("api-rm-cued", "cpu").await;
-    let app = strom::create_app_with_state(r.state.app()).await;
+    let r = bounded_for("start", START_LIMIT, start("api-rm-cued", "cpu")).await;
+    let app = strom::create_app_with_state(r.state.app());
+    let app = bounded("create_app", app).await;
     let base = format!("/api/flows/{}/blocks/{}/stinger", r.flow_id, r.mixer());
-    let s = r.state.stinger_state(&r.flow_id, &r.mixer()).await.unwrap();
+    let s = r.stinger_state_now().await;
     assert_eq!(s.cued_index, Some(0));
     let classic = s.clips[0].file.clone();
 
@@ -271,7 +279,7 @@ async fn removing_the_cued_clip_parks_its_successor() {
     assert!(marker, "the side-by-side clip's graphic never aired");
     assert!(!green, "the removed classic clip aired");
 
-    r.state.stop_flow(&r.flow_id).await.unwrap();
+    r.stop().await;
 }
 
 /// A take owns its clip source until the clip has played out: playlist
@@ -435,7 +443,7 @@ async fn wait_for_layout(
 ) -> strom_types::stinger::StingerClipInfo {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        let s = r.state.stinger_state(&r.flow_id, &r.mixer()).await.unwrap();
+        let s = r.stinger_state_now().await;
         if let Some(info) = s.clips[index].info.clone() {
             if info.detected_layout == layout {
                 return info;
@@ -513,18 +521,23 @@ async fn reload_picks_up_a_clip_rewritten_on_disk() {
 
 /// A plain cue of a clip whose file was rewritten since it was parked loads
 /// the new file, with no reload.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
-async fn a_cue_loads_a_parked_clip_rewritten_on_disk() {
+fn a_cue_loads_a_parked_clip_rewritten_on_disk() {
+    run_scenario(a_cue_loads_a_parked_clip_rewritten_on_disk_body);
+}
+
+async fn a_cue_loads_a_parked_clip_rewritten_on_disk_body() {
     use strom_types::stinger::StingerLayout;
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
-    let r = start("api-recue", "cpu").await;
-    let app = strom::create_app_with_state(r.state.app()).await;
+    let r = bounded_for("start", START_LIMIT, start("api-recue", "cpu")).await;
+    let app = strom::create_app_with_state(r.state.app());
+    let app = bounded("create_app", app).await;
     let base = format!("/api/flows/{}/blocks/{}/stinger", r.flow_id, r.mixer());
-    let s = r.state.stinger_state(&r.flow_id, &r.mixer()).await.unwrap();
+    let s = r.stinger_state_now().await;
     assert_eq!(s.cued_index, Some(0));
     let classic = s.clips[0].file.clone();
 
@@ -545,7 +558,7 @@ async fn a_cue_loads_a_parked_clip_rewritten_on_disk() {
     assert!(marker, "the rewritten clip's graphic never aired");
     assert!(!green, "the clip parked before the rewrite aired");
 
-    r.state.stop_flow(&r.flow_id).await.unwrap();
+    r.stop().await;
 }
 
 /// A clip served from a source that cannot seek plays on every take: the

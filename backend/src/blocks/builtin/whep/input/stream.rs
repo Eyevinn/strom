@@ -1105,10 +1105,38 @@ mod tests {
         }
     }
 
+    /// Whether a relink during the push of a sticky event loses that event.
+    /// From GStreamer 1.28.5 the pad sends its sticky events again to the new
+    /// peer (upstream f5fd830c, "pad: Implement sticky event resending on
+    /// linking", MR 11948; not on 1.26), so the decoder gets the caps (#1962).
+    fn relink_loses_the_pushed_sticky_event(version: (u32, u32, u32, u32)) -> bool {
+        version < (1, 28, 5, 0)
+    }
+
+    #[test]
+    fn the_caps_event_is_lost_only_before_gstreamer_1_28_5() {
+        for (version, lost) in [
+            ((1, 22, 0, 0), true),
+            ((1, 28, 4, 0), true),
+            ((1, 28, 5, 0), false),
+            ((1, 28, 8, 0), false),
+            ((1, 28, 10, 0), false),
+            ((1, 30, 0, 0), false),
+        ] {
+            assert_eq!(
+                relink_loses_the_pushed_sticky_event(version),
+                lost,
+                "{version:?}"
+            );
+        }
+    }
+
     /// The decoder is relinked in while the parked fakesink is still taking
-    /// the stream's caps event, so the relink runs as that push ends and
-    /// GStreamer records the event as received: the decoder never gets it. It
-    /// must still decode, from the caps it was given up front (#1338).
+    /// the stream's caps event, so the relink runs as that push ends. Before
+    /// GStreamer 1.28.5 the event is then recorded as received and the decoder
+    /// never gets it: it must still decode, from the caps it was given up front
+    /// (#1338). From 1.28.5 GStreamer sends the event again, and the decoder
+    /// gets it.
     #[test]
     fn a_decoder_linked_during_the_caps_push_still_decodes() {
         if !plugins_available() {
@@ -1189,21 +1217,31 @@ mod tests {
             relinked.load(Ordering::SeqCst),
             "the decoder was not added during the caps push"
         );
-        // Without this the test says nothing about a lost caps event.
+        // Where the race loses the event, a decoder that got it was not raced,
+        // and the test would say nothing about a lost caps event.
         let decodebin = out
             .pipeline
             .children()
             .into_iter()
             .find(|e| e.name().starts_with("whep:video_decodebin_"))
             .unwrap();
-        assert!(
-            decodebin
-                .static_pad("sink")
-                .unwrap()
-                .sticky_event::<gst::event::Caps>(0)
-                .is_none(),
-            "the caps event reached the decoder, so the relink did not race it"
-        );
+        let got_caps = decodebin
+            .static_pad("sink")
+            .unwrap()
+            .sticky_event::<gst::event::Caps>(0)
+            .is_some();
+        let version = gst::version();
+        if relink_loses_the_pushed_sticky_event(version) {
+            assert!(
+                !got_caps,
+                "the caps event reached the decoder, so the relink did not race it"
+            );
+        } else {
+            assert!(
+                got_caps,
+                "GStreamer {version:?} did not send the caps event again after the relink"
+            );
+        }
     }
 
     /// What `run_audio_decoder_case` saw.
