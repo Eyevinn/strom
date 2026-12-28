@@ -646,7 +646,7 @@ mod tests {
 
     #[test]
     fn a_save_keeps_the_return_properties() {
-        let api = ApiClient::new("http://127.0.0.1:9");
+        let api = ApiClient::new_with_auth("http://127.0.0.1:9", None);
         let mut editor = MixerEditor::new(FlowId::default(), "mix".to_string(), 2, api);
         let stored = HashMap::from([
             ("ch1_return".to_string(), PropertyValue::Bool(true)),

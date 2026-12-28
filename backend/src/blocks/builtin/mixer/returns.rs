@@ -240,8 +240,10 @@ impl ReturnTaps {
             _ => return Ok(()),
         };
 
-        // Held across the write, so two routing changes cannot leave the tap
-        // at the older answer.
+        // Held across the tap write, so changes to two gates of one channel
+        // cannot leave the tap at the older answer. The gate itself is written
+        // before the lock, so two concurrent opposite writes to one gate are
+        // not ordered here.
         let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         routes.insert(element_id.to_string(), open);
         let to_main = format!("{}:to_main_vol_{}", instance_id, channel);

@@ -12,6 +12,7 @@
 //! `audio_mixer_output_containment_test`.
 
 use crate::common;
+use crate::common::bounded::run_bounded;
 use crate::vision_mixer_input_format::{elem, link};
 
 use std::collections::{BTreeSet, HashMap};
@@ -35,6 +36,10 @@ const TOLERANCE_DB: f64 = 0.2;
 
 /// How long one level measurement takes.
 const WINDOW: Duration = Duration::from_millis(300);
+
+/// How long to wait before a measurement that expects no change, so that a
+/// change that must not happen has reached the consumers by then.
+const SETTLE: Duration = Duration::from_secs(1);
 
 /// How long a test waits for something that must happen.
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -274,7 +279,14 @@ async fn each_return_holds_the_programme_without_its_own_channel() {
         meter(&pipeline, "ret2"),
         meter(&pipeline, "ret3"),
     ];
-    started.manager.start().expect("start the flow");
+    // `start` changes state with no timeout of its own, and spawns tasks.
+    let runtime = tokio::runtime::Handle::current();
+    let started = run_bounded(move |progress| {
+        let _runtime = runtime.enter();
+        progress.at("start the flow");
+        started.manager.start().expect("start the flow");
+        started
+    });
     let manager = &started.manager;
 
     wait_for_sums(&meters, [&[2, 3], &[1, 3], &[1, 2]], "at start");
@@ -291,12 +303,44 @@ async fn each_return_holds_the_programme_without_its_own_channel() {
     set(manager, "ch2_to_main", true);
     wait_for_sums(&meters, [&[2, 3], &[1, 3], &[1, 2]], "channel 2 on Main");
 
+    // With two routes open, closing either one leaves the channel on
+    // programme. The sums must stay as they are, so give a wrong change time
+    // to arrive before measuring.
+    set(manager, "ch2_to_grp1", true);
+    set(manager, "ch2_to_main", false);
+    std::thread::sleep(SETTLE);
+    wait_for_sums(
+        &meters,
+        [&[2, 3], &[1, 3], &[1, 2]],
+        "Main closed, group open",
+    );
+
+    set(manager, "ch2_to_main", true);
+    set(manager, "ch2_to_grp1", false);
+    std::thread::sleep(SETTLE);
+    wait_for_sums(
+        &meters,
+        [&[2, 3], &[1, 3], &[1, 2]],
+        "group closed, Main open",
+    );
+
+    set(manager, "ch2_to_main", false);
+    wait_for_sums(&meters, [&[3], &[1, 3], &[1]], "channel 2 off Main");
+
+    set(manager, "ch2_to_main", true);
+    wait_for_sums(
+        &meters,
+        [&[2, 3], &[1, 3], &[1, 2]],
+        "channel 2 back on Main",
+    );
+
     set(manager, "ch3_mute", true);
     wait_for_sums(&meters, [&[2], &[1], &[1, 2]], "channel 3 muted");
 }
 
-/// Passes with and without returns in the mixer: it guards that a mixer with
-/// none configured is the mixer as it was.
+/// A mixer with no return configured has the elements it had before returns
+/// existed. The last assertions, that a configured return adds its own mixer
+/// only, fail without the return code.
 #[test]
 fn a_mixer_without_returns_has_no_extra_elements() {
     gst::init().unwrap();
