@@ -136,7 +136,7 @@ impl BlockBuilder for AudioEncBuilder {
             let src_pad = capsfilter.static_pad("src").ok_or_else(|| {
                 BlockBuildError::ElementCreation("capsfilter has no src pad".to_string())
             })?;
-            src_pad.set_offset(offset_ns);
+            src_pad.set_offset(0);
         }
 
         info!(
