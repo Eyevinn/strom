@@ -2,6 +2,7 @@ use super::warning_gate::{mask_digits, WarningGate, WARNING_REPEAT_INTERVAL};
 use super::PipelineManager;
 use crate::blocks::builtin::branch_guard::{contain_branch_of, contained_failure_from_details};
 use crate::blocks::builtin::whip::output::whipsink::in_rebuilt_session;
+use crate::gst::error_text::with_reason;
 use crate::gst::flow_error::identify_first_flow_error;
 use crate::redact;
 use gstreamer as gst;
@@ -206,9 +207,11 @@ impl PipelineManager {
                         );
                     }
 
+                    // Many elements and blocks say why only in the debug
+                    // string (#1766).
                     events.broadcast(StromEvent::PipelineError {
                         flow_id,
-                        error: error_msg,
+                        error: with_reason(&err.error().to_string(), err.debug().as_deref()),
                         source,
                     });
                 }

@@ -1601,6 +1601,8 @@ mod tests {
         rejects_wait: bool,
         /// The live polls that came in: (`after_ns`, `wait_ms`, when).
         live_polls: Mutex<Vec<(i64, u32, Instant)>>,
+        /// The `first` calls that came in: (when, the `start_ns` answered).
+        first_calls: Mutex<Vec<(Instant, Option<i64>)>>,
     }
 
     impl Mock {
@@ -1636,6 +1638,7 @@ mod tests {
                 holds: false,
                 rejects_wait: false,
                 live_polls: Mutex::new(Vec::new()),
+                first_calls: Mutex::new(Vec::new()),
             }
         }
 
@@ -1750,7 +1753,11 @@ mod tests {
             self.newest(after, page, max_pages).await
         }
         async fn first(&self) -> anyhow::Result<Option<Segment>> {
-            Ok(self.all().first().cloned())
+            let at = Instant::now();
+            let first = self.all().first().cloned();
+            let start = first.as_ref().map(|s| s.start_ns);
+            lock(&self.first_calls).push((at, start));
+            Ok(first)
         }
         async fn last(&self) -> anyhow::Result<Option<Segment>> {
             Ok(self.all().last().cloned())
@@ -2872,15 +2879,23 @@ mod tests {
         // The cursor at the start, its segments fetched. Then the store
         // deletes the first 10 s: the start follows it, and the index, the
         // bytes and the cursor leave what was deleted.
+        use std::io::Write;
         let (mock, f, timeline, stop) = retention_fetcher(Duration::from_millis(200));
+        let sought_at = Instant::now();
         seek_paused(&timeline, 100 * S + S / 2);
         let t0 = Instant::now();
         while f.store.bytes(100 * S).is_none() && t0.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(10));
         }
         let fetched = f.store.bytes(100 * S).is_some();
+        let old_fetch_at = fetched.then(Instant::now);
+        let gone_at = Instant::now();
         mock.gone_before.store(110 * S, Ordering::Relaxed);
         let moved = wait_start(&f, 110 * S, Duration::from_secs(5));
+        // Past the bound, keep watching only to report when the start moved;
+        // the assert below is on `moved`.
+        let late = !moved && wait_start(&f, 110 * S, Duration::from_secs(25));
+        let moved_at = (moved || late).then(Instant::now);
         // A loop turn after the start moved.
         std::thread::sleep(Duration::from_millis(100));
         let indexed_before = f.store.segments_in(0, 110 * S).len();
@@ -2894,7 +2909,28 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let fetched_new = f.store.bytes(110 * S).is_some();
+        let new_fetch_at = fetched_new.then(Instant::now);
         stop.store(true, Ordering::Relaxed);
+        // Written on every run (#1914): when each step happened, in ms from
+        // setting `gone_before`, negative before it.
+        let ms = |t: Instant| match t.checked_duration_since(gone_at) {
+            Some(after) => after.as_millis() as i128,
+            None => -(gone_at.duration_since(t).as_millis() as i128),
+        };
+        let first_calls: Vec<_> = lock(&mock.first_calls)
+            .iter()
+            .map(|&(at, start)| (ms(at), start.map(|s| s / S)))
+            .collect();
+        let _ = writeln!(
+            std::io::stderr(),
+            "retention timing (ms from gone_before): seek {}, 100 s fetched {:?}, \
+             start moved {:?}, 110 s fetched {:?}, first() calls (ms, start in s) {:?}",
+            ms(sought_at),
+            old_fetch_at.map(ms),
+            moved_at.map(ms),
+            new_fetch_at.map(ms),
+            first_calls,
+        );
         assert!(fetched, "the segment at the old start was fetched");
         assert!(
             moved,

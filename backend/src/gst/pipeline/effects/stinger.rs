@@ -25,6 +25,8 @@ use std::time::Instant;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_base as gst_base;
+use gstreamer_base::prelude::AggregatorExt;
 use gstreamer_controller::prelude::*;
 use gstreamer_controller::InterpolationMode;
 use strom_types::stinger::{StingerLayout, StingerVariant};
@@ -163,7 +165,8 @@ impl PadTrace {
 pub struct StingerStats {
     start: u64,
     end: u64,
-    /// The mixer composites a frame up to this long after its timestamp.
+    /// The mixer waits for a frame until this long after its timestamp: its
+    /// whole latency, upstream's included.
     latency_ns: i64,
     /// Running time at `epoch`, so the probe can tell arrival time from an
     /// `Instant` instead of reading the clock.
@@ -711,10 +714,13 @@ impl PipelineManager {
         }
 
         // Count the clip's frames as they reach the graphic pad.
+        // The mixer's deadline is the upstream minimum latency plus its own
+        // `latency` property; the property alone counts frames late that the
+        // mixer is still waiting for (#1858).
         let latency_ns = mixer
-            .find_property("latency")
-            .map(|_| mixer.property::<u64>("latency") as i64)
-            .unwrap_or(0);
+            .downcast_ref::<gst_base::Aggregator>()
+            .and_then(|a| a.latency())
+            .map_or(0, |l| l.nseconds() as i64);
         // The clip frame on air at the cut's output frame is the newest that
         // starts before that output frame ends.
         let (cut_frame_lo, cut_frame_hi) = if variant == StingerVariant::Classic && has_graphic {

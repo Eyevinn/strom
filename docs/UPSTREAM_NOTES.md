@@ -93,6 +93,15 @@ workaround can go once we move past that version.
 
 ## Video
 
+### `vah264dec` keeps system memory when `decodebin` links it downstream after its first negotiation
+- **Seen on:** GStreamer 1.28.2, iHD 26.4.4, Intel Arc Pro B60, Linux (reporter's measurement, not repeated by us).
+- **Symptom:** inside `decodebin` with nothing answering `autoplug-query`, `vah264dec` sees ANY downstream caps and outputs system-memory NV12. After the pad is linked to `glupload`, the RECONFIGURE does not move it to `memory:DMABuf`; the log says "Input state hasn't changed, no need to (re-)open the decoder".
+- **Repro:** `videotestsrc num-buffers=10 ! video/x-raw,format=NV12,width=1280,height=720 ! x264enc ! h264parse ! mpegtsmux ! decodebin ! identity ! queue ! glupload ! fakesink`, then read the `vah264dec` source caps (from the report).
+- **Hint:** `gst_va_base_dec_negotiate` in `gstvabasedec.c`.
+- **Tests:** none runs VA-API. `mpegtssrt_decoder_caps_test` checks, with a stand-in decoder, that Strom forwards the query.
+- **Upstream:** not searched.
+- **Found in:** #1888.
+
 ### Replay transitions on CUDA frames fail with "Failed to convert video buffer" (NVIDIA L4)
 - **Seen on:** GStreamer 1.28.2, Linux, NVIDIA L4.
 - **Symptom:** replay transitions on CUDA frames (`cudadownload !
@@ -132,6 +141,25 @@ workaround can go once we move past that version.
   first.
 - **Upstream:** not searched, not reported.
 - **Found in:** #1718.
+
+### Two `gldownload` exporting DMABuf behind one `tee` segfault
+- **Seen on:** GStreamer 1.28.2, Mesa 26.2.4, iHD 26.4.4, Intel Arc Pro B60 (Battlemage)
+  SR-IOV virtual function, `xe` kernel driver. Measured by the reporter of #1889; other GPUs
+  and drivers not checked.
+- **Symptom:** `SIGSEGV` (exit 139) on a `queueN:src` thread. With `glshader` in front of each
+  `gldownload`, 600 of 600 frames passed (also the reporter's measurement).
+- **Repro:** not run by us. From #1889:
+  `gst-launch-1.0 -f gltestsrc num-buffers=60 ! 'video/x-raw(memory:GLMemory),format=RGBA,width=1280,height=720,framerate=60/1,texture-target=2D' ! tee name=t t. ! queue ! gldownload ! 'video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=AB24:0x0100000000000009' ! vapostproc ! 'video/x-raw(memory:VAMemory)' ! fakesink t. ! queue ! gldownload ! 'video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=AB24:0x0100000000000009' ! vapostproc ! 'video/x-raw(memory:VAMemory)' ! fakesink`
+- **Hint:** a guess from the reporter's `GST_DEBUG=gldownloadelement:7` log: each `gldownload`
+  proposes its own DMABuf-backed GL pool upstream (`gstgldownloadelement.c`), and behind a
+  `tee` the upstream element allocates from one branch's pool and hands those buffers to both
+  `gldownload` threads.
+- **Also reported:** unconstrained `gldownload ! vapostproc` picks 10-bit `AR30` for 8-bit
+  RGBA input, which was slower, less accurate in colour and crashed behind `glvideomixer`.
+- **Tests:** none; CI has no VA device. Strom puts a `glshader` in front of each `gldownload`
+  (`STROM_GL_TO_VA`), and asks for `AB24` first.
+- **Upstream:** not searched, not reported.
+- **Found in:** #1889.
 
 ### `glcolorconvert` before 1.24 converts RGB to YUV with BT.601 whatever the output says
 - **Seen on:** read in the sources of 1.22.0 and 1.24.0 (`gstglcolorconvert.c`); not run.
@@ -871,6 +899,25 @@ workaround can go once we move past that version.
   towards the hard limit at startup.
 - **Upstream:** not searched.
 - **Found in:** [#1290](https://github.com/Eyevinn/strom/pull/1290)
+
+### `whepserversink` (webrtcsink): the WHEP server does not listen until codec discovery is done
+- **Seen on:** gst-plugin-webrtc 0.15.4 (source read). The delay was measured on Strom's Windows
+  CI runner with GStreamer 1.28; the plugin version in those runs was not recorded.
+- **Symptom:** after the pipeline goes to PLAYING, connections to the signaller's `host-addr`
+  are refused until every input has been through codec discovery. With raw 1920x1080p30 video
+  on a GitHub Windows runner, the test that does this took 6.6 s and 9.3 s in two passing runs,
+  and in eight runs nothing was listening 10 s after the first connect. Pre-encoded H.264 in
+  the same runs was served within the 10 s.
+- **Repro:** not tried with `gst-launch-1.0`; feed `whepserversink` raw 1080p video and connect
+  to its `host-addr` in a loop from the moment the pipeline starts.
+- **Hint:** read in `src/webrtcsink/imp.rs`: `should_start_signaller` requires
+  `codec_discovery_done`, and for raw input `lookup_caps` runs one discovery pipeline, with a
+  real encoder, per codec. That discovery is what takes the time on the runner is a guess from
+  the source and the timing, not traced.
+- **Tests:** `whep_output_profile_filter_test::level_3_1_offer_gets_1080p_video_encoded_by_the_block`
+  waits longer on Windows.
+- **Upstream:** not searched.
+- **Found in:** [#1789](https://github.com/Eyevinn/strom/issues/1789)
 
 ### `whepsrc` (webrtcsrc, WHEP signaller): not finalized after NULL and removal
 - **Seen on:** gst-plugin-webrtc 0.15.4, GStreamer 1.28 (Linux CI image). Other platforms and

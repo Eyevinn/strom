@@ -162,6 +162,22 @@ pub fn video_source(pipeline: &gst::Pipeline, num_buffers: i32, live: bool) -> g
 /// AAC from `audiotestsrc`, added to `pipeline`. Returns the encoder, for the
 /// caller to link on. `num_buffers` of -1 runs until the pipeline stops.
 pub fn audio_source(pipeline: &gst::Pipeline, num_buffers: i32, live: bool) -> gst::Element {
+    aac_source(pipeline, num_buffers, live, None)
+}
+
+/// [`audio_source`] at 48 kHz, for a test that bounds audio timing. Unpinned,
+/// `audiotestsrc` fixates to 44.1 kHz, which the buffer counts that callers of
+/// [`audio_source`] pass are written for.
+pub fn audio_source_48k(pipeline: &gst::Pipeline, num_buffers: i32, live: bool) -> gst::Element {
+    aac_source(pipeline, num_buffers, live, Some(48_000))
+}
+
+fn aac_source(
+    pipeline: &gst::Pipeline,
+    num_buffers: i32,
+    live: bool,
+    rate: Option<i32>,
+) -> gst::Element {
     let src = gst::ElementFactory::make("audiotestsrc")
         .property("num-buffers", num_buffers)
         .property("is-live", live)
@@ -174,7 +190,23 @@ pub fn audio_source(pipeline: &gst::Pipeline, num_buffers: i32, live: bool) -> g
         .expect("avenc_aac");
 
     pipeline.add_many([&src, &conv, &resample, &enc]).unwrap();
-    gst::Element::link_many([&src, &conv, &resample, &enc]).unwrap();
+    match rate {
+        Some(rate) => {
+            let caps = gst::ElementFactory::make("capsfilter")
+                .property(
+                    "caps",
+                    gst::Caps::builder("audio/x-raw")
+                        .field("rate", rate)
+                        .build(),
+                )
+                .build()
+                .expect("capsfilter");
+            pipeline.add(&caps).unwrap();
+            gst::Element::link_many([&src, &caps, &conv]).unwrap();
+        }
+        None => src.link(&conv).unwrap(),
+    }
+    gst::Element::link_many([&conv, &resample, &enc]).unwrap();
     enc
 }
 

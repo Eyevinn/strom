@@ -5,6 +5,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 ## [Unreleased]
 
 ### Added
+- `STROM_GL_TO_VA=on` hands GL video (a GPU Vision Mixer's output) to VA-API and Quick Sync encoders as DMABuf through `vapostproc`, with no copy through system memory. Off by default; needs GStreamer 1.24 or later. With it off, nothing changes (#1889)
 - Replay, offline export: with `layout_changes` on, a video transition between clips of different picture sizes blends instead of cutting. The output keeps the outgoing clip's size until the transition ends, with the incoming picture scaled into it and black borders (#1767)
 - Replay, real time: with `layout_changes` on, a video transition into a queued clip of another picture size blends instead of cutting, with the same size rules as the offline export (#1767)
 - Replay: video transitions in real time. `cue_next` takes an optional `video_transition` and `video_fade_out`, `cue` a `video_fade_in` and `video_fade_out`, with the values and limits of the offline export, and `features` has `video_transitions`. Left out, the pictures are as before. Additive: new optional command fields (#1767)
@@ -27,6 +28,9 @@ All notable changes to the Strom GStreamer Flow Engine project.
 - WHIP Input: a guest whose audio stops while their video keeps arriving is now reported in block health as `whip_medium`, `audio` / `publisher_stopped`. The seat is not taken away.
 
 ### Fixed
+- Video Encoder: VA-API encoders that have `target-usage` now follow `quality_preset`, which they ignored before. **Behaviour change:** VA flows on the default preset (`ultrafast`), stored ones included, move from `target-usage` 4 to 7: faster, lower quality at the same bitrate. Set `quality_preset` to `medium` for the earlier value (#1903)
+- Video Encoder: the Intel Quick Sync encoders now get `max-bitrate` at 1.2 times `bitrate`, as NVENC does, so VBR peaks are capped. Before, it was unset and complex pictures could run far above the target (#1902)
+- Video Encoder: with `tune` at `zerolatency` (the default), the Intel Quick Sync encoders now run with `low-latency` on, so they no longer hold several frames. Any other `tune` turns it off. This lowers latency and GPU memory use, and also lowers the highest frame rate the encoder reaches at 4K (#1901)
 - Video Encoder: 8-bit RGB in GL memory (a GPU Vision Mixer's output) is converted to NV12 on the GPU before it is downloaded, for encoders that take system memory, when the profile is `auto` or another 8-bit 4:2:0 one. On Mesa's Intel driver the RGBA download was slow enough to hold a mixer with three encoders at half its frame rate. Needs GStreamer 1.24; older versions download as before (#1718)
 - Live Recorder, MKV: a file that holds audio from just before its first video keyframe now starts at that audio. Before, that audio played late, at time 0, and `start_running_time_ns` and `start_utc_us` in `RecorderFileChanged` were late by as much (19 ms in the case seen). For such a file both values are now earlier. An MKV file is now reported when its first cluster is complete, not as the cluster starts. No schema change, description text only in `openapi.json` (#1836)
 - WHIP Input: a session's video no longer stops for good when the publisher's stream makes the receiver open a second RTP payload type that nothing reads, such as a RED packet (#1730)

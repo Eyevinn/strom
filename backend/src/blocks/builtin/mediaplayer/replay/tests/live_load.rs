@@ -3,11 +3,13 @@
 //! blend, at 320x240: it does not reach the GL or hardware decoder work of the
 //! host the freeze was seen on.
 //!
-//! These guard no fix. They print how long the PGM picture stood still, and
-//! the players' log lines.
+//! The two tests with a load guard no fix: they print how long the PGM picture
+//! stood still, and the players' log lines. The one with pictures that are
+//! slow to free guards that the output tick does not free them.
 
 use super::video_transitions::play;
 use super::*;
+use crate::blocks::builtin::mediaplayer::replay::player::slow_release;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
@@ -22,11 +24,15 @@ const CLIPS: usize = 5;
 const WINDOW: u64 = 7400 * MS;
 /// A standstill a viewer sees, as the issue counts it.
 const SEEN: u64 = 200 * MS;
-/// The longest PGM may stand still here. Over [`SEEN`] for a loaded runner:
-/// neither figure has been measured yet, and the macOS and Windows runners
-/// wake a player late (#1775).
+/// The longest PGM may stand still here. Over [`SEEN`] for a loaded runner.
+/// The macOS runner wakes a player late (#1775): 18 jobs measured 400 to
+/// 1240 ms, wall clock up to 1377 ms (#1905). Its bound is that worst wall
+/// clock and 240 ms more, rounded up to a whole frame.
+/// Windows measured 40 ms; the other bounds are not set from a measurement.
 const LIMIT: u64 = if cfg!(target_os = "linux") {
     500 * MS
+} else if cfg!(target_os = "macos") {
+    1640 * MS
 } else {
     1000 * MS
 };
@@ -34,9 +40,10 @@ const LIMIT: u64 = if cfg!(target_os = "linux") {
 /// A log line with one of these is written out: what the players here log,
 /// what a decoder logs without a block id, and the teardown line of the
 /// export's block.
-const KEPT: [&str; 4] = [
+const KEPT: [&str; 5] = [
     "Replay pgm: ",
     "Replay prv: ",
+    "Replay slow: ",
     "Replay: ",
     "Replay video: tearing down",
 ];
@@ -384,4 +391,41 @@ fn pgm_keeps_playing_while_an_export_mixes() {
         !exports.is_empty() && exports.iter().all(|(_, mixed)| *mixed > 0),
         "{rest}"
     );
+}
+
+/// A stand-in for GPU pictures, which take long to free in numbers: each
+/// picture read for a transition takes 25 ms. One 1000 ms mix holds 40 or
+/// more: 1000 ms or more on the output tick, if it frees them. That is over
+/// [`LIMIT`] on Linux but not on macOS, where `on_tick` is what catches it.
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn pictures_slow_to_free_do_not_hold_back_the_output() {
+    let root = sources();
+    let freed = slow_release::slow("slow", std::time::Duration::from_millis(25));
+    let seen = play_live(root.path(), &["slow"], None);
+    // The release thread may still be freeing when the play window ends: a
+    // batch took 4.6 to 6.0 s on the macOS runner against about 1.3 s on Linux
+    // and Windows (job 161272394590, PR #1893). Wait until it has gone quiet.
+    let started = Instant::now();
+    let mut changed = started;
+    let (mut all, mut on_tick) = freed.counts();
+    while all < 100 || changed.elapsed() < std::time::Duration::from_secs(1) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "pictures_slow_to_free_do_not_hold_back_the_output: timed out waiting \
+             for the pictures to be freed ({all} freed, {on_tick} on the tick)"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let now = freed.counts();
+        if now.0 != all {
+            changed = Instant::now();
+        }
+        (all, on_tick) = now;
+    }
+    let case = format!("slow to free ({all} freed, {on_tick} on the tick)");
+    check_pgm(&case, &seen[0], "");
+    assert!(seen[0].tick_gap <= LIMIT, "ticks missing: {case}");
+    // Three of the four mixes, at the least: the stand-in was in use.
+    assert!(all >= 100, "{case}");
+    assert_eq!(on_tick, 0, "{case}");
 }

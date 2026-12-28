@@ -8,7 +8,9 @@ use super::state::MediaPlayerState;
 use super::timing;
 use crate::blocks::BlockBuildError;
 use crate::events::EventBroadcaster;
+use crate::gst::error_text::with_reason;
 use crate::gst::{context_forward, rtp_hdrext};
+use crate::redact;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -1029,6 +1031,7 @@ fn link_pad_through_clocksync(
                 #[cfg(test)]
                 timing.pushes.record(timing::Push {
                     video: media_type_owned == "video",
+                    src: stamp.nseconds() as i64,
                     pts: placed.running_time.max(0),
                     at: now,
                     resynced_after: placed.resynced_after,
@@ -1086,12 +1089,25 @@ fn link_pad_through_clocksync(
 
 /// What the operator is told when the internal pipeline fails on `file`.
 /// An `https://` stream on a host whose GIO has no TLS backend fails with only
-/// `Internal data stream error` from `souphttpsrc`, so the reason is added.
-fn internal_error_text(file: Option<&str>, error: &str, tls_available: bool) -> String {
-    let error = error.trim_end_matches('.');
+/// `Internal data stream error` from `souphttpsrc`, so the missing backend is
+/// named. The reason in the error's `debug` string follows the error (#1766).
+/// The text reaches API clients, so the file, which may be a URI with a
+/// secret, is masked as the error and its reason are.
+fn internal_error_text(
+    file: Option<&str>,
+    error: &str,
+    debug: Option<&str>,
+    tls_available: bool,
+) -> String {
+    let cause = with_reason(error.trim_end_matches('.'), debug);
+    let cause = cause.trim_end_matches('.');
     let mut text = match file {
-        Some(file) => format!("Media Player could not play {}: {}", file, error),
-        None => format!("Media Player: {}", error),
+        Some(name) => format!(
+            "Media Player could not play {}: {}",
+            redact::text(name),
+            cause
+        ),
+        None => format!("Media Player: {}", cause),
     };
     if !tls_available && file.is_some_and(crate::gst::tls::needs_tls) {
         text.push_str(". ");
@@ -1231,6 +1247,7 @@ pub fn watch_internal_bus(
                     error: internal_error_text(
                         state_for_bus.current_file().as_deref(),
                         &err.error().to_string(),
+                        err.debug().as_deref(),
                         crate::gst::tls::tls_available(),
                     ),
                     source: Some(block_id.clone()),
@@ -1265,6 +1282,7 @@ pub fn watch_internal_bus(
 #[cfg(test)]
 mod tests {
     use super::super::state::Playlist;
+    use super::super::switch_report::{ReachLog, SwitchRun};
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Mutex, RwLock};
@@ -2186,6 +2204,8 @@ mod tests {
         .unwrap();
         *state.internal_pipeline.write().unwrap() = Some(internal.clone());
         state.set_playlist(vec![uri.clone(), uri]);
+        // Before the start, so the clocksyncs of both files are watched.
+        let reaches = ReachLog::watch(&internal, &main);
         // Start as the block does. One change straight to PLAYING races the
         // source setting up: decodebin3's video branch then got FLUSHING and
         // its pad never appeared, so the flow's sinks held the audio until the
@@ -2200,76 +2220,27 @@ mod tests {
         let _ = internal.set_state(gst::State::Null);
         let _ = main.set_state(gst::State::Null);
 
-        let arrivals = arrivals.lock().unwrap().clone();
-        // What a failure needs to say: what each output got on either side
-        // of the switch, and every buffer that was late, with when the bridge
-        // pushed it, which shows whether it was held before or after that.
-        let report = || {
-            const MS: i64 = 1_000_000;
-            let pushes: Vec<_> = state.timing.pushes.kept().collect();
-            let mut text = format!(
-                "switch from {} to {} ms, offset after it {:?} ms",
-                switched_at / MS,
-                returned_at / MS,
-                state.timing.sync_offset().map(|o| o / MS),
-            );
-            for kind in ["video", "audio"] {
-                let of_kind = || arrivals.iter().filter(|(k, _, _)| *k == kind);
-                text += &format!(
-                    "\n{}: {} buffers before the switch, {} after, first (pts, arrival) {:?} ms",
-                    kind,
-                    of_kind().filter(|(_, _, now)| *now <= switched_at).count(),
-                    of_kind().filter(|(_, _, now)| *now > switched_at).count(),
-                    of_kind().next().map(|(_, pts, now)| (pts / MS, now / MS)),
-                );
-            }
-            for (kind, pts, now) in &arrivals {
-                if now - pts <= timing::LATE_RESYNC_NS {
-                    continue;
-                }
-                text += &format!("\nlate: {} pts {} arrived {}", kind, pts / MS, now / MS);
-                let video = *kind == "video";
-                match pushes.iter().find(|p| p.video == video && p.pts == *pts) {
-                    Some(p) => {
-                        text += &format!(
-                            ", bridge pushed it at {} ({} ms after its pts, {} ms before arrival)",
-                            p.at / MS,
-                            (p.at - p.pts) / MS,
-                            (now - p.at) / MS,
-                        );
-                    }
-                    None => text += ", no bridge push recorded",
-                }
-            }
-            // A buffer the bridge got very late is re-stamped, so it does not
-            // show as late above; and one the appsrc refused never arrives.
-            for p in &pushes {
-                if p.resynced_after.is_some() || !p.accepted {
-                    text += &format!(
-                        "\nbridge: {} pts {} pushed {}, re-synced after {:?} ms, accepted {}",
-                        if p.video { "video" } else { "audio" },
-                        p.pts / MS,
-                        p.at / MS,
-                        p.resynced_after.map(|l| l / MS),
-                        p.accepted,
-                    );
-                }
-            }
-            // Every audio push: the main clock time the bridge pushed it at.
-            let audio: Vec<_> = pushes
-                .iter()
-                .filter(|p| !p.video)
-                .map(|p| (p.pts / MS, p.at / MS))
-                .collect();
-            text += &format!(
-                "\n{} pushes; audio (pts, pushed) ms: {:?}",
-                state.timing.pushes.total(),
-                audio,
-            );
-            text
+        let run = SwitchRun {
+            switched_at,
+            returned_at,
+            sync_offset: state.timing.sync_offset(),
+            arrivals: arrivals.lock().unwrap().clone(),
+            reaches: reaches.kept(),
+            pushes: state.timing.pushes.kept().collect(),
+            total_pushes: state.timing.pushes.total(),
         };
+        // Passing runs too: they are what a floor can be measured from.
+        // `writeln!`, because libtest captures `eprintln!`.
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "file switch, {:?}: {}",
+            decoder,
+            run.summary()
+        );
         for kind in ["video", "audio"] {
-            let after = arrivals
+            let after = run
+                .arrivals
                 .iter()
                 .filter(|(k, _, now)| *k == kind && *now > switched_at)
                 .count();
@@ -2282,21 +2253,33 @@ mod tests {
                 decoder,
                 after,
                 kind,
-                report()
+                run.report()
+            );
+            // Or the report of a failure would say nothing about where this
+            // stream stopped.
+            let video = kind == "video";
+            assert!(
+                run.reaches
+                    .iter()
+                    .any(|r| r.video == video && r.at > switched_at && run.push_of(r).is_some()),
+                "{:?}: no {} buffer was followed from its clocksync to the bridge\n{}",
+                decoder,
+                kind,
+                run.report()
             );
         }
         // What the bridge lets a buffer run late before it re-syncs, and a
         // little for the hop through the flow on a busy CI runner. The bug
         // this guards left seconds of silence after the switch.
         const SLACK_NS: i64 = timing::LATE_RESYNC_NS + 50_000_000;
-        for (kind, pts, now) in &arrivals {
+        for (kind, pts, now) in &run.arrivals {
             assert!(
                 *pts >= now - SLACK_NS,
                 "{:?}: a {} buffer arrived {} ms after its time in the flow\n{}",
                 decoder,
                 kind,
                 (now - pts) / 1_000_000,
-                report()
+                run.report()
             );
         }
     }
@@ -2335,7 +2318,7 @@ mod tests {
     fn an_https_failure_without_tls_names_the_missing_tls_backend() {
         let url = "https://example.com/live/index.m3u8";
         let error = "Internal data stream error.";
-        let without = internal_error_text(Some(url), error, false);
+        let without = internal_error_text(Some(url), error, None, false);
         assert!(without.contains(url), "{}", without);
         assert!(without.contains(error), "{}", without);
         assert!(
@@ -2345,12 +2328,58 @@ mod tests {
         );
 
         for text in [
-            internal_error_text(Some(url), error, true),
-            internal_error_text(Some("http://example.com/index.m3u8"), error, false),
-            internal_error_text(Some("clip.mp4"), error, false),
+            internal_error_text(Some(url), error, None, true),
+            internal_error_text(Some("http://example.com/index.m3u8"), error, None, false),
+            internal_error_text(Some("clip.mp4"), error, None, false),
         ] {
             assert!(!text.contains("TLS"), "{}", text);
         }
+    }
+
+    /// The reason in an internal error's debug string reaches the event, with
+    /// the passphrase masked there and in the file's address (#1766).
+    #[test]
+    fn an_internal_error_reaches_the_event_with_its_reason_masked() {
+        gst::init().unwrap();
+        static MAIN_LOOP: std::sync::Once = std::sync::Once::new();
+        MAIN_LOOP.call_once(crate::gst::start_glib_main_loop);
+
+        let state = test_state();
+        state.playlist.write().unwrap().files =
+            vec!["srt://192.0.2.1:9000?passphrase=hunter2-file".to_string()];
+        let events = EventBroadcaster::default();
+        let mut rx = events.subscribe();
+        let pipeline = gst::Pipeline::new();
+        watch_internal_bus(
+            &pipeline,
+            state,
+            uuid::Uuid::new_v4(),
+            "player".to_string(),
+            events,
+        );
+        pipeline
+            .bus()
+            .unwrap()
+            .post(
+                gst::message::Error::builder(gst::StreamError::Failed, "boom.")
+                    .debug("open srt://192.0.2.1:9000?passphrase=hunter2-why: refused")
+                    .build(),
+            )
+            .unwrap();
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let error = loop {
+            match rx.try_recv() {
+                Ok(StromEvent::PipelineError { error, .. }) => break error,
+                _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+            assert!(std::time::Instant::now() < until, "no PipelineError");
+        };
+        assert_eq!(
+            error,
+            "Media Player could not play srt://192.0.2.1:9000?passphrase=***: \
+             boom: open srt://192.0.2.1:9000?passphrase=***: refused"
+        );
     }
 
     /// A clocksync takes its clock from the pipeline when it is added, and one

@@ -2417,6 +2417,300 @@ fn qsv_rate_control_follows_the_block() {
     }
 }
 
+/// A second QSV stand-in, with `low-latency` and a `max-bitrate` that ends at
+/// 65535, as on `qsvav1enc`. `qsv_stand_in` has neither, so the rate control
+/// test above also covers an element without them.
+mod qsv_optional_stand_in {
+    use gstreamer as gst;
+    use gstreamer::glib;
+    use gstreamer::prelude::*;
+    use gstreamer::subclass::prelude::*;
+
+    mod imp {
+        use super::*;
+        use std::sync::{LazyLock, Mutex};
+
+        #[derive(Default)]
+        pub struct QsvOptionalStandIn {
+            bitrate: Mutex<u32>,
+            target_usage: Mutex<u32>,
+            low_latency: Mutex<bool>,
+            max_bitrate: Mutex<u32>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for QsvOptionalStandIn {
+            const NAME: &'static str = "StromTestQsvOptionalStandIn";
+            type Type = super::QsvOptionalStandIn;
+            type ParentType = gst::Element;
+        }
+
+        impl ObjectImpl for QsvOptionalStandIn {
+            fn properties() -> &'static [glib::ParamSpec] {
+                static PROPS: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
+                    vec![
+                        glib::ParamSpecUInt::builder("bitrate").build(),
+                        glib::ParamSpecUInt::builder("target-usage").build(),
+                        glib::ParamSpecBoolean::builder("low-latency").build(),
+                        glib::ParamSpecUInt::builder("max-bitrate")
+                            .maximum(u32::from(u16::MAX))
+                            .build(),
+                    ]
+                });
+                PROPS.as_ref()
+            }
+
+            fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
+                match pspec.name() {
+                    "bitrate" => *self.bitrate.lock().unwrap() = value.get().unwrap(),
+                    "target-usage" => *self.target_usage.lock().unwrap() = value.get().unwrap(),
+                    "max-bitrate" => *self.max_bitrate.lock().unwrap() = value.get().unwrap(),
+                    _ => *self.low_latency.lock().unwrap() = value.get().unwrap(),
+                }
+            }
+
+            fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
+                match pspec.name() {
+                    "bitrate" => self.bitrate.lock().unwrap().to_value(),
+                    "target-usage" => self.target_usage.lock().unwrap().to_value(),
+                    "max-bitrate" => self.max_bitrate.lock().unwrap().to_value(),
+                    _ => self.low_latency.lock().unwrap().to_value(),
+                }
+            }
+        }
+
+        impl GstObjectImpl for QsvOptionalStandIn {}
+        impl ElementImpl for QsvOptionalStandIn {}
+    }
+
+    glib::wrapper! {
+        pub struct QsvOptionalStandIn(ObjectSubclass<imp::QsvOptionalStandIn>)
+            @extends gst::Element, gst::Object;
+    }
+
+    pub fn new() -> gst::Element {
+        glib::Object::new::<QsvOptionalStandIn>().upcast()
+    }
+}
+
+#[test]
+fn qsv_low_latency_follows_the_tune_where_the_element_has_it() {
+    assert_eq!(qsv_low_latency("zerolatency", |_| true), Some(true));
+    for tune in ["film", "animation", "grain", "stillimage", "fastdecode"] {
+        assert_eq!(qsv_low_latency(tune, |_| true), Some(false), "{tune}");
+    }
+    assert_eq!(qsv_low_latency("zerolatency", |_| false), None);
+    assert_eq!(qsv_low_latency("film", |_| false), None);
+}
+
+/// The qsv branch writes `low-latency` from the tune (#1901). The property
+/// starts at the opposite of what is expected, so a branch that leaves it
+/// alone fails for both values.
+#[test]
+fn qsv_branch_sets_low_latency_from_the_tune() {
+    init_gst();
+    for (tune, expected) in [("zerolatency", true), ("film", false)] {
+        let encoder = qsv_optional_stand_in::new();
+        encoder.set_property("low-latency", !expected);
+        set_encoder_properties(
+            &encoder,
+            "qsvh264enc",
+            4000,
+            "medium",
+            tune,
+            RateControl::VBR,
+            0,
+        )
+        .expect("configure the encoder");
+        assert_eq!(encoder.property::<bool>("low-latency"), expected, "{tune}");
+    }
+}
+
+/// The same on the real elements, where there is an Intel GPU. CI has none,
+/// so this skips there, also with `STROM_REQUIRE_GST_PLUGINS` set.
+#[test]
+fn qsv_elements_take_low_latency_from_the_tune() {
+    use std::io::Write;
+
+    init_gst();
+    for name in ["qsvh264enc", "qsvh265enc", "qsvav1enc", "qsvvp9enc"] {
+        if !is_encoder_available(name) {
+            let _ = writeln!(std::io::stderr(), "{name} not available, skipping");
+            continue;
+        }
+        for (tune, expected) in [("zerolatency", true), ("film", false)] {
+            let encoder = gst::ElementFactory::make(name)
+                .build()
+                .unwrap_or_else(|e| panic!("create {name}: {e}"));
+            set_encoder_properties(&encoder, name, 4000, "medium", tune, RateControl::VBR, 60)
+                .expect("configure the encoder");
+            if encoder.has_property("low-latency") {
+                assert_eq!(
+                    encoder.property::<bool>("low-latency"),
+                    expected,
+                    "{name} {tune}"
+                );
+            }
+        }
+    }
+}
+
+/// The qsv branch caps `max-bitrate` at 1.2 times `bitrate` (#1902). A peak
+/// past the property's maximum is clamped to it, not refused.
+#[test]
+fn qsv_branch_caps_max_bitrate_at_the_burst_peak() {
+    init_gst();
+    for (bitrate, expected) in [(4000, 4800), (40_000, 48_000), (60_000, 65_535)] {
+        let encoder = qsv_optional_stand_in::new();
+        set_encoder_properties(
+            &encoder,
+            "qsvav1enc",
+            bitrate,
+            "medium",
+            "zerolatency",
+            RateControl::VBR,
+            0,
+        )
+        .expect("configure the encoder");
+        assert_eq!(
+            encoder.property::<u32>("max-bitrate"),
+            expected,
+            "{bitrate}"
+        );
+    }
+}
+
+/// The same on the real elements, where there is an Intel GPU. CI has none,
+/// so this skips there, also with `STROM_REQUIRE_GST_PLUGINS` set.
+#[test]
+fn qsv_elements_take_the_max_bitrate_cap() {
+    use std::io::Write;
+
+    init_gst();
+    for name in ["qsvh264enc", "qsvh265enc", "qsvav1enc", "qsvvp9enc"] {
+        if !is_encoder_available(name) {
+            let _ = writeln!(std::io::stderr(), "{name} not available, skipping");
+            continue;
+        }
+        let encoder = gst::ElementFactory::make(name)
+            .build()
+            .unwrap_or_else(|e| panic!("create {name}: {e}"));
+        set_encoder_properties(
+            &encoder,
+            name,
+            4000,
+            "medium",
+            "zerolatency",
+            RateControl::VBR,
+            60,
+        )
+        .expect("configure the encoder");
+        if encoder.has_property("max-bitrate") {
+            assert_eq!(encoder.property::<u32>("max-bitrate"), 4800, "{name}");
+        }
+    }
+}
+
+/// The va branch writes `target-usage` from the quality preset (#1903).
+#[test]
+fn va_branch_sets_target_usage_from_the_quality_preset() {
+    init_gst();
+    for (preset, expected) in [
+        ("ultrafast", 7),
+        ("fast", 5),
+        ("medium", 4),
+        ("slow", 2),
+        ("veryslow", 1),
+    ] {
+        let encoder = qsv_optional_stand_in::new();
+        set_encoder_properties(
+            &encoder,
+            "vah264enc",
+            4000,
+            preset,
+            "zerolatency",
+            RateControl::VBR,
+            0,
+        )
+        .expect("configure the encoder");
+        assert_eq!(
+            encoder.property::<u32>("target-usage"),
+            expected,
+            "{preset}"
+        );
+    }
+}
+
+/// A va encoder without `target-usage`, such as `vavp8enc`, is configured as
+/// before. `x264enc` stands in: it has `bitrate` and no `target-usage`.
+#[test]
+fn va_branch_accepts_an_encoder_without_target_usage() {
+    if !require_element("x264enc") {
+        return;
+    }
+    let encoder = gst::ElementFactory::make("x264enc").build().unwrap();
+    assert!(!encoder.has_property("target-usage"));
+    set_encoder_properties(
+        &encoder,
+        "vavp8enc",
+        4000,
+        "ultrafast",
+        "zerolatency",
+        RateControl::VBR,
+        0,
+    )
+    .expect("configure the encoder");
+    assert_eq!(encoder.property::<u32>("bitrate"), 4000);
+}
+
+/// The same on the real elements, where there is a VA-API device. CI has none,
+/// so this skips there, also with `STROM_REQUIRE_GST_PLUGINS` set.
+#[test]
+fn va_elements_take_target_usage_from_the_quality_preset() {
+    use std::io::Write;
+
+    init_gst();
+    for name in [
+        "vah264enc",
+        "vah264lpenc",
+        "vah265enc",
+        "vah265lpenc",
+        "vaav1enc",
+        "vaav1lpenc",
+        "vavp9enc",
+        "vavp9lpenc",
+        "vavp8enc",
+        "vavp8lpenc",
+    ] {
+        if !is_encoder_available(name) {
+            let _ = writeln!(std::io::stderr(), "{name} not available, skipping");
+            continue;
+        }
+        for (preset, expected) in [("ultrafast", 7), ("veryslow", 1)] {
+            let encoder = gst::ElementFactory::make(name)
+                .build()
+                .unwrap_or_else(|e| panic!("create {name}: {e}"));
+            set_encoder_properties(
+                &encoder,
+                name,
+                4000,
+                preset,
+                "zerolatency",
+                RateControl::VBR,
+                60,
+            )
+            .expect("configure the encoder");
+            if encoder.has_property("target-usage") {
+                assert_eq!(
+                    encoder.property::<u32>("target-usage"),
+                    expected,
+                    "{name} {preset}"
+                );
+            }
+        }
+    }
+}
+
 /// The va encoders take the keyframe interval as `key-int-max`, which the
 /// shared keyframe step sets.
 #[test]

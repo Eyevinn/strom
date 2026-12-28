@@ -228,13 +228,24 @@ impl OfferOutcome {
 
 /// How long `post_offer` waits for the sink's HTTP server to accept, and how
 /// long it waits for a reply after that.
-const CONNECT_WAIT: Duration = Duration::from_secs(10);
+///
+/// webrtcsink starts that server only when codec discovery is done, and for
+/// raw video discovery runs every encoder at the input's size
+/// (`docs/UPSTREAM_NOTES.md`). On the Windows runner the 1080p test took 6.6 s
+/// and 9.3 s in the two runs where it passed, and in eight runs nothing was
+/// listening after 10 s (#1789).
+const CONNECT_WAIT: Duration = if cfg!(target_os = "windows") {
+    Duration::from_secs(60)
+} else {
+    Duration::from_secs(10)
+};
 const REPLY_WAIT: Duration = Duration::from_secs(10);
 
 /// POST `offer` to the block's internal WHEP endpoint. Retries the connect
 /// until the sink's HTTP server is listening, then says what happened.
 fn post_offer(port: u16, offer: &str) -> OfferOutcome {
-    let deadline = Instant::now() + CONNECT_WAIT;
+    let started = Instant::now();
+    let deadline = started + CONNECT_WAIT;
     let mut stream = loop {
         match TcpStream::connect(("127.0.0.1", port)) {
             Ok(s) => break s,
@@ -247,6 +258,15 @@ fn post_offer(port: u16, offer: &str) -> OfferOutcome {
             }
         }
     };
+    // Written past libtest's capture, so that a passing run shows how close
+    // it came to CONNECT_WAIT.
+    let _ = writeln!(
+        std::io::stderr(),
+        "WHEP endpoint on port {} accepted after {:.3?} (limit {:?})",
+        port,
+        started.elapsed(),
+        CONNECT_WAIT
+    );
     stream
         .set_read_timeout(Some(REPLY_WAIT))
         .expect("read timeout");
@@ -617,6 +637,26 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
         t0.elapsed(),
         outcome
     ));
+    // The wait below does not run for a failed offer, so read what the
+    // pipeline reported here: a failed codec discovery is an error on this
+    // bus, and the server then never starts.
+    let bus = pipeline.bus().expect("pipeline bus");
+    if offer_result.is_err() {
+        while let Some(msg) =
+            bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Warning])
+        {
+            problems.lock().unwrap().push(format!(
+                "bus message from {}: {:?}",
+                msg.src().map(|s| s.name().to_string()).unwrap_or_default(),
+                msg.view()
+            ));
+        }
+        let (_, current, pending) = pipeline.state(gst::ClockTime::ZERO);
+        problems.lock().unwrap().push(format!(
+            "pipeline state after the failed offer: {:?} pending {:?}",
+            current, pending
+        ));
+    }
 
     // Wait for the state, not for a time: the first payloaded buffer. On a
     // healthy machine it comes within about half a second (a keyframe every 15
@@ -624,7 +664,6 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
     // wait (#1500). The deadline only bounds a session that never produces a
     // buffer, and the failure message names it. The wait also ends at once if
     // the session is removed, since no buffer can follow.
-    let bus = pipeline.bus().expect("pipeline bus");
     let started = Instant::now();
     let deadline = started + PAYLOAD_WAIT;
     // A refused or unanswered offer ends the wait too: no session exists.
@@ -761,12 +800,6 @@ fn level_3_1_offer_gets_720p60_video() {
 #[test]
 #[serial_test::serial(gl)]
 fn level_3_1_offer_gets_1080p_video_encoded_by_the_block() {
-    if common::skip_known_ci_failure(
-        &["windows"],
-        "the block's WHEP endpoint never starts listening on the Windows runner, #1789",
-    ) {
-        return;
-    }
     if !plugins_available() {
         return;
     }

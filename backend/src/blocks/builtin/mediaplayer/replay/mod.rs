@@ -2392,6 +2392,71 @@ pub(crate) mod tests {
         video: Vec<(i32, i32)>,
         audio_buffers: usize,
         error: Option<String>,
+        error_message: Option<gst::Message>,
+    }
+
+    /// The `error` of the `PipelineError` that a flow's bus handler sends for
+    /// `message`: the message is posted on the bus of a running flow.
+    fn flow_event_text(message: gst::Message) -> String {
+        static MAIN_LOOP: std::sync::Once = std::sync::Once::new();
+        MAIN_LOOP.call_once(crate::gst::start_glib_main_loop);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime = runtime.enter();
+
+        let element = |id: &str, element_type: &str| strom_types::Element {
+            id: id.to_string(),
+            element_type: element_type.to_string(),
+            properties: HashMap::new(),
+            pad_properties: HashMap::new(),
+            position: (0.0, 0.0),
+        };
+        let mut flow = strom_types::Flow::new("refusal event");
+        flow.elements = vec![element("src", "audiotestsrc"), element("sink", "fakesink")];
+        flow.links = vec![strom_types::Link {
+            from: "src".to_string(),
+            to: "sink".to_string(),
+        }];
+        let events = crate::events::EventBroadcaster::default();
+        let mut rx = events.subscribe();
+        let registry = crate::blocks::BlockRegistry::new("test_blocks.json");
+        let mut manager = crate::gst::pipeline::PipelineManager::new(
+            &flow,
+            events,
+            &registry,
+            Vec::new(),
+            "all".to_string(),
+            None,
+            std::path::PathBuf::from("./media"),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
+        )
+        .unwrap();
+        manager.start().unwrap();
+        manager.pipeline().bus().unwrap().post(message).unwrap();
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let text = loop {
+            match rx.try_recv() {
+                Ok(strom_types::StromEvent::PipelineError { error, .. }) => break error,
+                _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+            assert!(std::time::Instant::now() < until, "no PipelineError");
+        };
+        manager.stop().unwrap();
+        text
+    }
+
+    /// The `PipelineError` text of the refusal `message`: GStreamer's short
+    /// message, then the player's reason, with no source location between.
+    fn assert_refusal_event(message: Option<gst::Message>, id: &str, reason: &str) {
+        let message = message.expect("an error message");
+        let short = match message.view() {
+            gst::MessageView::Error(e) => e.error().to_string(),
+            other => panic!("not an error: {other:?}"),
+        };
+        let text = flow_event_text(message);
+        let start = format!("{short}: Replay {id}: {reason}");
+        assert!(text.starts_with(&start), "{text}");
     }
 
     /// Run an offline player with audio over the source directories `dirs`
@@ -2461,6 +2526,7 @@ pub(crate) mod tests {
         let started = std::time::Instant::now();
         let mut video = Vec::new();
         let mut error = None;
+        let mut error_message = None;
         loop {
             match video_sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
                 Some(s) => {
@@ -2483,6 +2549,7 @@ pub(crate) mod tests {
                                 e.error(),
                                 e.debug().map(|d| d.to_string()).unwrap_or_default()
                             ));
+                            error_message = Some(m.clone());
                         }
                         break;
                     }
@@ -2501,6 +2568,7 @@ pub(crate) mod tests {
             video,
             audio_buffers,
             error,
+            error_message,
         })
     }
 
@@ -2532,6 +2600,11 @@ pub(crate) mod tests {
         assert!(e.contains("layout_changes"), "names the property: {}", e);
         assert!(out.video.is_empty(), "{} video buffers", out.video.len());
         assert_eq!(out.audio_buffers, 0, "audio buffers were pushed");
+        assert_refusal_event(
+            out.error_message,
+            "size_off",
+            "clip 1: its source is 640x480",
+        );
     }
 
     /// The same export with `layout_changes` on runs to its end, and the
@@ -2589,6 +2662,11 @@ pub(crate) mod tests {
         assert!(e.contains("1 audio track"), "names the track count: {}", e);
         assert!(out.video.is_empty(), "{} video buffers", out.video.len());
         assert_eq!(out.audio_buffers, 0, "audio buffers were pushed");
+        assert_refusal_event(
+            out.error_message,
+            "audio_index",
+            "clip 1: audio_tracks names track 1, its source has 1 audio track(s)",
+        );
     }
 
     /// With audio, an export that goes from one source to another is one
