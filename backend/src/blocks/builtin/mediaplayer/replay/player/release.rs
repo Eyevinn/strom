@@ -8,8 +8,7 @@
 
 use super::super::decode::PipelineThreads;
 use std::any::Any;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
@@ -31,22 +30,14 @@ pub(super) struct Releaser {
     /// Disconnected when the thread has ended.
     ended: mpsc::Receiver<()>,
     block_id: String,
-    /// Batches handed over and not freed yet, for the player's log.
-    waiting: Arc<AtomicUsize>,
 }
 
 impl Releaser {
     /// Start the thread, with the settings of the flow `threads` belongs to.
-    /// `count` is kept at the number of batches not freed yet.
-    pub(super) fn new(
-        block_id: &str,
-        threads: &PipelineThreads,
-        count: &Arc<AtomicUsize>,
-    ) -> std::io::Result<Self> {
+    pub(super) fn new(block_id: &str, threads: &PipelineThreads) -> std::io::Result<Self> {
         let (work, waiting) = mpsc::sync_channel::<Vec<Retired>>(WAITING);
         let (ending, ended) = mpsc::channel::<()>();
         let threads = threads.clone();
-        let freed = Arc::clone(count);
         let name = format!("replay-release-{}", block_id);
         let id = block_id.to_string();
         std::thread::Builder::new()
@@ -63,7 +54,6 @@ impl Releaser {
                 for batch in waiting {
                     let started = Instant::now();
                     drop(batch);
-                    freed.fetch_sub(1, Ordering::Relaxed);
                     let took = started.elapsed();
                     if took >= SLOW {
                         info!(
@@ -78,7 +68,6 @@ impl Releaser {
             work: Some(work),
             ended,
             block_id: block_id.to_string(),
-            waiting: Arc::clone(count),
         })
     }
 
@@ -88,12 +77,8 @@ impl Releaser {
         let Some(work) = &self.work else {
             return Err(batch);
         };
-        // Before the thread can have it.
-        self.waiting.fetch_add(1, Ordering::Relaxed);
-        work.try_send(batch).map_err(|e| {
-            self.waiting.fetch_sub(1, Ordering::Relaxed);
-            let (mpsc::TrySendError::Full(batch) | mpsc::TrySendError::Disconnected(batch)) = e;
-            batch
+        work.try_send(batch).map_err(|e| match e {
+            mpsc::TrySendError::Full(batch) | mpsc::TrySendError::Disconnected(batch) => batch,
         })
     }
 }

@@ -466,7 +466,8 @@ impl ReplayPlayer {
             self.prefetch_s,
         );
         let lane = Lane::new(fetcher, Some(uri), ident, client_ref, item, announce);
-        self.note_lane(&lane);
+        #[cfg(test)]
+        super::lane_watch::note(&self.block_id, &lane);
         lane
     }
 }

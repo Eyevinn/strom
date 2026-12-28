@@ -69,7 +69,6 @@ use std::time::{Duration, Instant};
 use strom_types::replay::ReplayTransition;
 use tracing::{debug, info, warn};
 
-mod holding;
 mod lane;
 #[cfg(test)]
 pub(super) mod lane_watch;
@@ -83,7 +82,6 @@ mod tick_times;
 mod transitions;
 mod video;
 
-use holding::{Holding, IdleEdge, OpenDecoder};
 pub use lane::SWITCH_TIMEOUT;
 use lane::{Lane, Lanes, Settle, SourceFacts};
 
@@ -371,8 +369,6 @@ pub struct ReplayPlayer {
     decoded_budget: u64,
     /// Bytes of decoded pictures held for transitions, part of the budget.
     transition_bytes: Arc<AtomicU64>,
-    /// What the player holds, for the log (see [`holding`]).
-    holding: Holding,
     /// Output frame rate; `None` = the source's own rate.
     output_rate: Option<(u32, u32)>,
     /// Offline: the clips to play back to back, once, on the frame counter.
@@ -469,7 +465,6 @@ impl ReplayPlayer {
                 .unwrap_or(DEFAULT_DECODED_BUDGET_MB)
                 .saturating_mul(1 << 20),
             transition_bytes: Arc::default(),
-            holding: Holding::default(),
             output_rate,
             clips,
             read_strip: strom_types::env::var_opt("STROM_REPLAY_BITSTRIP")
@@ -478,19 +473,13 @@ impl ReplayPlayer {
             stop: Arc::new(AtomicBool::new(false)),
             prepared: AtomicU64::new(0),
         });
-        player.note_lane(&player.current());
+        #[cfg(test)]
+        lane_watch::note(&player.block_id, &player.current());
         if player.switching.is_some() {
             let control: Weak<dyn SourceControl> = Arc::downgrade(&player) as Weak<ReplayPlayer>;
             player.stats.set_control(control);
         }
         player
-    }
-
-    /// Count a lane for the log (see [`holding`]).
-    fn note_lane(&self, lane: &Arc<Lane>) {
-        self.holding.note_lane(lane);
-        #[cfg(test)]
-        lane_watch::note(&self.block_id, lane);
     }
 
     /// Give the player an audio output: before `start`. Without one the
@@ -601,8 +590,6 @@ impl ReplayPlayer {
             SegmentDecoder::with_memory(self.decoder, self.frame_memory(), anchor.as_ref())
                 .with_threads(self.threads.clone());
         drop(anchor);
-        // Counts this worker's decoder while it has one open.
-        let mut open: Option<OpenDecoder> = None;
         while self.alive() {
             let job = lock(&rx).recv_timeout(Duration::from_millis(100));
             let (lane, seg) = match job {
@@ -636,10 +623,6 @@ impl ReplayPlayer {
                     }
                 }
             }
-            open = decoder.is_open().then(|| {
-                open.take()
-                    .unwrap_or_else(|| OpenDecoder::new(&self.holding.worker_decoders))
-            });
             lock(&lane.inflight).remove(&seg.start_ns);
         }
     }
@@ -996,13 +979,7 @@ impl ReplayPlayer {
     }
 
     fn scheduler(self: Arc<Self>, tx: mpsc::Sender<DecodeJob>) {
-        let mut idle = IdleEdge::default();
         while self.alive() {
-            // Playback only: an export says what it holds when it stops.
-            let busy = self.holding.busy.load(Ordering::Acquire);
-            if self.clips.is_empty() && idle.due(busy, Instant::now()) {
-                self.log_holding("idle");
-            }
             self.prepare_queued();
             let (current, pending) = self.lanes();
             // The source switched to first: it is what the picture waits
@@ -1499,7 +1476,6 @@ impl ReplayPlayer {
         // Hands over what is left; dropping `picture` then ends the release
         // thread, with a deadline. The player's other threads are told to stop
         // first: they do not wait for that.
-        self.log_holding("at output stop");
         picture.reset(&self);
         self.halt();
         drop(picture);
@@ -1515,7 +1491,6 @@ impl ReplayPlayer {
     fn offline_loop(self: Arc<Self>) {
         let started = Instant::now();
         let result = self.run_offline();
-        self.log_holding("at output stop");
         for h in self.stats.held_frames() {
             warn!(
                 "Replay {}: held {} output frame(s) from TAI {}: the segment at TAI {} gave \
