@@ -508,17 +508,31 @@ jobs:
       - name: Run lib, own-process and doc tests on backend
         shell: bash
         run: |
+          set -euo pipefail
+          # The CI image has no jq: each target is one JSON object with "kind"
+          # first and no nested object, so grep can cut them out.
           metadata=$(cargo metadata --no-deps --format-version 1)
-          targets=$(jq -r '.packages[] | select(.name == "strom") | .targets[]' <<<"$metadata")
+          targets=$(grep -oE '\{"kind":\[[^]]*\][^{}]*\}' <<<"$metadata")
+          # Every target has one "src_path": fail if the pattern missed any.
+          if [ "$(grep -c . <<<"$targets")" -ne "$(grep -o '"src_path":' <<<"$metadata" | grep -c .)" ]; then
+            echo "::error::could not read every target from cargo metadata"
+            exit 1
+          fi
+          strom=$(grep -E '"src_path":"[^"]*/backend/' <<<"$targets")
           # A kind of target `cargo test` would run that no flag below selects.
-          missed=$(jq -r 'select(.test and (.kind != ["lib"]) and (.kind != ["bin"]) and (.kind != ["test"])) | .name' <<<"$targets")
+          missed=$(grep -F '"test":true' <<<"$strom" | grep -vE '^\{"kind":\["(lib|bin|test)"\]' || true)
           if [ -n "$missed" ]; then
             echo "::error::no Linux test job runs these targets: $missed"
             exit 1
           fi
-          own=$(jq -r 'select(.kind == ["test"]) | .name
-            | select(IN("it", "srt_output_cpu_bench", "whep_fanout_bench") | not)' <<<"$targets")
-          test -n "$own"
+          own=$(grep -E '^\{"kind":\["test"\]' <<<"$strom" | sed -E 's/.*"name":"([^"]*)".*/\1/' \
+            | grep -vxE 'it|srt_output_cpu_bench|whep_fanout_bench' || true)
+          if [ -z "$own" ]; then
+            echo "::error::found no own-process test targets in cargo metadata"
+            exit 1
+          fi
+          echo "Own-process test targets:"
+          echo "$own"
           args=()
           for name in $own; do args+=(--test "$name"); done
           status=0
