@@ -31,6 +31,7 @@ pub mod abort_trace_test;
 pub mod aes67_buffersplit_queue_test;
 pub mod api_not_found_test;
 pub mod audio_mixer_output_containment_test;
+pub mod audio_mixer_returns_test;
 pub mod audioenc_delay_test;
 pub mod audioprocessor_test;
 pub mod bare_link_pads_test;

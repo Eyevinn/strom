@@ -9,6 +9,7 @@ use tracing::{debug, info, warn};
 use super::elements::*;
 use super::metering::connect_mixer_meter_handler;
 use super::properties::*;
+use super::returns::{build_returns, parse_returns, return_pads, ReturnSettings};
 use super::{METER_INTERVAL_NS, MIN_KNEE_LINEAR};
 use strom_types::mixer::{
     DEFAULT_DSP_BACKEND, DEFAULT_INTERNAL_BUS_LATENCY_MS, DEFAULT_LATENCY_MS,
@@ -97,6 +98,8 @@ impl BlockBuilder for MixerBuilder {
                 internal_pad_name: "src_%u".to_string(),
             });
         }
+
+        outputs.extend(return_pads(&parse_returns(properties, num_channels)));
 
         Some(ExternalPads { inputs, outputs })
     }
@@ -1288,6 +1291,23 @@ impl BlockBuilder for MixerBuilder {
                 ch_num, gain_db, pan, fader, mute, pfl_enabled, afl_enabled, to_main_enabled
             );
         }
+
+        build_returns(
+            &ReturnSettings {
+                instance_id,
+                num_channels,
+                num_groups,
+                force_live,
+                latency_ms,
+                min_upstream_latency_ms,
+                sample_rate,
+                dsp_backend,
+            },
+            properties,
+            &parse_returns(properties, num_channels),
+            &mut elements,
+            &mut internal_links,
+        )?;
 
         info!("Mixer block created with {} channels", num_channels);
 

@@ -1,7 +1,7 @@
 //! A consumer of an audio mixer output that ends must not silence the mixer's
 //! channels (#933).
 //!
-//! Every output of `builtin.mixer` (main, monitor, aux) ends in a `tee` with
+//! Every output of `builtin.mixer` (main, monitor, aux, N-1 return) ends in a `tee` with
 //! `allow-not-linked`, which hands each branch's flow return back upstream. A
 //! consumer that answers `EOS` or `FLUSHING` therefore stopped the output, and
 //! with it the channel that feeds it: on an aux out the send queue fills and
@@ -57,6 +57,8 @@ enum Output {
     Main,
     Monitor,
     Aux,
+    /// The N-1 return of channel 2, which carries channel 1's tone (#1929).
+    Return,
 }
 
 impl Output {
@@ -65,6 +67,7 @@ impl Output {
             Output::Main => "main_out",
             Output::Monitor => "monitor_out",
             Output::Aux => "aux_out_1",
+            Output::Return => "return_2",
         }
     }
 }
@@ -150,8 +153,8 @@ fn count_buffers(pad: &gst::Pad) -> (Arc<AtomicU64>, Arc<AtomicU64>) {
     (all, loud)
 }
 
-fn mixer_block() -> BlockInstance {
-    let properties: HashMap<String, PV> = [
+fn mixer_block(output: Output) -> BlockInstance {
+    let mut properties: HashMap<String, PV> = [
         ("num_channels", PV::UInt(2)),
         ("num_aux_buses", PV::UInt(1)),
         ("num_groups", PV::UInt(0)),
@@ -161,7 +164,10 @@ fn mixer_block() -> BlockInstance {
     .into_iter()
     .map(|(key, value)| (key.to_string(), value))
     .collect();
-    // The aux output pad exists only in the computed pads, as the API computes
+    if matches!(output, Output::Return) {
+        properties.insert("ch2_return".to_string(), PV::Bool(true));
+    }
+    // The aux and return output pads exist only in the computed pads, as the API computes
     // them when it stores the flow.
     let computed_external_pads =
         strom::blocks::builtin::mixer::MixerBuilder.get_external_pads(&properties);
@@ -181,7 +187,7 @@ fn mixer_block() -> BlockInstance {
 /// so its own element answers the refusal.
 fn containment_flow(output: Output) -> Flow {
     let mut flow = Flow::new("audio_mixer_out_containment");
-    flow.blocks.push(mixer_block());
+    flow.blocks.push(mixer_block(output));
     flow.elements.push(elem(
         "tone",
         "audiotestsrc",
@@ -350,4 +356,14 @@ async fn a_consumer_returning_eos_on_aux_does_not_silence_main() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_consumer_returning_flushing_on_aux_does_not_silence_main() {
     run(Output::Aux, Failure::Flushing);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_consumer_returning_eos_on_a_return_does_not_silence_main() {
+    run(Output::Return, Failure::Eos);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_consumer_returning_flushing_on_a_return_does_not_silence_main() {
+    run(Output::Return, Failure::Flushing);
 }

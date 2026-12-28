@@ -129,6 +129,7 @@ impl PipelineManager {
             blocks: flow.blocks.clone(),
             block_definitions: HashMap::new(),
             volume_ramps: crate::gst::volume_ramp::VolumeRampManager::new(),
+            return_taps: Default::default(),
             null_state_wedged: false,
         };
 

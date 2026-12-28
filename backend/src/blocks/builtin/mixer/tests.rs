@@ -722,7 +722,10 @@ fn test_every_live_property_targets_a_built_element() {
     // builder names elements separately. A rename on either side silently
     // breaks live control, so resolve every in-range live property the way
     // update_element_property does: translation first, then the raw name.
-    let m = assemble(&small_mixer_props(&[]));
+    let m = assemble(&small_mixer_props(&[
+        ("ch1_return", PropertyValue::Bool(true)),
+        ("ch2_return", PropertyValue::Bool(true)),
+    ]));
     let def = mixer_definition();
     let mut checked = 0;
     for prop in &def.exposed_properties {
