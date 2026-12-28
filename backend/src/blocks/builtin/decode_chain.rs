@@ -39,12 +39,6 @@ fn decoder_stream_is_progressive(caps: Option<&gst::CapsRef>) -> bool {
     if structure.name() == "video/x-raw" || structure.has_field("interlace-mode") {
         return is_progressive(caps);
     }
-    if matches!(
-        structure.name().as_str(),
-        "video/x-vp8" | "video/x-vp9" | "video/x-av1"
-    ) {
-        return true;
-    }
     matches!(
         structure.get::<&str>("coded-picture-structure"),
         Ok("frame")
