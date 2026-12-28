@@ -434,6 +434,8 @@ pub const DEFAULT_TSDEMUX_LATENCY_MS: i32 = 0;
 /// Default for the MPEG-TS/SRT input's `map_audio_by_pid`: off, so the first
 /// audio streams to arrive take the audio outputs in order.
 pub const DEFAULT_MPEGTSSRT_MAP_AUDIO_BY_PID: bool = false;
+/// Default for the MPEG-TS/SRT input block's `encoded_audio_outputs` property.
+pub const DEFAULT_MPEGTSSRT_ENCODED_AUDIO_OUTPUTS: bool = false;
 
 /// Default for retiming a demuxed MPEG-TS stream from when its data arrives
 /// (with `ignore-pcr`), instead of from the first PES tsdemux parsed.

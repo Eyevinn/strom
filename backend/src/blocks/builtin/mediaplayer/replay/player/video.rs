@@ -252,7 +252,9 @@ pub(super) fn fit_picture(
             .appsrc
             .upgrade()
             .ok_or_else(|| "the output is gone".to_string())?;
-        let fitter = GlFitter::new(from, to, memory, Some(anchor.upcast_ref()), &player.threads)?;
+        let mut fitter =
+            GlFitter::new(from, to, memory, Some(anchor.upcast_ref()), &player.threads)?;
+        fitter.list_in(&player.holding.gl);
         *gl = Some(fitter);
     }
     match gl.as_mut() {
@@ -282,7 +284,8 @@ pub(super) fn blend_pictures(
             .appsrc
             .upgrade()
             .ok_or_else(|| "the output is gone".to_string())?;
-        let blender = GlBlender::new(caps, memory, Some(anchor.upcast_ref()), &player.threads)?;
+        let mut blender = GlBlender::new(caps, memory, Some(anchor.upcast_ref()), &player.threads)?;
+        blender.list_in(&player.holding.gl);
         *gl = Some(blender);
     }
     match gl.as_mut() {
@@ -499,6 +502,8 @@ impl ReplayPlayer {
         let segs = source.request(source.index.list(lo - PREROLL_LIST_NS, hi))?;
         listed();
         let container = info.container.as_deref();
+        // Before the decoder, so that it is counted until that is gone.
+        let _open = OpenDecoder::new(&self.holding.read_decoders);
         let anchor = self.appsrc.upgrade().map(|a| a.upcast::<gst::Element>());
         let mut decoder =
             SegmentDecoder::with_memory(self.decoder, self.frame_memory(), anchor.as_ref())

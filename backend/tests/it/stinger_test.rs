@@ -392,10 +392,14 @@ async fn a_clip_that_delivers_no_frame_is_loaded_again() {
 
 /// A flow stopped in the middle of a take releases its pipeline, and the
 /// take left waiting for its clip's end does not touch the next run.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
-async fn stopping_mid_take_releases_the_pipeline() {
+fn stopping_mid_take_releases_the_pipeline() {
+    run_scenario(stopping_mid_take_releases_the_pipeline_body);
+}
+
+async fn stopping_mid_take_releases_the_pipeline_body() {
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -501,14 +505,18 @@ async fn a_dropped_take_request_still_frees_the_mixer() {
 /// A take whose flow restarts while it cues and analyses its clip gives up
 /// without touching the new run: it neither programs the new mixer nor cuts
 /// its program, and the next take on the new run lands as usual.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
-async fn a_take_outlived_by_a_restart_leaves_the_new_run_alone() {
+fn a_take_outlived_by_a_restart_leaves_the_new_run_alone() {
+    run_scenario(a_take_outlived_by_a_restart_leaves_the_new_run_alone_body);
+}
+
+async fn a_take_outlived_by_a_restart_leaves_the_new_run_alone_body() {
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
-    let r = start("restart", "cpu").await;
+    let r = bounded_for("start", START_LIMIT, start("restart", "cpu")).await;
     let mut events = r.state.events().subscribe();
 
     // Take A stops just before it programs the mixer; the flow restarts
@@ -526,12 +534,15 @@ async fn a_take_outlived_by_a_restart_leaves_the_new_run_alone() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    r.state.stop_flow(&r.flow_id).await.unwrap();
-    r.state.start_flow(&r.flow_id).await.unwrap();
+    r.stop().await;
+    r.restart().await;
     r.wait_until_parked().await;
     strom::state::hold_takes_for_tests(r.flow_id, false);
 
-    let err = take_a.await.unwrap().expect_err("take A lost its flow");
+    let err = bounded("take A", take_a)
+        .await
+        .unwrap()
+        .expect_err("take A lost its flow");
     assert!(err.to_string().contains("restarted"), "{err}");
     let failed = loop {
         match tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
@@ -549,17 +560,11 @@ async fn a_take_outlived_by_a_restart_leaves_the_new_run_alone() {
         strom::blocks::builtin::vision_mixer::overlay::get_overlay_state(&r.flow_id, &r.mixer())
             .unwrap();
     assert_eq!(overlay.pgm_input(), Some(0), "take A cut the new run");
-    assert!(
-        !r.state
-            .stinger_state(&r.flow_id, &r.mixer())
-            .await
-            .unwrap()
-            .running
-    );
+    assert!(!r.stinger_state_now().await.running);
 
     // Take B on the new run lands frame by frame.
     classic_take(&r).await;
-    r.state.stop_flow(&r.flow_id).await.unwrap();
+    r.stop().await;
 }
 
 /// A classic clip whose frame at the cut point reaches the mixer late leaves

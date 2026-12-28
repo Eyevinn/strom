@@ -364,6 +364,16 @@ fn skip_reason_check_reads_the_reason() {
 /// themselves, so they need no `serial(gl)`: `(file, function, why)`.
 const GL_WITHOUT_PROBE: &[(&str, &str, &str)] = &[
     (
+        "stalled_scenario_test.rs",
+        "a_blocked_thread_in_a_tokio_body_is_reported_with_its_frame",
+        "the deadline helpers only, no GStreamer",
+    ),
+    (
+        "stalled_scenario_test.rs",
+        "a_pending_await_in_a_tokio_body_is_reported_with_its_stage",
+        "the deadline helpers only, no GStreamer",
+    ),
+    (
         "failed_start_teardown_test.rs",
         "failed_start_unregisters_the_flows_media_players",
         "Media Player flows, no probe",
