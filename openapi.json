@@ -9890,6 +9890,38 @@
           "Video"
         ]
       },
+      "MultiviewGrid": {
+        "type": "object",
+        "description": "The thumbnail grid under PVW and PGM in a vision mixer's multiview. Tiles\nare placed row by row, left to right: the inputs first, then the PiPs.",
+        "required": [
+          "rows",
+          "columns",
+          "inputs",
+          "pips"
+        ],
+        "properties": {
+          "columns": {
+            "type": "integer",
+            "description": "Number of tile columns. The last row may be only partly filled.",
+            "minimum": 0
+          },
+          "inputs": {
+            "type": "integer",
+            "description": "Number of input tiles.",
+            "minimum": 0
+          },
+          "pips": {
+            "type": "integer",
+            "description": "Number of PiP tiles.",
+            "minimum": 0
+          },
+          "rows": {
+            "type": "integer",
+            "description": "Number of tile rows.",
+            "minimum": 0
+          }
+        }
+      },
       "NdiDiscoveryStatus": {
         "type": "object",
         "description": "NDI discovery status response.",
@@ -18819,6 +18851,17 @@
           "master_effect": {
             "$ref": "#/components/schemas/VideoEffect",
             "description": "Current master (PGM) video effect."
+          },
+          "multiview_grid": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MultiviewGrid",
+                "description": "Thumbnail grid of the multiview, fixed when the pipeline is built."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "overlay_alpha": {
             "type": "number",

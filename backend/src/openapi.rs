@@ -342,6 +342,7 @@ use utoipa::OpenApi;
             UpdatePipConfigResponse,
             VisionMixerState,
             PipState,
+            strom_types::api::MultiviewGrid,
             strom_types::vision_mixer::InputResolution,
             strom_types::vision_mixer::NormRect,
             strom_types::vision_mixer::Source,

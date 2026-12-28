@@ -47,6 +47,7 @@ pub(super) fn build_gpu_pipeline(
         p.num_pips,
         source_aspect,
         p.swap_pvw_pgm,
+        p.multiview_layout,
     );
 
     // --- Distribution output chain ---
