@@ -2,13 +2,22 @@
 //! beside the decoded `audio_out_k` (`encoded_audio_outputs`, decode mode).
 //!
 //! The block's `decodebin` stops at the encoded audio, so both outputs come
-//! from its one retimed `tsdemux`. Each track then splits in a `tee`:
+//! from its one retimed `tsdemux`. In arrival order each track then splits in
+//! a `tee`:
 //! ```text
 //! tee -> queue (audio_enc_output_k) -> [external audio_enc_out_k]
 //!     -> decodebin -> audioconvert -> audioresample -> queue (audio_output_k)
 //! ```
-//! The tee takes the demuxer's pad in both audio orders, so output k carries
-//! one stream on both pads.
+//! The tee takes the demuxer's pad, so output k carries one stream on both
+//! pads. A demuxer pad feeds one track, so each stream is decoded once.
+//!
+//! With `map_audio_by_pid` several outputs can carry one stream, so the decoder
+//! belongs to the stream (see [`super::audio_by_pid`]), and a track is its two
+//! ends:
+//! ```text
+//! -> queue (audio_enc_output_k) -> [external audio_enc_out_k]
+//! -> audioconvert -> audioresample -> queue (audio_output_k)
+//! ```
 //!
 //! Both outputs end in a `queue`: a queue whose source pad nothing is linked
 //! to is not reported as a stall (see `gst::pipeline::health`), so either one
@@ -65,8 +74,6 @@ pub(super) fn stop_at_encoded_audio(decodebin: &gst::Element) {
 /// The elements of one track.
 pub(super) struct Track {
     pub(super) tee: gst::Element,
-    /// The tee's sink pad, where the demuxer's audio links.
-    pub(super) input: gst::Pad,
     pub(super) elements: Vec<(String, gst::Element)>,
     pub(super) internal_links: Vec<(ElementPadRef, ElementPadRef)>,
 }
@@ -144,7 +151,57 @@ pub(super) fn build_track(instance_id: &str, index: usize) -> Result<Track, Bloc
 
     Ok(Track {
         tee,
-        input,
+        elements,
+        internal_links,
+    })
+}
+
+/// The elements of one track in PID order.
+pub(super) struct PidTrack {
+    /// Where the stream's decoded sound links.
+    pub(super) decoded: gst::Pad,
+    /// Where the stream links as it arrived.
+    pub(super) encoded: gst::Pad,
+    pub(super) elements: Vec<(String, gst::Element)>,
+    pub(super) internal_links: Vec<(ElementPadRef, ElementPadRef)>,
+}
+
+pub(super) fn build_pid_track(
+    instance_id: &str,
+    index: usize,
+) -> Result<PidTrack, BlockBuildError> {
+    let queue = |id: &str| {
+        gst::ElementFactory::make("queue")
+            .name(id)
+            .build()
+            .map_err(|e| BlockBuildError::ElementCreation(format!("queue: {}", e)))
+    };
+    let encoded_id = format!("{}:audio_enc_output_{}", instance_id, index);
+    let output_id = format!("{}:audio_output_{}", instance_id, index);
+    let encoded = queue(&encoded_id)?;
+    let output = queue(&output_id)?;
+    let (decoded, chain) = audio_convert_chain(instance_id, index)?;
+    let encoded_sink = encoded
+        .static_pad("sink")
+        .ok_or_else(|| BlockBuildError::ElementCreation("queue has no sink pad".to_string()))?;
+
+    let internal_links = vec![
+        (
+            ElementPadRef::pad(&chain[0].0, "src"),
+            ElementPadRef::pad(&chain[1].0, "sink"),
+        ),
+        (
+            ElementPadRef::pad(&chain[1].0, "src"),
+            ElementPadRef::pad(&output_id, "sink"),
+        ),
+    ];
+    let mut elements = vec![(encoded_id, encoded)];
+    elements.extend(chain);
+    elements.push((output_id, output));
+
+    Ok(PidTrack {
+        decoded,
+        encoded: encoded_sink,
         elements,
         internal_links,
     })

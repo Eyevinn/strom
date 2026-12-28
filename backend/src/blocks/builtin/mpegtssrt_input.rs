@@ -403,19 +403,26 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
         // Create audio output identity elements
         let mut audio_slots = OutputSlots::default();
         let mut pid_targets = Vec::new();
+        let mut encoded_targets = Vec::new();
         let mut internal_links = Vec::new();
         for i in 0..num_audio_tracks {
             let element_id = format!("{}:audio_output_{}", instance_id, i);
 
-            // Both outputs of a track hang off one tee, which takes the
-            // demuxer's audio pad as an output does in passthrough.
+            // In PID order both outputs hang off the tees of their stream,
+            // which decodes it once.
+            if encoded_audio && map_audio_by_pid {
+                let track = encoded_audio::build_pid_track(instance_id, i)?;
+                pid_targets.push((format!("audio_out_{}", i), track.decoded));
+                encoded_targets.push(track.encoded);
+                elements.extend(track.elements);
+                internal_links.extend(track.internal_links);
+                continue;
+            }
+            // In arrival order both outputs of a track hang off one tee, which
+            // takes the demuxer's audio pad as an output does in passthrough.
             if encoded_audio {
                 let track = encoded_audio::build_track(instance_id, i)?;
-                if map_audio_by_pid {
-                    pid_targets.push((format!("audio_out_{}", i), track.input));
-                } else {
-                    audio_slots.push(&track.tee);
-                }
+                audio_slots.push(&track.tee);
                 elements.extend(track.elements);
                 internal_links.extend(track.internal_links);
                 continue;
@@ -452,8 +459,11 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
             }
             elements.push((element_id, identity));
         }
-        let pid_audio = map_audio_by_pid
-            .then(|| Arc::new(Mutex::new(PidOrderedAudio::new(instance_id, pid_targets))));
+        let pid_audio = map_audio_by_pid.then(|| {
+            let outputs = PidOrderedAudio::new(instance_id, pid_targets)
+                .with_encoded_targets(encoded_targets);
+            Arc::new(Mutex::new(outputs))
+        });
 
         // Setup dynamic pad linking
         // Both decodebin and tsdemux emit pad-added signals for their output pads.
