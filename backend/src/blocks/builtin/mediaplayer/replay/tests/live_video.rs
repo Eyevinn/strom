@@ -346,8 +346,7 @@ fn a_video_transition_leaves_frame_audio_and_event_times_as_a_cut_has_them() {
         // Only the lines of the mixed run are wanted.
         take_mix_lines();
         let mixed = run(root.path(), Some(mix()), true);
-        let log = take_mix_lines()
-            .map_or_else(|| "no player log".into(), |l| l.join("\n"));
+        let log = take_mix_lines().map_or_else(|| "no player log".into(), |l| l.join("\n"));
         let late = format!("{} and {} late ticks or misses", plain.late, mixed.late);
         if plain.late > 0 || mixed.late > 0 {
             return Err(format!("{late} in the play window (plain and mixed run)"));
