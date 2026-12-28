@@ -1017,9 +1017,9 @@ async fn a_late_painting_page_is_timed_from_the_take_body() {
         let (frames, report) = take(&r).await;
         landed.push(frames.last().and_then(|f| page_ms(f.marker)));
         let timing = late_take_timing(called_ns, report.take_to_air_ms, &frames, page_ms);
-        writeln!(std::io::stderr(), "late page take {n}: {timing}").unwrap();
+        let _ = writeln!(std::io::stderr(), "late page take {n}: {timing}");
         let stamps = page_stamps(&r, called_wall_ms, page_ms);
-        writeln!(std::io::stderr(), "late page take {n} stamps: {stamps}").unwrap();
+        let _ = writeln!(std::io::stderr(), "late page take {n} stamps: {stamps}");
     }
     bounded("stop_flow", r.state.stop_flow(&r.flow_id))
         .await
