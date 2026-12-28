@@ -2445,7 +2445,7 @@ pub(super) mod tests {
         // A short count is one of two things: the decoder put out too few
         // frames, or it put out frames with no PTS that were dropped. The
         // message tells which (#1495).
-        let needed = 24;
+        let needed = 26;
         let report = format!(
             "{} timed frames of 25, {} frames reached the appsink without a PTS, \
              {} in all, decode returned Ok after {} ms, \

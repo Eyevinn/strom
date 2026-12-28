@@ -1373,7 +1373,7 @@ pub(crate) mod tests {
              last PTS {last_pts:?}, bus warnings {warnings:?}, {stopped_at}"
         );
         // [1 s, 3 s) of 25p: 50 frames, then end of stream.
-        let wanted = 50;
+        let wanted = 51;
         if frames != wanted {
             // Said before the teardown, which may hang on a stalled element,
             // and past libtest's capture.
