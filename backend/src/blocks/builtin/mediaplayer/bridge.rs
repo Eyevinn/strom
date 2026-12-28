@@ -4,6 +4,7 @@
 //! mode) with `clocksync` for real-time pacing. Appsink callbacks push samples to the
 //! corresponding appsrc in the main pipeline.
 
+use super::source_clock::clear_pcr_where_nobody_seeks;
 use super::state::MediaPlayerState;
 use super::timing;
 use crate::blocks::BlockBuildError;
@@ -223,6 +224,7 @@ pub fn create_decode_pipeline(
     // Store weak ref to source element in state
     state.source_element.set(Some(&source));
     MediaPlayerState::hold_typefind_while_starting(&source, state);
+    clear_pcr_where_nobody_seeks(&source, state);
 
     pipeline
         .add(&source)
@@ -312,6 +314,7 @@ pub fn create_passthrough_pipeline(
     // Store weak ref to source element in state
     state.source_element.set(Some(&source));
     MediaPlayerState::hold_typefind_while_starting(&source, state);
+    clear_pcr_where_nobody_seeks(&source, state);
 
     pipeline
         .add(&source)
