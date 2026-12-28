@@ -315,7 +315,8 @@ fn tap(pad: &gst::Pad) -> Tap {
         let Some(gst::PadProbeData::Buffer(ref buffer)) = info.data else {
             return gst::PadProbeReturn::Ok;
         };
-        let (Ok(map), Ok(mut heard), Some(pts)) = (buffer.map_readable(), seen.lock(), buffer.pts())
+        let (Ok(map), Ok(mut heard), Some(pts)) =
+            (buffer.map_readable(), seen.lock(), buffer.pts())
         else {
             return gst::PadProbeReturn::Ok;
         };
@@ -372,7 +373,10 @@ fn tap(pad: &gst::Pad) -> Tap {
 /// gap or an overlap between the buffers.
 fn samples(tap: &Tap, what: &str, from: u64, to: u64) -> Vec<(u64, f32)> {
     let heard = tap.lock().unwrap();
-    assert_eq!(heard.unread, None, "{what}: a format the test does not read");
+    assert_eq!(
+        heard.unread, None,
+        "{what}: a format the test does not read"
+    );
     let mut out = Vec::new();
     let mut next: Option<u64> = None;
     for (pts, buffer) in &heard.buffers {
