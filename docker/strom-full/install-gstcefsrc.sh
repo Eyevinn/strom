@@ -3,7 +3,7 @@
 #
 # Shared by the strom-full image and the CI job that tests against a real
 # cefsrc, so both get the same layout. The version and the per-architecture
-# hashes are the GSTCEFSRC_* ARGs in docker/strom-full/Dockerfile; CI reads
+# hashes are the GSTCEFSRC_* ARGs in the Dockerfile's full stage; CI reads
 # them from there.
 #
 # Usage:

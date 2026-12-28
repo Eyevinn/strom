@@ -71,6 +71,7 @@ jobs:
           BUILDKIT_PROGRESS: plain
         with:
           context: .
+          target: runtime
           push: true
           tags: ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}-amd64
           platforms: linux/amd64
@@ -160,6 +161,7 @@ jobs:
           BUILDKIT_PROGRESS: plain
         with:
           context: .
+          target: runtime
           push: true
           tags: ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}-arm64
           platforms: linux/arm64
