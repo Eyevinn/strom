@@ -847,6 +847,7 @@ pub(crate) fn skip_for_missing_elements(what: &str) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod idle_holds;
     mod live_load;
     mod live_video;
     pub(crate) mod transitions;

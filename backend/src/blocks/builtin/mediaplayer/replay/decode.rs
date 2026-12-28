@@ -477,6 +477,11 @@ impl SegmentDecoder {
         self
     }
 
+    /// Whether a decoder pipeline is kept for the next segment.
+    pub fn is_open(&self) -> bool {
+        self.session.is_some()
+    }
+
     /// Decode one segment held in memory. Fails on a pipeline error, or when
     /// the stream has not ended within `timeout`.
     pub fn decode(
