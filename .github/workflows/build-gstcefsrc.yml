@@ -129,7 +129,7 @@ jobs:
           tar -czvf "../$ARCHIVE_NAME" .
           cd ..
           ls -lh "$ARCHIVE_NAME"
-          # docker/strom-full/Dockerfile pins this.
+          # The Dockerfile's full stage pins this.
           echo "sha256: $(sha256sum "$ARCHIVE_NAME" | cut -d' ' -f1)"
           echo "archive_name=$ARCHIVE_NAME" >> $GITHUB_OUTPUT
         id: archive

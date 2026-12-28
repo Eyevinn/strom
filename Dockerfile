@@ -424,3 +424,62 @@ EXPOSE 8080
 
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["/app/strom"]
+
+# Stage 4: full - the runtime image plus HTML rendering (gstcefsrc/CEF, Xvfb).
+# Published as eyevinntechnology/strom-full; `--target runtime` above is
+# published as eyevinntechnology/strom.
+#
+# This stage is deliberately LAST: a build without --target gives the full
+# image. CI can reuse an already published base instead of compiling it with
+# --build-context runtime=docker-image://eyevinntechnology/strom:<version>.
+FROM runtime AS full
+
+# gstcefsrc build: the CEF version, plus the suffix of Strom's patched build
+# (docker/gstcefsrc: popup-close, isolated-context and strict-network). Each
+# archive is pinned
+# by sha256, so a rebuild published under this name cannot reach an image
+# unnoticed. Changing the version means changing both hashes with it; the
+# build workflow prints them, and the release lists them as asset digests.
+ARG GSTCEFSRC_VERSION=144.0.21-strom5
+ARG GSTCEFSRC_SHA256_AMD64=f369134420ad51c6e85c6b3a75818f3eb004bb8c2002f1f1e830ee774c275bbc
+ARG GSTCEFSRC_SHA256_ARM64=d97c0f19bc6a7ebcd5b3a3dc009366c29a20e264937780deab62de3b412b051b
+ARG TARGETARCH
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install xvfb for headless X11 and download gstcefsrc
+RUN --mount=type=bind,source=docker/strom-full/install-gstcefsrc.sh,target=/tmp/install-gstcefsrc.sh \
+    apt-get update && apt-get install -y \
+    curl \
+    xvfb \
+    && case "${TARGETARCH}" in \
+         amd64) GSTCEFSRC_SHA256="${GSTCEFSRC_SHA256_AMD64}" ;; \
+         arm64) GSTCEFSRC_SHA256="${GSTCEFSRC_SHA256_ARM64}" ;; \
+         *) echo "No gstcefsrc build for ${TARGETARCH}" >&2; exit 1 ;; \
+       esac \
+    && GSTCEFSRC_VERSION="${GSTCEFSRC_VERSION}" GSTCEFSRC_SHA256="${GSTCEFSRC_SHA256}" \
+       TARGETARCH="${TARGETARCH}" sh /tmp/install-gstcefsrc.sh \
+    && apt-get remove -y curl \
+    && apt-get autoremove -y \
+    && rm -rf /var/lib/apt/lists/*
+
+# CEF environment variables
+# Prepend to the base image's value with ${VAR:+:$VAR}, never "dir:$VAR":
+# with VAR unset that leaves a trailing empty element, which means the
+# current directory. The strom image puts /usr/local/nvidia/lib64 (where
+# Kubernetes device plugins without the NVIDIA container toolkit mount the
+# driver) on LD_LIBRARY_PATH; the guard below fails the build if it is lost.
+ENV GST_PLUGIN_PATH=/usr/local/lib/gstreamer-1.0${GST_PLUGIN_PATH:+:${GST_PLUGIN_PATH}}
+ENV LD_LIBRARY_PATH=/usr/local/lib/cef${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
+RUN case ":$LD_LIBRARY_PATH:" in *::*) echo "LD_LIBRARY_PATH has an empty element: $LD_LIBRARY_PATH" >&2; exit 1;; esac \
+    && case ":$LD_LIBRARY_PATH:" in *:/usr/local/nvidia/lib64:*) ;; *) echo "LD_LIBRARY_PATH lacks /usr/local/nvidia/lib64 (strom base image too old?): $LD_LIBRARY_PATH" >&2; exit 1;; esac
+ENV GST_CEF_SUBPROCESS_PATH=/usr/local/lib/gstreamer-1.0/gstcefsubprocess
+
+# Copy entrypoint script that auto-starts Xvfb for headless CEF rendering, and
+# the CEF runtime settings it shares with CI
+COPY docker/strom-full/cef-env.sh /usr/local/lib/strom/cef-env.sh
+COPY docker/strom-full/entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["/app/strom"]
