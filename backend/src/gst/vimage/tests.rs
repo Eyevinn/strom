@@ -1165,6 +1165,7 @@ fn the_planner_decides_the_same_for_either_converter() {
         "video/x-raw(memory:D3D11Memory), format=NV12",
     ];
     let mut downloads = 0;
+    let mut gpu_nv12 = 0;
     for subsampled in [false, true] {
         for downstream in downstream {
             for producer in producers {
@@ -1176,8 +1177,11 @@ fn the_planner_decides_the_same_for_either_converter() {
                 );
                 downloads +=
                     usize::from(matches!(&ours, Ok(chain) if chain.contains(&Adapter::GlDownload)));
+                gpu_nv12 +=
+                    usize::from(matches!(&ours, Ok(chain) if chain.contains(&Adapter::GlToNv12)));
             }
         }
     }
     assert!(downloads > 0, "no case called for a download");
+    assert!(gpu_nv12 > 0, "no case called for NV12 on the GPU");
 }
