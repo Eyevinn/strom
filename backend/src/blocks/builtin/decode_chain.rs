@@ -687,28 +687,50 @@ mod tests {
         assert_silent_caps_are_forwarded("video/x-vp8", &caps);
     }
 
+    /// Linked directly to the encoder, `vp9parse` and `av1parse` keep the
+    /// `interlace-mode=progressive` the encoder set, so these two tests put RTP
+    /// between them, as a network input does.
     #[test]
     fn a_vp9_stream_from_vp9parse_is_forwarded() {
-        if !require_elements(&["videotestsrc", "vp9enc", "vp9parse", "avdec_h264"]) {
+        if !require_elements(&[
+            "videotestsrc",
+            "vp9enc",
+            "rtpvp9pay",
+            "rtpvp9depay",
+            "vp9parse",
+            "avdec_h264",
+        ]) {
             return;
         }
-        let caps = caps_after("vp9enc deadline=1 ! vp9parse");
+        let caps = caps_after("vp9enc deadline=1 ! rtpvp9pay ! rtpvp9depay ! vp9parse");
         assert_silent_caps_are_forwarded("video/x-vp9", &caps);
     }
 
     #[test]
     fn an_av1_stream_from_av1parse_is_forwarded() {
         gst::init().unwrap();
+        // `rtpav1pay` and `rtpav1depay` are in the RTP plugin Strom links in.
+        crate::gst::register_rtp_plugin();
         // Either software AV1 encoder will do.
         let (encoder, launch) = if gst::ElementFactory::find("svtav1enc").is_some() {
             ("svtav1enc", "svtav1enc")
         } else {
             ("av1enc", "av1enc cpu-used=8")
         };
-        if !require_elements(&["videotestsrc", encoder, "av1parse", "avdec_h264"]) {
+        if !require_elements(&[
+            "videotestsrc",
+            encoder,
+            "av1parse",
+            "rtpav1pay",
+            "rtpav1depay",
+            "avdec_h264",
+        ]) {
             return;
         }
-        let caps = caps_after(&format!("{} ! av1parse", launch));
+        let caps = caps_after(&format!(
+            "{} ! av1parse ! rtpav1pay ! rtpav1depay ! av1parse",
+            launch
+        ));
         assert_silent_caps_are_forwarded("video/x-av1", &caps);
     }
 

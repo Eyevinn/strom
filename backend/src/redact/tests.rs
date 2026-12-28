@@ -479,7 +479,7 @@ fn srt_blocks_log_no_secrets() {
 fn register_webrtc_plugins() {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| {
-        let _ = gstrsrtp::plugin_register_static();
+        crate::gst::register_rtp_plugin();
         let _ = gstrswebrtc::plugin_register_static();
         let _ = gstwebrtchttp::plugin_register_static();
     });
