@@ -15,6 +15,12 @@
 //! uneven steps in the timestamps are printed too, both as the PES headers
 //! have them and as `tsdemux` reads them, to tell wrong stored timestamps from
 //! wrongly read ones.
+//!
+//! The stored timeline is also compared with the file's, both read from the
+//! PES headers: no two frames at one time, every frame and each side of a gap
+//! where the file has it, and the same length. The file is imported twice
+//! over: with its PCR on a PID of its own, and with it on the video, where
+//! `mpegtsmux` puts it by default.
 
 use crate::common;
 use crate::common::bounded::{run_bounded, Progress};
@@ -27,7 +33,7 @@ use gstreamer::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
@@ -90,8 +96,9 @@ fn samples_ns(samples: u64) -> u64 {
 }
 
 /// Write the MPEG-TS file: `FRAMES` frames of video less those in `gaps`, and
-/// unbroken audio of the same length.
-fn write_source(path: &Path, gaps: &[Range<u64>]) {
+/// unbroken audio of the same length. With `pcr_on_video` the PCR is where
+/// `mpegtsmux` puts it by default, else on a PID of its own.
+fn write_source(path: &Path, gaps: &[Range<u64>], pcr_on_video: bool) {
     let video_caps = gst::Caps::builder("video/x-raw")
         .field("format", "I420")
         .field("width", WIDTH as i32)
@@ -122,15 +129,17 @@ fn write_source(path: &Path, gaps: &[Range<u64>]) {
     let audio_parser = make("aacparse");
     let audio_queue = make("queue");
     let mux = make("mpegtsmux");
-    // The PCR on a PID of its own. On the video, where it goes by default, the
-    // missing frames are a hole in it, and `tsdemux` moves every stream's
-    // timestamps behind the hole (docs/UPSTREAM_NOTES.md).
-    mux.set_property(
-        "prog-map",
-        gst::Structure::builder("program_map")
-            .field("PCR_1", 0x100i32)
-            .build(),
-    );
+    // On the video, the missing frames are a hole in the PCR, and `tsdemux`
+    // moves every stream's timestamps behind the hole
+    // (docs/UPSTREAM_NOTES.md).
+    if !pcr_on_video {
+        mux.set_property(
+            "prog-map",
+            gst::Structure::builder("program_map")
+                .field("PCR_1", i32::from(PCR_PID))
+                .build(),
+        );
+    }
     let sink = make("filesink");
     // A property, not a launch string (#1434).
     sink.set_property("location", path.to_str().unwrap());
@@ -758,18 +767,176 @@ fn report_timeline(case: &str, timerange: &str, ts: &[u8], heard: &Heard) {
     ));
 }
 
+/// The PTS of every PES packet of `pid` in `files`, in nanoseconds from
+/// `base` (90 kHz ticks), in order of time.
+fn pes_times<'a>(files: impl IntoIterator<Item = &'a [u8]>, pid: u16, base: u64) -> Vec<i64> {
+    let mut times: Vec<i64> = files
+        .into_iter()
+        .flat_map(pes_timestamps)
+        .filter(|p| p.0 == pid)
+        .map(|p| ticks_between(p.1, base) * 100_000 / 9)
+        .collect();
+    times.sort_unstable();
+    times
+}
+
+/// The two frames on either side of each gap in `times`.
+fn gap_edges(times: &[i64]) -> Vec<(i64, i64)> {
+    times
+        .windows(2)
+        .filter(|w| w[1] - w[0] > 100_000_000)
+        .map(|w| (w[0], w[1]))
+        .collect()
+}
+
+/// How the video timestamps of the stored segments differ from the file's,
+/// each counted from its own first frame. Empty when they do not.
+fn video_timeline_faults(file: &[i64], stored: &[i64]) -> Vec<String> {
+    let mut faults = Vec::new();
+    let (Some(&file_first), Some(&file_last)) = (file.first(), file.last()) else {
+        return vec!["no video timestamps in the file".to_string()];
+    };
+    let (Some(&stored_first), Some(&stored_last)) = (stored.first(), stored.last()) else {
+        return vec!["no video timestamps stored".to_string()];
+    };
+    let file: Vec<i64> = file.iter().map(|t| t - file_first).collect();
+    let stored: Vec<i64> = stored.iter().map(|t| t - stored_first).collect();
+
+    let repeated: Vec<f64> = stored
+        .windows(2)
+        .filter(|w| w[1] - w[0] < 1_000_000)
+        .map(|w| ms(w[1]))
+        .collect();
+    if !repeated.is_empty() {
+        faults.push(format!(
+            "{} frames share a PTS with the one before, first at (ms) {:?}",
+            repeated.len(),
+            &repeated[..repeated.len().min(8)]
+        ));
+    }
+
+    let (length, file_length) = (stored_last - stored_first, file_last - file_first);
+    if (length - file_length).abs() > TOLERANCE_NS {
+        faults.push(format!(
+            "stored length {:.1} ms, the file's {:.1} ms",
+            ms(length),
+            ms(file_length)
+        ));
+    }
+
+    let (edges, file_edges) = (gap_edges(&stored), gap_edges(&file));
+    let moved = |a: i64, b: i64| (a - b).abs() > TOLERANCE_NS;
+    if edges.len() != file_edges.len()
+        || edges
+            .iter()
+            .zip(&file_edges)
+            .any(|(s, f)| moved(s.0, f.0) || moved(s.1, f.1))
+    {
+        let in_ms = |e: &[(i64, i64)]| -> Vec<(f64, f64)> {
+            e.iter().map(|&(a, b)| (ms(a), ms(b))).collect()
+        };
+        faults.push(format!(
+            "gaps (ms) stored {:?}, in the file {:?}",
+            in_ms(&edges),
+            in_ms(&file_edges)
+        ));
+    }
+
+    // Frame by frame when all are stored; a paced player may drop a few, and
+    // then each stored one has to be where some frame of the file is.
+    let all = stored.len() == file.len();
+    let off: Vec<String> = stored
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &t)| {
+            let want = if all {
+                file[i]
+            } else {
+                *file.iter().min_by_key(|&&f| (f - t).abs())?
+            };
+            ((t - want).abs() > TOLERANCE_NS)
+                .then(|| format!("frame {i}: {:.1} for {:.1}", ms(t), ms(want)))
+        })
+        .collect();
+    if !off.is_empty() {
+        faults.push(format!(
+            "{} of {} stored frames ({} in the file) are elsewhere (ms), first {:?}",
+            off.len(),
+            stored.len(),
+            file.len(),
+            &off[..off.len().min(8)]
+        ));
+    }
+    faults
+}
+
+/// CPU seconds of this process so far, user and system, from `/proc` (Linux).
+fn process_cpu_seconds() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // utime and stime are the 12th and 13th field after the name, in ticks of
+    // which there are 100 a second.
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace().skip(11);
+    let user: u64 = fields.next()?.parse().ok()?;
+    let system: u64 = fields.next()?.parse().ok()?;
+    Some((user + system) as f64 / 100.0)
+}
+
+/// The `/proc` directory of the thread on which the player's `tsdemux` reads
+/// its source (Linux).
+fn demux_thread(player: &MediaPlayerState) -> Option<PathBuf> {
+    let demux = player
+        .internal_pipeline
+        .read()
+        .ok()?
+        .as_ref()?
+        .iterate_recurse()
+        .into_iter()
+        .flatten()
+        .find(|e| e.factory().is_some_and(|f| f.name() == "tsdemux"))?;
+    // A thread's name is its task's, cut to 15 bytes.
+    let name: String = format!("{}:sink", demux.name()).chars().take(15).collect();
+    std::fs::read_dir("/proc/self/task")
+        .ok()?
+        .flatten()
+        .map(|task| task.path())
+        .find(|task| {
+            std::fs::read_to_string(task.join("comm")).is_ok_and(|comm| comm.trim_end() == name)
+        })
+}
+
+/// CPU milliseconds so far of the thread at `task`.
+fn thread_cpu_ms(task: &Path) -> Option<f64> {
+    let schedstat = std::fs::read_to_string(task.join("schedstat")).ok()?;
+    let ns: u64 = schedstat.split_whitespace().next()?.parse().ok()?;
+    Some(ns as f64 / 1e6)
+}
+
 /// Import a file with the video frames in `gaps` left out and compare the
-/// offset in the stored segments with the file's.
-fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>]) {
-    let case = format!("offline={offline} gaps={}", gaps.len());
+/// stored segments with the file.
+fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>], pcr_on_video: bool) {
+    let case = format!(
+        "offline={offline} gaps={} pcr_on_video={pcr_on_video}",
+        gaps.len()
+    );
     progress.at("writing the source file");
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.ts");
-    write_source(&source, gaps);
+    write_source(&source, gaps, pcr_on_video);
     let frames_in_file = FRAMES - gaps.iter().map(|g| g.end - g.start).sum::<u64>();
     collect_gl_errors();
 
-    let file = decode(&source).pairs();
+    let source_ts = std::fs::read(&source).unwrap();
+    let mut source_heard = decode(&source);
+    report_timeline(&case, "of the source file", &source_ts, &source_heard);
+    // The offset the file has, from a copy `tsdemux` reads as it was written.
+    let file = if pcr_on_video {
+        let reference = dir.path().join("reference.ts");
+        write_source(&reference, gaps, false);
+        decode(&reference).pairs()
+    } else {
+        source_heard.pairs()
+    };
     assert!(file.len() >= 8, "{case}: flashes in the file: {file:?}");
     let file_offset = file[0].counted;
     for pair in &file {
@@ -819,13 +986,21 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>]) {
     let uri = gst::glib::filename_to_uri(&source, None)
         .unwrap()
         .to_string();
+    let cpu_before = process_cpu_seconds();
     player.set_playlist(vec![uri]);
     player.goto(0).expect("goto failed");
 
+    // What the player says about itself while it imports.
+    let (mut duration, mut position) = (None, None);
+    let (mut demux, mut demux_cpu) = (None, None);
     // Offline reports the end of the write; live only the end of stream.
     let deadline = Instant::now() + DEADLINE;
     loop {
         assert!(Instant::now() < deadline, "{case}: the import did not end");
+        duration = player.duration().or(duration);
+        position = player.position().max(position);
+        demux = demux.or_else(|| demux_thread(&player));
+        demux_cpu = demux.as_deref().and_then(thread_cpu_ms).or(demux_cpu);
         match events.try_recv() {
             Ok(StromEvent::PipelineEos { flow_id: f }) if f == flow_id && !offline => break,
             Ok(StromEvent::TamsWriteFinished {
@@ -846,6 +1021,19 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>]) {
             Err(TryRecvError::Closed) => panic!("{case}: event channel closed"),
         }
     }
+
+    report(format!(
+        "{case}: during the import: duration {:?} ms, last position {:?} ms",
+        duration.map(|ns| ns / 1_000_000),
+        position.map(|ns| ns / 1_000_000)
+    ));
+    let cpu = process_cpu_seconds()
+        .zip(cpu_before)
+        .map(|(after, before)| after - before);
+    report(format!(
+        "{case}: CPU over the import: process {cpu:?} s (with the tests beside it), \
+         demuxer thread {demux_cpu:?} ms"
+    ));
 
     progress.at("stopping the flow");
     runtime.block_on(async {
@@ -898,6 +1086,15 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>]) {
         "{case}: {stored} of {frames_in_file} frames stored"
     );
 
+    {
+        let heard = at_player.lock().unwrap();
+        let start = heard.frames.iter().map(|f| f.0).min().unwrap_or(0);
+        let video = heard.frames.iter().map(|f| f.0 - start).collect();
+        let steps = uneven(video, frame_ns(1) as i64);
+        report(format!(
+            "{case}: player output, uneven video steps {steps:?}"
+        ));
+    }
     for pair in at_player.lock().unwrap().pairs() {
         report(format!(
             "{case}: player output, flash at {:.0} ms: beep {:.1} ms after (by timestamp {:.1})",
@@ -981,10 +1178,60 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>]) {
             )
         })
         .collect();
+    // The stored timeline against the file's, both as the PES headers have it.
+    let Some(base) = pes_timestamps(&source_ts)
+        .iter()
+        .find(|p| p.0 == VIDEO_PID)
+        .map(|p| p.1)
+    else {
+        panic!("{case}: no video in the source file");
+    };
+    let Some(stored_base) = segments
+        .iter()
+        .flat_map(|(_, ts)| pes_timestamps(ts))
+        .find(|p| p.0 == VIDEO_PID)
+        .map(|p| p.1)
+    else {
+        panic!("{case}: no video stored");
+    };
+    let stored_ts: Vec<&[u8]> = segments.iter().map(|(_, ts)| &ts[..]).collect();
+    let mut faults = video_timeline_faults(
+        &pes_times([source_ts.as_slice()], VIDEO_PID, base),
+        &pes_times(stored_ts.iter().copied(), VIDEO_PID, stored_base),
+    );
+    // With the other faults, so that one failing run shows them all.
+    if !off.is_empty() {
+        faults.push(format!(
+            "the file has its beep {:.1} ms after the flash, the stored segments: {off:?}",
+            ms(file_offset)
+        ));
+    }
+    let sound = pes_times(stored_ts, AUDIO_PID, stored_base);
+    let uneven_sound: Vec<(f64, f64)> = sound
+        .windows(2)
+        .filter(|w| (w[1] - w[0] - samples_ns(1024) as i64).abs() > TOLERANCE_NS)
+        .take(8)
+        .map(|w| (ms(w[0]), ms(w[1])))
+        .collect();
+    if !uneven_sound.is_empty() {
+        faults.push(format!(
+            "stored sound repeats or skips between (ms) {uneven_sound:?}"
+        ));
+    }
+    // A flash starts on each whole second of the file.
+    let second: i64 = 1_000_000_000;
+    let moved: Vec<f64> = pairs
+        .iter()
+        .filter(|(at, _)| (at - (at + second / 2) / second * second).abs() > TOLERANCE_NS)
+        .map(|(at, _)| ms(*at))
+        .collect();
+    if !moved.is_empty() {
+        faults.push(format!("flashes not on a whole second, at (ms) {moved:?}"));
+    }
     assert!(
-        off.is_empty(),
-        "{case}: the file has its beep {:.1} ms after the flash, the stored segments: {off:?}",
-        ms(file_offset)
+        faults.is_empty(),
+        "{case}: the stored timeline is not the file's:\n  {}",
+        faults.join("\n  ")
     );
     // `mpegtsmux` also writes PCRs in the video and audio packets, with their
     // holes; a reader takes the clock from the PID the PMT names.
@@ -1002,31 +1249,41 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>]) {
     runtime.shutdown_background();
 }
 
-fn check(offline: bool, gaps: &'static [Range<u64>]) {
+fn check(offline: bool, gaps: &'static [Range<u64>], pcr_on_video: bool) {
     gst::init().unwrap();
     common::init_static_plugins();
     if !common::plugins_available(REQUIRED) {
         return;
     }
-    run_bounded(move |progress| import(progress, offline, gaps));
+    run_bounded(move |progress| import(progress, offline, gaps, pcr_on_video));
 }
 
 #[test]
 fn a_real_time_import_keeps_the_offset_after_missing_video_frames() {
-    check(false, &GAPS);
+    check(false, &GAPS, false);
 }
 
 #[test]
 fn an_offline_import_keeps_the_offset_after_missing_video_frames() {
-    check(true, &GAPS);
+    check(true, &GAPS, false);
 }
 
 #[test]
 fn a_real_time_import_keeps_the_offset_of_a_whole_file() {
-    check(false, &[]);
+    check(false, &[], false);
 }
 
 #[test]
 fn an_offline_import_keeps_the_offset_of_a_whole_file() {
-    check(true, &[]);
+    check(true, &[], false);
+}
+
+#[test]
+fn a_real_time_import_keeps_the_timeline_of_a_file_with_its_pcr_on_the_video() {
+    check(false, &GAPS, true);
+}
+
+#[test]
+fn an_offline_import_keeps_the_timeline_of_a_file_with_its_pcr_on_the_video() {
+    check(true, &GAPS, true);
 }

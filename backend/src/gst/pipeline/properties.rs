@@ -293,6 +293,16 @@ impl PipelineManager {
             }
         }
 
+        // Audio mixer: a routing change also moves the channel in or out of
+        // the N-1 returns, over the same ramp.
+        if property_name == "volume" {
+            self.return_taps
+                .follow(&self.elements, element_id, value, |tap, tap_id, volume| {
+                    let volume = PropertyValue::Float(volume);
+                    self.set_property(tap, tap_id, "volume", &volume, ramp_ms)
+                })?;
+        }
+
         info!(
             "Successfully updated element property {}.{} to {:?}",
             element_id,

@@ -671,6 +671,42 @@ pub(super) fn mixer_definition() -> BlockDefinition {
             });
         }
 
+        // N-1 return of this channel. The pad and the sum behind it are built
+        // at start.
+        exposed_properties.push(ExposedProperty {
+            name: format!("ch{}_return", ch),
+            label: format!("Ch {} Return", ch),
+            description: format!(
+                "Add output return_{}: the channels on programme without channel {}",
+                ch, ch
+            ),
+            property_type: PropertyType::Bool,
+            default_value: Some(PropertyValue::Bool(false)),
+            mapping: PropertyMapping {
+                element_id: "_block".to_string(),
+                property_name: format!("ch{}_return", ch),
+                transform: None,
+            },
+            live: false,
+            persist: None,
+            visible_when: None,
+        });
+        exposed_properties.push(ExposedProperty {
+            name: format!("ch{}_return_include_own", ch),
+            label: format!("Ch {} Return Own", ch),
+            description: format!("Include channel {} in its own return", ch),
+            property_type: PropertyType::Bool,
+            default_value: Some(PropertyValue::Bool(false)),
+            mapping: PropertyMapping {
+                element_id: format!("return_own_vol_{}", ch - 1),
+                property_name: "volume".to_string(),
+                transform: Some("bool_to_volume".to_string()),
+            },
+            live: true,
+            persist: None,
+            visible_when: None,
+        });
+
         // Aux send levels and pre/post toggle (per aux bus)
         for aux in 1..=MAX_AUX_BUSES {
             exposed_properties.push(ExposedProperty {

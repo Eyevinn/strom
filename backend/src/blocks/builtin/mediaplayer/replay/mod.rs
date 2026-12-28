@@ -63,7 +63,6 @@ pub mod backoff;
 pub mod cache;
 pub mod decode;
 pub mod grid;
-mod pcr;
 pub mod player;
 pub mod source;
 pub mod source_offsets;
@@ -2024,7 +2023,9 @@ pub(crate) mod tests {
         for i in 0..4 {
             let path = root.path().join(format!("av/seg_{}.ts", i));
             let ts = std::sync::Arc::new(std::fs::read(path).unwrap());
-            let read = super::pcr::bridge_pcr_holes(std::sync::Arc::clone(&ts));
+            let read = crate::blocks::builtin::mediaplayer::pcr::bridge_pcr_holes(
+                std::sync::Arc::clone(&ts),
+            );
             assert!(
                 std::sync::Arc::ptr_eq(&ts, &read),
                 "segment {} was rewritten",
