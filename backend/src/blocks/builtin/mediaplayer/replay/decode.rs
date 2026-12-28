@@ -436,6 +436,67 @@ impl PipelineThreads {
             }
         }
     }
+
+    /// [`PipelineThreads::install`] for a pipeline made and torn down for one
+    /// piece of one segment: every such pipeline of replay goes through here.
+    fn install_short_lived(&self, pipeline: &gst::Pipeline) {
+        #[cfg(test)]
+        if let Self::Block { block_id, .. } = self {
+            started::note(block_id, pipeline);
+        }
+        match self {
+            Self::Outside => crate::gst::thread_priority::reset_streaming_threads(pipeline),
+            Self::Block { config, block_id } => {
+                config.install_on_short_lived_pipeline(pipeline, block_id)
+            }
+        }
+    }
+}
+
+/// The short-lived pipelines started for each block, whichever thread started
+/// them (test builds only).
+#[cfg(test)]
+pub(super) mod started {
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct Counts {
+        pub video_demux: usize,
+        pub audio_demux: usize,
+        pub audio_decode: usize,
+    }
+
+    static STARTED: Mutex<Vec<(String, Counts)>> = Mutex::new(Vec::new());
+
+    /// Told apart by their elements: only the demuxing ones have `demux`, and
+    /// of those only the video's has `parse`.
+    pub fn note(block_id: &str, pipeline: &gst::Pipeline) {
+        let mut all = STARTED.lock().unwrap_or_else(|p| p.into_inner());
+        let at = match all.iter().position(|(id, _)| id == block_id) {
+            Some(at) => at,
+            None => {
+                all.push((block_id.to_string(), Counts::default()));
+                all.len() - 1
+            }
+        };
+        let counts = &mut all[at].1;
+        match (pipeline.by_name("demux"), pipeline.by_name("parse")) {
+            (Some(_), Some(_)) => counts.video_demux += 1,
+            (Some(_), None) => counts.audio_demux += 1,
+            _ => counts.audio_decode += 1,
+        }
+    }
+
+    pub fn of(block_id: &str) -> Counts {
+        STARTED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|(id, _)| id == block_id)
+            .map_or_else(Counts::default, |(_, c)| *c)
+    }
 }
 
 /// Decodes segments for one worker: a long-lived [`DecoderSession`], made on
@@ -833,7 +894,7 @@ fn run_once(
         collect_into(&sink, &out, false);
         let first_pts = probe_first_pts(&pipeline);
         let streams = record_streams(&pipeline);
-        threads.install(&pipeline);
+        threads.install_short_lived(&pipeline);
         feed_appsrc(&pipeline, bytes)?;
         let deadline = Instant::now() + timeout;
         pipeline
@@ -1521,7 +1582,7 @@ pub fn demux_audio(
             let done = Arc::clone(&no_more_pads);
             d.connect_no_more_pads(move |_| done.store(true, Ordering::SeqCst));
         }
-        threads.install(&pipeline);
+        threads.install_short_lived(&pipeline);
         feed_appsrc(&pipeline, bytes)?;
         let deadline = Instant::now() + timeout;
         pipeline
@@ -1672,7 +1733,7 @@ pub fn decode_audio(
             src.set_max_bytes(total as u64 + 1);
             branches.push((*k, src, out, pre));
         }
-        threads.install(&pipeline);
+        threads.install_short_lived(&pipeline);
         let deadline = Instant::now() + timeout;
         pipeline
             .set_state(gst::State::Playing)
@@ -2640,6 +2701,93 @@ pub(super) mod tests {
                 t0.elapsed()
             );
         }
+    }
+
+    /// A `tracing` writer that appends to a shared buffer.
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What is logged at the default level (info) when `count` streaming
+    /// threads of a pipeline installed by `install` enter, and setting their
+    /// priority answers `outcome`.
+    fn entry_log(
+        install: fn(&PipelineThreads, &gst::Pipeline),
+        outcome: Result<(), String>,
+        count: usize,
+    ) -> String {
+        use crate::gst::thread_priority::{test_outcome, ThreadPriorityState};
+        gst::init().unwrap();
+        let capture = LogCapture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // A second live dispatcher keeps another test's thread from caching
+        // the callsite as disabled.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        // On a thread of its own: its scheduling may really change.
+        std::thread::spawn(move || {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            test_outcome::set(outcome);
+            let config = SessionThreadConfig::new();
+            config.populate(
+                &ThreadPriorityState::new(strom_types::flow::ThreadPriority::High),
+                None,
+                strom_types::FlowId::new_v4(),
+                None,
+            );
+            let pipeline = gst::Pipeline::new();
+            let owner = gst::ElementFactory::make("identity").build().unwrap();
+            pipeline.add(&owner).unwrap();
+            install(&PipelineThreads::block(config, "log_level"), &pipeline);
+            let bus = pipeline.bus().unwrap();
+            for _ in 0..count {
+                bus.post(gst::message::StreamStatus::new(
+                    gst::StreamStatusType::Enter,
+                    &owner,
+                ))
+                .unwrap();
+            }
+        })
+        .join()
+        .unwrap();
+        let logged = lock(&capture.0);
+        String::from_utf8_lossy(&logged).into_owned()
+    }
+
+    /// The threads of replay's short-lived pipelines log nothing at the
+    /// default level when their priority is set, and still warn (once per
+    /// flow) when it is not (#1976). A long-lived decoder's thread is logged.
+    #[test]
+    fn a_short_lived_pipeline_logs_no_line_per_thread() {
+        const SET: &str = "priority for streaming thread";
+        let short = entry_log(PipelineThreads::install_short_lived, Ok(()), 20);
+        assert!(!short.contains(SET), "{short}");
+        let long = entry_log(PipelineThreads::install, Ok(()), 1);
+        assert_eq!(long.matches(SET).count(), 1, "{long}");
+        let failed = entry_log(
+            PipelineThreads::install_short_lived,
+            Err("not permitted".into()),
+            20,
+        );
+        assert_eq!(failed.matches(SET).count(), 1, "{failed}");
+        assert!(
+            failed.contains("WARN") && failed.contains("not permitted"),
+            "{failed}"
+        );
     }
 
     const TS: &str = "mpegtsmux";
