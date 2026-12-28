@@ -869,6 +869,7 @@ pub(crate) mod tests {
     mod idle_holds;
     mod live_load;
     mod live_video;
+    mod pipeline_cost;
     pub(crate) mod transitions;
     mod video_transitions;
 
