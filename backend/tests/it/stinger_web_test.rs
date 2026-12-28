@@ -685,10 +685,14 @@ fn a_refused_bare_page_address_shows_no_secret() {
 
 /// A page URL can carry a token, and a take's `file` goes into the response,
 /// the report and two events that the event log prints.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
 #[serial_test::serial(gl)]
 #[serial]
-async fn a_page_take_never_shows_its_urls_secrets() {
+fn a_page_take_never_shows_its_urls_secrets() {
+    rig::run_scenario(a_page_take_never_shows_its_urls_secrets_body);
+}
+
+async fn a_page_take_never_shows_its_urls_secrets_body() {
     if !cefsrc_available() {
         return;
     }
@@ -989,10 +993,14 @@ fn page_stamps(
 /// so the take is timed from the trigger instead. The page stamps its own
 /// elapsed time, so the frame the program changes on says where by the
 /// page's clock the cut landed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
 #[serial_test::serial(gl)]
 #[serial]
-async fn a_late_painting_page_is_timed_from_the_take() {
+fn a_late_painting_page_is_timed_from_the_take() {
+    rig::run_scenario(a_late_painting_page_is_timed_from_the_take_body);
+}
+
+async fn a_late_painting_page_is_timed_from_the_take_body() {
     if !cefsrc_available() {
         return;
     }

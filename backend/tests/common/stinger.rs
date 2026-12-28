@@ -450,7 +450,12 @@ pub async fn within<T>(
     limit: std::time::Duration,
     fut: impl std::future::Future<Output = T>,
 ) -> Result<T, Stalled> {
-    tokio::time::timeout(limit, fut).await.map_err(|_| Stalled {
+    // The deadline below does not fire while a call blocks the thread that
+    // polls it. The scenario's deadline does, and names this call.
+    crate::common::bounded::stage(format!("in `{what}`"));
+    let result = tokio::time::timeout(limit, fut).await;
+    crate::common::bounded::stage(format!("after `{what}`"));
+    result.map_err(|_| Stalled {
         test: std::thread::current()
             .name()
             .unwrap_or("<unnamed thread>")
@@ -458,6 +463,17 @@ pub async fn within<T>(
         what: what.to_string(),
         limit,
     })
+}
+
+/// Run a stinger test's body so that a call that blocks its thread still fails
+/// the test, with that thread's backtrace: see
+/// [`crate::common::bounded::run_async_within`].
+pub fn run_scenario<F>(body: impl FnOnce() -> F + Send + 'static)
+where
+    F: std::future::Future<Output = ()>,
+{
+    use crate::common::bounded::{run_async_within, STINGER_TIMEOUT};
+    run_async_within(STINGER_TIMEOUT, body)
 }
 
 /// The longest [`start`] may take: it writes three clips, starts the flow
@@ -914,26 +930,21 @@ pub async fn classic_take(r: &Running) {
 pub async fn classic_take_of(r: &Running, index: usize, old: Colour, new: Colour) {
     use std::io::Write as _;
 
-    r.state
-        .stinger_set_clip_settings(
-            &r.flow_id,
-            &r.mixer(),
-            index,
-            None,
-            StingerClipSettings {
-                cut_point_ms: Some(500),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let mixer = r.mixer();
+    let set = r.state.stinger_set_clip_settings(
+        &r.flow_id,
+        &mixer,
+        index,
+        None,
+        StingerClipSettings {
+            cut_point_ms: Some(500),
+            ..Default::default()
+        },
+    );
+    bounded("stinger_set_clip_settings", set).await.unwrap();
     r.wait_for_program(old).await;
     r.drain().await;
-    let take = r
-        .state
-        .stinger_take(&r.flow_id, &r.mixer(), Some(index), None)
-        .await
-        .expect("take");
+    let take = r.take(index).await.expect("take");
     assert_eq!(take.variant, StingerVariant::Classic);
     let n = r.clip_frames(index).await;
     let frames = r.collect(take.take_to_air_ms as u64 + 1600).await;
