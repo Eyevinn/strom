@@ -90,22 +90,26 @@ fn play_round(tl: &timeline::ReplayTimeline, sink: &gst_app::AppSink) -> String 
         .unwrap()
         .command;
     tl.apply_at(play, play_rt).unwrap();
-    // The last picture of the last clip, which stays.
-    let last = BASE + (CLIPS[CLIPS.len() - 1].1 + CLIP_MS) * MS - FRAME;
+    // The picture that stays: the last clip is left on the instant before its
+    // out point, and pictures are every FRAME from BASE. CLIP_MS is not a
+    // whole number of them.
+    let out = (CLIPS[CLIPS.len() - 1].1 + CLIP_MS) * MS;
+    let last = BASE + (out - 1) / FRAME * FRAME;
     let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
     let started = Instant::now();
     let mut frozen = 0;
+    let mut tai = 0;
     // And on for 2 s: the line comes 1 s after the last transition.
     while frozen < 50 {
         assert!(
             started.elapsed() < Duration::from_secs(60),
-            "the round did not play out"
+            "the round did not play out: waiting for TAI {last}, last saw {tai}"
         );
         let s = sink
             .try_pull_sample(gst::ClockTime::from_seconds(10))
             .expect("no picture");
         let b = s.buffer().unwrap();
-        let tai = b
+        tai = b
             .iter_meta::<gst::ReferenceTimestampMeta>()
             .find(|m| m.reference().can_intersect(&tai_caps))
             .map(|m| m.timestamp().nseconds())
