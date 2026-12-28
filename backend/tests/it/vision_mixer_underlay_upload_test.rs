@@ -285,22 +285,31 @@ fn underlay_pads(manager: &PipelineManager, block_id: &str) -> Vec<gstreamer::Pa
         .collect()
 }
 
-/// Underlay pads holding a frame. The mixers prepare (map) every pad that
-/// holds one on every output frame — `glmixer` maps it for GL even when the
-/// pad is fully transparent — and skip a pad that holds none.
+/// Whether a mixer sink pad holds a frame. The mixers prepare (map) every
+/// pad that holds one on every output frame — `glmixer` maps it for GL even
+/// when the pad is fully transparent — and skip a pad that holds none.
+fn holds_a_frame(pad: &gstreamer::Pad) -> bool {
+    // SAFETY: every pad here is a sink pad of a videoaggregator
+    // (glvideomixerelement or compositor), so a GstVideoAggregatorPad; the
+    // call only reads it under its lock.
+    unsafe {
+        gstreamer_video::ffi::gst_video_aggregator_pad_has_current_buffer(
+            pad.as_ptr() as *mut gstreamer_video::ffi::GstVideoAggregatorPad
+        ) != 0
+    }
+}
+
 fn underlay_pads_holding_a_frame(pads: &[gstreamer::Pad]) -> usize {
+    pads.iter().filter(|pad| holds_a_frame(pad)).count()
+}
+
+/// The underlay sources whose mixer pad holds a frame, for the log.
+fn underlays_holding_a_frame(pads: &[gstreamer::Pad]) -> Vec<String> {
     pads.iter()
-        .filter(|pad| {
-            // SAFETY: every pad here is a sink pad of a videoaggregator
-            // (glvideomixerelement or compositor), so a
-            // GstVideoAggregatorPad; the call only reads it under its lock.
-            unsafe {
-                gstreamer_video::ffi::gst_video_aggregator_pad_has_current_buffer(
-                    pad.as_ptr() as *mut gstreamer_video::ffi::GstVideoAggregatorPad
-                ) != 0
-            }
-        })
-        .count()
+        .filter(|pad| holds_a_frame(pad))
+        .filter_map(|pad| pad.peer()?.parent_element())
+        .map(|e| e.name().to_string())
+        .collect()
 }
 
 /// Pull PGM frames for `window` and return the underlay pads holding a frame
@@ -351,12 +360,6 @@ fn wait_for_border(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(gl)]
 async fn static_underlays_are_not_reuploaded_gpu() {
-    if common::skip_known_ci_failure(
-        &["linux"],
-        "the GPU underlay checks fail now and then on the Linux runner, #1788",
-    ) {
-        return;
-    }
     if !common::gl_available(GL_ELEMENTS) {
         return;
     }
@@ -455,12 +458,20 @@ fn run(block_id: &str, backend: &str, mixer_frame_delay: Option<Duration>) {
     // real time (software or virtualized GL on a CI runner) takes seconds of
     // wall-clock time to get there, so wait for it. A pad that keeps its frame
     // never gets there and fails below.
-    let settle_deadline = Instant::now() + Duration::from_secs(10);
+    let settle_started = Instant::now();
+    let settle_deadline = settle_started + Duration::from_secs(10);
     while underlay_pads_holding_a_frame(&pads) > 0 && Instant::now() < settle_deadline {
         pull(&appsink);
     }
+    let settled_in = settle_started.elapsed();
     let maps_off = underlay_maps_per_sec(&appsink, &pads, Duration::from_secs(1));
-    eprintln!("{backend}: borders off: underlay frame maps {maps_off:.0}/s");
+    // Which pads, and whether the wait above timed out: the borders-off
+    // assert below failed on Linux CI with only the rate to go on (#1788).
+    eprintln!(
+        "{backend}: borders off: underlay frame maps {maps_off:.0}/s, waited {} ms for the start-up frames, holding after the window: {:?}",
+        settled_in.as_millis(),
+        underlays_holding_a_frame(&pads),
+    );
 
     // Bordered zone on PGM.
     manager
