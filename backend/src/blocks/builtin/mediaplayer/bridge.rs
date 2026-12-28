@@ -8,7 +8,9 @@ use super::state::MediaPlayerState;
 use super::timing;
 use crate::blocks::BlockBuildError;
 use crate::events::EventBroadcaster;
+use crate::gst::error_text::with_reason;
 use crate::gst::{context_forward, rtp_hdrext};
+use crate::redact;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -1086,12 +1088,25 @@ fn link_pad_through_clocksync(
 
 /// What the operator is told when the internal pipeline fails on `file`.
 /// An `https://` stream on a host whose GIO has no TLS backend fails with only
-/// `Internal data stream error` from `souphttpsrc`, so the reason is added.
-fn internal_error_text(file: Option<&str>, error: &str, tls_available: bool) -> String {
-    let error = error.trim_end_matches('.');
+/// `Internal data stream error` from `souphttpsrc`, so the missing backend is
+/// named. The reason in the error's `debug` string follows the error (#1766).
+/// The text reaches API clients, so the file, which may be a URI with a
+/// secret, is masked as the error and its reason are.
+fn internal_error_text(
+    file: Option<&str>,
+    error: &str,
+    debug: Option<&str>,
+    tls_available: bool,
+) -> String {
+    let cause = with_reason(error.trim_end_matches('.'), debug);
+    let cause = cause.trim_end_matches('.');
     let mut text = match file {
-        Some(file) => format!("Media Player could not play {}: {}", file, error),
-        None => format!("Media Player: {}", error),
+        Some(name) => format!(
+            "Media Player could not play {}: {}",
+            redact::text(name),
+            cause
+        ),
+        None => format!("Media Player: {}", cause),
     };
     if !tls_available && file.is_some_and(crate::gst::tls::needs_tls) {
         text.push_str(". ");
@@ -1231,6 +1246,7 @@ pub fn watch_internal_bus(
                     error: internal_error_text(
                         state_for_bus.current_file().as_deref(),
                         &err.error().to_string(),
+                        err.debug().as_deref(),
                         crate::gst::tls::tls_available(),
                     ),
                     source: Some(block_id.clone()),
@@ -2335,7 +2351,7 @@ mod tests {
     fn an_https_failure_without_tls_names_the_missing_tls_backend() {
         let url = "https://example.com/live/index.m3u8";
         let error = "Internal data stream error.";
-        let without = internal_error_text(Some(url), error, false);
+        let without = internal_error_text(Some(url), error, None, false);
         assert!(without.contains(url), "{}", without);
         assert!(without.contains(error), "{}", without);
         assert!(
@@ -2345,12 +2361,58 @@ mod tests {
         );
 
         for text in [
-            internal_error_text(Some(url), error, true),
-            internal_error_text(Some("http://example.com/index.m3u8"), error, false),
-            internal_error_text(Some("clip.mp4"), error, false),
+            internal_error_text(Some(url), error, None, true),
+            internal_error_text(Some("http://example.com/index.m3u8"), error, None, false),
+            internal_error_text(Some("clip.mp4"), error, None, false),
         ] {
             assert!(!text.contains("TLS"), "{}", text);
         }
+    }
+
+    /// The reason in an internal error's debug string reaches the event, with
+    /// the passphrase masked there and in the file's address (#1766).
+    #[test]
+    fn an_internal_error_reaches_the_event_with_its_reason_masked() {
+        gst::init().unwrap();
+        static MAIN_LOOP: std::sync::Once = std::sync::Once::new();
+        MAIN_LOOP.call_once(crate::gst::start_glib_main_loop);
+
+        let state = test_state();
+        state.playlist.write().unwrap().files =
+            vec!["srt://192.0.2.1:9000?passphrase=hunter2-file".to_string()];
+        let events = EventBroadcaster::default();
+        let mut rx = events.subscribe();
+        let pipeline = gst::Pipeline::new();
+        watch_internal_bus(
+            &pipeline,
+            state,
+            uuid::Uuid::new_v4(),
+            "player".to_string(),
+            events,
+        );
+        pipeline
+            .bus()
+            .unwrap()
+            .post(
+                gst::message::Error::builder(gst::StreamError::Failed, "boom.")
+                    .debug("open srt://192.0.2.1:9000?passphrase=hunter2-why: refused")
+                    .build(),
+            )
+            .unwrap();
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let error = loop {
+            match rx.try_recv() {
+                Ok(StromEvent::PipelineError { error, .. }) => break error,
+                _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+            assert!(std::time::Instant::now() < until, "no PipelineError");
+        };
+        assert_eq!(
+            error,
+            "Media Player could not play srt://192.0.2.1:9000?passphrase=***: \
+             boom: open srt://192.0.2.1:9000?passphrase=***: refused"
+        );
     }
 
     /// A clocksync takes its clock from the pipeline when it is added, and one
