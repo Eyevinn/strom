@@ -521,6 +521,15 @@ workaround can go once we move past that version.
   Strom's Linux CI. Counting decoded samples, sound came 20 to 60 ms later behind the gap
   than the file has it; by `tsdemux` timestamps the offset to the picture was unchanged. That
   the PCR on the video PID is the cause is inferred from this entry, not measured there.
+- **Also seen:** the same Linux CI, a source file read through `filesrc ! tsdemux`, PCR on the
+  video PID, 25 video frames (50 fps) missing in each of two places. The PES headers had no
+  repeated video PTS; `tsdemux` gave several frames one PTS behind each hole. The Media
+  Player, which reads the file with it, put pictures 20 ms early behind the first hole and
+  80 ms behind the second. The sound's timestamps moved with them while its samples did not,
+  so by sample count the sound at the player's outputs was 20 ms, then 80 ms, further behind
+  the picture. With the PCR on a PID of its own the same file imported in step
+  ([#1922](https://github.com/Eyevinn/strom/pull/1922), head `adb9304e`). No workaround in
+  the Media Player's playlist mode.
 - **Tests:** `an_offline_export_keeps_sound_and_picture_in_step_after_a_gap` in
   `replay/mod.rs`, `tams_import_gap_test.rs`.
 - **Upstream:** not searched, not reported.

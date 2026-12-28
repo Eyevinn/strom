@@ -1115,11 +1115,6 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>], pcr_on_video:
             )
         })
         .collect();
-    assert!(
-        off.is_empty(),
-        "{case}: the file has its beep {:.1} ms after the flash, the stored segments: {off:?}",
-        ms(file_offset)
-    );
     // The stored timeline against the file's, both as the PES headers have it.
     let Some(base) = pes_timestamps(&source_ts)
         .iter()
@@ -1141,6 +1136,13 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>], pcr_on_video:
         &pes_times([source_ts.as_slice()], VIDEO_PID, base),
         &pes_times(stored_ts.iter().copied(), VIDEO_PID, stored_base),
     );
+    // With the other faults, so that one failing run shows them all.
+    if !off.is_empty() {
+        faults.push(format!(
+            "the file has its beep {:.1} ms after the flash, the stored segments: {off:?}",
+            ms(file_offset)
+        ));
+    }
     let sound = pes_times(stored_ts, AUDIO_PID, stored_base);
     let uneven_sound: Vec<(f64, f64)> = sound
         .windows(2)
