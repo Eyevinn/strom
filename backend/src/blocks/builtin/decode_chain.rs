@@ -23,6 +23,25 @@ fn is_progressive(caps: Option<&gst::CapsRef>) -> bool {
     }
 }
 
+/// Whether the caps a video decoder works from say the stream is progressive.
+///
+/// Raw caps, which the pad has once the decoder has chosen, follow
+/// [`is_progressive`]. Encoded caps must say so: `h264parse` never writes
+/// `interlace-mode`, it writes `coded-picture-structure=frame` or `field`, so
+/// there a missing `interlace-mode` says nothing (#1971).
+fn decoder_stream_is_progressive(caps: Option<&gst::CapsRef>) -> bool {
+    let Some(structure) = caps.and_then(|c| c.structure(0)) else {
+        return false;
+    };
+    if structure.name() == "video/x-raw" || structure.has_field("interlace-mode") {
+        return is_progressive(caps);
+    }
+    matches!(
+        structure.get::<&str>("coded-picture-structure"),
+        Ok("frame")
+    )
+}
+
 /// Let the video decoder that `decodebin` plugs see what `downstream` accepts.
 ///
 /// A decoder picks its output memory before `decodebin` exposes its pad, while
@@ -32,8 +51,8 @@ fn is_progressive(caps: Option<&gst::CapsRef>) -> bool {
 /// CAPS query with the answer of `downstream`'s sink pad, which `decodebin`'s
 /// pad is linked towards later.
 ///
-/// Only a progressive stream is forwarded: an interlaced one goes through
-/// `deinterlace`, which takes system memory.
+/// Only a stream known to be progressive is forwarded: an interlaced one goes
+/// through `deinterlace`, which takes system memory.
 pub(crate) fn forward_video_caps_queries(decodebin: &gst::Element, downstream: &gst::Element) {
     let Some(sink) = downstream.static_pad("sink") else {
         warn!(
@@ -121,7 +140,10 @@ fn forward_caps_query(
     let is_video_decoder = factory
         .metadata(gst::ELEMENT_METADATA_KLASS)
         .is_some_and(|klass| klass.contains("Decoder/Video"));
-    if !is_video_decoder || query.type_() != gst::QueryType::Caps || !is_progressive(stream_caps) {
+    if !is_video_decoder
+        || query.type_() != gst::QueryType::Caps
+        || !decoder_stream_is_progressive(stream_caps)
+    {
         return false;
     }
     let Some(downstream) = downstream.upgrade() else {
@@ -495,5 +517,138 @@ mod tests {
         drop(query);
         assert!(with_writable_query(&value, |_| ()).is_some());
         assert!(with_writable_query(&1i32.to_value(), |_| ()).is_none());
+    }
+
+    /// Whether all of `names` are there. Where CI sets
+    /// `STROM_REQUIRE_GST_PLUGINS`, a missing one is a failure, not a skip.
+    fn require_elements(names: &[&str]) -> bool {
+        gst::init().unwrap();
+        for name in names {
+            if gst::ElementFactory::find(name).is_none() {
+                assert!(
+                    strom_types::env::var_opt("STROM_REQUIRE_GST_PLUGINS").is_none(),
+                    "STROM_REQUIRE_GST_PLUGINS is set but {} is missing",
+                    name
+                );
+                let _ = writeln!(std::io::stderr(), "SKIP: {} is missing", name);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The caps `h264parse` gives a decoder for what `x264enc` makes of
+    /// `source`.
+    fn parsed_h264_caps(source: &str) -> gst::Caps {
+        let pipeline = gst::parse::launch(&format!(
+            "videotestsrc num-buffers=10 ! video/x-raw,format=I420,width=320,height=240 \
+             ! {} ! h264parse ! fakesink name=sink",
+            source
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let message = pipeline.bus().unwrap().timed_pop_filtered(
+            gst::ClockTime::from_seconds(20),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        let caps = pipeline
+            .by_name("sink")
+            .and_then(|sink| sink.static_pad("sink"))
+            .and_then(|pad| pad.current_caps());
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert!(
+            matches!(
+                message.as_ref().map(|m| m.view()),
+                Some(gst::MessageView::Eos(_))
+            ),
+            "no EOS from {}: {:?}",
+            source,
+            message
+        );
+        caps.expect("h264parse set no caps")
+    }
+
+    /// Whether a video decoder fed `stream_caps` has its caps query forwarded,
+    /// and how often downstream was asked.
+    fn forwarded(decoder: &gst::ElementFactory, stream_caps: &gst::Caps) -> (bool, usize) {
+        let (downstream, asked) = dmabuf_downstream();
+        let mut query: gst::Query = gst::query::Caps::new(None).into();
+        let answered = forward_caps_query(
+            decoder,
+            Some(stream_caps),
+            query.make_mut(),
+            &downstream.downgrade(),
+        );
+        (answered, asked.load(Ordering::SeqCst))
+    }
+
+    /// `h264parse` writes no `interlace-mode`, so an interlaced stream must not
+    /// pass for progressive: `deinterlace` cannot take the decoder's DMABuf
+    /// (#1971).
+    #[test]
+    fn an_interlaced_stream_from_h264parse_is_not_forwarded() {
+        if !require_elements(&[
+            "videotestsrc",
+            "interlace",
+            "x264enc",
+            "h264parse",
+            "avdec_h264",
+        ]) {
+            return;
+        }
+        let decoder = gst::ElementFactory::find("avdec_h264").unwrap();
+        let caps = parsed_h264_caps("interlace field-pattern=2:2 ! x264enc interlaced=true");
+        let structure = caps.structure(0).unwrap();
+        assert_eq!(
+            structure.get::<&str>("coded-picture-structure").ok(),
+            Some("field"),
+            "{}",
+            caps
+        );
+
+        assert_eq!(forwarded(&decoder, &caps), (false, 0), "{}", caps);
+    }
+
+    /// The counterpart: a progressive stream keeps the forwarding (#1888).
+    #[test]
+    fn a_progressive_stream_from_h264parse_is_forwarded() {
+        if !require_elements(&["videotestsrc", "x264enc", "h264parse", "avdec_h264"]) {
+            return;
+        }
+        let decoder = gst::ElementFactory::find("avdec_h264").unwrap();
+        let caps = parsed_h264_caps("x264enc");
+        let structure = caps.structure(0).unwrap();
+        assert_eq!(
+            structure.get::<&str>("coded-picture-structure").ok(),
+            Some("frame"),
+            "{}",
+            caps
+        );
+
+        assert_eq!(forwarded(&decoder, &caps), (true, 1), "{}", caps);
+    }
+
+    #[test]
+    fn encoded_caps_must_say_progressive_and_raw_caps_need_not() {
+        if !require_elements(&["avdec_h264"]) {
+            return;
+        }
+        let decoder = gst::ElementFactory::find("avdec_h264").unwrap();
+        for (caps, expected) in [
+            ("video/x-h264, stream-format=byte-stream", false),
+            ("video/x-h264, coded-picture-structure=field", false),
+            // A stated interlace-mode wins.
+            (
+                "video/x-h264, interlace-mode=mixed, coded-picture-structure=frame",
+                false,
+            ),
+            // The decoder's output, when it asks again after choosing.
+            ("video/x-raw, format=NV12", true),
+        ] {
+            let caps = gst::Caps::from_str(caps).unwrap();
+            assert_eq!(forwarded(&decoder, &caps).0, expected, "{}", caps);
+        }
     }
 }
