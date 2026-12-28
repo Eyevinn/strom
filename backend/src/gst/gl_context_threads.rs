@@ -80,7 +80,7 @@ impl GlWatch {
             counters: HashMap::new(),
         };
         // The log goes where the caller's goes.
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let dispatch = tracing::dispatcher::get_default(tracing::Dispatch::clone);
         let spawned = std::thread::Builder::new()
             .name("strom-gl-watch".into())
             .spawn(move || {
