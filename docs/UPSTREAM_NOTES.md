@@ -521,13 +521,26 @@ workaround can go once we move past that version.
   Strom's Linux CI. Counting decoded samples, sound came 20 to 60 ms later behind the gap
   than the file has it; by `tsdemux` timestamps the offset to the picture was unchanged. That
   the PCR on the video PID is the cause is inferred from this entry, not measured there.
+- **Also seen:** the same Linux CI, a source file read through `filesrc ! tsdemux`, PCR on the
+  video PID, 25 video frames (50 fps) missing in each of two places. The PES headers had no
+  repeated video PTS; `tsdemux` gave several frames one PTS behind each hole. The Media
+  Player, which reads the file with it, put pictures 20 ms early behind the first hole and
+  80 ms behind the second. The sound's timestamps moved with them while its samples did not,
+  so by sample count the sound at the player's outputs was 20 ms, then 80 ms, further behind
+  the picture. With the PCR on a PID of its own the same file imported in step
+  ([#1922](https://github.com/Eyevinn/strom/pull/1922), head `adb9304e`). The stored
+  segments of that run had repeated video PTS and were 80 ms short (head `1660bd1c`).
 - **Tests:** `an_offline_export_keeps_sound_and_picture_in_step_after_a_gap` in
   `replay/mod.rs`, `tams_import_gap_test.rs`.
 - **Upstream:** not searched, not reported.
 - **Found in:** [#1666](https://github.com/Eyevinn/strom/issues/1666),
-  [#1727](https://github.com/Eyevinn/strom/issues/1727). Workarounds: replay (`replay/pcr.rs`)
-  clears every PCR but the first in an object whose PCR has a step over 400 ms and is
-  otherwise continuous. Live Recorder and TAMS Output give the PCR a PID of its own
+  [#1727](https://github.com/Eyevinn/strom/issues/1727). Workarounds (both in
+  `mediaplayer/pcr.rs`): replay clears every PCR but the first in an object whose PCR has a
+  step over 400 ms and is otherwise continuous. A Media Player playlist that plays once
+  (`eos_at_end` without `loop_playlist`) clears every PCR but the first as `tsdemux` reads
+  its source, and keeps the one that starts a new time base; it cannot seek, and may report
+  no duration. Other playlists seek by those PCRs and keep them, so the fault remains
+  there. Live Recorder and TAMS Output give the PCR a PID of its own
   (`prog-map`), so missing video leaves no hole in the clock of the PID the PMT names.
 
 ### `mpegtsmux`: with a `PCR_n` PID in `prog-map`, the first PCR goes on PID 0

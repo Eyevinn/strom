@@ -476,7 +476,10 @@ pub fn media_player_definition() -> BlockDefinition {
                 name: "eos_at_end".to_string(),
                 label: "EOS At End".to_string(),
                 description: "Send EOS when a non-looping playlist has played to its end. \
-                              Nothing more plays until the flow restarts"
+                              Nothing more plays until the flow restarts. Such a playlist \
+                              cannot seek, except to a file's start, and reads MPEG-TS files \
+                              with every PCR but the first cleared, so it may report no \
+                              duration"
                     .to_string(),
                 property_type: PropertyType::Bool,
                 default_value: Some(PropertyValue::Bool(false)),
