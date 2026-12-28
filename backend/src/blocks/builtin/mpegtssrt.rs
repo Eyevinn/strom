@@ -317,7 +317,9 @@ impl BlockBuilder for MpegTsSrtOutputBuilder {
         // sinks it adds itself: they would pass the muxer into every input
         // chain (#1876). QoS bus messages, behind QoSStats, are not affected.
         if let Some(sink_pad) = srtsink.static_pad("sink") {
-            drop_upstream_qos_events(&sink_pad);
+            // TEMPORARY revert check for #1940: the drop is turned off.
+            let _ = drop_upstream_qos_events as fn(&gst::Pad);
+            let _ = &sink_pad;
         }
         // async=false: don't block pipeline preroll waiting for the first buffer.
         // In listener mode without a connected client, the sink would otherwise
