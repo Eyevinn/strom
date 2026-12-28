@@ -181,10 +181,9 @@ impl Adapter {
     /// that says what to install.
     pub fn plugin(self) -> &'static str {
         match self {
-            Adapter::GlUpload
-            | Adapter::GlDownload
-            | Adapter::GlScale
-            | Adapter::GlToNv12 => "opengl",
+            Adapter::GlUpload | Adapter::GlDownload | Adapter::GlScale | Adapter::GlToNv12 => {
+                "opengl"
+            }
             Adapter::CudaDownload | Adapter::CudaScale => "nvcodec",
             Adapter::D3d12Download | Adapter::D3d12Scale => "d3d12",
             Adapter::D3d11Download | Adapter::D3d11Scale => "d3d11",
