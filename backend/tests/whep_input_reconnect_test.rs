@@ -23,6 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
+use common::bounded::{run_async_within, stage};
+use common::whep_input_flow::WhepInputFlow;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -1046,6 +1048,48 @@ fn reconnects_after_the_server_restarts_twice(implementation: &str) {
     client.assert_alive("after two restarts");
     drop(client);
     drop(server);
+}
+
+/// #1990: the same restart, once, with the client built as a flow, so the
+/// flow's pad handler sees the new session's pads. No auto-tee may take one,
+/// before or after the rebuild.
+fn flow_reconnects_without_an_auto_tee(implementation: &'static str) {
+    if !available() || !common::plugins_available(&[implementation]) {
+        return;
+    }
+    run_async_within(Duration::from_secs(240), move || async move {
+        let endpoint = format!("whep-in-flow-reconnect-{}", implementation);
+        stage("first connection");
+        let server = start_server(&endpoint, None);
+        let port = server.port;
+        let flow = WhepInputFlow::start(&server.url(), implementation);
+        flow.wait_for_media((0, 0), (25, 25), Duration::from_secs(30))
+            .expect("media on the first connection");
+        assert_eq!(flow.auto_tees(), Vec::<String>::new());
+
+        stage("server restart");
+        drop(server);
+        std::thread::sleep(DOWN_TIME);
+        let server = start_server(&endpoint, Some(port));
+        // Well over what was still in flight when the server stopped.
+        flow.wait_for_media(flow.received(), (50, 50), RECOVERY_BOUND)
+            .expect("media after the server restarted");
+        assert_eq!(flow.auto_tees(), Vec::<String>::new());
+        drop(flow);
+        drop(server);
+    });
+}
+
+#[test]
+#[serial_test::serial(whep_reconnect)]
+fn whepsrc_in_a_flow_reconnects_without_an_auto_tee() {
+    flow_reconnects_without_an_auto_tee("whepsrc");
+}
+
+#[test]
+#[serial_test::serial(whep_reconnect)]
+fn whepclientsrc_in_a_flow_reconnects_without_an_auto_tee() {
+    flow_reconnects_without_an_auto_tee("whepclientsrc");
 }
 
 /// An endpoint on a port that was free a moment ago and has no listener now.
