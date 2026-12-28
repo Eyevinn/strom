@@ -685,10 +685,14 @@ fn a_refused_bare_page_address_shows_no_secret() {
 
 /// A page URL can carry a token, and a take's `file` goes into the response,
 /// the report and two events that the event log prints.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
 #[serial_test::serial(gl)]
 #[serial]
-async fn a_page_take_never_shows_its_urls_secrets() {
+fn a_page_take_never_shows_its_urls_secrets() {
+    rig::run_scenario(a_page_take_never_shows_its_urls_secrets_body);
+}
+
+async fn a_page_take_never_shows_its_urls_secrets_body() {
     if !cefsrc_available() {
         return;
     }
@@ -989,10 +993,14 @@ fn page_stamps(
 /// so the take is timed from the trigger instead. The page stamps its own
 /// elapsed time, so the frame the program changes on says where by the
 /// page's clock the cut landed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
 #[serial_test::serial(gl)]
 #[serial]
-async fn a_late_painting_page_is_timed_from_the_take() {
+fn a_late_painting_page_is_timed_from_the_take() {
+    rig::run_scenario(a_late_painting_page_is_timed_from_the_take_body);
+}
+
+async fn a_late_painting_page_is_timed_from_the_take_body() {
     if !cefsrc_available() {
         return;
     }
@@ -1009,9 +1017,9 @@ async fn a_late_painting_page_is_timed_from_the_take() {
         let (frames, report) = take(&r).await;
         landed.push(frames.last().and_then(|f| page_ms(f.marker)));
         let timing = late_take_timing(called_ns, report.take_to_air_ms, &frames, page_ms);
-        writeln!(std::io::stderr(), "late page take {n}: {timing}").unwrap();
+        let _ = writeln!(std::io::stderr(), "late page take {n}: {timing}");
         let stamps = page_stamps(&r, called_wall_ms, page_ms);
-        writeln!(std::io::stderr(), "late page take {n} stamps: {stamps}").unwrap();
+        let _ = writeln!(std::io::stderr(), "late page take {n} stamps: {stamps}");
     }
     bounded("stop_flow", r.state.stop_flow(&r.flow_id))
         .await
