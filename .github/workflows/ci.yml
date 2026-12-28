@@ -206,12 +206,12 @@ jobs:
         run: |
           gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
             --jq '.[].filename' > changed-files.txt
-          if grep -E '^(docker/strom-full/|docker/gstcefsrc/|\.github/workflows/build-gstcefsrc\.yml$|backend/tests/cefsrc_test\.rs$|backend/tests/it/stinger_web_test\.rs$|backend/tests/common/stinger\.rs$|backend/src/stinger/|backend/src/state/stinger(\.rs$|/)|backend/src/gst/pipeline/effects/stinger\.rs$|backend/src/blocks/builtin/html_input\.rs$|backend/src/cef_pages\.rs$)' changed-files.txt; then
+          if grep -E '^(Dockerfile$|docker/strom-full/|docker/gstcefsrc/|\.github/workflows/build-gstcefsrc\.yml$|backend/tests/cefsrc_test\.rs$|backend/tests/it/stinger_web_test\.rs$|backend/tests/common/stinger\.rs$|backend/src/stinger/|backend/src/state/stinger(\.rs$|/)|backend/src/gst/pipeline/effects/stinger\.rs$|backend/src/blocks/builtin/html_input\.rs$|backend/src/cef_pages\.rs$)' changed-files.txt; then
             echo "touched=true" >> "$GITHUB_OUTPUT"
           else
             echo "touched=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -E '^docker/strom-full/' changed-files.txt; then
+          if grep -E '^(Dockerfile$|docker/strom-full/)' changed-files.txt; then
             echo "image=true" >> "$GITHUB_OUTPUT"
           else
             echo "image=false" >> "$GITHUB_OUTPUT"
@@ -277,12 +277,12 @@ jobs:
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: ./.github/actions/sccache-guard
 
-      # One pin for the image and CI: the ARGs in the strom-full Dockerfile.
+      # One pin for the image and CI: the ARGs in the Dockerfile's full stage.
       - name: Read gstcefsrc version
         id: gstcefsrc
         run: |
-          VERSION=$(sed -n 's/^ARG GSTCEFSRC_VERSION=//p' docker/strom-full/Dockerfile)
-          SHA256=$(sed -n 's/^ARG GSTCEFSRC_SHA256_AMD64=//p' docker/strom-full/Dockerfile)
+          VERSION=$(sed -n 's/^ARG GSTCEFSRC_VERSION=//p' Dockerfile)
+          SHA256=$(sed -n 's/^ARG GSTCEFSRC_SHA256_AMD64=//p' Dockerfile)
           test -n "$VERSION"
           test -n "$SHA256"
           {
@@ -308,7 +308,7 @@ jobs:
 
       - name: Run cefsrc tests
         env:
-          # Same values as the ENV lines in docker/strom-full/Dockerfile.
+          # Same values as the ENV lines in the full stage of the Dockerfile.
           GST_PLUGIN_PATH: /usr/local/lib/gstreamer-1.0
           LD_LIBRARY_PATH: /usr/local/lib/cef
           GST_CEF_SUBPROCESS_PATH: /usr/local/lib/gstreamer-1.0/gstcefsubprocess
@@ -369,8 +369,10 @@ jobs:
       - name: Build image
         uses: docker/build-push-action@v7
         with:
-          context: docker/strom-full
-          file: docker/strom-full/Dockerfile
+          context: .
+          target: full
+          build-contexts: |
+            runtime=docker-image://eyevinntechnology/strom:latest
           push: false
           load: true
           tags: strom-full:ci
@@ -405,7 +407,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       RUSTC_WRAPPER: ${{ needs.preflight.outputs.cache_ok == 'true' && 'sccache' || '' }}
     steps:
