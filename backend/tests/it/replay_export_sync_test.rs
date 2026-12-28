@@ -411,9 +411,11 @@ fn export_keeps_the_stored_offset(progress: &Progress) {
     let mut events = state.events().subscribe();
     start(&runtime, &state, flow);
     // The Recorder has finished its file when the pipeline reports the end.
-    wait_for(&mut events, "the export", |event| {
-        matches!(event, StromEvent::PipelineEos { flow_id: f } if *f == flow_id)
-    });
+    wait_for(
+        &mut events,
+        "the export",
+        |event| matches!(event, StromEvent::PipelineEos { flow_id: f } if *f == flow_id),
+    );
     stop(&runtime, &state, flow_id);
     drop(guard);
 
