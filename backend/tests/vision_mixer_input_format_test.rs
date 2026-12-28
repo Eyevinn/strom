@@ -140,6 +140,30 @@ async fn gpu_gbr_10le() {
 
 // --- The GPU converter is transient --------------------------------------
 
+/// Writes every error and warning on the bus to stderr as it is posted, so the
+/// CI log names the element behind a failure on the macOS runner (#1787).
+/// `sync-message` runs in the posting thread, so the line is out before the
+/// test fails and the manager's bus watch cannot take the message first.
+fn log_bus_diagnostics(pipeline: &gst::Pipeline) {
+    let bus = pipeline.bus().expect("pipeline bus");
+    bus.enable_sync_message_emission();
+    bus.connect_sync_message(None, |_bus, msg| {
+        let (kind, error, debug) = match msg.view() {
+            gst::MessageView::Error(m) => ("error", m.error(), m.debug()),
+            gst::MessageView::Warning(m) => ("warning", m.error(), m.debug()),
+            _ => return,
+        };
+        let path = msg
+            .src()
+            .map(|s| s.path_string().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let debug = debug.as_deref().unwrap_or("none").replace('\n', " ");
+        common::skip_notice(&format!(
+            "gpu converter diag: {kind} from {path} : {error} | debug: {debug}"
+        ));
+    });
+}
+
 /// One GPU input switches from a format `glupload` takes, to one it does not,
 /// and back. The converter goes in for the middle part only: once the source
 /// is back on an uploadable format, the frames go straight into `glupload`
@@ -147,19 +171,14 @@ async fn gpu_gbr_10le() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(gl)]
 async fn gpu_converter_comes_out_when_the_format_switches_back() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the source stops with an internal data stream error on the macOS runner, #1787",
-    ) {
-        return;
-    }
     if !ready(Backend::Gpu) {
         return;
     }
     let block_id = "vmfmt_gpu_switch";
-    let running = Running::start(
+    let running = Running::start_with(
         block_id,
         testsrc_flow(block_id, Backend::Gpu, Front::Format("I420")),
+        log_bus_diagnostics,
     );
     running.wait_for_white_pgm("the I420 source", 3);
     assert!(running.gpu_input_adapters().is_empty());
