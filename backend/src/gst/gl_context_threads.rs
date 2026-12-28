@@ -221,12 +221,7 @@ impl Watcher {
                 element_name: element.element_name,
             });
         }
-        let stopped = self.shared.stopped();
-        if !*stopped {
-            self.shared
-                .registry
-                .set_gl_claims(self.shared.owner, claims);
-        }
+        drop(claims);
     }
 
     fn report(&mut self) {
