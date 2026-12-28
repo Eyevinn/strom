@@ -13,6 +13,9 @@ pub const CUDA_MEMORY_FEATURE: &str = "memory:CUDAMemory";
 /// The element that converts raw video in system memory between pixel formats.
 pub const VIDEO_CONVERT_FACTORY: &str = "videoconvert";
 
+/// The element that takes system memory, GL memory or DMABuf into GL memory.
+pub const GL_UPLOAD_FACTORY: &str = "glupload";
+
 /// The element that downloads GL memory to system memory.
 pub const GL_DOWNLOAD_FACTORY: &str = "gldownload";
 
@@ -49,6 +52,9 @@ pub fn gl_rgb_to_yuv_is_correct(major: u32, minor: u32) -> bool {
 /// An element to put in front of the consumer, in link order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Adapter {
+    /// `glupload`: DMABuf to GL memory, in front of the GL scaler or
+    /// `gldownload`.
+    GlUpload,
     /// `gldownload`: GL memory to system memory.
     GlDownload,
     /// `cudadownload`: CUDA memory to GL or system memory.
@@ -93,6 +99,7 @@ impl Adapter {
     pub fn factory(self) -> &'static str {
         match self {
             Adapter::VideoScale => "videoscale",
+            Adapter::GlUpload => GL_UPLOAD_FACTORY,
             Adapter::GlScale => "glcolorscale",
             Adapter::GlToNv12 => GL_CONVERT_FACTORY,
             Adapter::GlToVa => VA_POSTPROC_FACTORY,
@@ -120,6 +127,7 @@ impl Adapter {
                 VA_POSTPROC_FACTORY,
                 "capsfilter",
             ],
+            Adapter::GlUpload => &[GL_UPLOAD_FACTORY],
             Adapter::GlDownload => &[GL_DOWNLOAD_FACTORY],
             Adapter::CudaDownload => &[CUDA_DOWNLOAD_FACTORY],
             Adapter::D3d12Download => &[D3D12_DOWNLOAD_FACTORY],
@@ -158,6 +166,7 @@ impl Adapter {
             Adapter::D3d11Download => Some(D3D11_MEMORY_FEATURE),
             Adapter::VideoConvert
             | Adapter::VideoScale
+            | Adapter::GlUpload
             | Adapter::GlScale
             | Adapter::GlToNv12
             | Adapter::GlToVa
@@ -172,7 +181,9 @@ impl Adapter {
     /// that says what to install.
     pub fn plugin(self) -> &'static str {
         match self {
-            Adapter::GlDownload | Adapter::GlScale | Adapter::GlToNv12 => "opengl",
+            Adapter::GlUpload | Adapter::GlDownload | Adapter::GlScale | Adapter::GlToNv12 => {
+                "opengl"
+            }
             Adapter::CudaDownload | Adapter::CudaScale => "nvcodec",
             Adapter::D3d12Download | Adapter::D3d12Scale => "d3d12",
             Adapter::D3d11Download | Adapter::D3d11Scale => "d3d11",
@@ -183,7 +194,8 @@ impl Adapter {
     }
 
     /// Every adapter. `sink_template` caches one template per entry.
-    pub const ALL: [Adapter; 13] = [
+    pub const ALL: [Adapter; 14] = [
+        Adapter::GlUpload,
         Adapter::GlDownload,
         Adapter::CudaDownload,
         Adapter::D3d12Download,

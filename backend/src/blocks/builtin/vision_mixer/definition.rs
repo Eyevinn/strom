@@ -169,7 +169,7 @@ fn vision_mixer_definition() -> BlockDefinition {
         ExposedProperty {
             name: "min_upstream_latency".to_string(),
             label: "Min Upstream Latency (ms)".to_string(),
-            description: "Minimum upstream latency in milliseconds".to_string(),
+            description: "Latency in milliseconds reserved for inputs that join after the flow starts, for example 700 for SRT latency 500 with a software decoder".to_string(),
             property_type: PropertyType::UInt,
             default_value: Some(PropertyValue::UInt(
                 strom_types::vision_mixer::DEFAULT_MIN_UPSTREAM_LATENCY_MS,

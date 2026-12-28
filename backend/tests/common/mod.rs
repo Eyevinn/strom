@@ -118,8 +118,8 @@ pub fn require_elements(required: &[&str]) {
 /// repeatedly, from any thread.
 ///
 /// Each call also lists the calling thread for the crash report of
-/// [`abort_trace`] (SIGABRT on Unix, an access violation on Windows), so a test
-/// that takes the process down is named.
+/// [`abort_trace`] (SIGABRT, SIGSEGV and SIGBUS on Unix, an access violation on
+/// Windows), so a test that takes the process down is named.
 ///
 /// Every test registers static plugins through here, never with a plugin's own
 /// `plugin_register_static()`: the integration tests share one process, and

@@ -618,6 +618,12 @@ clamping. Stinger takes also emit `StingerCued`, `StingerStarted`,
 | Latency (ms) | 20 ms |
 | Min upstream latency | 20 ms |
 
+#### Inputs that join after the flow starts
+
+With the default `min_upstream_latency` of 20 ms, program video stops for about 0.6 s when such an input joins, for example an SRT source with B-frames that connects late. This is accepted at the default.
+
+Setting `min_upstream_latency` to 700 ms removed the stop in CI and on a beta build. The value was shown with SRT latency 500 ms and software `avdec_h264`, where the input chain answered a latency of 533 to 600 ms. A different SRT latency or decoder needs its own value.
+
 ### Transition defaults
 
 | | Value |

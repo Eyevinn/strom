@@ -322,6 +322,16 @@ impl PipelineManager {
         );
         self.thread_priority_state = Some(priority_state);
 
+        // GL context threads post no StreamStatus, so they are looked for.
+        self.gl_watch = self.thread_registry.clone().and_then(|registry| {
+            crate::gst::gl_context_threads::GlWatch::start(
+                &self.pipeline,
+                self.flow_id,
+                None,
+                registry,
+            )
+        });
+
         // Set up bus watch before starting
         info!("Setting up bus watch...");
         self.setup_bus_watch();
@@ -548,6 +558,10 @@ impl PipelineManager {
         // Drop cached volume control sources. The bindings themselves are
         // owned by the elements and released when the pipeline goes to NULL.
         self.volume_ramps.clear();
+
+        // Before set_state(Null): from here the watch holds nothing of the
+        // pipeline. It never waits for the GL thread.
+        self.gl_watch = None;
 
         // Run set_state on a dedicated OS thread to avoid "Cannot start a runtime
         // from within a runtime" panics. Some GStreamer elements (e.g. whipserversrc)
