@@ -3,7 +3,8 @@
 
 use crate::common;
 use crate::common::media_player::{
-    build_player_flow, run_glib_main_loop, write_av_clip, write_h264_clip, BLOCK_ID,
+    build_player_flow, run_glib_main_loop, write_av_clip, write_h264_clip, write_h264_ts_clip,
+    BLOCK_ID,
 };
 
 use gstreamer::prelude::*;
@@ -176,6 +177,20 @@ impl Rig {
             .expect("goto failed");
     }
 
+    /// Make a control call on the player, which must return.
+    fn call(
+        &self,
+        what: &str,
+        control: impl FnOnce(&MediaPlayerState) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        let player = Arc::clone(&self.player);
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(control(&player)));
+        answer
+            .recv_timeout(DEADLINE)
+            .unwrap_or_else(|e| panic!("{what} did not return: {e}"))
+    }
+
     fn drain_events(&mut self) {
         loop {
             match self.events.try_recv() {
@@ -287,6 +302,65 @@ fn a_looping_playlist_sends_no_eos() {
     rig.play(vec![clip]);
     rig.wait_until("the wrap", |r| r.frames() >= CLIP_FRAMES as usize * 3 / 2);
     assert_eq!(rig.eos, 0);
+    rig.stop();
+}
+
+const SECOND_NS: u64 = 1_000_000_000;
+
+/// Guards today's behaviour: passes with the change reverted too.
+#[test]
+fn a_playlist_that_can_play_again_still_seeks() {
+    for (loop_playlist, eos_at_end, name) in [
+        (false, None, "seek_unset"),
+        (false, Some(false), "seek_off"),
+        (true, Some(true), "seek_loop"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::start(name, loop_playlist, eos_at_end, false);
+        // 10 s: long enough to seek into the middle of.
+        rig.play(vec![write_h264_ts_clip(dir.path(), "seek.ts", 250)]);
+        rig.wait_until("frames and a duration", |r| {
+            r.frames() >= 10 && r.player.duration().is_some()
+        });
+        let duration = rig.player.duration().unwrap();
+        assert!(
+            (8 * SECOND_NS..12 * SECOND_NS).contains(&duration),
+            "{name}: duration {duration} ns of a 10 s clip"
+        );
+        rig.call("seek", |p| p.seek(5 * SECOND_NS))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        rig.stop();
+    }
+}
+
+/// A playlist that plays once reads its MPEG-TS with the PCRs cleared (#1727),
+/// so it refuses to seek; what goes to a file's start still works.
+#[test]
+fn a_playlist_that_plays_once_refuses_a_seek_but_stops_and_switches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::start("seek_once", false, Some(true), false);
+    let clips = vec![
+        write_h264_ts_clip(dir.path(), "a.ts", 100),
+        write_h264_ts_clip(dir.path(), "b.ts", 100),
+    ];
+    rig.play(clips);
+    rig.wait_until("frames", |r| r.frames() >= 10);
+    let seek = rig.call("seek", |p| p.seek(2 * SECOND_NS));
+    assert!(seek.is_err(), "a seek into the file was taken");
+
+    rig.call("stop", |p| p.stop()).expect("stop failed");
+    let before = rig.frames();
+    rig.call("play", |p| p.play()).expect("play failed");
+    rig.wait_until("frames after stop and play", |r| r.frames() >= before + 25);
+
+    let before = rig.frames();
+    rig.call("goto", |p| p.goto(1)).expect("goto failed");
+    rig.wait_until("PipelineEos", |r| r.eos > 0);
+    assert!(
+        rig.frames() >= before + 95,
+        "{} frames of the second file",
+        rig.frames() - before
+    );
     rig.stop();
 }
 

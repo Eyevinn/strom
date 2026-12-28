@@ -354,6 +354,12 @@ impl MediaPlayerState {
         }
     }
 
+    /// Whether the playlist plays its files once, start to end, and then ends
+    /// the outputs: nobody seeks in such a player.
+    pub(super) fn plays_once(&self) -> bool {
+        self.eos_at_end && !self.loop_playlist.load(Ordering::SeqCst)
+    }
+
     /// Take the control lock. A panic in another control call must not leave
     /// the player uncontrollable, so a poisoned lock is taken over.
     fn lock_control(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -1276,6 +1282,11 @@ impl MediaPlayerState {
     }
 
     fn seek_locked(&self, position_ns: u64) -> Result<(), String> {
+        // Its source is read with the PCRs a seek would go by cleared (see
+        // `source_clock`). A file's start needs none, and `stop` goes there.
+        if position_ns != 0 && self.plays_once() {
+            return Err("A playlist that plays once (eos_at_end) cannot seek".to_string());
+        }
         let secs = position_ns / 1_000_000_000;
         let hours = secs / 3600;
         let mins = (secs % 3600) / 60;

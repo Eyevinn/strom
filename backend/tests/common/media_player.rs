@@ -30,6 +30,20 @@ pub fn write_h264_clip(dir: &std::path::Path, name: &str, frames: u32) -> String
     )
 }
 
+/// [`write_h264_clip`] in MPEG-TS, its PCR on the video PID. `mpegtsmux` is in
+/// gstreamer1.0-plugins-bad, installed in CI.
+pub fn write_h264_ts_clip(dir: &std::path::Path, name: &str, frames: u32) -> String {
+    write_clip(
+        dir,
+        name,
+        &format!(
+            "videotestsrc num-buffers={} ! video/x-raw,width=160,height=90,framerate=25/1 \
+             ! x264enc tune=zerolatency key-int-max=10 ! h264parse ! mpegtsmux ! filesink name=out",
+            frames
+        ),
+    )
+}
+
 /// [`write_h264_clip`] with an AAC audio track of the same length.
 /// `avenc_aac` is in gstreamer1.0-libav, installed in CI.
 pub fn write_av_clip(dir: &std::path::Path, name: &str, frames: u32) -> String {
