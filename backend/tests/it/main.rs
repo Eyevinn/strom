@@ -113,6 +113,7 @@ pub mod recorder_branch_failure_test;
 pub mod recorder_codec_change_test;
 pub mod recorder_stall_test;
 pub mod recorder_test;
+pub mod replay_export_sync_test;
 pub mod replay_source_offsets_test;
 pub mod replay_still_test;
 pub mod rtmp_output_test;
