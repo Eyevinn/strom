@@ -12,7 +12,7 @@ use super::*;
 use crate::blocks::builtin::mediaplayer::replay::player::slow_release;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 use std::time::Instant;
 
 const BASE: u64 = 1_800_000_000_000_000_000;
@@ -48,6 +48,11 @@ const KEPT: [&str; 5] = [
     "Replay video: tearing down",
 ];
 
+/// The transition lines of `mix_test`, for [`take_mix_lines`].
+static MIX_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Set when [`log_players`] could not set its subscriber.
+static NO_PLAYER_LOG: AtomicBool = AtomicBool::new(false);
+
 /// Writes the lines of [`KEPT`], and those of the running player of
 /// `live_video` (`mix_test`, #1871), to stderr itself, which libtest does not
 /// capture: the log of a passing test must show them (#1715).
@@ -58,6 +63,10 @@ impl std::io::Write for PlayerLines {
     fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
         let text = String::from_utf8_lossy(line);
         let mix_test = text.contains("Replay mix_test: ");
+        if mix_test && text.contains("transition") {
+            let mut lines = MIX_LINES.lock().unwrap_or_else(|p| p.into_inner());
+            lines.push(text.trim_end().to_string());
+        }
         if mix_test || KEPT.iter().any(|kept| text.contains(kept)) {
             std::io::stderr().write_all(line)?;
         }
@@ -81,10 +90,18 @@ pub(super) fn log_players() {
             .with_writer(|| PlayerLines)
             .finish();
         if tracing::subscriber::set_global_default(subscriber).is_err() {
+            NO_PLAYER_LOG.store(true, Ordering::Relaxed);
             let note = "live_load: another global subscriber is set, no player log";
             writeln!(std::io::stderr(), "{note}").unwrap();
         }
     });
+}
+
+/// The transition lines `mix_test` has logged since the last call; `None`
+/// when [`log_players`] could not set the log that collects them.
+pub(super) fn take_mix_lines() -> Option<Vec<String>> {
+    let lines = std::mem::take(&mut *MIX_LINES.lock().unwrap_or_else(|p| p.into_inner()));
+    (!NO_PLAYER_LOG.load(Ordering::Relaxed)).then_some(lines)
 }
 
 fn at(ms: u64) -> String {

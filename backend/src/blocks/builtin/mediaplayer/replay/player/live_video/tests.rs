@@ -876,3 +876,81 @@ fn a_request_given_up_tells_its_thread() {
     video.plan_ahead(&t, || Some("cam".into()), |_, _| {});
     assert!(flag.load(Ordering::Relaxed));
 }
+
+/// The give-up line says where the read was (#1936): the first read answers
+/// nothing, the next is still under way when the boundary comes.
+#[test]
+fn a_transition_given_up_says_where_its_read_was() {
+    let group = Group::new(25);
+    group.cue(json!({}));
+    group.cue_next(
+        10 * S,
+        2 * S,
+        json!({"video_transition": {"type": "mix", "duration_ms": 400}}),
+    );
+    group.cmd(10, json!({"cmd": "play"}));
+    let mut video = LiveVideo::default();
+    let mut asked = 0;
+    // Held, so that the second read never answers.
+    let mut under_way = None;
+    let (logs, _guard) = crate::redact::test_logs::capture();
+    // The boundary is at tick 60.
+    for k in 10..=62 {
+        let t = group.video_tick(k);
+        video.plan_ahead(
+            &t,
+            || Some("cam".into()),
+            |_, request| {
+                asked += 1;
+                let (tx, rx) = mpsc::sync_channel(1);
+                if asked == 1 {
+                    let _ = tx.send(None);
+                } else {
+                    request.progress.enter(ReadStep::DecodeIncoming);
+                    under_way = Some(tx);
+                }
+                request.reading = Some(rx);
+            },
+        );
+        video.shaper.tick(&t);
+    }
+    assert_eq!(asked, 2, "reads");
+    assert!(under_way.is_some(), "the second read was not held");
+    let text = logs.text();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("given up undecided"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    for want in [
+        "asked 2 time(s), first 2000 ms before the boundary",
+        "1 read(s) answered without pictures",
+        "a read was under way, decoding the incoming pictures for ",
+    ] {
+        assert!(lines[0].contains(want), "no `{want}`: {}", lines[0]);
+    }
+}
+
+/// A read that ends after its transition was given up says what each of its
+/// steps took (#1936).
+#[test]
+fn a_late_read_says_when_each_step_ended() {
+    let progress = ReadProgress::new();
+    progress.enter(ReadStep::OpenOutgoing);
+    progress.enter(ReadStep::IndexOutgoing);
+    progress.enter(ReadStep::DecodeOutgoing);
+    let (logs, _guard) = crate::redact::test_logs::capture();
+    log_late_read("late_test", 1, &progress);
+    let text = logs.text();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    for want in [
+        "Replay late_test: read for the transition into queued clip 1 ended after",
+        "starting the thread ",
+        "opening the outgoing source ",
+        "reading the outgoing index ",
+        "decoding the outgoing pictures ",
+    ] {
+        assert!(text.contains(want), "no `{want}`: {text}");
+    }
+    assert!(!text.contains("incoming"), "a step not reached: {text}");
+}

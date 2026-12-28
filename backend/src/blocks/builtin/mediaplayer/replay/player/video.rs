@@ -375,6 +375,7 @@ impl ReplayPlayer {
                 out_at + reach(out_step),
                 &out_times,
                 (on, od),
+                &|| {},
             )
             .map_err(|e| e.map(fail(n)))?;
         let incoming = open_side(next)?;
@@ -392,6 +393,7 @@ impl ReplayPlayer {
                 in_at + reach(in_step),
                 &in_times,
                 (on, od),
+                &|| {},
             )
             .map_err(|e| e.map(fail(n + 1)))?;
         let next_len = match (in_point_tai(&next.clip), out_point_tai(&next.clip)) {
@@ -482,7 +484,7 @@ impl ReplayPlayer {
 
     /// Decode the pictures of the segments of `source` in `[lo, hi)` (source
     /// time) and keep those shown at `times`. A segment that does not decode
-    /// counts as not recorded.
+    /// counts as not recorded. `listed` is called once the index is read.
     pub(super) fn read_pictures(
         &self,
         source: &EdgeSource,
@@ -490,10 +492,12 @@ impl ReplayPlayer {
         hi: i64,
         times: &[i64],
         rate: (u32, u32),
+        listed: &dyn Fn(),
     ) -> Result<Pictures, Option<String>> {
         let info = source.request(source.index.info())?;
         // Listed from well before `lo`, for the segment that holds it.
         let segs = source.request(source.index.list(lo - PREROLL_LIST_NS, hi))?;
+        listed();
         let container = info.container.as_deref();
         let anchor = self.appsrc.upgrade().map(|a| a.upcast::<gst::Element>());
         let mut decoder =
@@ -670,7 +674,14 @@ mod tests {
         let times: Vec<i64> = (0..11).map(|n| at + n * step).collect();
         let whole = player.lane_budget(1);
         let pictures = player
-            .read_pictures(&edge, at - 11 * step, at + 11 * step, &times, (25, 1))
+            .read_pictures(
+                &edge,
+                at - 11 * step,
+                at + 11 * step,
+                &times,
+                (25, 1),
+                &|| {},
+            )
             .unwrap();
 
         assert_eq!(pictures.frames.len(), times.len(), "pictures kept");
