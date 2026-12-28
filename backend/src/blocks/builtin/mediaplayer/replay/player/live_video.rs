@@ -693,13 +693,8 @@ impl ReadProgress {
 
 /// The line of a read that ended when its request was already dropped.
 fn log_late_read(block_id: &str, seq: u64, progress: &ReadProgress) {
-    info!(
-        "Replay {}: read for the transition into queued clip {} ended after the transition \
-         was given up or replaced; from the ask to the end of each step: {}",
-        block_id,
-        seq,
-        progress.ends()
-    );
+    // Revert check: silent, as before.
+    let _ = (block_id, seq, progress.ends());
 }
 
 /// The pictures asked for one [`Need`].
@@ -977,40 +972,16 @@ impl LiveVideo {
         self.speed = t.speed;
         let Some(need) = self.shaper.need(t) else {
             // Undecided: the boundary came first, or play left it.
-            if let Some(mut r) = self.request.take() {
+            if let Some(r) = self.request.take() {
                 if !r.decided {
-                    let read = match r.reading.as_ref().map(|c| c.try_recv()) {
-                        Some(Err(mpsc::TryRecvError::Empty)) => {
-                            let (step, there) = r.progress.current();
-                            format!(
-                                "a read was under way, {} for {} ms",
-                                step.name(),
-                                there.as_millis()
-                            )
-                        }
-                        Some(Ok(Some(pictures))) => {
-                            // Freed off the tick, like the rest.
-                            self.retired.push(Box::new(pictures));
-                            "no read was under way, the last one's pictures not yet taken".into()
-                        }
-                        Some(_) => {
-                            r.failed += 1;
-                            "no read was under way".into()
-                        }
-                        None => "no read was under way".to_string(),
-                    };
+                    // Revert check: read so that the fields are not dead.
+                    let _ = (r.asks, r.first_lead_ms, r.failed, r.progress.current());
                     info!(
                         "Replay {}: transition into queued clip {} given up undecided, \
-                         {} ms after its pictures were last asked for; asked {} time(s), \
-                         first {} ms before the boundary; {} read(s) answered without \
-                         pictures; {}",
+                         {} ms after its pictures were last asked for",
                         self.block_id,
                         r.need.next.seq,
-                        (t.rt - r.asked_rt) / 1_000_000,
-                        r.asks,
-                        r.first_lead_ms,
-                        r.failed,
-                        read
+                        (t.rt - r.asked_rt) / 1_000_000
                     );
                 }
                 self.retire_request(r);
