@@ -241,7 +241,8 @@ pub fn run_within<T: Send + 'static>(
             // stuck thread elsewhere can prevent. First, in case what follows
             // gets stuck on a lock the stuck thread holds.
             let _ = writeln!(std::io::stderr(), "{headline}");
-            let backtrace = stuck_thread_backtrace(&worker);
+            let _ = stuck_thread_backtrace(&worker);
+            let backtrace = String::new();
             let _ = writeln!(std::io::stderr(), "{backtrace}");
             let report = progress.timeout_report();
             panic!("{headline}{backtrace}{report}")
