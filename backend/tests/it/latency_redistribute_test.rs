@@ -135,14 +135,6 @@ fn issue_flow(port: u16) -> Flow {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(srt)]
 async fn a_live_flow_into_srt_output_drops_no_frames_to_qos() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the virtual macOS runner wakes timed waits 40 ms late on average and up to about \
-         110 ms, so the live sources deliver late and the sinks drop frames to QoS whatever \
-         the pipeline latency, #1784",
-    ) {
-        return;
-    }
     gst::init().unwrap();
     let missing: Vec<_> = REQUIRED
         .iter()
@@ -205,10 +197,21 @@ async fn a_live_flow_into_srt_output_drops_no_frames_to_qos() {
     main_loop_thread.join().unwrap();
     let _ = receiver.set_state(gst::State::Null);
 
+    let total: u64 = drops.values().sum();
+    // Printed before any assertion, past libtest's capture, so the CI log has
+    // the count whether the test passes or fails.
+    let mut per_element: Vec<_> = drops.iter().collect();
+    per_element.sort();
+    common::skip_notice(&format!(
+        "latency_redistribute qos drops: total={total} window_ms={} per_element={per_element:?}",
+        WINDOW.as_millis()
+    ));
+
     assert!(errors.is_empty(), "the flow failed: {errors:?}");
     // About 11 drops a second on the video capsfilter alone when latency is
     // not redistributed. A loaded runner may drop a frame or two for real.
-    let total: u64 = drops.values().sum();
+    // The macOS runner wakes timed waits late (#1249); its bound will be set
+    // from the count measured on `Build (macOS)`, under #1784.
     assert!(
         total <= 5,
         "{total} buffers dropped to QoS in {WINDOW:?} of steady state: {drops:?}. \
