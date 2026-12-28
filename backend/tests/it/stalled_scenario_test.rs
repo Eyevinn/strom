@@ -57,8 +57,8 @@ fn drive_a_pending_future_1339() {
 
 /// The message `scenario` panics with.
 fn failure_of(scenario: impl FnOnce() + std::panic::UnwindSafe) -> String {
-    let failure = std::panic::catch_unwind(scenario)
-        .expect_err("the scenario is stuck past its bound");
+    let failure =
+        std::panic::catch_unwind(scenario).expect_err("the scenario is stuck past its bound");
     failure
         .downcast_ref::<String>()
         .expect("a formatted panic message")
