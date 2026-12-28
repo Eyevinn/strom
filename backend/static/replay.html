@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- Strom replay page, version 9 (replay API v2) -->
+<!-- Strom replay page, version 10 (replay API v2) -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -1250,7 +1250,7 @@ $('angles').addEventListener('click', e => {
   const p = e.target.closest('[data-p]');
   if (p) showPlayer(+p.dataset.p);
 });
-let mixerKey = '';
+let mixerKey = '', mvGridKey = '';
 async function refreshMixer() {
   if (!ctx.vm) return;
   try {
@@ -1258,6 +1258,10 @@ async function refreshMixer() {
     mixer = st;
     const k = `${st.program_input}|${st.preview_input}|${st.program_pip}|${st.preview_pip}`;
     if (k !== mixerKey) { mixerKey = k; renderAngles(); }
+    // The click areas of a fill multiview need the grid, which can arrive after
+    // the video's own events. Redraw them when it (or the layout mode) changes.
+    const gk = `${ctx.mvFill}|${JSON.stringify(st.multiview_grid ?? null)}`;
+    if (gk !== mvGridKey) { mvGridKey = gk; layoutHits(); }
   } catch (_) {}
 }
 setInterval(refreshMixer, 500);
@@ -1293,7 +1297,9 @@ function mvThumbRects(cw, ch, nIn, nPip, aspect, fillGrid) {
 }
 function layoutHits() {
   const v = $('mvVid'), box = $('mvHits');
-  if (!ctx.vm || !v.videoWidth) { box.innerHTML = ''; return; }
+  // A fill multiview without its grid gets no click areas: the standard ones
+  // would cut the wrong input to air.
+  if (!ctx.vm || !v.videoWidth || (ctx.mvFill && !mixer.multiview_grid)) { box.innerHTML = ''; return; }
   const cw = v.videoWidth, ch = v.videoHeight;
   const W = v.clientWidth, H = v.clientHeight;
   const s = Math.min(W / cw, H / ch), ox = (W - cw * s) / 2, oy = (H - ch * s) / 2;
