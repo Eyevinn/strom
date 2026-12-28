@@ -171,6 +171,7 @@ impl BlockBuilder for VisionMixerBuilder {
         let enable_fx = properties::parse_bool(props, "enable_fx", vision_mixer::DEFAULT_ENABLE_FX);
         let swap_pvw_pgm =
             properties::parse_bool(props, "swap_pvw_pgm", vision_mixer::DEFAULT_SWAP_PVW_PGM);
+        let multiview_layout = properties::parse_multiview_layout(props);
         let enable_stinger =
             properties::parse_bool(props, strom_types::stinger::ENABLE_STINGER_PROPERTY, false);
 
@@ -216,6 +217,7 @@ impl BlockBuilder for VisionMixerBuilder {
             show_vu_meters,
             enable_fx,
             swap_pvw_pgm,
+            multiview_layout,
             enable_stinger,
         };
 
@@ -257,6 +259,8 @@ pub(super) struct PipelineParams<'a> {
     pub(super) enable_fx: bool,
     /// Mirror the multiview layout (PGM left, PVW right).
     pub(super) swap_pvw_pgm: bool,
+    /// How the multiview's thumbnail tiles are sized.
+    pub(super) multiview_layout: layout::MultiviewLayout,
     /// Build the stinger input: a graphic pad, and on the GPU a matte pad.
     pub(super) enable_stinger: bool,
 }

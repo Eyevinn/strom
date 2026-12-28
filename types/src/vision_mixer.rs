@@ -147,6 +147,15 @@ pub const DEFAULT_ENABLE_FX: bool = true;
 /// are mirrored.
 pub const DEFAULT_SWAP_PVW_PGM: bool = false;
 
+/// Block property choosing how the multiview's thumbnail tiles are sized.
+pub const MULTIVIEW_LAYOUT_PROPERTY: &str = "multiview_layout";
+
+/// Default [`MULTIVIEW_LAYOUT_PROPERTY`] value: fixed maximum tile height.
+pub const MULTIVIEW_LAYOUT_STANDARD: &str = "standard";
+
+/// [`MULTIVIEW_LAYOUT_PROPERTY`] value where tiles fill the area below PVW/PGM.
+pub const MULTIVIEW_LAYOUT_FILL: &str = "fill";
+
 // --- Z-order constants for compositor pads ---
 
 /// Z-order for thumbnail pads on the multiview compositor.

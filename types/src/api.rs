@@ -1448,6 +1448,24 @@ pub struct VisionMixerState {
     /// the mixer's output stalled, not that every source stopped.
     #[serde(default)]
     pub input_media_age_ms: Vec<Option<u64>>,
+    /// Thumbnail grid of the multiview, fixed when the pipeline is built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiview_grid: Option<MultiviewGrid>,
+}
+
+/// The thumbnail grid under PVW and PGM in a vision mixer's multiview. Tiles
+/// are placed row by row, left to right: the inputs first, then the PiPs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct MultiviewGrid {
+    /// Number of tile rows.
+    pub rows: usize,
+    /// Number of tile columns. The last row may be only partly filled.
+    pub columns: usize,
+    /// Number of input tiles.
+    pub inputs: usize,
+    /// Number of PiP tiles.
+    pub pips: usize,
 }
 
 /// Request to set the multiview overlay alpha on a vision mixer block.

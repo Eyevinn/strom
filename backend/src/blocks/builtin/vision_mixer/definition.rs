@@ -272,6 +272,36 @@ fn vision_mixer_definition() -> BlockDefinition {
             persist: None,
             visible_when: None,
         },
+        // Size of the thumbnail tiles in the multiview layout
+        ExposedProperty {
+            name: MULTIVIEW_LAYOUT_PROPERTY.to_string(),
+            label: "Multiview Layout".to_string(),
+            description: "Fill enlarges the multiview tiles to use the area below PVW and PGM."
+                .to_string(),
+            property_type: PropertyType::Enum {
+                values: vec![
+                    EnumValue {
+                        value: MULTIVIEW_LAYOUT_STANDARD.to_string(),
+                        label: Some("Standard".to_string()),
+                        visible_when: None,
+                    },
+                    EnumValue {
+                        value: MULTIVIEW_LAYOUT_FILL.to_string(),
+                        label: Some("Fill (larger tiles)".to_string()),
+                        visible_when: None,
+                    },
+                ],
+            },
+            default_value: Some(PropertyValue::String(MULTIVIEW_LAYOUT_STANDARD.to_string())),
+            mapping: PropertyMapping {
+                element_id: "_block".to_string(),
+                property_name: MULTIVIEW_LAYOUT_PROPERTY.to_string(),
+                transform: None,
+            },
+            live: false,
+            persist: None,
+            visible_when: None,
+        },
         // Output pixel format
         ExposedProperty {
             name: "output_format".to_string(),
