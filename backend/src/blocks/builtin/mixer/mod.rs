@@ -14,6 +14,8 @@
 //! - Monitor bus that follows Main when no PFL/AFL is engaged and switches
 //!   to the solo mix as soon as any channel/aux/group toggles PFL or AFL
 //! - Main stereo bus with compressor, EQ, limiter, and master fader
+//! - N-1 returns: an output per opted-in channel with the programme channels
+//!   summed without it (see `returns.rs`)
 //! - Per-channel and bus metering. Convention: channel (input) meters are
 //!   tapped pre-fader; bus (output) meters are tapped post-master.
 //!
@@ -46,7 +48,7 @@
 //! audiomixer's default of 44100 while one with a pinned consumer settles at
 //! that consumer's rate, and from then on no channel can link.
 //!
-//! Main bus: audiomixer → main_comp → main_eq → main_limiter → main_volume → main_level → main_out_tee
+//! Main bus: audiomixer → main_comp → main_eq → main_volume → main_limiter → main_level → main_out_tee
 //!
 //! Monitor bus: the solo_mixer and a tap from main_out_tee both feed a
 //! monitor_mixer through two volume-gate elements (solo_to_mon and
@@ -71,6 +73,8 @@ mod elements;
 pub(crate) use elements::make_audiomixer;
 mod metering;
 mod properties;
+mod returns;
+pub(crate) use returns::ReturnTaps;
 #[cfg(test)]
 mod tests;
 

@@ -189,7 +189,8 @@ class WhepConnection {
                 const response = await fetch('/api/ice-servers');
                 if (response.ok) {
                     const config = await response.json();
-                    this._logDebug('ICE config response: ' + JSON.stringify(config, null, 2));
+                    this._logDebug('ICE config response: ' + JSON.stringify(config,
+                        (key, value) => key === 'credential' ? '***' : value, 2));
                     if (config.ice_servers && config.ice_servers.length > 0) {
                         iceServers = config.ice_servers;
                     }
@@ -525,7 +526,8 @@ class WhepConnection {
 
     _logDebugSummary() {
         this._log('=== DEBUG SUMMARY ===');
-        this._log('ICE config: ' + JSON.stringify(this.iceConfig));
+        this._log('ICE config: ' + JSON.stringify(this.iceConfig,
+            (key, value) => key === 'credential' ? '***' : value));
         this._log('Local candidates: ' + this.localCandidates.length);
         this._log('Remote candidates: ' + this.remoteCandidates.length);
         if (this.peerConnection) {

@@ -1,4 +1,4 @@
-use super::{PipelineError, PipelineManager};
+use super::{start_errors, PipelineError, PipelineManager};
 use crate::blocks::StopDrainFn;
 use crate::gst::{rtp_hdrext, thread_priority};
 use gstreamer as gst;
@@ -51,6 +51,110 @@ where
         // The sender dropped without sending: the closure unwound.
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(DeadlineError::Panicked),
     }
+}
+
+/// The elements of `pipeline`, at any depth, that are above NULL, each as
+/// `name (factory) current->pending`. Names what a `set_state(Null)` that
+/// missed its deadline had not yet brought down (#1647).
+///
+/// Never waits for a state change: `current_state` and `pending_state` read
+/// with a zero timeout.
+pub(super) fn elements_above_null(pipeline: &gst::Pipeline) -> String {
+    let mut above = Vec::new();
+    for item in pipeline.iterate_recurse() {
+        let element = match item {
+            Ok(element) => element,
+            // The walk starts over after this, so drop what it has seen.
+            Err(gst::IteratorError::Resync) => {
+                above.clear();
+                continue;
+            }
+            Err(gst::IteratorError::Error) => {
+                above.push("(walk stopped: iterator error)".to_string());
+                break;
+            }
+        };
+        let current = element.current_state();
+        if current > gst::State::Null {
+            let factory = element.factory().map(|f| f.name());
+            above.push(format!(
+                "{} ({}) {:?}->{:?}",
+                element.name(),
+                factory.as_deref().unwrap_or("no factory"),
+                current,
+                element.pending_state()
+            ));
+        }
+    }
+    if above.is_empty() {
+        "none".to_string()
+    } else {
+        above.join(", ")
+    }
+}
+
+/// The sinks of `pipeline` that are below its state and still in a state
+/// change: one that could not start, such as the `splitmuxsink` of a recording
+/// whose file cannot be opened.
+fn stuck_sinks(pipeline: &gst::Pipeline) -> Vec<gst::Element> {
+    let reached = pipeline.current_state();
+    pipeline
+        .children()
+        .into_iter()
+        .filter(|element| {
+            element.element_flags().contains(gst::ElementFlags::SINK)
+                && element.pending_state() != gst::State::VoidPending
+                && element.current_state() < reached
+        })
+        .collect()
+}
+
+/// Take `pipeline` to NULL, also when a sink in it could not start (#1353).
+///
+/// On its way down the pipeline asks such a sink for each state in between.
+/// The sink tries to start again, fails, and the pipeline stops there with the
+/// other elements still running. So when the first attempt fails, those sinks
+/// are locked, set to NULL by themselves, and the pipeline is set to NULL
+/// again. A sink that does not reach NULL by itself is unlocked at once, so the
+/// second attempt asks it again and reports the failure; so does any other
+/// element that fails then. Every sink is unlocked before this returns, so no
+/// element stays locked because of this function.
+///
+/// Blocks the calling thread. Never call it from a streaming thread.
+pub fn set_pipeline_null(pipeline: &gst::Pipeline) -> Result<(), gst::StateChangeError> {
+    let Err(error) = pipeline.set_state(gst::State::Null) else {
+        return Ok(());
+    };
+    let stuck = stuck_sinks(pipeline);
+    if stuck.is_empty() {
+        return Err(error);
+    }
+    for sink in &stuck {
+        warn!(
+            "Sink {} could not start; setting it to NULL by itself",
+            sink.name()
+        );
+        sink.set_locked_state(true);
+        if sink.set_state(gst::State::Null).is_err() {
+            // Go on to the other sinks. The retry below reports this one.
+            warn!("Sink {} did not reach NULL by itself", sink.name());
+            sink.set_locked_state(false);
+        }
+    }
+    let retried = pipeline.set_state(gst::State::Null).map(|_| ());
+    for sink in &stuck {
+        sink.set_locked_state(false);
+    }
+    retried
+}
+
+/// The message for a stop whose `set_state(Null)` missed its deadline.
+fn stop_timeout_message(pipeline: &gst::Pipeline) -> String {
+    format!(
+        "Failed to stop: {}; elements still above NULL: {}",
+        DeadlineError::TimedOut,
+        elements_above_null(pipeline)
+    )
 }
 
 /// How long stopping a flow waits for its stop drains, all together. Each
@@ -167,9 +271,24 @@ fn run_stop_drains(flows: Vec<StopDrains>, deadline: Duration) -> StopDrainOutco
 }
 
 impl PipelineManager {
+    /// The error for a start that failed in a state change: `summary`, then the
+    /// bus errors the pipeline posted meanwhile, which name the block and the
+    /// cause (#1362). With no bus error it is `summary` alone.
+    fn start_failure(&self, summary: String) -> PipelineError {
+        let errors = match self.pipeline.bus() {
+            Some(bus) => self.start_errors.settle(&bus),
+            None => Vec::new(),
+        };
+        match start_errors::describe(&errors) {
+            Some(text) => PipelineError::StateChange(format!("{}. {}", summary, text)),
+            None => PipelineError::StateChange(summary),
+        }
+    }
+
     /// Start the pipeline (set to PLAYING state).
     pub fn start(&mut self) -> Result<PipelineState, PipelineError> {
         info!("Starting pipeline: {}", self.flow_name);
+        self.start_errors.reset();
         info!("Pipeline has {} elements", self.elements.len());
 
         // Disable RTP header extension aggregation before any state changes, so
@@ -213,6 +332,9 @@ impl PipelineManager {
         self.start_qos_broadcast_task();
         info!("QoS stats task started");
 
+        // Start the scan for stalled pad tasks
+        self.start_block_health_task();
+
         // Configure clock before starting
         info!(
             "Configuring clock (type: {:?})...",
@@ -223,9 +345,9 @@ impl PipelineManager {
 
         // Set to READY state first to ensure aggregator request pads are fully initialized
         info!("Setting pipeline '{}' to READY state...", self.flow_name);
-        self.pipeline
-            .set_state(gst::State::Ready)
-            .map_err(|e| PipelineError::StateChange(format!("Failed to reach READY: {}", e)))?;
+        if let Err(e) = self.pipeline.set_state(gst::State::Ready) {
+            return Err(self.start_failure(format!("Failed to reach READY: {}", e)));
+        }
         info!("Pipeline in READY state");
 
         // Now apply pad properties (aggregator request pads are now accessible)
@@ -261,8 +383,10 @@ impl PipelineManager {
             }
         }
 
-        let state_change_success = state_change_result
-            .map_err(|e| PipelineError::StateChange(format!("Failed to start: {}", e)))?;
+        let state_change_success = match state_change_result {
+            Ok(success) => success,
+            Err(e) => return Err(self.start_failure(format!("Failed to start: {}", e))),
+        };
 
         if state_change_success == gst::StateChangeSuccess::NoPreroll {
             info!("Pipeline '{}' is live (NoPreroll)", self.flow_name);
@@ -292,7 +416,7 @@ impl PipelineManager {
                 "Pipeline '{}' failed to reach PLAYING state: {:?} (current: {:?}, pending: {:?})",
                 self.flow_name, e, current_state, pending_state
             );
-            return Err(PipelineError::StateChange(format!(
+            return Err(self.start_failure(format!(
                 "State change failed: {:?} - current: {:?}, pending: {:?}",
                 e, current_state, pending_state
             )));
@@ -385,6 +509,15 @@ impl PipelineManager {
 
     /// Stop the pipeline (set to NULL state).
     pub fn stop(&mut self) -> Result<PipelineState, PipelineError> {
+        self.stop_with_deadline(NULL_STATE_TIMEOUT)
+    }
+
+    /// [`Self::stop`], with the time it gives `set_state(Null)`, so that a test
+    /// can reach the timeout without waiting [`NULL_STATE_TIMEOUT`].
+    pub(super) fn stop_with_deadline(
+        &mut self,
+        null_deadline: Duration,
+    ) -> Result<PipelineState, PipelineError> {
         info!("Stopping pipeline: {}", self.flow_name);
 
         // Let blocks finish their output (EOS through a muxer) first, while
@@ -405,6 +538,7 @@ impl PipelineManager {
 
         // Stop QoS broadcast task
         self.stop_qos_broadcast_task();
+        self.stop_block_health_task();
 
         // Stop thumbnail deactivation task
         if let Some(task) = self.thumbnail_deactivation_task.take() {
@@ -429,22 +563,22 @@ impl PipelineManager {
         // sinks go to PAUSED (see quiesce_underlay_restarts).
         crate::gst::underlay::quiesce_underlay_restarts(self.pipeline.upcast_ref());
         let pipeline = self.pipeline.clone();
-        match run_with_deadline(
-            move || pipeline.set_state(gst::State::Null),
-            NULL_STATE_TIMEOUT,
-        ) {
-            Ok(Ok(_)) => {}
+        match run_with_deadline(move || set_pipeline_null(&pipeline), null_deadline) {
+            Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 return Err(PipelineError::StateChange(format!("Failed to stop: {}", e)));
             }
             Err(e) => {
                 if matches!(e, DeadlineError::TimedOut) {
                     self.null_state_wedged = true;
+                    let message = stop_timeout_message(&self.pipeline);
                     error!(
-                        "Pipeline '{}': set_state(NULL) did not complete within {}s — abandoning it, its resources will leak",
+                        "Pipeline '{}': set_state(NULL) did not complete within {}s — abandoning it, its resources will leak. {}",
                         self.flow_name,
-                        NULL_STATE_TIMEOUT.as_secs()
+                        null_deadline.as_secs(),
+                        message
                     );
+                    return Err(PipelineError::StateChange(message));
                 }
                 return Err(PipelineError::StateChange(format!("Failed to stop: {}", e)));
             }
@@ -495,6 +629,35 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "returned after {:?}, should not wait for the closure",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn stop_timeout_message_names_the_elements_above_null() {
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let bin = gst::Bin::with_name("block");
+        let up = gst::ElementFactory::make("identity")
+            .name("still-up")
+            .build()
+            .unwrap();
+        let down = gst::ElementFactory::make("identity")
+            .name("already-down")
+            .build()
+            .unwrap();
+        bin.add(&up).unwrap();
+        pipeline.add(&bin).unwrap();
+        pipeline.add(&down).unwrap();
+        // Only the nested element leaves NULL; its bin and pipeline stay there.
+        up.set_state(gst::State::Ready).unwrap();
+
+        let message = stop_timeout_message(&pipeline);
+        up.set_state(gst::State::Null).unwrap();
+
+        assert_eq!(
+            message,
+            "Failed to stop: state change did not complete in time; \
+             elements still above NULL: still-up (identity) Ready->VoidPending"
         );
     }
 

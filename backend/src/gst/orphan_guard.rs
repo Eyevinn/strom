@@ -83,3 +83,83 @@ pub fn install(bin: &gst::Bin) {
         }
     });
 }
+
+/// Whether `element` is what `webrtcsrc` removes when it ends a session: a plain
+/// `GstBin` (not a subclass) with a `webrtcbin` as a direct child, or a
+/// `webrtcbin` itself.
+///
+/// Matching the shape instead of a name keeps the guard off everything else a
+/// `BaseWebRTCSrc` bin removes. The shape comes from the `whipserversrc` notes
+/// at the top of this file; it is UNVERIFIED for the `webrtcsrc` version in
+/// `Cargo.lock` (the sources were not at hand when this was written).
+fn is_webrtc_session(element: &gst::Element) -> bool {
+    let is_webrtcbin = |e: &gst::Element| {
+        e.factory()
+            .is_some_and(|f| f.name().as_str() == "webrtcbin")
+    };
+    if is_webrtcbin(element) {
+        return true;
+    }
+    if element.type_() != gst::Bin::static_type() {
+        return false;
+    }
+    let Some(bin) = element.downcast_ref::<gst::Bin>() else {
+        return false;
+    };
+    bin.iterate_elements()
+        .into_iter()
+        .flatten()
+        .any(|child| is_webrtcbin(&child))
+}
+
+/// [`install`] for a `BaseWebRTCSrc` bin (`whepclientsrc`), with two differences.
+///
+/// - It acts only on a WebRTC session (see [`is_webrtc_session`]). `webrtcsrc`
+///   removes other children too, and `whepclientsrc` is not known to remove
+///   only finished sessions. A blanket guard on it failed the existing WHEP
+///   tests (#1320).
+/// - It never takes the element to NULL on the calling thread. `element-removed`
+///   is emitted from whichever thread removes the child, which may be a
+///   streaming or signal thread, and a NULL transition joins the element's
+///   threads. The state is locked here, which does not block, and the
+///   transition runs on a GStreamer thread-pool thread (`call_async`). The lock
+///   is what keeps the parent's descent from raising the element again; once the
+///   transition is queued behind a raise in flight, it takes the element back down.
+///
+/// The element stays locked afterwards. It has no parent, so there is no bin
+/// whose transitions it could miss.
+pub fn install_for_webrtc_sessions(bin: &gst::Bin) {
+    // Captures nothing, as in `install`.
+    bin.connect_element_removed(|bin, element| {
+        if !is_webrtc_session(element) {
+            return;
+        }
+
+        let state = element.current_state();
+        if state == gst::State::Null {
+            debug!(
+                "Orphan guard: session '{}' was removed from '{}' at NULL",
+                element.name(),
+                bin.name()
+            );
+        } else {
+            warn!(
+                "Orphan guard: session '{}' was removed from '{}' in {:?}, forcing it to NULL",
+                element.name(),
+                bin.name(),
+                state
+            );
+        }
+
+        element.set_locked_state(true);
+        element.call_async(|element| {
+            if let Err(e) = element.set_state(gst::State::Null) {
+                warn!(
+                    "Orphan guard: failed to set '{}' to NULL after removal: {:?}",
+                    element.name(),
+                    e
+                );
+            }
+        });
+    });
+}

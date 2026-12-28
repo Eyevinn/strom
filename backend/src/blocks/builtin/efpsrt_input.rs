@@ -98,6 +98,15 @@ fn parse_data_stream_ids(
 pub struct EfpSrtInputBuilder;
 
 impl BlockBuilder for EfpSrtInputBuilder {
+    /// With `normalize_segment=never` the operator asked to keep the sender's
+    /// absolute PTS, which only means something on a wall-clock pipeline clock.
+    fn uses_absolute_timestamps(&self, properties: &HashMap<String, PropertyValue>) -> bool {
+        matches!(
+            properties.get("normalize_segment"),
+            Some(PropertyValue::String(s)) if s == "never"
+        )
+    }
+
     fn get_external_pads(
         &self,
         properties: &HashMap<String, PropertyValue>,
@@ -881,7 +890,8 @@ fn connect_clock_check_handler(
             warn!(
                 "EFPSRT Input {}: normalize_segment=never but pipeline clock is monotonic ({}). \
                  Absolute PTS won't map to a meaningful running-time. Configure the pipeline \
-                 with a realtime/NTP/PTP clock, or set normalize_segment=auto.",
+                 with a realtime/TAI/NTP/PTP clock. normalize_segment=auto is not an \
+                 alternative: under a monotonic clock it normalizes, which drops absolute PTS.",
                 instance_id, type_name
             );
         } else {
@@ -1267,6 +1277,24 @@ mod tests {
             "auto",
             "default normalize_segment must be Auto"
         );
+    }
+
+    #[test]
+    fn declares_absolute_timestamps_only_for_normalize_segment_never() {
+        let with = |value: Option<&str>| {
+            let mut properties = HashMap::new();
+            if let Some(v) = value {
+                properties.insert(
+                    "normalize_segment".to_string(),
+                    PropertyValue::String(v.to_string()),
+                );
+            }
+            EfpSrtInputBuilder.uses_absolute_timestamps(&properties)
+        };
+        assert!(with(Some("never")));
+        assert!(!with(Some("auto")));
+        assert!(!with(Some("always")));
+        assert!(!with(None), "the default is auto, which does not declare");
     }
 
     #[test]

@@ -1132,7 +1132,7 @@ fn the_planner_decides_the_same_for_either_converter() {
 
     init();
     let caps = |s: &str| gst::Caps::from_str(s).expect("valid caps");
-    let decide = |factory: &str, downstream: &str, producer: &str| {
+    let decide = |factory: &str, downstream: &str, producer: &str, subsampled: bool| {
         let convert = gst::ElementFactory::make(factory)
             .build()
             .expect("converter");
@@ -1142,7 +1142,12 @@ fn the_planner_decides_the_same_for_either_converter() {
             .expect("capsfilter");
         convert.link(&filter).expect("link");
         let takes = convert.static_pad("sink").expect("sink").query_caps(None);
-        video_adapt::decide(&caps(producer), Consumer::Exactly(&takes), |_| true)
+        let consumer = if subsampled {
+            Consumer::ExactlySubsampled(&takes)
+        } else {
+            Consumer::Exactly(&takes)
+        };
+        video_adapt::decide(&caps(producer), consumer, |_| true)
     };
 
     let downstream = [
@@ -1155,20 +1160,23 @@ fn the_planner_decides_the_same_for_either_converter() {
         "video/x-raw, format=RGBA",
         "video/x-raw, format=NV12",
         "video/x-raw(memory:GLMemory), format=NV12",
+        "video/x-raw(memory:GLMemory), format=RGBA, width=64, height=64",
         "video/x-raw(memory:CUDAMemory), format=NV12",
         "video/x-raw(memory:D3D11Memory), format=NV12",
     ];
     let mut downloads = 0;
-    for downstream in downstream {
-        for producer in producers {
-            let ours = decide(super::ELEMENT_NAME, downstream, producer);
-            assert_eq!(
-                ours,
-                decide(VIDEO_CONVERT_FACTORY, downstream, producer),
-                "{producer} into a converter feeding {downstream}"
-            );
-            downloads +=
-                usize::from(matches!(&ours, Ok(chain) if chain.contains(&Adapter::GlDownload)));
+    for subsampled in [false, true] {
+        for downstream in downstream {
+            for producer in producers {
+                let ours = decide(super::ELEMENT_NAME, downstream, producer, subsampled);
+                assert_eq!(
+                    ours,
+                    decide(VIDEO_CONVERT_FACTORY, downstream, producer, subsampled),
+                    "{producer} into a converter feeding {downstream}, subsampled {subsampled}"
+                );
+                downloads +=
+                    usize::from(matches!(&ours, Ok(chain) if chain.contains(&Adapter::GlDownload)));
+            }
         }
     }
     assert!(downloads > 0, "no case called for a download");

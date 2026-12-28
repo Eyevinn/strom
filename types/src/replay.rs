@@ -9,6 +9,7 @@
 //! lengths milliseconds, and frames only relative steps (`jog`).
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[cfg(feature = "openapi")]
 use utoipa::ToSchema;
@@ -29,13 +30,226 @@ pub const REPLAY_FEATURES: &[&str] = &[
     "source_switch",
     "cue_next",
     "source_offsets",
+    "follow",
+    "audio",
+    "audio_levels",
+    "audio_tracks",
+    "audio_out_tracks",
+    "still",
+    "clip_source",
+    "clip_audio_tracks",
+    "audio_transitions",
+    "video_transitions",
 ];
+
+/// Longest audio transition, fade-in or fade-out, ms.
+pub const MAX_TRANSITION_MS: i64 = 2_000;
+
+/// Furthest a transition's offset moves it, ms, either way.
+pub const MAX_TRANSITION_OFFSET_MS: i64 = 2_000;
+
+/// How the audio goes from one clip to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayTransitionType {
+    /// The outgoing clip stops and the incoming one starts at once (with a
+    /// 5 ms fade, so it does not click). Duration and alignment are not used.
+    Cut,
+    /// Both fade over the whole duration.
+    Mix,
+    /// The outgoing clip stops at the start; the incoming one fades in over
+    /// the duration.
+    FadeIn,
+    /// The outgoing clip fades out over the duration; the incoming one starts
+    /// at the end.
+    FadeOut,
+    /// The outgoing clip fades to silence in the first half, the incoming one
+    /// fades in during the second.
+    VFade,
+}
+
+/// Where a transition sits relative to the clip boundary (the moment the
+/// picture changes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayTransitionAlignment {
+    /// Half before the boundary, half after.
+    #[default]
+    Centred,
+    /// Starts at the boundary.
+    Start,
+    /// Ends at the boundary.
+    End,
+}
+
+/// The gain curve of a `mix`; the other types fade linearly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayTransitionCurve {
+    /// Cosine and sine: the power of two unrelated signals stays constant.
+    #[default]
+    EqualPower,
+    /// The two gains add to one.
+    Linear,
+}
+
+/// The audio transition into a clip from the one before it. Durations and
+/// offsets are in output (playback) time, whatever the clips' speeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ReplayTransition {
+    #[serde(rename = "type")]
+    pub kind: ReplayTransitionType,
+    /// 0 .. 2000 ms; 0 (the default) is a cut.
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub alignment: ReplayTransitionAlignment,
+    /// -2000 .. 2000 ms: moves the transition earlier (negative) or later.
+    #[serde(default)]
+    pub offset_ms: i64,
+    #[serde(default)]
+    pub curve: ReplayTransitionCurve,
+}
+
+impl ReplayTransition {
+    /// Whether the values are within their limits; else why not.
+    pub fn validate(&self) -> Result<(), String> {
+        check_transition_ms("transition duration_ms", self.duration_ms)?;
+        if !(-MAX_TRANSITION_OFFSET_MS..=MAX_TRANSITION_OFFSET_MS).contains(&self.offset_ms) {
+            return Err(format!(
+                "transition offset_ms {} is not in -{}..{}",
+                self.offset_ms, MAX_TRANSITION_OFFSET_MS, MAX_TRANSITION_OFFSET_MS
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The limit of a duration: a transition's, a fade-in's or a fade-out's.
+pub fn check_transition_ms(name: &str, ms: i64) -> Result<(), String> {
+    if (0..=MAX_TRANSITION_MS).contains(&ms) {
+        Ok(())
+    } else {
+        Err(format!("{name} {ms} is not in 0..{MAX_TRANSITION_MS}"))
+    }
+}
+
+/// How the picture goes from one clip to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayVideoTransitionType {
+    /// The picture changes at the clip boundary.
+    Cut,
+    /// The incoming picture becomes visible over the whole duration.
+    Mix,
+    /// The incoming picture is revealed behind a moving edge.
+    Wipe,
+    /// The outgoing clip stops at the start; the incoming one fades in from
+    /// the colour.
+    FadeIn,
+    /// The outgoing clip fades to the colour; the incoming one is shown from
+    /// the end.
+    FadeOut,
+    /// To the colour in the first half, from it in the second.
+    VFade,
+}
+
+/// How a video transition changes over its frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayVideoTransitionCurve {
+    /// The same change in every frame.
+    #[default]
+    Linear,
+}
+
+/// The way the edge of a wipe moves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayWipeDirection {
+    #[default]
+    LeftToRight,
+    RightToLeft,
+}
+
+/// The video transition into a clip from the one before it. The duration is
+/// in output (playback) time, whatever the clips' speeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ReplayVideoTransition {
+    #[serde(rename = "type")]
+    pub kind: ReplayVideoTransitionType,
+    /// 0 .. 2000 ms, rounded to whole output frames; 0 (the default) is a cut.
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub alignment: ReplayTransitionAlignment,
+    #[serde(default)]
+    pub curve: ReplayVideoTransitionCurve,
+    /// `#RRGGBB` for `fade_in`, `fade_out` and `v_fade`; default black.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// For `wipe`.
+    #[serde(default)]
+    pub direction: ReplayWipeDirection,
+}
+
+impl ReplayVideoTransition {
+    /// Whether the values are within their limits; else why not.
+    pub fn validate(&self) -> Result<(), String> {
+        check_transition_ms("video_transition duration_ms", self.duration_ms)?;
+        check_color("video_transition color", self.color.as_deref())
+    }
+}
+
+/// A video fade from or to a colour, at the start or the end of a clip list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ReplayVideoFade {
+    /// 0 .. 2000 ms of output time, rounded to whole output frames.
+    pub duration_ms: i64,
+    /// `#RRGGBB`; default black.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+impl ReplayVideoFade {
+    /// Whether the values are within their limits; else why not. `name` is
+    /// the field the fade was given in.
+    pub fn validate(&self, name: &str) -> Result<(), String> {
+        check_transition_ms(&format!("{name} duration_ms"), self.duration_ms)?;
+        check_color(&format!("{name} color"), self.color.as_deref())
+    }
+}
+
+fn check_color(name: &str, color: Option<&str>) -> Result<(), String> {
+    match color {
+        Some(c) if crate::effects::parse_hex_rgb(c).is_none() => {
+            Err(format!("{name} '{c}' is not #RRGGBB"))
+        }
+        _ => Ok(()),
+    }
+}
 
 /// Largest time offset of a source (or a player), ms: 24 h either way.
 pub const MAX_SOURCE_OFFSET_MS: i64 = 86_400_000;
 
 /// Most clips a group's queue holds (`cue_next`).
 pub const MAX_QUEUE_LEN: usize = 64;
+
+/// Most audio tracks a replay source keeps (0-based indices `0..8`); an
+/// `audio_tracks` index at or above it is refused.
+pub const MAX_AUDIO_TRACKS: usize = 8;
 
 /// Longest `client_ref` a command may carry.
 pub const MAX_CLIENT_REF_LEN: usize = 64;
@@ -241,6 +455,29 @@ pub enum ReplayCommand {
         /// The angle that switches; may be left out when the group has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block: Option<String>,
+        /// The audio tracks that are heard while this clip is held, as on
+        /// the `audio` command, used instead of that command's choice.
+        /// Absent means the group's choice; `[]` means silence. An index of
+        /// 8 or more is refused (`out_of_range`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_tracks: Option<Vec<u32>>,
+        /// Fade the audio in over this long from `in`, 0 .. 2000 ms of
+        /// output time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fade_in_ms: Option<i64>,
+        /// Fade the audio out, ending at `out`, 0 .. 2000 ms of output time.
+        /// Used only when no clip is queued behind this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fade_out_ms: Option<i64>,
+        /// Fade the picture in from a colour, from `in`. A cued clip that
+        /// waits shows its first picture; the fade starts on play.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video_fade_in: Option<ReplayVideoFade>,
+        /// Fade the picture out to a colour, ending at `out`; the colour is
+        /// held while the clip is held at its out. Used only when no clip is
+        /// queued behind this one, and not with `end_action: loop`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video_fade_out: Option<ReplayVideoFade>,
     },
     /// Switch angle `block` to another source in the same store, without a
     /// rebuild. The angle holds its last picture until the new source has
@@ -279,9 +516,49 @@ pub enum ReplayCommand {
         /// Empty the queue before this clip is added.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replace: Option<bool>,
+        /// The audio tracks that are heard from the start of this clip, as
+        /// on the `audio` command, used instead of that command's choice.
+        /// Absent means the group's choice; `[]` means silence. An index of
+        /// 8 or more is refused (`out_of_range`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_tracks: Option<Vec<u32>>,
+        /// The audio transition into this clip from the one before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition: Option<ReplayTransition>,
+        /// Fade the audio out, ending at `out`, 0 .. 2000 ms of output time.
+        /// Used only when no clip is queued behind this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fade_out_ms: Option<i64>,
+        /// The video transition into this clip from the one before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video_transition: Option<ReplayVideoTransition>,
+        /// Fade the picture out to a colour, ending at `out`; the colour is
+        /// held while the clip is held at its out. Used only when no clip is
+        /// queued behind this one, and not with `end_action: loop`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video_fade_out: Option<ReplayVideoFade>,
     },
     /// Empty the queue. The clip playing goes on to its out point.
     ClearQueue {},
+    /// Take this group's cursor and speed from another group of the same
+    /// flow, `offset_ms` later on the time axis. The group's own motion is
+    /// not used while it follows, and every command but `follow` and
+    /// `unfollow` is refused (409).
+    Follow {
+        group: String,
+        /// Added to the leader's cursor; default 0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset_ms: Option<i64>,
+        /// While the leader is held on the first frame of its cue (cued, not
+        /// rolled), show the live picture instead of that frame. The group
+        /// follows the leader from the first moment it plays or is
+        /// moved. Default false.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_while_held: Option<bool>,
+    },
+    /// Stop following. The cursor and the speed go on from where they were,
+    /// with no cue, and not live.
+    Unfollow {},
     /// Drop the cue. The cursor, the speed and a running ramp stay.
     Uncue {},
     /// Play at 1x from the live edge minus the margin. `margin_ms` sets the
@@ -302,6 +579,21 @@ pub enum ReplayCommand {
     /// Whether the group goes live by itself when forward play reaches the
     /// live point.
     FollowLive { on: bool },
+    /// The group's audio switch (default on). Audio plays only while the
+    /// switch is on and the group plays forward at exactly 1x; otherwise the
+    /// audio outputs are silent. Changes nothing about the motion; a playlist
+    /// sends it with each play.
+    Audio {
+        on: bool,
+        /// The audio tracks that are heard, as 0-based indices (the k-th
+        /// audio pad of a segment's demuxer), for every player of the group.
+        /// Absent means all tracks (so a command without it also undoes an
+        /// earlier choice); `[]` means silence. A player that lacks an index
+        /// plays nothing for it. An index of 8 or more is refused
+        /// (`out_of_range`). The chosen tracks are summed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_tracks: Option<Vec<u32>>,
+    },
 }
 
 impl ReplayCommand {
@@ -320,9 +612,12 @@ impl ReplayCommand {
             Self::End {} => "end",
             Self::Mark { .. } => "mark",
             Self::FollowLive { .. } => "follow_live",
+            Self::Audio { .. } => "audio",
             Self::Source { .. } => "source",
             Self::CueNext { .. } => "cue_next",
             Self::ClearQueue {} => "clear_queue",
+            Self::Follow { .. } => "follow",
+            Self::Unfollow {} => "unfollow",
         }
     }
 
@@ -341,9 +636,12 @@ impl ReplayCommand {
             Self::End {} => ReplayCause::End,
             Self::Mark { .. } => ReplayCause::Mark,
             Self::FollowLive { .. } => ReplayCause::FollowLive,
+            Self::Audio { .. } => ReplayCause::Audio,
             Self::Source { .. } => ReplayCause::Source,
             Self::CueNext { .. } => ReplayCause::CueNext,
             Self::ClearQueue {} => ReplayCause::ClearQueue,
+            Self::Follow { .. } => ReplayCause::Follow,
+            Self::Unfollow {} => ReplayCause::Unfollow,
         }
     }
 }
@@ -511,6 +809,44 @@ pub struct ReplayAngleState {
     /// The hole of the recording the last tick's time was in.
     pub in_gap: Option<ReplaySpan>,
     pub gaps: Vec<ReplaySpan>,
+    /// Offline export: the segments that gave fewer frames than their
+    /// timerange, where a picture was held (at most 64).
+    #[serde(default)]
+    pub held_frames: Vec<ReplayHeldFrames>,
+}
+
+/// Output frames an export held for one short segment: the group time of the
+/// first of them, and their number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReplayHeldFrames {
+    pub at: ReplayInstant,
+    pub frames: u64,
+}
+
+/// The level of one player's audio, per channel `[left, right]`, in dBFS
+/// (floor -120; mono is repeated). `peak` is the loudest sample of the last
+/// tick(s), falling about 20 dB in 300 ms; `rms` is of the last tick.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReplayAudioLevel {
+    pub peak: [f32; 2],
+    pub rms: [f32; 2],
+}
+
+/// The audio tracks one player found in its source (the latest segment it
+/// decoded with audio).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReplayAudioTracks {
+    /// Tracks found; valid `audio_tracks` indices for this player are
+    /// `0..count`.
+    #[serde(default)]
+    pub count: u32,
+    /// One label per track, in index order; `null` where the source gives
+    /// none (always, for now).
+    #[serde(default)]
+    pub labels: Vec<Option<String>>,
 }
 
 /// The state of a replay group. Unknown values are `null`, never `0`.
@@ -522,6 +858,22 @@ pub struct ReplayState {
     pub grid: ReplayGrid,
     pub jog_grid: ReplayJogGrid,
     pub follow_live: bool,
+    /// The audio switch (`audio` command; default true). Audio is heard when
+    /// it is on and the group plays forward at 1x.
+    #[serde(default = "default_audio")]
+    pub audio: bool,
+    /// The audio level of each player with `audio` on, by block id (`{}`
+    /// when none has). Of the audio actually pushed, so -120 whenever it is
+    /// silent (below 1x, paused, reverse, the switch off, a gap).
+    #[serde(default)]
+    pub audio_levels: BTreeMap<String, ReplayAudioLevel>,
+    /// The tracks the `audio` command chose, 0-based; `null` = all tracks.
+    #[serde(default)]
+    pub audio_tracks: Option<Vec<u32>>,
+    /// The audio tracks found by each player with an audio output, by block
+    /// id (`{}` when none has).
+    #[serde(default)]
+    pub audio_track_info: BTreeMap<String, ReplayAudioTracks>,
     pub live_margin: ReplayLiveMargin,
     /// `null` until the group has media.
     pub motion: Option<ReplayMotion>,
@@ -531,6 +883,21 @@ pub struct ReplayState {
     pub range: Option<ReplayRange>,
     pub angles: Vec<ReplayAngleState>,
     pub queue: ReplayQueueState,
+    /// The group this one takes its cursor from (`follow`), if any.
+    #[serde(default)]
+    pub following: Option<ReplayFollowing>,
+}
+
+fn default_audio() -> bool {
+    true
+}
+
+/// The leader of a group that follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReplayFollowing {
+    pub group: String,
+    pub offset_ms: i64,
 }
 
 /// The group's clip queue (`cue_next`).
@@ -672,9 +1039,12 @@ pub enum ReplayCause {
     End,
     Mark,
     FollowLive,
+    Audio,
     Source,
     CueNext,
     ClearQueue,
+    Follow,
+    Unfollow,
     /// Bounded play reached the end of its cue (and, with a clip queued,
     /// the queue started it).
     CueEnd,
@@ -856,6 +1226,24 @@ pub struct ReplaySourceOffsetsPatch {
     pub offsets_ms: std::collections::BTreeMap<String, Option<i64>>,
 }
 
+/// The query of `GET /api/flows/{id}/replay-still/{source_id}`: the time of
+/// the frame, on the group's time axis. Exactly one of the two.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayStillQuery {
+    /// Group time, integer nanoseconds as a decimal string (as `t` in a
+    /// [`ReplayTarget`]).
+    #[serde(default)]
+    pub t: Option<String>,
+    /// RFC 3339 UTC (as `utc` in a [`ReplayTarget`]); the source's media is
+    /// taken as real TAI.
+    #[serde(default)]
+    pub utc: Option<String>,
+}
+
+/// Width of a replay still, in pixels; the height follows the picture's
+/// aspect.
+pub const REPLAY_STILL_WIDTH: u32 = 320;
+
 /// The replay groups of the server (or of a flow).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -897,6 +1285,52 @@ mod tests {
     }
 
     #[test]
+    fn audio_tracks_on_cue_and_cue_next_is_optional_and_additive() {
+        for cmd in ["cue", "cue_next"] {
+            let without = json!({"cmd": cmd, "in": {"t": "1"}, "out": {"t": "2"}});
+            let c: ReplayCommand = serde_json::from_value(without.clone()).unwrap();
+            let wire = serde_json::to_value(&c).unwrap();
+            assert!(wire.get("audio_tracks").is_none(), "{}", wire);
+            let mut with = without;
+            with["audio_tracks"] = json!([1, 3]);
+            let c: ReplayCommand = serde_json::from_value(with).unwrap();
+            assert_eq!(
+                serde_json::to_value(&c).unwrap()["audio_tracks"],
+                json!([1, 3])
+            );
+        }
+    }
+
+    #[test]
+    fn audio_tracks_is_optional_and_additive() {
+        // Absent stays absent on the wire (older clients see no new field).
+        let c: ReplayCommand =
+            serde_json::from_value(json!({"cmd": "audio", "on": false})).unwrap();
+        assert_eq!(
+            c,
+            ReplayCommand::Audio {
+                on: false,
+                audio_tracks: None
+            }
+        );
+        // A negative index is not a track.
+        assert!(serde_json::from_value::<ReplayCommand>(
+            json!({"cmd": "audio", "on": true, "audio_tracks": [-1]})
+        )
+        .is_err());
+        // Other unknown fields are still refused.
+        assert!(serde_json::from_value::<ReplayCommand>(
+            json!({"cmd": "audio", "on": true, "tracks": [0]})
+        )
+        .is_err());
+        assert!(REPLAY_FEATURES.contains(&"audio_tracks"));
+        assert!(REPLAY_FEATURES.contains(&"audio_out_tracks"));
+        assert!(REPLAY_FEATURES.contains(&"still"));
+        assert!(REPLAY_FEATURES.contains(&"clip_source"));
+        assert!(REPLAY_FEATURES.contains(&"clip_audio_tracks"));
+    }
+
+    #[test]
     fn v1_commands_and_targets_are_gone() {
         for bad in [
             json!({"cmd": "seek_rel", "ms": 100}),
@@ -923,6 +1357,9 @@ mod tests {
             json!({"cmd": "play", "until": {"rel_ms": 3000}, "end_action": "live"}),
             json!({"cmd": "mark", "label": "goal", "at": {"t": "5"}}),
             json!({"cmd": "follow_live", "on": false}),
+            json!({"cmd": "audio", "on": true}),
+            json!({"cmd": "audio", "on": true, "audio_tracks": [0, 2]}),
+            json!({"cmd": "audio", "on": true, "audio_tracks": []}),
             json!({"cmd": "live", "margin_ms": 900}),
             json!({"cmd": "ramp", "to": 0.25, "duration_ms": 800}),
             json!({"cmd": "cue", "in": {"t": "1"}, "out": {"t": "2"},

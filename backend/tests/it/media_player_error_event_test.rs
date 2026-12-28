@@ -66,17 +66,34 @@ fn player_flow(file: &str) -> Flow {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_that_cannot_play_reports_an_error_naming_the_block() {
+    let media = tempfile::tempdir().unwrap();
+    expect_error_naming_the_block(media.path(), "no-such-clip-1079.mp4").await;
+}
+
+/// The same for a file that is there but that no demuxer can read (#1619,
+/// criterion 3: a TAMS write fed by the player gets no media, and this is what
+/// reports it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_cannot_be_demuxed_reports_an_error_naming_the_block() {
+    let media = tempfile::tempdir().unwrap();
+    let file = "not-media-1619.mp4";
+    // All zeroes is no container: typefinding finds nothing.
+    std::fs::write(media.path().join(file), vec![0u8; 65_536]).unwrap();
+    expect_error_naming_the_block(media.path(), file).await;
+}
+
+/// Play `file` from `media` and wait for a `PipelineError` from the player that
+/// names the file.
+async fn expect_error_naming_the_block(media: &std::path::Path, file: &str) {
     if !common::plugins_available(&["uridecodebin3", "filesrc", "fakesink", "clocksync"]) {
         return;
     }
     run_glib_main_loop();
 
-    let media = tempfile::tempdir().unwrap();
-    let missing = "no-such-clip-1079.mp4";
-    let state = common::state::with_media(media.path());
+    let state = common::state::with_media(media);
     let mut events = state.events().subscribe();
 
-    let flow = player_flow(missing);
+    let flow = player_flow(file);
     let flow_id = flow.id;
     state.upsert_flow(flow).await.expect("upsert_flow failed");
     state.start_flow(&flow_id).await.expect("start_flow failed");
@@ -104,7 +121,7 @@ async fn a_file_that_cannot_play_reports_an_error_naming_the_block() {
          as playing with nothing on its outputs (issue #1079)",
     );
     assert!(
-        error.contains(missing),
+        error.contains(file),
         "the error does not say which file failed: {}",
         error
     );

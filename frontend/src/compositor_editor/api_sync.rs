@@ -364,7 +364,10 @@ impl CompositorEditor {
     /// Returns true if the request was dispatched. The from/to pair is swapped and
     /// the direction inverted optimistically, so the controls track the take without
     /// waiting for the round trip. A failed request queues a rollback that
-    /// `check_transition_status` applies on the next frame.
+    /// `check_transition_status` applies on the next frame. The HTTP reply is not the
+    /// last word: a `TransitionTriggered` event for this block settles the controls
+    /// through `settle_transition_from_event`, even after a rollback, because the
+    /// server broadcasts it once the take is on air and the reply can be late.
     pub(super) fn trigger_transition(&mut self, ctx: &Context) -> bool {
         if self.transition_from == self.transition_to {
             return false;
@@ -389,10 +392,8 @@ impl CompositorEditor {
         ));
 
         // Swap from/to immediately so "From" shows what's now live. The request is
-        // expected to succeed; the error arm below undoes this.
-        self.transition_from = to_input;
-        self.transition_to = from_input;
-        self.transition_type = invert_transition_direction(&transition_type);
+        // expected to succeed; the error arm below queues the undo.
+        self.begin_transition_dispatch();
 
         tracing::info!(
             "Triggering {} transition: {} -> {} ({}ms)",
@@ -432,9 +433,12 @@ impl CompositorEditor {
                         &transition_status_key(&block_id),
                         &format!("{} {}", egui_phosphor::regular::X, e),
                     );
-                    // Nothing went to air, so the optimistic swap has to come back.
-                    // The payload is what was staged before the swap; the UI loop
-                    // restores it in `check_transition_status`.
+                    // The reply failed, which is not proof that nothing went to air:
+                    // it can be a timeout for a take that still happens. This queues
+                    // a provisional undo of the optimistic swap. The payload is what
+                    // was staged before the swap; `check_transition_status` applies
+                    // it unless a `TransitionTriggered` event for this block has
+                    // arrived since the dispatch.
                     crate::app::set_local_storage(
                         &transition_rollback_key(&block_id),
                         &format!("{}|{}|{}", from_input, to_input, transition_type),
@@ -445,6 +449,15 @@ impl CompositorEditor {
         });
 
         true
+    }
+
+    /// Start a dispatch: forget any confirmation from an earlier take, then swap
+    /// from/to and invert the direction optimistically. An event only confirms the
+    /// request dispatched before it, so the confirmation is cleared here.
+    fn begin_transition_dispatch(&mut self) {
+        self.transition_confirmed = false;
+        std::mem::swap(&mut self.transition_from, &mut self.transition_to);
+        self.transition_type = invert_transition_direction(&self.transition_type);
     }
 
     /// Check for transition status updates, and undo the optimistic swap for any
@@ -468,6 +481,15 @@ impl CompositorEditor {
             return;
         };
 
+        // An event for this block arrived after the dispatch, so the take is on air
+        // and the request only reported a failure late (the event beat the timeout).
+        // The event may carry another pair than the request (PGM differed), so this
+        // is not compared by pair, and it skips the direction guard below too.
+        if self.transition_confirmed {
+            tracing::debug!("Ignoring rollback of a take the server confirmed by event");
+            return;
+        }
+
         // Only undo a swap that is still standing. Anything the user changed while
         // the request was in flight wins, so a late rollback never overwrites a fresh
         // selection. The pair and the direction are guarded separately because they
@@ -479,6 +501,46 @@ impl CompositorEditor {
         if self.transition_type == invert_transition_direction(&transition_type) {
             self.transition_type = transition_type;
         }
+    }
+
+    /// Settle the controls from a `TransitionTriggered` event.
+    ///
+    /// The event is the server saying the take is on air, with the pair that really
+    /// went to air. It wins over the HTTP reply: a reply that is late, or never comes
+    /// because the take waited on a lock, must not leave the controls showing a take
+    /// that did happen as if it had not. Returns true if the event was for this editor.
+    ///
+    /// After the take the controls show what is live in "From", as in the optimistic
+    /// swap, so the pair is stored swapped. The pair is set even if a rollback already
+    /// ran. The direction is only touched while it is still the one this take used or
+    /// its inverse, so a type the operator picked since is kept.
+    pub fn settle_transition_from_event(
+        &mut self,
+        flow_id: FlowId,
+        block_instance_id: &str,
+        from_input: usize,
+        to_input: usize,
+        transition_type: &str,
+    ) -> bool {
+        if self.flow_id != flow_id || self.block_id != block_instance_id {
+            return false;
+        }
+
+        self.transition_from = to_input;
+        self.transition_to = from_input;
+        if self.transition_type == transition_type
+            || self.transition_type == invert_transition_direction(transition_type)
+        {
+            self.transition_type = invert_transition_direction(transition_type);
+        }
+        self.transition_confirmed = true;
+        self.transition_status = Some(format!(
+            "{} {} -> {}",
+            egui_phosphor::regular::CHECK,
+            from_input,
+            to_input
+        ));
+        true
     }
 }
 
@@ -535,6 +597,27 @@ mod tests {
             4,
             ApiClient::new_with_auth("http://127.0.0.1:1", None),
         )
+    }
+
+    fn settle_in_flow(
+        editor: &mut CompositorEditor,
+        flow_id: uuid::Uuid,
+        block: &str,
+        from: usize,
+        to: usize,
+        transition_type: &str,
+    ) -> bool {
+        editor.settle_transition_from_event(flow_id, block, from, to, transition_type)
+    }
+
+    fn settle(
+        editor: &mut CompositorEditor,
+        block: &str,
+        from: usize,
+        to: usize,
+        transition_type: &str,
+    ) -> bool {
+        settle_in_flow(editor, uuid::Uuid::nil(), block, from, to, transition_type)
     }
 
     /// The optimistic swap is the point of the eager path, so it must still land
@@ -660,5 +743,133 @@ mod tests {
         assert_eq!(editor.transition_from, 0);
         assert_eq!(editor.transition_to, 1);
         assert_eq!(editor.transition_type, "fade");
+    }
+
+    /// The take the server applied but answered late: the request timed out and the
+    /// rollback ran, then the event arrives. The swap must come back.
+    #[test]
+    fn event_restores_a_take_rolled_back_by_a_late_reply() {
+        let mut editor = editor("take-late-reply");
+        editor.transition_type = "slide_left".to_string();
+        // State after the rollback of a timed-out 0 -> 1 take.
+        editor.transition_from = 0;
+        editor.transition_to = 1;
+
+        assert!(settle(&mut editor, "take-late-reply", 0, 1, "slide_left"));
+
+        assert_eq!(editor.transition_from, 1);
+        assert_eq!(editor.transition_to, 0);
+        assert_eq!(editor.transition_type, "slide_right");
+    }
+
+    /// The event can beat the timeout. The rollback the request then queues is for a
+    /// take that is on air and must not be applied.
+    #[test]
+    fn rollback_after_a_confirming_event_is_ignored() {
+        let mut editor = editor("take-event-first");
+        editor.transition_type = "slide_left".to_string();
+        assert!(settle(&mut editor, "take-event-first", 0, 1, "slide_left"));
+        crate::app::set_local_storage(
+            &transition_rollback_key("take-event-first"),
+            "0|1|slide_left",
+        );
+
+        editor.check_transition_status();
+
+        assert_eq!(editor.transition_from, 1);
+        assert_eq!(editor.transition_to, 0);
+        assert_eq!(editor.transition_type, "slide_right");
+    }
+
+    /// The pair that went to air is the event's, not the request's.
+    #[test]
+    fn event_sets_the_pair_that_went_to_air() {
+        let mut editor = editor("take-real-pair");
+        editor.transition_from = 1;
+        editor.transition_to = 0;
+
+        // The request said 0 -> 1 but PGM held 3, so the take went 3 -> 1.
+        assert!(settle(&mut editor, "take-real-pair", 3, 1, "fade"));
+
+        assert_eq!(editor.transition_from, 1);
+        assert_eq!(editor.transition_to, 3);
+    }
+
+    /// An event for another block or flow is not this editor's.
+    #[test]
+    fn event_for_another_block_or_flow_is_ignored() {
+        let mut editor = editor("take-mine");
+        editor.transition_from = 0;
+        editor.transition_to = 1;
+
+        assert!(!settle(&mut editor, "take-other", 0, 1, "fade"));
+        let other_flow = uuid::Uuid::from_u128(1);
+        assert!(!settle_in_flow(
+            &mut editor,
+            other_flow,
+            "take-mine",
+            0,
+            1,
+            "fade"
+        ));
+
+        assert_eq!(editor.transition_from, 0);
+        assert_eq!(editor.transition_to, 1);
+    }
+
+    /// A direction the operator picked since the take is kept.
+    #[test]
+    fn event_keeps_a_type_changed_since_the_take() {
+        let mut editor = editor("take-retyped");
+        editor.transition_type = "dip_to_black".to_string();
+
+        assert!(settle(&mut editor, "take-retyped", 0, 1, "slide_left"));
+
+        assert_eq!(editor.transition_type, "dip_to_black");
+    }
+
+    /// The event names another pair than the request (PGM held 3, the operator asked
+    /// 0 -> 1, the take went 3 -> 1). The request's late rollback must not touch the
+    /// controls: not the pair, and not the direction either.
+    #[test]
+    fn late_rollback_after_an_event_for_another_pair_is_ignored() {
+        let mut editor = editor("take-other-pair");
+        editor.transition_type = "slide_left".to_string();
+        editor.transition_from = 0;
+        editor.transition_to = 1;
+        editor.begin_transition_dispatch();
+        crate::app::set_local_storage(
+            &transition_rollback_key("take-other-pair"),
+            "0|1|slide_left",
+        );
+
+        assert!(settle(&mut editor, "take-other-pair", 3, 1, "slide_left"));
+        editor.check_transition_status();
+
+        assert_eq!(editor.transition_from, 1);
+        assert_eq!(editor.transition_to, 3);
+        assert_eq!(editor.transition_type, "slide_right");
+    }
+
+    /// Neither a reply nor an event since the dispatch: the rollback still runs
+    /// (criterion 3). An event from an earlier take does not confirm a later request.
+    #[test]
+    fn rollback_still_runs_without_a_matching_event() {
+        let mut editor = editor("take-no-event");
+        editor.transition_type = "slide_left".to_string();
+        // An earlier take was confirmed by its event ...
+        assert!(settle(&mut editor, "take-no-event", 2, 3, "fade"));
+        // ... then the operator stages 0 -> 1 and dispatches it.
+        editor.transition_from = 0;
+        editor.transition_to = 1;
+        editor.transition_type = "slide_left".to_string();
+        editor.begin_transition_dispatch();
+        crate::app::set_local_storage(&transition_rollback_key("take-no-event"), "0|1|slide_left");
+
+        editor.check_transition_status();
+
+        assert_eq!(editor.transition_from, 0);
+        assert_eq!(editor.transition_to, 1);
+        assert_eq!(editor.transition_type, "slide_left");
     }
 }

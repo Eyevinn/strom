@@ -325,7 +325,7 @@ pub struct ThreadCpuSampler {
 
 /// Get the number of CPUs on this system.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn get_num_cpus() -> usize {
+pub(crate) fn get_num_cpus() -> usize {
     // Use sysinfo to get CPU count (already a dependency)
     let system =
         System::new_with_specifics(RefreshKind::nothing().with_cpu(CpuRefreshKind::everything()));
@@ -351,7 +351,7 @@ fn get_num_cpus() -> usize {
 /// needs a work-rate denominator (buffers or frames per unit of CPU time);
 /// this number alone will move the wrong way.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn cpu_usage_percent(delta_thread: u64, delta_total: u64, num_cpus: usize) -> f32 {
+pub(crate) fn cpu_usage_percent(delta_thread: u64, delta_total: u64, num_cpus: usize) -> f32 {
     if delta_total == 0 {
         return 0.0;
     }
@@ -521,7 +521,7 @@ impl ThreadCpuSampler {
 
     /// Read total CPU time from /proc/stat.
     #[cfg(target_os = "linux")]
-    fn read_total_cpu_time() -> u64 {
+    pub(crate) fn read_total_cpu_time() -> u64 {
         if let Ok(content) = std::fs::read_to_string("/proc/stat") {
             // First line is total CPU: cpu user nice system idle iowait irq softirq steal guest guest_nice
             if let Some(cpu_line) = content.lines().next() {

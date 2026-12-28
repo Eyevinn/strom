@@ -118,7 +118,8 @@ impl ApiClient {
         };
 
         // The editor swaps its from/to pair optimistically and undoes it if this call
-        // fails, so the failure has to be bounded. Neither the native nor the WASM
+        // fails, until a `TransitionTriggered` event says the take is on air, so the
+        // failure has to be bounded. Neither the native nor the WASM
         // client carries a default request timeout, and a take is a control-plane POST
         // that either lands promptly or is not going to.
         const TRANSITION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);

@@ -2,8 +2,8 @@
 //! the others.
 //!
 //! ```text
-//! video_input_N (identity) --[caps probe]--> parser --> queue --> muxer --> fragment sink
-//! audio_input_N (identity) --[caps probe]--> parser --> queue -->   ^
+//! video_input_N (branch guard) --[caps probe]--> parser --> queue --> muxer --> fragment sink
+//! audio_input_N (branch guard) --[caps probe]--> parser --> queue -->   ^
 //! ```
 //!
 //! The muxer is a live aggregator (`isofmp4mux`, `matroskamux` or `mpegtsmux`):
@@ -31,9 +31,12 @@ pub mod fragment_sink;
 mod keepalive;
 mod mkv_cluster;
 mod mp4_boxes;
+mod utc;
 
-use super::refusal::{audio_refusal, refuse_input, video_refusal};
+use super::branch_guard::branch_guard_input;
+use super::refusal::{audio_refusal, refuse_input, refuse_video_codec_change, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
+use crate::gst::aac_delay;
 use fragment_sink::{Format, FragmentFileSink, SplitPolicy};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -311,16 +314,21 @@ impl BlockBuilder for LiveRecorderBuilder {
                 let events_for_files = events.clone();
                 let block_for_files = block_id.clone();
                 let relative = relative_location.clone();
-                sink.set_file_opened_callback(Arc::new(move |index, path| {
+                sink.set_file_opened_callback(Arc::new(move |sink, index, path, start| {
                     debug!(
-                        "Live Recorder {}: writing file {}",
+                        "Live Recorder {}: writing file {} from running time {:?}",
                         block_for_files,
-                        path.display()
+                        path.display(),
+                        start
                     );
                     events_for_files.broadcast(StromEvent::RecorderFileChanged {
                         flow_id,
                         block_id: block_for_files.clone(),
                         filename: relative.replace("%05d", &format!("{:05}", index)),
+                        start_running_time_ns: start.map(|t| t.nseconds()),
+                        start_utc_us: start.and_then(|t| {
+                            utc::running_time_to_utc_us(flow_id, sink.upcast_ref(), t)
+                        }),
                     });
                 }));
 
@@ -360,8 +368,8 @@ impl BlockBuilder for LiveRecorderBuilder {
     }
 }
 
-/// Build one track's input `identity` and the `queue` in front of the muxer, and
-/// the caps probe that puts the right parser between them.
+/// Build one track's input (a branch guard) and the `queue` in front of the
+/// muxer, and the caps probe that puts the right parser between them.
 fn build_track(
     instance_id: &str,
     container: Container,
@@ -370,10 +378,10 @@ fn build_track(
     mux: &gst::Element,
 ) -> Result<(gst::Element, gst::Element, Arc<Track>), BlockBuildError> {
     let label = format!("{} {}", kind.name(), index);
-    let input = gst::ElementFactory::make("identity")
-        .name(format!("{}:{}_input_{}", instance_id, kind.name(), index))
-        .build()
-        .map_err(|e| BlockBuildError::ElementCreation(format!("identity: {}", e)))?;
+    // The input is a branch guard, not an `identity`: a muxer or file sink that
+    // answers ERROR or NOT_NEGOTIATED would otherwise travel back through the
+    // source's `tee` and stop the source and every other branch with it.
+    let input = branch_guard_input(&format!("{}:{}_input_{}", instance_id, kind.name(), index))?;
     // Each muxer pad needs its own streaming thread, so a quiet track never holds
     // the thread another track needs.
     //
@@ -393,10 +401,18 @@ fn build_track(
 
     let track = Track::new(label, kind, &input, &queue);
     track.install_probes();
+    if kind == TrackKind::Video {
+        // A codec change needs another parser and another file. The track is
+        // refused with a message and ended in the muxer (#931).
+        let refused_track = Arc::clone(&track);
+        refuse_video_codec_change(&input, BLOCK_NAME, &track.label, move |_input| {
+            refused_track.end_in_muxer();
+        });
+    }
 
     let src_pad = input
         .static_pad("src")
-        .ok_or_else(|| BlockBuildError::ElementCreation("identity has no src pad".to_string()))?;
+        .ok_or_else(|| BlockBuildError::ElementCreation("input has no src pad".to_string()))?;
     let parser_inserted = AtomicBool::new(false);
     let probe_track = Arc::clone(&track);
     let queue_weak = queue.downgrade();
@@ -433,7 +449,9 @@ fn build_track(
         }
         match chain_for(&caps, container, probe_track.kind) {
             Ok(factories) => {
-                if let Err(e) = insert_chain(pad, &queue, &block_id, &probe_track.label, &factories) {
+                if let Err(e) =
+                    insert_chain(pad, &caps, &queue, &block_id, &probe_track.label, &factories)
+                {
                     error!("Live Recorder {}: {} could not be linked: {}", block_id, probe_track.label, e);
                     if let Some(mux) = mux_weak.upgrade() {
                         probe_track.release_from_muxer(&mux);
@@ -507,9 +525,11 @@ fn chain_for(
     }
 }
 
-/// Put `factories` between the input's src pad and the queue.
+/// Put `factories` between the input's src pad, which carries `caps`, and the
+/// queue.
 fn insert_chain(
     src: &gst::Pad,
+    caps: &gst::CapsRef,
     queue: &gst::Element,
     block_id: &str,
     label: &str,
@@ -541,6 +561,13 @@ fn insert_chain(
         chain.push(element);
     }
     gst::Element::link_many(chain.iter()).map_err(|e| e.to_string())?;
+    if factories.contains(&"avenc_aac") {
+        let out = chain
+            .last()
+            .and_then(|e| e.static_pad("src"))
+            .ok_or("chain has no src pad")?;
+        aac_delay::compensate_avenc_aac(&out, caps);
+    }
     let first_sink = chain[0].static_pad("sink").ok_or("chain has no sink pad")?;
     src.link(&first_sink).map_err(|e| format!("{:?}", e))?;
     chain

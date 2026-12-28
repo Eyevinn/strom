@@ -109,10 +109,7 @@ fn aes67_input_sets_drop_on_latency_on_the_sdpdemux_rtpbin() {
 
     // A free local port, so the udpsrc sdpdemux creates can bind. Unicast
     // loopback: nothing is ever sent, the test only needs the rtpbin to exist.
-    let port = std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|s| s.local_addr())
-        .expect("free UDP port")
-        .port();
+    let port = common::listener_port();
     let sdp = format!(
         "v=0\r\n\
          o=- 1 1 IN IP4 127.0.0.1\r\n\

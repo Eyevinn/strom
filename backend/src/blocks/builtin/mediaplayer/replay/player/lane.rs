@@ -8,6 +8,7 @@
 //! from the tick the queue starts the clip on.
 
 use super::*;
+use crate::blocks::builtin::mediaplayer::replay::timeline::SourceMedia;
 
 /// Longest a source switch waits for the new source's first picture before
 /// it gives up and stays on the old source.
@@ -35,6 +36,10 @@ pub(super) struct Lane {
     pub(super) ident: SourceIdent,
     /// Why the source cannot be shown, found while decoding it.
     pub(super) error: Mutex<Option<String>>,
+    /// The layout (memory, format, size, interlacing) this source decodes
+    /// to, from its first decoded segment. Sources of different sizes may
+    /// take turns on one player: the output follows the lane shown.
+    pub(super) caps: Mutex<Option<gst::Caps>>,
     pub(super) created: Instant,
     /// The `client_ref` of the command that switched to it.
     pub(super) client_ref: Option<String>,
@@ -46,6 +51,15 @@ pub(super) struct Lane {
     /// another source for this angle. Not a queued clip's lane on the
     /// source shown.
     pub(super) announce: bool,
+    /// Whether the audio tracks beyond the limit were logged for this
+    /// source (once per source, not per segment).
+    pub(super) audio_discard_logged: AtomicBool,
+    /// Whether the tracks without a track pad were logged for this source
+    /// (once per source).
+    pub(super) extra_tracks_logged: AtomicBool,
+    /// Whether the fall back to pad order for the audio tracks was logged for
+    /// this source (once per source).
+    pub(super) audio_ids_logged: AtomicBool,
 }
 
 impl Lane {
@@ -70,10 +84,14 @@ impl Lane {
             uri,
             ident,
             error: Mutex::new(None),
+            caps: Mutex::new(None),
             created: Instant::now(),
             client_ref,
             item,
             announce,
+            audio_discard_logged: AtomicBool::new(false),
+            extra_tracks_logged: AtomicBool::new(false),
+            audio_ids_logged: AtomicBool::new(false),
         })
     }
 
@@ -98,6 +116,14 @@ impl Lane {
     pub(super) fn error(&self) -> Option<String> {
         lock(&self.error).clone().or_else(|| self.fetcher.error())
     }
+}
+
+/// What an offline preflight found out about a source at a clip's in point.
+pub(super) struct SourceFacts {
+    /// The layout (size, format, memory) its pictures decode to.
+    pub(super) caps: gst::Caps,
+    /// The audio tracks of the first segment; 0 when none or not asked for.
+    pub(super) audio_tracks: usize,
 }
 
 /// The source shown, and the one being switched to.
@@ -206,6 +232,8 @@ impl ReplayPlayer {
         }
         p.halt();
         self.stats.set_pending_source(None);
+        // Before the client hears of it: the state it reads then is settled.
+        self.timeline.drop_incoming(&self.stats, Some(&p.ident));
         warn!(
             "Replay {}: switch to {} given up, staying on {}: {}",
             self.block_id,
@@ -301,6 +329,93 @@ impl ReplayPlayer {
         }
     }
 
+    /// Offline: show the source `uri` (opened with `open`) from now on, once
+    /// its lane has the picture at group time `aim`, the in point of the clip
+    /// that plays from it. The same lane, decode and commit as a switch at
+    /// runtime, without a client to tell. `Err(None)` when the player stops;
+    /// `Err(Some(why))` when the source cannot be shown (a picture size the
+    /// output refuses, no picture in time): the export fails.
+    pub(super) fn open_clip_lane(
+        &self,
+        open: &OpenSource,
+        uri: &str,
+        aim: i64,
+    ) -> Result<(), Option<String>> {
+        let opened = open(uri).map_err(Some)?;
+        let lane = self.new_lane(opened, None, 0, false);
+        lane.fetcher.set_aim(Some(aim));
+        lock(&self.lanes).pending = Some(Arc::clone(&lane));
+        lane.spawn();
+        loop {
+            if !self.alive() {
+                lane.halt();
+                return Err(None);
+            }
+            match switch_ready(&lane, Some(aim)) {
+                Ok(true) => {
+                    self.commit(&lane);
+                    return Ok(());
+                }
+                Ok(false) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => {
+                    self.abandon(&lane, e.clone());
+                    return Err(Some(e));
+                }
+            }
+        }
+    }
+
+    /// Offline preflight: open the source `uri` as a lane at group time
+    /// `aim` (the in point of the first clip that plays from it), wait until
+    /// its first segment is decoded, and report what was found; the lane is
+    /// then dropped, never shown. With `want_audio` (the block has an audio
+    /// output) it also waits for the audio of that segment, so the number of
+    /// tracks is known. `Err(None)` when the player stops; `Err(Some(why))`
+    /// when the source cannot be played or gives no picture in time.
+    pub(super) fn preflight_source(
+        &self,
+        open: &OpenSource,
+        uri: &str,
+        aim: i64,
+        want_audio: bool,
+    ) -> Result<SourceFacts, Option<String>> {
+        let opened = open(uri).map_err(Some)?;
+        let lane = self.new_lane(opened, None, 0, false);
+        lane.fetcher.set_aim(Some(aim));
+        lock(&self.lanes).pending = Some(Arc::clone(&lane));
+        lane.spawn();
+        let result = loop {
+            if !self.alive() {
+                break Err(None);
+            }
+            // The layout is stored before a segment is refused for it, so a
+            // source of another size is seen here, not as an error.
+            let caps = lock(&lane.caps).clone();
+            if let Some(caps) = caps {
+                let audio_known = !want_audio
+                    || lane.error().is_some()
+                    || !lock(&lane.decoded).audio_done.is_empty();
+                if audio_known {
+                    break Ok(SourceFacts {
+                        caps,
+                        audio_tracks: lock(&lane.stats().audio_track_labels).len(),
+                    });
+                }
+            } else if let Err(e) = usable(&lane) {
+                break Err(Some(e));
+            }
+            if lane.created.elapsed() > SWITCH_TIMEOUT {
+                break Err(Some(format!(
+                    "no picture from the source within {} s",
+                    SWITCH_TIMEOUT.as_secs()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        self.drop_pending(&lane, "preflight done");
+        result
+    }
+
     /// Drop the pending lane `p` without showing it.
     fn drop_pending(&self, p: &Arc<Lane>, why: &str) {
         {
@@ -314,6 +429,7 @@ impl ReplayPlayer {
         if p.announce {
             self.stats.set_pending_source(None);
         }
+        self.timeline.drop_incoming(&self.stats, Some(&p.ident));
         debug!("Replay {}: prepared lane dropped: {}", self.block_id, why);
         self.lane_failed(p, why.to_string());
     }
@@ -321,14 +437,16 @@ impl ReplayPlayer {
     /// A lane for `source`, not started, reading into stats of its own (so
     /// the group sees the shown source's extent, grid and index until it is
     /// shown). The trim is the new source's (else the player's own).
-    fn new_lane(
+    pub(super) fn new_lane(
         &self,
         source: OpenedSource,
         client_ref: Option<String>,
         item: u64,
         announce: bool,
     ) -> Arc<Lane> {
-        let OpenedSource { index, uri, ident } = source;
+        let OpenedSource {
+            index, uri, ident, ..
+        } = source;
         let stats = Arc::new(PlayerStats::with_config(
             &self.block_id,
             PlayerConfig {
@@ -347,7 +465,9 @@ impl ReplayPlayer {
             stats,
             self.prefetch_s,
         );
-        Lane::new(fetcher, Some(uri), ident, client_ref, item, announce)
+        let lane = Lane::new(fetcher, Some(uri), ident, client_ref, item, announce);
+        self.note_lane(&lane);
+        lane
     }
 }
 
@@ -406,8 +526,14 @@ impl SourceControl for ReplayPlayer {
     }
 
     fn begin_switch(&self, source: OpenedSource, client_ref: Option<String>) {
-        let OpenedSource { index, uri, ident } = source;
+        let OpenedSource {
+            index,
+            uri,
+            ident,
+            media,
+        } = source;
         if !self.alive() || !self.started.load(Ordering::SeqCst) {
+            self.timeline.drop_incoming(&self.stats, None);
             self.timeline.source_failed(
                 &self.block_id,
                 ident.source,
@@ -419,11 +545,18 @@ impl SourceControl for ReplayPlayer {
         let (current, pending) = self.lanes();
         if pending.is_none() && current.uri.as_deref() == Some(uri.as_str()) {
             // Already shown: nothing to switch.
+            self.stats.set_incoming(None);
             self.timeline
                 .source_changed(&self.block_id, ident.source, client_ref);
             return;
         }
-        let lane = self.new_lane(OpenedSource { index, uri, ident }, client_ref, 0, true);
+        let source = OpenedSource {
+            index,
+            uri,
+            ident: ident.clone(),
+            media,
+        };
+        let lane = self.new_lane(source, client_ref, 0, true);
         info!(
             "Replay {}: switching from {} to {}",
             self.block_id,
@@ -433,6 +566,11 @@ impl SourceControl for ReplayPlayer {
         lane.spawn();
         let replaced = lock(&self.lanes).pending.replace(Arc::clone(&lane));
         self.stats.set_pending_source(lane.ident.source.clone());
+        // The latest switch says which media is on its way.
+        match media {
+            SourceMedia::Range(from, to) => self.stats.set_incoming(Some((ident, (from, to)))),
+            _ => self.timeline.drop_incoming(&self.stats, None),
+        }
         if let Some(old) = replaced {
             old.halt();
             if old.item != 0 {

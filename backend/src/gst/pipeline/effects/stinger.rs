@@ -25,6 +25,8 @@ use std::time::Instant;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_base as gst_base;
+use gstreamer_base::prelude::AggregatorExt;
 use gstreamer_controller::prelude::*;
 use gstreamer_controller::InterpolationMode;
 use strom_types::stinger::{StingerLayout, StingerVariant};
@@ -60,6 +62,10 @@ pub struct StingerTake {
     /// Spacing of the clip's frames, so the take knows which one is due at
     /// the cut point.
     pub clip_frame_ns: u64,
+    /// The graphic pad was raised ahead of the take
+    /// ([`PipelineManager::raise_stinger_fill`]), because the take's start
+    /// is only known once its source has started. It stays up until `end`.
+    pub fill_raised: bool,
 }
 
 /// Flows whose stinger programming fails once all its pad changes are made.
@@ -88,6 +94,27 @@ pub struct StingerProgramError {
     pub ftb_cancelled: bool,
 }
 
+impl StingerProgramError {
+    /// A failure before the take changed anything.
+    fn unchanged(error: PipelineError) -> Self {
+        Self {
+            error,
+            ftb_cancelled: false,
+        }
+    }
+}
+
+/// The mixer, pads and state one take programs.
+struct StingerTarget<'a> {
+    mixer: &'a gst::Element,
+    pads: StingerPads,
+    /// The outgoing source's pad.
+    a: gst::Pad,
+    /// The incoming source's pad.
+    b: gst::Pad,
+    state: Arc<overlay::VisionMixerOverlayState>,
+}
+
 /// The stinger pads of one mixer.
 pub struct StingerPads {
     pub fill: gst::Pad,
@@ -95,17 +122,63 @@ pub struct StingerPads {
     pub matte: Option<gst::Pad>,
 }
 
+/// How many of a pad's first margins a take keeps.
+const TRACED_MARGINS: usize = 6;
+
+/// What one stinger pad's probe saw, to tell why frames were counted late
+/// (#1838).
+#[derive(Default)]
+struct PadTrace {
+    /// Clip buffers seen.
+    buffers: AtomicU32,
+    /// Margins of the first of them (ns).
+    first_ns: [AtomicI64; TRACED_MARGINS],
+    /// Margin of the newest one (ns).
+    last_ns: AtomicI64,
+}
+
+impl PadTrace {
+    /// Atomics only: called from a buffer probe.
+    fn record(&self, margin_ns: i64) {
+        let n = self.buffers.fetch_add(1, Ordering::Relaxed) as usize;
+        if let Some(slot) = self.first_ns.get(n) {
+            slot.store(margin_ns, Ordering::Relaxed);
+        }
+        self.last_ns.store(margin_ns, Ordering::Relaxed);
+    }
+
+    fn describe(&self) -> String {
+        let buffers = self.buffers.load(Ordering::Acquire);
+        let first: Vec<i64> = self
+            .first_ns
+            .iter()
+            .take(buffers as usize)
+            .map(|m| m.load(Ordering::Relaxed) / 1_000_000)
+            .collect();
+        let last = (buffers > 0).then(|| self.last_ns.load(Ordering::Relaxed) / 1_000_000);
+        format!("{buffers} buffers, first margins {first:?} ms, last {last:?} ms")
+    }
+}
+
 /// Clip frames reaching the mixer during a take, counted by a probe on the
 /// graphic pad. Atomics only: the probe runs per buffer.
 pub struct StingerStats {
     start: u64,
     end: u64,
-    /// The mixer composites a frame up to this long after its timestamp.
+    /// The mixer waits for a frame until this long after its timestamp: its
+    /// whole latency, upstream's included.
     latency_ns: i64,
     /// Running time at `epoch`, so the probe can tell arrival time from an
     /// `Instant` instead of reading the clock.
     epoch: Instant,
     epoch_rt: i64,
+    /// Whether the running time was known; `epoch_rt` is 0 when it was not.
+    epoch_rt_known: bool,
+    /// How far the mixer's output was behind the running time when the take
+    /// was programmed (ns).
+    mixer_lag_ns: Option<i64>,
+    /// The graphic pad, then the matte pad.
+    traces: [PadTrace; 2],
     /// Classic: the clip timestamps `[lo, hi)` of the frame on air when the
     /// program changes beneath the graphic. `hi == 0` when nothing changes
     /// beneath it (the matte variants) or there is no graphic (a mask).
@@ -145,6 +218,30 @@ impl StingerWatch {
     pub fn worst_margin_ms(&self) -> Option<f64> {
         let v = self.stats.worst_margin_ns.load(Ordering::Acquire);
         (v != i64::MAX).then_some(v as f64 / 1e6)
+    }
+
+    /// What the lateness figures were measured from, for the log.
+    /// `lag_first_ns` and `lag_max_ns` are how far the mixer's output was
+    /// behind the running time while the take was waited out. Not for use
+    /// inside a probe.
+    pub fn timing(&self, lag_first_ns: Option<i64>, lag_max_ns: Option<i64>) -> String {
+        let s = &self.stats;
+        let ms = |ns: Option<i64>| ns.map(|ns| ns / 1_000_000);
+        format!(
+            "epoch_rt {} ms (known: {}), latency {} ms, take {}..{} ms, \
+             mixer behind running time: {:?} ms at the take, {:?} ms first and \
+             {:?} ms most while waiting; fill pad: {}; matte pad: {}",
+            s.epoch_rt / 1_000_000,
+            s.epoch_rt_known,
+            s.latency_ns / 1_000_000,
+            s.start / 1_000_000,
+            s.end / 1_000_000,
+            ms(s.mixer_lag_ns),
+            ms(lag_first_ns),
+            ms(lag_max_ns),
+            s.traces[0].describe(),
+            s.traces[1].describe(),
+        )
     }
 
     /// Classic: whether the graphic frame due at the cut point arrived in
@@ -287,6 +384,84 @@ impl PipelineManager {
             .map(|t| t.nseconds())
     }
 
+    /// What a take changes on the mixer, checked before it changes any of it.
+    fn stinger_target(
+        &self,
+        block_instance_id: &str,
+        take: &StingerTake,
+    ) -> Result<StingerTarget<'_>, PipelineError> {
+        let mixer = self.dist_mixer(block_instance_id)?;
+        let pads =
+            self.stinger_pads(block_instance_id)
+                .ok_or_else(|| PipelineError::InvalidProperty {
+                    element: block_instance_id.to_string(),
+                    property: strom_types::stinger::ENABLE_STINGER_PROPERTY.to_string(),
+                    reason: "this vision mixer has no stinger input".to_string(),
+                })?;
+        if take.plan.variant.uses_matte() && pads.matte.is_none() {
+            return Err(PipelineError::TransitionError(
+                "a matte stinger needs the GPU mixer".to_string(),
+            ));
+        }
+        let state =
+            overlay::get_overlay_state(&self.flow_id, block_instance_id).ok_or_else(|| {
+                PipelineError::ElementNotFound(format!("overlay state of {}", block_instance_id))
+            })?;
+        let pad = |idx: usize| {
+            mixer
+                .static_pad(&format!("sink_{}", idx))
+                .ok_or_else(|| PipelineError::PadNotFound {
+                    element: format!("{}:mixer", block_instance_id),
+                    pad: format!("sink_{}", idx),
+                })
+        };
+        Ok(StingerTarget {
+            mixer,
+            a: pad(take.from_input)?,
+            b: pad(take.to_input)?,
+            pads,
+            state,
+        })
+    }
+
+    /// Stage a take and raise its graphic pad before its start is known. For
+    /// a source that starts on a trigger and only then says when it started;
+    /// `program_stinger` with `fill_raised` programs the rest from that. The
+    /// source must be transparent until it starts. Returns whether this
+    /// cancelled a fade-to-black.
+    ///
+    /// A failure part way through aborts the take, as `program_stinger` does.
+    pub fn raise_stinger_fill(
+        &self,
+        block_instance_id: &str,
+        take: &StingerTake,
+    ) -> Result<bool, StingerProgramError> {
+        let t = self
+            .stinger_target(block_instance_id, take)
+            .map_err(StingerProgramError::unchanged)?;
+        let ftb_cancelled = t
+            .state
+            .ftb_active
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
+        match self.stage_stinger_pads(block_instance_id, take, &t) {
+            Ok(()) => {
+                crate::gst::control_bindings::wipe_control_bindings(
+                    t.pads.fill.upcast_ref(),
+                    &["alpha"],
+                );
+                t.pads.fill.set_property("alpha", 1.0f64);
+                Ok(ftb_cancelled)
+            }
+            Err(error) => {
+                self.abort_stinger(block_instance_id, take);
+                Err(StingerProgramError {
+                    error,
+                    ftb_cancelled,
+                })
+            }
+        }
+    }
+
     /// Program a whole stinger take, and start counting the clip's frames.
     /// Also returns whether it cancelled a fade-to-black, as any take does.
     ///
@@ -298,47 +473,22 @@ impl PipelineManager {
         block_instance_id: &str,
         take: &StingerTake,
     ) -> Result<(StingerWatch, bool), StingerProgramError> {
-        let unchanged = |error| StingerProgramError {
-            error,
-            ftb_cancelled: false,
+        let t = self
+            .stinger_target(block_instance_id, take)
+            .map_err(StingerProgramError::unchanged)?;
+        // A raised graphic pad was staged by `raise_stinger_fill`, which also
+        // ended any fade-to-black, and the source may already be on it:
+        // staging again would drop it.
+        let ftb_cancelled = !take.fill_raised
+            && t.state
+                .ftb_active
+                .swap(false, std::sync::atomic::Ordering::Relaxed);
+        let staged = if take.fill_raised {
+            Ok(())
+        } else {
+            self.stage_stinger_pads(block_instance_id, take, &t)
         };
-        let mixer = self.dist_mixer(block_instance_id).map_err(unchanged)?;
-        let pads = self
-            .stinger_pads(block_instance_id)
-            .ok_or_else(|| PipelineError::InvalidProperty {
-                element: block_instance_id.to_string(),
-                property: strom_types::stinger::ENABLE_STINGER_PROPERTY.to_string(),
-                reason: "this vision mixer has no stinger input".to_string(),
-            })
-            .map_err(unchanged)?;
-        if take.plan.variant.uses_matte() && pads.matte.is_none() {
-            return Err(unchanged(PipelineError::TransitionError(
-                "a matte stinger needs the GPU mixer".to_string(),
-            )));
-        }
-        let state = overlay::get_overlay_state(&self.flow_id, block_instance_id)
-            .ok_or_else(|| {
-                PipelineError::ElementNotFound(format!("overlay state of {}", block_instance_id))
-            })
-            .map_err(unchanged)?;
-        let pad = |idx: usize| {
-            mixer
-                .static_pad(&format!("sink_{}", idx))
-                .ok_or_else(|| PipelineError::PadNotFound {
-                    element: format!("{}:mixer", block_instance_id),
-                    pad: format!("sink_{}", idx),
-                })
-        };
-        let a = pad(take.from_input).map_err(unchanged)?;
-        let b = pad(take.to_input).map_err(unchanged)?;
-
-        // Start from the resting state of a classic take: A alone on air,
-        // the stinger pads down, no shader take left running. That also
-        // ends a fade-to-black.
-        let ftb_cancelled = state
-            .ftb_active
-            .swap(false, std::sync::atomic::Ordering::Relaxed);
-        match self.program_stinger_pads(block_instance_id, take, mixer, &pads, &a, &b, &state) {
+        match staged.and_then(|()| self.program_stinger_pads(block_instance_id, take, &t)) {
             Ok(watch) => Ok((watch, ftb_cancelled)),
             Err(error) => {
                 self.abort_stinger(block_instance_id, take);
@@ -350,27 +500,29 @@ impl PipelineManager {
         }
     }
 
-    /// The pad changes of [`Self::program_stinger`], from the resting state
-    /// on. Any of them may have run when this fails.
-    #[allow(clippy::too_many_arguments)]
-    fn program_stinger_pads(
+    /// Put the mixer in a take's resting state, A alone on air and the
+    /// stinger pads down, and set the graphic pad up for the take's clip.
+    /// Any of it may have run when this fails.
+    fn stage_stinger_pads(
         &self,
         block_instance_id: &str,
         take: &StingerTake,
-        mixer: &gst::Element,
-        pads: &StingerPads,
-        a: &gst::Pad,
-        b: &gst::Pad,
-        state: &overlay::VisionMixerOverlayState,
-    ) -> Result<StingerWatch, PipelineError> {
-        let variant = take.plan.variant;
+        t: &StingerTarget<'_>,
+    ) -> Result<(), PipelineError> {
+        let StingerTarget {
+            mixer,
+            pads,
+            b,
+            state,
+            ..
+        } = t;
         let gpu = pads.matte.is_some();
         self.reset_take_fx(block_instance_id);
         let (cw, ch) = self.dist_canvas_size(block_instance_id);
         self.reset_classic_take_pads(
             block_instance_id,
             mixer,
-            Some(state),
+            Some(state.as_ref()),
             Some(take.from_input),
             state.num_inputs,
             cw,
@@ -427,6 +579,21 @@ impl PipelineManager {
             }
         }
         pads.fill.set_property("zorder", DIST_STINGER_FILL_ZORDER);
+        Ok(())
+    }
+
+    /// The keyframes of [`Self::program_stinger`], from a staged take on.
+    /// Any of them may have run when this fails.
+    fn program_stinger_pads(
+        &self,
+        block_instance_id: &str,
+        take: &StingerTake,
+        t: &StingerTarget<'_>,
+    ) -> Result<StingerWatch, PipelineError> {
+        let StingerTarget {
+            mixer, pads, a, b, ..
+        } = t;
+        let variant = take.plan.variant;
         // A step key sits half a frame before the output frame it acts on.
         // The mixer stamps its frames from a rounded origin, so a frame's
         // timestamp can be a nanosecond either side of the grid's: a key
@@ -437,6 +604,8 @@ impl PipelineManager {
         let has_graphic = take.plan.layout != StingerLayout::MaskOnly;
         let fill_keys: &[(u64, f64)] = if !has_graphic {
             &[(0, 0.0)]
+        } else if take.fill_raised {
+            &[(0, 1.0), (step(take.end), 0.0)]
         } else {
             &[(0, 0.0), (step(take.start), 1.0), (step(take.end), 0.0)]
         };
@@ -545,10 +714,13 @@ impl PipelineManager {
         }
 
         // Count the clip's frames as they reach the graphic pad.
+        // The mixer's deadline is the upstream minimum latency plus its own
+        // `latency` property; the property alone counts frames late that the
+        // mixer is still waiting for (#1858).
         let latency_ns = mixer
-            .find_property("latency")
-            .map(|_| mixer.property::<u64>("latency") as i64)
-            .unwrap_or(0);
+            .downcast_ref::<gst_base::Aggregator>()
+            .and_then(|a| a.latency())
+            .map_or(0, |l| l.nseconds() as i64);
         // The clip frame on air at the cut's output frame is the newest that
         // starts before that output frame ends.
         let (cut_frame_lo, cut_frame_hi) = if variant == StingerVariant::Classic && has_graphic {
@@ -557,12 +729,20 @@ impl PipelineManager {
         } else {
             (0, 0)
         };
+        let epoch = Instant::now();
+        let running_time = self.running_time_ns();
+        let mixer_lag_ns = running_time
+            .zip(self.mixer_position_ns(block_instance_id))
+            .map(|(now, position)| now as i64 - position as i64);
         let stats = Arc::new(StingerStats {
             start: take.start,
             end: take.end,
             latency_ns,
-            epoch: Instant::now(),
-            epoch_rt: self.running_time_ns().unwrap_or(0) as i64,
+            epoch,
+            epoch_rt: running_time.unwrap_or(0) as i64,
+            epoch_rt_known: running_time.is_some(),
+            mixer_lag_ns,
+            traces: Default::default(),
             cut_frame_lo,
             cut_frame_hi,
             arrived: AtomicU32::new(0),
@@ -592,6 +772,7 @@ impl PipelineManager {
                 let arrival = counted.epoch_rt + counted.epoch.elapsed().as_nanos() as i64;
                 let margin = pts as i64 + counted.latency_ns - arrival;
                 let on_time = margin >= 0;
+                counted.traces[usize::from(!counts_frames)].record(margin);
                 if counts_frames {
                     if on_time {
                         counted.arrived.fetch_add(1, Ordering::Relaxed);

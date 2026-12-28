@@ -385,3 +385,15 @@ fn block_refuses_encoded_video_with_an_element_error() {
     assert!(error.contains("video/x-h264"), "{error}");
     assert!(error.contains("not raw video"), "{error}");
 }
+
+#[test]
+fn block_always_declares_absolute_timestamps() {
+    assert!(ReferenceTimestampBuilder.uses_absolute_timestamps(&HashMap::new()));
+    let mut props = HashMap::new();
+    props.insert("burn_in".to_string(), PropertyValue::Bool(true));
+    props.insert(
+        "timescale".to_string(),
+        PropertyValue::String("tai".to_string()),
+    );
+    assert!(ReferenceTimestampBuilder.uses_absolute_timestamps(&props));
+}

@@ -32,8 +32,10 @@ const QUIET: Duration = Duration::from_millis(500);
 const GAP_MARGIN: gst::ClockTime = gst::ClockTime::from_mseconds(300);
 
 /// How long a lag measurement counts. The lag is the smallest measured over
-/// the last one to two windows: a measurement can only come out too high (a
-/// reordered frame, a moment of backpressure), never too low.
+/// the last one to two windows: a measurement comes out too high on a
+/// reordered frame or a moment of backpressure. A lag that really grew is
+/// underestimated until the windows pass, so a GAP never reaches past a buffer
+/// that is still arriving (see `Track::fill_gap`).
 const LAG_WINDOW: Duration = Duration::from_secs(5);
 
 /// The most lag a GAP makes room for. A GAP held back further would keep the
@@ -65,6 +67,15 @@ impl TrackKind {
     }
 }
 
+/// A GAP worked out from where a track stands, not yet sent.
+struct PlannedGap {
+    /// Where the GAP starts and ends, in segment time (ns).
+    start: u64,
+    position: u64,
+    /// The `segment_generation` they were worked out in.
+    generation: u64,
+}
+
 /// One track of the recording, shared by its probes and the keepalive thread.
 pub struct Track {
     pub label: String,
@@ -93,6 +104,9 @@ pub struct Track {
     wait_keyframe: AtomicBool,
     /// The queue's input segment, from its sink pad's segment events.
     segment: Mutex<Option<gst::FormattedSegment<gst::ClockTime>>>,
+    /// How often the mapping of `segment` has changed. Read and written only
+    /// with `segment` locked.
+    segment_generation: AtomicU64,
 }
 
 impl Track {
@@ -118,6 +132,7 @@ impl Track {
             gap_until_ns: AtomicU64::new(0),
             wait_keyframe: AtomicBool::new(false),
             segment: Mutex::new(None),
+            segment_generation: AtomicU64::new(0),
         })
     }
 
@@ -183,7 +198,9 @@ impl Track {
     }
 
     /// Take the track out of the recording: the muxer stops waiting for it and
-    /// its input drops what it is sent.
+    /// its input drops what it is sent. Only for a track the muxer has had
+    /// nothing from. Once `isofmp4mux` has started, it goes on waiting for a
+    /// released pad and writes nothing more; use [`Track::end_in_muxer`].
     pub fn release_from_muxer(&self, mux: &gst::Element) {
         self.retire();
         let Some(pad) = self
@@ -201,7 +218,27 @@ impl Track {
         mux.release_request_pad(&pad);
     }
 
-    /// The input's drop probe and the queue's position probes.
+    /// Take a track that has been recorded out of the recording: its input
+    /// drops what it is sent, and EOS ends its stream in the muxer, which keeps
+    /// the pad and writes the other tracks on. The EOS goes in at the queue,
+    /// behind what the track has already delivered.
+    pub fn end_in_muxer(&self) {
+        self.retire();
+        if !self.is_connected() {
+            return;
+        }
+        let Some(queue_sink) = self.queue.upgrade().and_then(|q| q.static_pad("sink")) else {
+            return;
+        };
+        if !queue_sink.send_event(gst::event::Eos::new()) {
+            warn!(
+                "Live Recorder: {} refused the EOS that would end its track — the recording may stall",
+                self.label
+            );
+        }
+    }
+
+    /// The input's drop and caps-query probes, and the queue's position probes.
     pub fn install_probes(self: &Arc<Self>) {
         if let Some(input_sink) = self.input.upgrade().and_then(|i| i.static_pad("sink")) {
             // Without it, a retired track's branch would answer upstream with
@@ -224,6 +261,32 @@ impl Track {
                     }
                 },
             );
+
+            // Answer caps queries here, as the input did before its parser was
+            // linked: any caps, and what cannot be recorded is refused with a
+            // message when its caps arrive. Passed on, a query reaches the
+            // muxer, which once it has caps answers with exactly those, including
+            // fields the encoder added itself (vtenc's chroma-site). The encoder
+            // then refuses its own input caps, and a converter in front of it that
+            // cannot renegotiate fails with not-negotiated, which stops the source.
+            input_sink.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_pad, info| match info
+                .query_mut()
+                .map(|q| q.view_mut())
+            {
+                Some(gst::QueryViewMut::Caps(q)) => {
+                    let caps = q.filter_owned().unwrap_or_else(gst::Caps::new_any);
+                    q.set_result(&caps);
+                    gst::PadProbeReturn::Handled
+                }
+                // The same for ACCEPT_CAPS: the parser behind the input refuses a
+                // codec it was not built for before its caps event arrives, which
+                // would stop the source with not-negotiated (#931).
+                Some(gst::QueryViewMut::AcceptCaps(q)) => {
+                    q.set_result(true);
+                    gst::PadProbeReturn::Handled
+                }
+                _ => gst::PadProbeReturn::Ok,
+            });
         }
 
         let Some(queue_sink) = self.queue.upgrade().and_then(|q| q.static_pad("sink")) else {
@@ -257,6 +320,8 @@ impl Track {
                             track.last_end_ns.store(NONE, Ordering::Relaxed);
                             track.gap_until_ns.store(0, Ordering::Relaxed);
                             track.last_seen_ts_ns.store(NONE, Ordering::Relaxed);
+                            // And a GAP planned in them must not be sent.
+                            track.segment_generation.fetch_add(1, Ordering::Relaxed);
                         }
                         *current = Some(segment.clone());
                     }
@@ -370,30 +435,67 @@ impl Track {
             && seen_ts < self.gap_until_ns.load(Ordering::Relaxed)
     }
 
+    /// DTS (else PTS) of the last buffer to arrive, if one arrived within
+    /// [`QUIET`] of `now_ms`.
+    fn arriving_ts(&self, now_ms: u64) -> Option<u64> {
+        let seen_ms = self.last_seen_ms.load(Ordering::Acquire);
+        if seen_ms == 0 || now_ms.saturating_sub(seen_ms) >= QUIET.as_millis() as u64 {
+            return None;
+        }
+        let ts = self.last_seen_ts_ns.load(Ordering::Relaxed);
+        (ts != NONE).then_some(ts)
+    }
+
     /// Send a GAP from where the track stands to where its data would be by
     /// `running_time`: less its `lag` and the margin. Returns whether one went
     /// out.
     fn fill_gap(&self, running_time: gst::ClockTime, lag: gst::ClockTime) -> bool {
-        let Some(target) = running_time.checked_sub(GAP_MARGIN + lag) else {
-            return false;
+        self.plan_gap(running_time, lag)
+            .is_some_and(|gap| self.send_gap(gap))
+    }
+
+    /// The GAP [`Track::fill_gap`] would send, if any.
+    fn plan_gap(&self, running_time: gst::ClockTime, lag: gst::ClockTime) -> Option<PlannedGap> {
+        let target = running_time.checked_sub(GAP_MARGIN + lag)?;
+        let (segment, generation) = {
+            let segment = self.segment.lock().unwrap();
+            let generation = self.segment_generation.load(Ordering::Relaxed);
+            (segment.clone()?, generation)
         };
-        let Some(position) = self
-            .segment()
-            .and_then(|s| s.position_from_running_time(target))
-        else {
-            return false;
-        };
+        let position = segment.position_from_running_time(target)?;
         let last_end = self.last_end_ns.load(Ordering::Relaxed);
         let gap_until = self.gap_until_ns.load(Ordering::Relaxed);
         let start = match (last_end, gap_until) {
-            (NONE, 0) => return false,
+            (NONE, 0) => return None,
             (NONE, g) => g,
             (e, g) => e.max(g),
         };
-        let position = position.nseconds();
-        if position <= start {
-            return false;
+        let mut position = position.nseconds();
+        // Buffers are still arriving, only dropped while the video waits for a
+        // keyframe. Their time is not empty: a GAP past them would drop the
+        // keyframe too, and every frame after it until the lag estimate caught
+        // up with a lag that grew.
+        if let Some(arriving) = self.arriving_ts(self.epoch.elapsed().as_millis() as u64) {
+            position = position.min(arriving);
         }
+        if position <= start {
+            return None;
+        }
+        Some(PlannedGap {
+            start,
+            position,
+            generation,
+        })
+    }
+
+    /// Send a planned GAP, unless the segment has changed since it was
+    /// planned. Returns whether it went out.
+    fn send_gap(&self, planned: PlannedGap) -> bool {
+        let PlannedGap {
+            start,
+            position,
+            generation,
+        } = planned;
         let Some(queue) = self.queue.upgrade() else {
             return false;
         };
@@ -410,7 +512,17 @@ impl Track {
         let gap = gst::event::Gap::builder(gst::ClockTime::from_nseconds(start))
             .duration(gst::ClockTime::from_nseconds(position - start))
             .build();
-        self.gap_until_ns.store(position, Ordering::Relaxed);
+        {
+            // The segment probe resets `gap_until_ns` under this lock, so a
+            // position in the old segment's time cannot be stored after it
+            // (#1447). Not held for the send: the probe takes it with the pad's
+            // stream lock held, which the send waits for.
+            let _segment = self.segment.lock().unwrap();
+            if self.segment_generation.load(Ordering::Relaxed) != generation {
+                return false;
+            }
+            self.gap_until_ns.store(position, Ordering::Relaxed);
+        }
         queue_sink.send_event(gap)
     }
 }
@@ -576,5 +688,97 @@ fn run(block_id: &str, mux: gst::glib::WeakRef<gst::Element>, tracks: &[Arc<Trac
                 *reported = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A video track on a running `queue`, with its probes, in a segment that
+    /// starts at running time 0 and with data up to 2 s.
+    fn video_track() -> (gst::Pipeline, gst::Pad, Arc<Track>) {
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let input = gst::ElementFactory::make("identity").build().unwrap();
+        let queue = gst::ElementFactory::make("queue").build().unwrap();
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("async", false)
+            .property("sync", false)
+            .build()
+            .unwrap();
+        pipeline.add_many([&input, &queue, &sink]).unwrap();
+        queue.link(&sink).unwrap();
+        let track = Track::new("video".into(), TrackKind::Video, &input, &queue);
+        track.install_probes();
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let pad = queue.static_pad("sink").unwrap();
+        assert!(pad.send_event(gst::event::StreamStart::new("video")));
+        send_segment(&pad, gst::ClockTime::ZERO);
+        // Set rather than pushed: a buffer still in the queue would hold the
+        // GAP back, and whether it has left is up to the queue's thread.
+        track.last_end_ns.store(
+            gst::ClockTime::from_seconds(2).nseconds(),
+            Ordering::Relaxed,
+        );
+        (pipeline, pad, track)
+    }
+
+    fn send_segment(pad: &gst::Pad, base: gst::ClockTime) {
+        let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
+        segment.set_base(base);
+        assert!(pad.send_event(gst::event::Segment::new(&segment)));
+    }
+
+    /// The keepalive thread works a GAP out, the source restarts its timestamps
+    /// under a new segment, and only then does the thread go on (#1447).
+    #[test]
+    fn a_gap_from_the_old_segment_does_not_outlive_a_new_one() {
+        let (pipeline, pad, track) = video_track();
+        let now = gst::ClockTime::from_seconds(4);
+        let planned = track
+            .plan_gap(now, gst::ClockTime::ZERO)
+            .expect("a GAP for the quiet video");
+
+        send_segment(&pad, now);
+        let sent = track.send_gap(planned);
+
+        assert_eq!(
+            track.gap_until_ns.load(Ordering::Relaxed),
+            0,
+            "a position in the old segment survived the new one"
+        );
+        let mut buffer = gst::Buffer::new();
+        let b = buffer.get_mut().unwrap();
+        b.set_pts(gst::ClockTime::ZERO);
+        b.set_duration(gst::ClockTime::from_mseconds(33));
+        pad.chain(buffer).unwrap();
+        assert_eq!(
+            track.last_end_ns.load(Ordering::Relaxed),
+            gst::ClockTime::from_mseconds(33).nseconds(),
+            "the restarted video was dropped"
+        );
+        assert!(!sent, "a GAP from the old segment was sent");
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    /// A segment that maps timestamps as the one before does, as a sticky event
+    /// sent again, leaves a planned GAP good.
+    #[test]
+    fn a_gap_is_sent_when_the_segment_keeps_its_mapping() {
+        let (pipeline, pad, track) = video_track();
+        let planned = track
+            .plan_gap(gst::ClockTime::from_seconds(4), gst::ClockTime::ZERO)
+            .expect("a GAP for the quiet video");
+
+        send_segment(&pad, gst::ClockTime::ZERO);
+
+        assert!(track.send_gap(planned));
+        assert_eq!(
+            track.gap_until_ns.load(Ordering::Relaxed),
+            (gst::ClockTime::from_seconds(4) - GAP_MARGIN).nseconds()
+        );
+        pipeline.set_state(gst::State::Null).unwrap();
     }
 }

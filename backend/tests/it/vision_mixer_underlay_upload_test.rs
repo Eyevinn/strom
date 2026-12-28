@@ -285,22 +285,31 @@ fn underlay_pads(manager: &PipelineManager, block_id: &str) -> Vec<gstreamer::Pa
         .collect()
 }
 
-/// Underlay pads holding a frame. The mixers prepare (map) every pad that
-/// holds one on every output frame — `glmixer` maps it for GL even when the
-/// pad is fully transparent — and skip a pad that holds none.
+/// Whether a mixer sink pad holds a frame. The mixers prepare (map) every
+/// pad that holds one on every output frame — `glmixer` maps it for GL even
+/// when the pad is fully transparent — and skip a pad that holds none.
+fn holds_a_frame(pad: &gstreamer::Pad) -> bool {
+    // SAFETY: every pad here is a sink pad of a videoaggregator
+    // (glvideomixerelement or compositor), so a GstVideoAggregatorPad; the
+    // call only reads it under its lock.
+    unsafe {
+        gstreamer_video::ffi::gst_video_aggregator_pad_has_current_buffer(
+            pad.as_ptr() as *mut gstreamer_video::ffi::GstVideoAggregatorPad
+        ) != 0
+    }
+}
+
 fn underlay_pads_holding_a_frame(pads: &[gstreamer::Pad]) -> usize {
+    pads.iter().filter(|pad| holds_a_frame(pad)).count()
+}
+
+/// The underlay sources whose mixer pad holds a frame, for the log.
+fn underlays_holding_a_frame(pads: &[gstreamer::Pad]) -> Vec<String> {
     pads.iter()
-        .filter(|pad| {
-            // SAFETY: every pad here is a sink pad of a videoaggregator
-            // (glvideomixerelement or compositor), so a
-            // GstVideoAggregatorPad; the call only reads it under its lock.
-            unsafe {
-                gstreamer_video::ffi::gst_video_aggregator_pad_has_current_buffer(
-                    pad.as_ptr() as *mut gstreamer_video::ffi::GstVideoAggregatorPad
-                ) != 0
-            }
-        })
-        .count()
+        .filter(|pad| holds_a_frame(pad))
+        .filter_map(|pad| pad.peer()?.parent_element())
+        .map(|e| e.name().to_string())
+        .collect()
 }
 
 /// Pull PGM frames for `window` and return the underlay pads holding a frame
@@ -351,12 +360,6 @@ fn wait_for_border(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(gl)]
 async fn static_underlays_are_not_reuploaded_gpu() {
-    if common::skip_known_ci_failure(
-        &["linux"],
-        "the GPU underlay checks fail now and then on the Linux runner",
-    ) {
-        return;
-    }
     if !common::gl_available(GL_ELEMENTS) {
         return;
     }
@@ -383,6 +386,7 @@ async fn borders_keep_up_with_a_mixer_behind_the_clock_gpu() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn static_underlays_are_not_repushed_cpu() {
     common::require_elements(&["compositor", "videotestsrc"]);
     // The CPU mixer's converters ask for the detected GPU mode, which
@@ -454,12 +458,20 @@ fn run(block_id: &str, backend: &str, mixer_frame_delay: Option<Duration>) {
     // real time (software or virtualized GL on a CI runner) takes seconds of
     // wall-clock time to get there, so wait for it. A pad that keeps its frame
     // never gets there and fails below.
-    let settle_deadline = Instant::now() + Duration::from_secs(10);
+    let settle_started = Instant::now();
+    let settle_deadline = settle_started + Duration::from_secs(10);
     while underlay_pads_holding_a_frame(&pads) > 0 && Instant::now() < settle_deadline {
         pull(&appsink);
     }
+    let settled_in = settle_started.elapsed();
     let maps_off = underlay_maps_per_sec(&appsink, &pads, Duration::from_secs(1));
-    eprintln!("{backend}: borders off: underlay frame maps {maps_off:.0}/s");
+    // Which pads, and whether the wait above timed out: the borders-off
+    // assert below failed on Linux CI with only the rate to go on (#1788).
+    eprintln!(
+        "{backend}: borders off: underlay frame maps {maps_off:.0}/s, waited {} ms for the start-up frames, holding after the window: {:?}",
+        settled_in.as_millis(),
+        underlays_holding_a_frame(&pads),
+    );
 
     // Bordered zone on PGM.
     manager
@@ -478,7 +490,7 @@ fn run(block_id: &str, backend: &str, mixer_frame_delay: Option<Duration>) {
     // frame and the configuration gave it the zone's color.
     std::thread::sleep(Duration::from_millis(1000));
     manager
-        .trigger_transition(block_id, 0, 0, "cut", 0)
+        .trigger_transition(block_id, Some(0), Some(0), "cut", 0)
         .expect("take the PiP");
     // The first PGM frame showing the PiP (blue background) already shows
     // the border. Had the border's frame only been pushed on the cut, it
@@ -543,22 +555,27 @@ fn run(block_id: &str, backend: &str, mixer_frame_delay: Option<Duration>) {
         held_on, 3,
         "{held_on} underlay pads hold a frame with one bordered source"
     );
+    // An unchanged underlay is not uploaded again. Streaming at 5 fps
+    // would be 5 per underlay per second here. Checked before the frame
+    // rate, so a slow runner still reports the upload result (#1490).
+    assert_eq!(
+        window_uploads, 0,
+        "static underlays pushed {window_uploads} frames in {elapsed:.2}s"
+    );
     // Frames keep coming (a loose bound: CI GL is slow, and slower still with
-    // the mixer held on purpose).
+    // the mixer held on purpose). The macOS runner's software GL measured
+    // 9.7 fps (29 frames in 3 s) against 10, with every other check passing
+    // (#1490), so macOS gets half the floor: still far above a stall.
     let min_fps = if mixer_frame_delay.is_some() {
         3.0
+    } else if cfg!(target_os = "macos") {
+        5.0
     } else {
         10.0
     };
     assert!(
         frames as f64 / elapsed > min_fps,
         "PGM stalled: {frames} frames in {elapsed:.2}s"
-    );
-    // An unchanged underlay is not uploaded again. Streaming at 5 fps
-    // would be 5 per underlay per second here.
-    assert_eq!(
-        window_uploads, 0,
-        "static underlays pushed {window_uploads} frames in {elapsed:.2}s"
     );
 
     // A border colour change still reaches PGM.
@@ -582,11 +599,11 @@ fn run(block_id: &str, backend: &str, mixer_frame_delay: Option<Duration>) {
     // Take away from the PiP (the border goes) and fade back to it (the
     // border returns in its new colour).
     manager
-        .trigger_transition(block_id, 0, 0, "cut", 0)
+        .trigger_transition(block_id, Some(0), Some(0), "cut", 0)
         .expect("take the input");
     wait_for_border(&appsink, "the zone border gone", is_black);
     manager
-        .trigger_transition(block_id, 0, 0, "fade", 300)
+        .trigger_transition(block_id, Some(0), Some(0), "fade", 300)
         .expect("take the PiP back");
     let frames_until_back = wait_for_border(&appsink, "the green zone border back", is_green);
     eprintln!("{backend}: border back after a 300 ms fade: {frames_until_back} PGM frame(s)");

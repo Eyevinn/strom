@@ -6,9 +6,30 @@
 
 use super::super::source::SourceIndex;
 use super::stats::SourceIdent;
-use super::{CommandError, PlayerStats, ReplayTimeline, TimeDomain, TimeSource};
+use super::{
+    group_bounds, lock, Anchor, Bounds, CommandError, PlayerStats, ReplayTimeline, TimeDomain,
+    TimeSource, START_ANCHOR,
+};
 use std::sync::Arc;
+use std::time::Duration;
 use strom_types::replay::{ReplayCause, ReplayEventKind};
+use tracing::warn;
+
+/// Longest a `cue {source}` or `cue_next {source}` waits for the store to say
+/// what media the source has.
+const SOURCE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The media a source opened for a switch has, source time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SourceMedia {
+    /// Not read: a command's range is checked against the group's.
+    #[default]
+    Unread,
+    /// The source has none.
+    Empty,
+    /// From the start of its first segment to the end of its last.
+    Range(i64, i64),
+}
 
 /// A source opened for a switch, not yet used.
 #[derive(Clone)]
@@ -18,6 +39,8 @@ pub struct OpenedSource {
     /// a switch to the source already shown.
     pub uri: String,
     pub ident: SourceIdent,
+    /// Its media, once read (see [`Switch::read_media`]).
+    pub media: SourceMedia,
 }
 
 /// What a player offers for a source switch.
@@ -51,8 +74,40 @@ impl Switch {
 
     /// The angle and the source, for a switch that waits for its clip in
     /// the queue (the player starts it, see `cue_next`).
-    pub fn into_parts(self) -> (String, OpenedSource) {
-        (self.block, self.source)
+    pub fn parts(&self) -> (String, OpenedSource) {
+        (self.block.clone(), self.source.clone())
+    }
+
+    /// Read from the source's index what media it has. A store that cannot
+    /// be read refuses the command.
+    pub async fn read_media(&mut self) -> Result<(), CommandError> {
+        let index = &self.source.index;
+        let read = tokio::time::timeout(SOURCE_READ_TIMEOUT, async {
+            tokio::try_join!(index.first(), index.last())
+        })
+        .await;
+        let (first, last) = match read {
+            Ok(Ok(ends)) => ends,
+            Ok(Err(e)) => {
+                warn!(
+                    "Replay: reading the media of the source to switch to failed: {:#}",
+                    e
+                );
+                return Err(CommandError::Invalid(
+                    "source: cannot read its media".into(),
+                ));
+            }
+            Err(_) => {
+                return Err(CommandError::Invalid(
+                    "source: no answer from the store about its media".into(),
+                ))
+            }
+        };
+        self.source.media = match (first, last) {
+            (Some(f), Some(l)) if l.end_ns > f.start_ns => SourceMedia::Range(f.start_ns, l.end_ns),
+            _ => SourceMedia::Empty,
+        };
+        Ok(())
     }
 }
 
@@ -116,6 +171,127 @@ impl ReplayTimeline {
         }))
     }
 
+    /// The range a `cue` or `cue_next` of `[start, end)` applies in, or
+    /// `None` when it is wholly outside the media. With a source whose media
+    /// was read, the range must reach into that media, and the group's range
+    /// is the one with the angle's extent replaced by it. Else the group's
+    /// range now, `b`.
+    pub(super) fn range_bounds(
+        &self,
+        switch: Option<&Switch>,
+        start: i64,
+        end: i64,
+        b: Bounds,
+    ) -> Option<Bounds> {
+        let within = |s: i64, e: i64| start < e && end > s;
+        let target = switch.and_then(|s| match s.source.media {
+            SourceMedia::Unread => None,
+            media => Some((s, media)),
+        });
+        let Some((s, media)) = target else {
+            return within(b.start, b.end).then_some(b);
+        };
+        let SourceMedia::Range(from, to) = media else {
+            return None;
+        };
+        let mut extents = Vec::new();
+        for p in self.players() {
+            if p.block_id == s.block {
+                let (from, to) = p.group_extent_of(&s.source.ident, (from, to));
+                if !within(from, to) {
+                    return None;
+                }
+                extents.push((from, to));
+            } else {
+                extents.extend(p.shown_extent());
+            }
+        }
+        group_bounds(&extents)
+    }
+
+    /// Angle `block` is about to move to `source`: count its media in the
+    /// group's range from now on, so the cursor can be put there before the
+    /// player shows it. `clip`: a queued clip brings it, so it counts no
+    /// longer than that clip plays.
+    pub(super) fn expect_source(&self, block: &str, source: &OpenedSource, clip: bool) {
+        let SourceMedia::Range(from, to) = source.media else {
+            return;
+        };
+        if let Some(p) = self.players().into_iter().find(|p| p.block_id == block) {
+            if clip {
+                p.set_clip_incoming(source.ident.clone(), (from, to));
+            } else {
+                p.set_incoming(Some((source.ident.clone(), (from, to))));
+            }
+        }
+    }
+
+    /// Switch `switch` passed its command, which is being applied.
+    pub(super) fn expect_switch(&self, switch: &Switch) {
+        self.expect_source(&switch.block, &switch.source, false);
+    }
+
+    /// The angle of `stats` will not move to the source it was expected to
+    /// (only `only`, when given): the group's range is the shown media again.
+    /// A cue that lay in that source's media alone is dropped, the queue with
+    /// it, and the cursor holds, paused, inside the media.
+    pub fn drop_incoming(&self, stats: &PlayerStats, only: Option<&SourceIdent>) {
+        self.at_now(|now| {
+            let mut a = lock(&self.anchor);
+            let Some((from, to)) = stats.take_incoming(only) else {
+                return;
+            };
+            let (Some(r), Some(b)) = (a.region, self.extent_bounds()) else {
+                return;
+            };
+            let in_media = r.start < b.end && r.end > b.start;
+            if in_media || !(r.start < to && r.end > from) {
+                return;
+            }
+            let tai = a.tai.unwrap_or(b.start).clamp(b.start, b.end - 1);
+            *a = Anchor {
+                rt: now,
+                tai: Some(tai),
+                ..START_ANCHOR
+            };
+            *lock(&self.cue_ref) = None;
+            lock(&self.queue).clear();
+        });
+    }
+
+    /// The queued clip that brought another source's media is over, or
+    /// another takes its place: forget that media where the angle never came
+    /// to show it (its lane failed, or was not prepared in time). `true` when
+    /// the group's range got narrower for it.
+    pub(super) fn drop_unshown_clips(&self) -> bool {
+        self.players()
+            .iter()
+            .fold(false, |any, p| p.drop_unshown_clip() | any)
+    }
+
+    /// The range got narrower under the line of `a`: a cue wholly outside it
+    /// is dropped, the queue with it, and the cursor holds, paused. Else only
+    /// the cursor is held inside.
+    pub(super) fn hold_in_media(&self, a: &mut Anchor, now: i64) {
+        let Some(b) = self.extent_bounds() else {
+            return;
+        };
+        let tai = a.tai.unwrap_or(b.start).clamp(b.start, b.end - 1);
+        if a.region
+            .is_some_and(|r| r.start >= b.end || r.end <= b.start)
+        {
+            *a = Anchor {
+                rt: now,
+                tai: Some(tai),
+                ..START_ANCHOR
+            };
+            *lock(&self.cue_ref) = None;
+            lock(&self.queue).clear();
+        } else {
+            a.tai = Some(tai);
+        }
+    }
+
     /// The angle `block`, or the group's only angle.
     fn angle(&self, block: Option<&str>) -> Result<Arc<PlayerStats>, CommandError> {
         let players = self.players();
@@ -166,9 +342,10 @@ impl ReplayTimeline {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::super::super::source::{Segment, SourceInfo};
+    use super::super::super::source::{Location, Segment, SourceInfo};
     use super::super::{get_or_create, parse_command, PlayerConfig};
     use super::*;
+    use std::collections::HashMap;
     use std::sync::atomic::Ordering;
     use std::sync::Mutex;
     use strom_types::replay::ReplayEventKind;
@@ -204,10 +381,54 @@ pub(crate) mod tests {
         }
     }
 
+    /// An index that has media from `.0` to `.1` (source time), or none.
+    pub(crate) struct Media(pub Option<(i64, i64)>);
+
+    impl Media {
+        fn segment(start_ns: i64, end_ns: i64) -> Segment {
+            Segment {
+                start_ns,
+                end_ns,
+                ts_offset_ns: 0,
+                object_start_ns: None,
+                object_id: "o".into(),
+                location: Location::Urls(vec![]),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SourceIndex for Media {
+        fn describe(&self) -> String {
+            "media".into()
+        }
+        fn may_grow(&self) -> bool {
+            false
+        }
+        async fn info(&self) -> anyhow::Result<SourceInfo> {
+            anyhow::bail!("not read")
+        }
+        async fn list(&self, _: i64, _: i64) -> anyhow::Result<Vec<Segment>> {
+            anyhow::bail!("not read")
+        }
+        async fn first(&self) -> anyhow::Result<Option<Segment>> {
+            Ok(self.0.map(|(s, _)| Self::segment(s, s + S)))
+        }
+        async fn last(&self) -> anyhow::Result<Option<Segment>> {
+            Ok(self.0.map(|(_, e)| Self::segment(e - S, e)))
+        }
+        async fn fetch(&self, _: &Segment) -> anyhow::Result<Vec<u8>> {
+            anyhow::bail!("not read")
+        }
+    }
+
     /// A player's switch control that records what it was asked.
     #[derive(Default)]
     pub(crate) struct Recorder {
         pub begun: Mutex<Vec<(String, Option<String>)>>,
+        /// The media of the sources that have an index to read, by URI; any
+        /// other source opens with an index that cannot be read.
+        pub media: Mutex<HashMap<String, Option<(i64, i64)>>>,
     }
 
     impl SourceControl for Recorder {
@@ -215,13 +436,18 @@ pub(crate) mod tests {
             if uri.starts_with("bad") {
                 return Err(format!("cannot open {}", uri));
             }
+            let index: Arc<dyn SourceIndex> = match self.media.lock().unwrap().get(uri) {
+                Some(media) => Arc::new(Media(*media)),
+                None => Arc::new(NoIndex),
+            };
             Ok(OpenedSource {
-                index: Arc::new(NoIndex),
+                index,
                 uri: uri.to_string(),
                 ident: SourceIdent {
                     source: Some(uri.to_string()),
                     ..Default::default()
                 },
+                media: SourceMedia::Unread,
             })
         }
 
@@ -417,5 +643,243 @@ pub(crate) mod tests {
             events.try_recv().unwrap().kind,
             ReplayEventKind::SourceFailed { .. }
         ));
+    }
+
+    /// Media of another source, far later and far earlier than the 60 s the
+    /// player shows.
+    const LATER: i64 = BASE + 3600 * S;
+    const EARLIER: i64 = BASE - 3600 * S;
+
+    async fn send(tl: &ReplayTimeline, cmd: serde_json::Value) -> Result<i64, CommandError> {
+        tl.apply_reading(parse_command(cmd).unwrap())
+            .await
+            .map(|a| a.tai)
+    }
+
+    fn command(cmd: &str, from: i64, to: i64, source: &str) -> serde_json::Value {
+        serde_json::json!({"cmd": cmd, "in": {"t": from.to_string()},
+            "out": {"t": to.to_string()}, "source": source})
+    }
+
+    fn has_media(rec: &Recorder, uri: &str, from: i64) {
+        rec.media
+            .lock()
+            .unwrap()
+            .insert(uri.to_string(), Some((from, from + 10 * S)));
+    }
+
+    /// The player shows the source it was switched to.
+    fn shows(p: &PlayerStats, uri: &str, from: i64, to: i64) {
+        let new = PlayerStats::new(&p.block_id);
+        new.start_tai.store(from, Ordering::Relaxed);
+        new.end_tai.store(to, Ordering::Relaxed);
+        new.init_grid(50, 1, from);
+        new.set_time_domain(TimeDomain::Tai);
+        p.adopt_source(
+            &new,
+            SourceIdent {
+                source: Some(uri.to_string()),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn range(tl: &ReplayTimeline) -> (i64, i64) {
+        let b = tl.bounds().unwrap();
+        (b.start, b.end)
+    }
+
+    /// `cue {source}` to media that does not overlap the source shown is
+    /// accepted, and the cursor and cue stay on it while the player has not
+    /// shown the source yet (#1692).
+    #[tokio::test]
+    async fn a_cue_reaches_a_source_that_does_not_overlap_the_one_shown() {
+        for from in [LATER, EARLIER] {
+            let tl = get_or_create(uuid::Uuid::new_v4(), "g");
+            let (p, rec) = angle(&tl, "p1", TimeDomain::Tai);
+            has_media(&rec, "clip", from);
+            let cue = command("cue", from + 2 * S, from + 6 * S, "clip");
+            assert_eq!(send(&tl, cue).await, Ok(from + 2 * S));
+            assert_eq!(begun(&rec), vec![("clip".into(), None)]);
+            // Looked at again and again while the switch is pending.
+            assert_eq!(tl.cursor_now(), Some((from + 2 * S, 0.0)));
+            let held = tl.cue().unwrap();
+            assert_eq!((held.start, held.end), (from + 2 * S, from + 6 * S));
+            shows(&p, "clip", from, from + 10 * S);
+            assert_eq!(range(&tl), (from, from + 10 * S));
+            assert_eq!(tl.cursor_now(), Some((from + 2 * S, 0.0)));
+        }
+    }
+
+    /// A range outside the media of the source named is refused and changes
+    /// nothing, also when the source shown (or another angle) has media
+    /// there; so is a source with no media, or whose index cannot be read.
+    #[tokio::test]
+    async fn a_range_outside_the_named_sources_media_changes_nothing() {
+        let tl = get_or_create(uuid::Uuid::new_v4(), "g");
+        let (_a, ra) = angle(&tl, "a", TimeDomain::Tai);
+        let (_b, _rb) = angle(&tl, "b", TimeDomain::Tai);
+        has_media(&ra, "clip", LATER);
+        ra.media.lock().unwrap().insert("empty".into(), None);
+        tl.apply(
+            parse_command(serde_json::json!({"cmd": "cue",
+                "in": {"t": (BASE + 10 * S).to_string()},
+                "out": {"t": (BASE + 12 * S).to_string()}}))
+            .unwrap(),
+        )
+        .unwrap();
+        let before = (tl.cursor_now(), tl.cue(), range(&tl));
+        for cmd in ["cue", "cue_next"] {
+            for (from, to, source) in [
+                // Where both angles have media now.
+                (BASE + 20 * S, BASE + 22 * S, "clip"),
+                (LATER + 20 * S, LATER + 22 * S, "clip"),
+                (BASE + 20 * S, BASE + 22 * S, "empty"),
+            ] {
+                let mut c = command(cmd, from, to, source);
+                c["block"] = "a".into();
+                assert!(
+                    matches!(send(&tl, c).await, Err(CommandError::OutOfRange(_))),
+                    "{} {}",
+                    cmd,
+                    source
+                );
+            }
+            let mut c = command(cmd, BASE + 20 * S, BASE + 22 * S, "unreadable");
+            c["block"] = "a".into();
+            assert!(matches!(send(&tl, c).await, Err(CommandError::Invalid(_))));
+        }
+        assert_eq!((tl.cursor_now(), tl.cue(), range(&tl)), before);
+        assert_eq!(tl.queued(), 0);
+        assert!(begun(&ra).is_empty());
+    }
+
+    /// The playlist of #1692: an imported clip, a camera clip and another
+    /// imported clip, the last two queued while the first is shown. Each
+    /// starts at its in point when the one before reaches its out.
+    #[tokio::test]
+    async fn queued_clips_move_between_sources_that_do_not_overlap() {
+        let tl = get_or_create(uuid::Uuid::new_v4(), "g");
+        let (p, rec) = angle(&tl, "p1", TimeDomain::Tai);
+        has_media(&rec, "a", LATER);
+        has_media(&rec, "cam", BASE);
+        has_media(&rec, "b", EARLIER);
+        send(&tl, command("cue", LATER + 2 * S, LATER + 6 * S, "a"))
+            .await
+            .unwrap();
+        shows(&p, "a", LATER, LATER + 10 * S);
+        send(&tl, command("cue_next", BASE + 2 * S, BASE + 4 * S, "cam"))
+            .await
+            .unwrap();
+        send(&tl, command("cue_next", EARLIER + S, EARLIER + 3 * S, "b"))
+            .await
+            .unwrap();
+        // Queuing does not widen the range of the clip playing.
+        assert_eq!(range(&tl), (LATER, LATER + 10 * S));
+        let play = parse_command(serde_json::json!({"cmd": "play"})).unwrap();
+        tl.apply_req_at(play, 10 * S).unwrap();
+        let at = |rt: i64| tl.cursor_item(rt).unwrap();
+        assert_eq!(at(13 * S), (LATER + 5 * S, 0));
+        assert_eq!(at(14 * S), (BASE + 2 * S, 1));
+        assert_eq!(at(15 * S), (BASE + 3 * S, 1));
+        shows(&p, "cam", BASE, BASE + 10 * S);
+        assert_eq!(at(16 * S), (EARLIER + S, 2));
+        assert_eq!(at(17 * S), (EARLIER + 2 * S, 2));
+    }
+
+    /// A queued clip on a source the angle never comes to show widens the
+    /// range only while it plays: a command that leaves it, its end going
+    /// live, or the next clip takes the media out again.
+    #[tokio::test]
+    async fn an_unshown_clips_media_leaves_the_range_with_the_clip() {
+        for leave in ["cue", "end", "live_at_out", "next_clip"] {
+            let tl = get_or_create(uuid::Uuid::new_v4(), "g");
+            let (_p, rec) = angle(&tl, "p1", TimeDomain::Tai);
+            has_media(&rec, "clip", LATER);
+            apply(
+                &tl,
+                serde_json::json!({"cmd": "cue", "in": {"t": (BASE + 10 * S).to_string()},
+                    "out": {"t": (BASE + 11 * S).to_string()}}),
+            )
+            .unwrap();
+            let mut queued = command("cue_next", LATER + 2 * S, LATER + 4 * S, "clip");
+            if leave == "live_at_out" {
+                queued["end_action"] = "live".into();
+            }
+            send(&tl, queued).await.unwrap();
+            if leave == "next_clip" {
+                send(
+                    &tl,
+                    serde_json::json!({"cmd": "cue_next",
+                        "in": {"t": (BASE + 20 * S).to_string()},
+                        "out": {"t": (BASE + 22 * S).to_string()}}),
+                )
+                .await
+                .unwrap();
+            }
+            let at = |cmd: serde_json::Value, rt: i64| {
+                tl.apply_req_at(parse_command(cmd).unwrap(), rt)
+                    .map(|a| a.tai)
+            };
+            at(serde_json::json!({"cmd": "play"}), 10 * S).unwrap();
+            assert_eq!(tl.cursor_item(12 * S), Some((LATER + 3 * S, 1)));
+            assert_eq!(range(&tl), (BASE, LATER + 10 * S), "{}", leave);
+            let into_clip = serde_json::json!({"cmd": "cue",
+                "in": {"t": (LATER + 5 * S).to_string()},
+                "out": {"t": (LATER + 6 * S).to_string()}});
+            match leave {
+                "cue" => {
+                    // Refused, and the clip goes on.
+                    assert!(matches!(
+                        at(into_clip.clone(), 12 * S),
+                        Err(CommandError::OutOfRange(_))
+                    ));
+                    assert_eq!(range(&tl), (BASE, LATER + 10 * S));
+                    at(
+                        serde_json::json!({"cmd": "cue",
+                            "in": {"t": (BASE + 30 * S).to_string()},
+                            "out": {"t": (BASE + 31 * S).to_string()}}),
+                        12 * S,
+                    )
+                    .unwrap();
+                }
+                "end" => assert_eq!(
+                    at(serde_json::json!({"cmd": "end"}), 12 * S),
+                    Ok(BASE + 60 * S - 1)
+                ),
+                "live_at_out" => {
+                    let t = tl.cursor_item(14 * S).unwrap().0;
+                    assert!(t < BASE + 60 * S, "live at {}", t);
+                    assert!(tl.cue().is_none());
+                }
+                _ => assert_eq!(tl.cursor_item(14 * S), Some((BASE + 21 * S, 2))),
+            }
+            assert_eq!(range(&tl), (BASE, BASE + 60 * S), "{}", leave);
+            assert!(
+                matches!(at(into_clip, 20 * S), Err(CommandError::OutOfRange(_))),
+                "{}",
+                leave
+            );
+        }
+    }
+
+    /// A switch given up takes the cue that lay in that source's media with
+    /// it; the cursor holds inside the media shown.
+    #[tokio::test]
+    async fn a_switch_given_up_drops_the_cue_outside_the_media_shown() {
+        let tl = get_or_create(uuid::Uuid::new_v4(), "g");
+        let (p, rec) = angle(&tl, "p1", TimeDomain::Tai);
+        has_media(&rec, "clip", LATER);
+        send(&tl, command("cue", LATER + 2 * S, LATER + 6 * S, "clip"))
+            .await
+            .unwrap();
+        let ident = SourceIdent {
+            source: Some("clip".into()),
+            ..Default::default()
+        };
+        tl.drop_incoming(&p, Some(&ident));
+        assert_eq!(range(&tl), (BASE, BASE + 60 * S));
+        assert!(tl.cue().is_none());
+        assert_eq!(tl.cursor_now(), Some((BASE + 60 * S - 1, 0.0)));
     }
 }

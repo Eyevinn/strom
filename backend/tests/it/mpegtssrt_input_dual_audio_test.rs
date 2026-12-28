@@ -65,7 +65,7 @@ type StreamLog = Arc<Mutex<Vec<String>>>;
 /// from each caller, and the first error the block's pipeline posted.
 fn streams_per_caller(decode: bool) -> (Vec<String>, Vec<String>, Option<String>) {
     let instance_id = "tsin";
-    let port = common::free_udp_port();
+    let port = common::listener_port();
 
     let mut props: HashMap<String, PropertyValue> = HashMap::new();
     props.insert("decode".to_string(), PropertyValue::Bool(decode));
@@ -186,11 +186,13 @@ fn assert_first_stream_wins(decode: bool) {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn passthrough_input_plays_the_first_of_two_audio_streams() {
     assert_first_stream_wins(false);
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn decode_input_plays_the_first_of_two_audio_streams() {
     assert_first_stream_wins(true);
 }

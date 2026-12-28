@@ -1,6 +1,7 @@
 //! The adapters [`super::decide`] calls for, and what they are made of: the
 //! element factories, their templates, and the elements built from them.
 
+use super::gl_to_va::{gl_to_va_elements, GL_SHADER_FACTORY, VA_POSTPROC_FACTORY};
 use gstreamer as gst;
 
 /// The caps feature that marks a buffer as living in GL memory.
@@ -39,6 +40,17 @@ pub const D3D12_DOWNLOAD_FACTORY: &str = "d3d12download";
 /// GStreamer d3d11 plugin, so it exists on Windows builds only.
 pub const D3D11_DOWNLOAD_FACTORY: &str = "d3d11download";
 
+/// The element that converts between pixel formats in GL memory.
+pub const GL_CONVERT_FACTORY: &str = "glcolorconvert";
+
+/// True when `glcolorconvert` in GStreamer `major.minor` converts RGB to YUV
+/// with the matrix its output caps state. Before 1.24 it picked the matrix
+/// from the RGB input, so always BT.601, also for HD output that is read as
+/// BT.709 (docs/UPSTREAM_NOTES.md).
+pub fn gl_rgb_to_yuv_is_correct(major: u32, minor: u32) -> bool {
+    (major, minor) >= (1, 24)
+}
+
 /// An element to put in front of the consumer, in link order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Adapter {
@@ -59,6 +71,13 @@ pub enum Adapter {
     /// in GL memory. `glcolorscale` takes RGBA only, so GL converts to it and
     /// back.
     GlScale,
+    /// `glcolorconvert` and a `capsfilter` that pins its output to NV12 in GL
+    /// memory: goes in front of a [`Adapter::GlDownload`], so less crosses the
+    /// bus. See [`super::Consumer::ExactlySubsampled`].
+    GlToNv12,
+    /// `glshader ! gldownload ! capsfilter ! vapostproc ! capsfilter`: GL
+    /// memory to VA memory through DMABuf. See [`super::GL_TO_VA_ENV`].
+    GlToVa,
     /// `cudaconvertscale`: scales and converts in CUDA memory.
     CudaScale,
     /// `d3d12convert`: scales and converts in D3D12 memory.
@@ -74,11 +93,14 @@ pub enum Adapter {
 
 impl Adapter {
     /// The element factory the adapter is named after: the one it is made
-    /// from, or for [`Adapter::GlScale`] the scaler among its three.
+    /// from, for [`Adapter::GlScale`] the scaler among its three, or for
+    /// [`Adapter::GlToVa`] `vapostproc`.
     pub fn factory(self) -> &'static str {
         match self {
             Adapter::VideoScale => "videoscale",
             Adapter::GlScale => "glcolorscale",
+            Adapter::GlToNv12 => GL_CONVERT_FACTORY,
+            Adapter::GlToVa => VA_POSTPROC_FACTORY,
             Adapter::CudaScale => "cudaconvertscale",
             Adapter::D3d12Scale => "d3d12convert",
             Adapter::D3d11Scale => "d3d11convert",
@@ -94,7 +116,15 @@ impl Adapter {
     /// The element factories the adapter is made from, in link order.
     pub fn factories(self) -> &'static [&'static str] {
         match self {
-            Adapter::GlScale => &["glcolorconvert", "glcolorscale", "glcolorconvert"],
+            Adapter::GlScale => &[GL_CONVERT_FACTORY, "glcolorscale", GL_CONVERT_FACTORY],
+            Adapter::GlToNv12 => &[GL_CONVERT_FACTORY, "capsfilter"],
+            Adapter::GlToVa => &[
+                GL_SHADER_FACTORY,
+                GL_DOWNLOAD_FACTORY,
+                "capsfilter",
+                VA_POSTPROC_FACTORY,
+                "capsfilter",
+            ],
             Adapter::GlDownload => &[GL_DOWNLOAD_FACTORY],
             Adapter::CudaDownload => &[CUDA_DOWNLOAD_FACTORY],
             Adapter::D3d12Download => &[D3D12_DOWNLOAD_FACTORY],
@@ -134,6 +164,8 @@ impl Adapter {
             Adapter::VideoConvert
             | Adapter::VideoScale
             | Adapter::GlScale
+            | Adapter::GlToNv12
+            | Adapter::GlToVa
             | Adapter::CudaScale
             | Adapter::D3d12Scale
             | Adapter::D3d11Scale
@@ -145,17 +177,18 @@ impl Adapter {
     /// that says what to install.
     pub fn plugin(self) -> &'static str {
         match self {
-            Adapter::GlDownload | Adapter::GlScale => "opengl",
+            Adapter::GlDownload | Adapter::GlScale | Adapter::GlToNv12 => "opengl",
             Adapter::CudaDownload | Adapter::CudaScale => "nvcodec",
             Adapter::D3d12Download | Adapter::D3d12Scale => "d3d12",
             Adapter::D3d11Download | Adapter::D3d11Scale => "d3d11",
+            Adapter::GlToVa => "va",
             Adapter::VideoConvert | Adapter::VideoScale => "videoconvertscale",
             Adapter::SystemMemoryPin => "coreelements",
         }
     }
 
     /// Every adapter. `sink_template` caches one template per entry.
-    pub const ALL: [Adapter; 11] = [
+    pub const ALL: [Adapter; 13] = [
         Adapter::GlDownload,
         Adapter::CudaDownload,
         Adapter::D3d12Download,
@@ -163,6 +196,8 @@ impl Adapter {
         Adapter::VideoConvert,
         Adapter::VideoScale,
         Adapter::GlScale,
+        Adapter::GlToNv12,
+        Adapter::GlToVa,
         Adapter::CudaScale,
         Adapter::D3d12Scale,
         Adapter::D3d11Scale,
@@ -314,6 +349,20 @@ pub fn system_memory_pin(name_prefix: &str) -> Result<gst::Element, String> {
         .map_err(|e| format!("capsfilter could not be created: {}", e))
 }
 
+/// A capsfilter named `<name_prefix>_gl_nv12` that pins what a
+/// `glcolorconvert` outputs to NV12 in GL memory.
+fn gl_nv12_pin(name_prefix: &str) -> Result<gst::Element, String> {
+    let caps = gst::Caps::builder("video/x-raw")
+        .features([GL_MEMORY_FEATURE])
+        .field("format", "NV12")
+        .build();
+    gst::ElementFactory::make("capsfilter")
+        .name(format!("{}_gl_nv12", name_prefix))
+        .property("caps", caps)
+        .build()
+        .map_err(|e| format!("capsfilter could not be created: {}", e))
+}
+
 /// True when `name` can be created from the registry.
 pub fn factory_available(name: &str) -> bool {
     gst::ElementFactory::find(name).is_some()
@@ -330,6 +379,15 @@ pub fn build_elements(
     for adapter in adapters {
         if *adapter == Adapter::SystemMemoryPin {
             elements.push(system_memory_pin(name_prefix)?);
+            continue;
+        }
+        if *adapter == Adapter::GlToNv12 {
+            elements.push(make(GL_CONVERT_FACTORY, name_prefix)?);
+            elements.push(gl_nv12_pin(name_prefix)?);
+            continue;
+        }
+        if *adapter == Adapter::GlToVa {
+            elements.extend(gl_to_va_elements(name_prefix)?);
             continue;
         }
         for factory in adapter.factories() {
@@ -383,7 +441,7 @@ pub fn factory_template(factory: &str, direction: gst::PadDirection) -> Option<g
 }
 
 /// An element of `factory` named `<name_prefix>_<factory>`.
-fn make(factory: &str, name_prefix: &str) -> Result<gst::Element, String> {
+pub(super) fn make(factory: &str, name_prefix: &str) -> Result<gst::Element, String> {
     gst::ElementFactory::make(factory)
         .name(format!("{}_{}", name_prefix, factory))
         .build()

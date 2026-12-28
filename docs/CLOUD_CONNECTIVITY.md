@@ -103,7 +103,39 @@ property). More on Strom's ICE settings: section 7 of
 [OPEN_LIVE_SETUP.md](OPEN_LIVE_SETUP.md#7-ice-servers-stun--turn-for-webrtc).
 
 `GET /api/ice-servers` hands the list, credentials included, to Strom's browser pages without
-authentication. Give Strom a TURN user of its own, not one shared with other services.
+authentication. Give Strom a TURN user of its own, not one shared with other services, or use
+time-limited credentials.
+
+### Time-limited TURN credentials
+
+> Code is the source of truth — this may have drifted; read the code for the current
+> implementation.
+
+Instead of a fixed password, Strom can share a secret with the TURN server and make credentials
+that expire (TURN REST API: coturn's `use-auth-secret` with `static-auth-secret`, uTURN's
+`UTURN_AUTH_SECRET`). Set the secret on both, and leave user and password out of the TURN URL:
+
+```sh
+STROM_SERVER_ICE_SERVERS=stun:turn.example.com:3478,turn:turn.example.com:3478
+STROM_TURN_AUTH_SECRET=<secret>
+```
+
+| Environment variable | `[server]` key | Default | What it sets |
+|---|---|---|---|
+| `STROM_TURN_AUTH_SECRET` | `turn_auth_secret` | unset | The shared secret. Several may be given, separated by whitespace; Strom uses the first |
+| `STROM_TURN_CREDENTIAL_TTL` | `turn_credential_ttl_seconds` | 3600 (1 hour) | Seconds a credential from `GET /api/ice-servers` is valid |
+| `STROM_TURN_SERVER_CREDENTIAL_TTL` | `turn_server_credential_ttl_seconds` | 2592000 (30 days) | Seconds a credential used by Strom's own WHIP and WHEP blocks is valid |
+
+TURN URLs that carry a user and password are used as they are.
+
+The TURN server checks the expiry also when a relay allocation is refreshed, so media through the
+relay stops when the credential expires. Strom's blocks get their credential when the flow starts:
+restart a flow before it has run for the server lifetime. A browser session through the relay
+has the client lifetime; raise it if sessions last longer. The clocks of Strom and the TURN
+server must agree.
+
+To rotate the secret, have the TURN server accept both the old and the new one, restart Strom
+with the new one first, and remove the old one once the old credentials have expired.
 
 ## How clients find out
 

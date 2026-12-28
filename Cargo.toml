@@ -4,7 +4,7 @@ members = ["types", "backend", "frontend"]
 default-members = ["backend"]
 
 [workspace.package]
-version = "0.8.4"
+version = "0.9.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Per Enstedt <per.enstedt@eyevinn.se>"]
@@ -70,4 +70,4 @@ gloo-net = { version = "0.7", features = ["websocket"] }
 # fork does that one function in Rust so Strom still builds and runs on 1.24
 # (Ubuntu 24.04 LTS). Drop it once upstream no longer requires 1.26.
 [patch.crates-io]
-gst-plugin-isobmff = { git = "https://github.com/srperens/gst-plugin-isobmff", tag = "v0.15.4-strom1" }
+gst-plugin-isobmff = { git = "https://github.com/Eyevinn/gst-plugin-isobmff", tag = "v0.15.4-strom1" }

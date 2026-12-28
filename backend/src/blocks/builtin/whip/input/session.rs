@@ -15,29 +15,32 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use strom_types::whip::WHIP_INPUT_VIDEO_CODECS;
+use strom_types::WhipSessionEndReason;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use super::bridge::install_slot_bridge;
-use super::watchdog::{wait_for_inactivity, INACTIVITY_TIMEOUT};
+use super::watchdog::{watch_session, INACTIVITY_TIMEOUT};
 
-/// Report a mid-session recovery step for `slot`.
-fn log_recovery_step(step: RecoveryStep, slot: usize) {
+/// Report a mid-session recovery step for `slot` of the WHIP endpoint `endpoint_id`.
+fn log_recovery_step(step: RecoveryStep, endpoint_id: &str, slot: usize) {
     match step {
         RecoveryStep::Wait => {}
-        RecoveryStep::Request { attempt } => debug!(
-            "WHIP Input: slot {} video damaged (a gap, or the decoder stopped producing), requesting keyframe (PLI) attempt {}",
-            slot, attempt
+        RecoveryStep::Request { attempt } => info!(
+            "WHIP Input: endpoint {} slot {} video damaged (a gap, or the decoder stopped producing), requesting keyframe (PLI) attempt {}",
+            endpoint_id, slot, attempt
         ),
         RecoveryStep::Recovered { after, requests } => info!(
-            "WHIP Input: slot {} video recovered after {} ms ({} keyframe request(s))",
+            "WHIP Input: endpoint {} slot {} video recovered after {} ms ({} keyframe request(s))",
+            endpoint_id,
             slot,
             after.as_millis(),
             requests
         ),
         RecoveryStep::GaveUp { requests } => warn!(
-            "WHIP Input: slot {} video still damaged after {} keyframe request(s); not asking again until it recovers",
-            slot, requests
+            "WHIP Input: endpoint {} slot {} video still damaged after {} keyframe request(s); not asking again until it recovers or video resumes after a pause",
+            endpoint_id, slot, requests
         ),
     }
 }
@@ -211,7 +214,7 @@ pub fn create_whipserversrc_for_session(
         whipserversrc.set_property("audio-codecs", &empty);
     }
     if config.mode.has_video() {
-        let video_codecs = gst::Array::new(["H264"]);
+        let video_codecs = gst::Array::new(WHIP_INPUT_VIDEO_CODECS);
         whipserversrc.set_property("video-codecs", &video_codecs);
     } else {
         let empty = gst::Array::new(Vec::<&str>::new());
@@ -236,14 +239,18 @@ pub fn create_whipserversrc_for_session(
         orphan_guard::install(&bin);
 
         bin.connect("deep-element-added", false, move |values| {
-            let element = values[2].get::<gst::Element>().unwrap();
+            let element = values.get(2).and_then(|v| v.get::<gst::Element>().ok())?;
             let element_name = element.name();
+            let factory_name = element
+                .factory()
+                .map(|f| f.name().to_string())
+                .unwrap_or_default();
 
             // Workaround for GStreamer rtpjitterbuffer packet_spacing bug:
             // see comment in whep.rs build_whepsrc iterate_recurse for details.
             // Configurable because the workaround costs late packets a
             // downstream WebRTC endpoint could still have used.
-            if element_name.starts_with("rtpbin") && element.has_property("drop-on-latency") {
+            if factory_name == "rtpbin" && element.has_property("drop-on-latency") {
                 element.set_property("drop-on-latency", drop_on_latency);
                 info!(
                     "WHIP Input: Set drop-on-latency={} on {}",
@@ -251,7 +258,15 @@ pub fn create_whipserversrc_for_session(
                 );
             }
 
-            if element_name.starts_with("webrtcbin") {
+            if factory_name == "webrtcbin" {
+                // First, and before the signaller's `webrtcbin-ready` handler
+                // connects its own: this runs while webrtcsrc adds the session
+                // bin, ahead of that signal (see the module).
+                super::ice_complete_guard::install(&element, &block_id_for_callback);
+                // Its `pad-added` handler has to run after webrtcsrc's, which
+                // is connected by now (see the module).
+                super::unlinked_pad_drain::install(&element);
+
                 if element.has_property("ice-transport-policy") {
                     element.set_property_from_str("ice-transport-policy", &ice_transport_policy);
                     info!(
@@ -315,15 +330,15 @@ pub fn create_whipserversrc_for_session(
 
                     if is_dead && !cleanup_sent.swap(true, Ordering::SeqCst) {
                         let reason = format!("ICE {}", state_name);
-                        let _ = cleanup_tx.send(SessionCleanupRequest { port, reason });
+                        let _ = cleanup_tx.send(SessionCleanupRequest {
+                            port,
+                            reason,
+                            end_reason: WhipSessionEndReason::IceFailed,
+                        });
                     }
                 });
             }
 
-            let factory_name = element
-                .factory()
-                .map(|f| f.name().to_string())
-                .unwrap_or_default();
             if factory_name == "rtpsession" && element.has_property("internal-session") {
                 let internal: gst::glib::Object = element.property("internal-session");
                 if internal.has_property("twcc-feedback-interval") {
@@ -391,7 +406,9 @@ pub fn create_whipserversrc_for_session(
     // has gone INACTIVITY_TIMEOUT without producing usable media — which covers
     // both a transport that went away without the ICE disconnect notification
     // reaching this isolated session pipeline, and a seat that keeps receiving
-    // RTP while nothing decodes out the other end. Neither is worth a slot.
+    // RTP while nothing decodes out the other end. A session that never receives
+    // a buffer at all is reaped on a longer bound counted from its creation.
+    // None of these is worth a slot.
     //
     // The wait is sliced rather than one long sleep so that `cleanup_sent` — set by
     // the ICE callback and by every teardown path in the session manager — ends the
@@ -405,25 +422,13 @@ pub fn create_whipserversrc_for_session(
         std::thread::Builder::new()
             .name(format!("whip-watchdog-{}", port))
             .spawn(move || {
-                // Returns None when another path (ICE callback, DELETE, flow stop)
-                // finished with this session first.
-                let Some((idle_ms, side)) = wait_for_inactivity(
+                watch_session(
                     &cleanup_sent_watchdog,
                     &activity_watchdog,
                     INACTIVITY_TIMEOUT,
-                ) else {
-                    return;
-                };
-                if !cleanup_sent_watchdog.swap(true, Ordering::SeqCst) {
-                    info!(
-                        "WHIP Input: Inactivity timeout ({}ms without usable media: {}) on port {}, triggering cleanup",
-                        idle_ms, side, port
-                    );
-                    let _ = cleanup_tx_watchdog.send(SessionCleanupRequest {
-                        port,
-                        reason: format!("inactivity ({}ms without usable media: {})", idle_ms, side),
-                    });
-                }
+                    port,
+                    &cleanup_tx_watchdog,
+                );
             })
             .ok();
     }
@@ -438,6 +443,7 @@ pub fn create_whipserversrc_for_session(
         let video_connected = Arc::new(AtomicBool::new(false));
         let activity_for_pads = activity.clone();
         let cleanup_sent_for_pads = cleanup_sent.clone();
+        let endpoint_id_for_pads = config.endpoint_id.clone();
 
         whipserversrc.connect_pad_added(move |_src, pad| {
             let pad_name = pad.name();
@@ -545,6 +551,7 @@ pub fn create_whipserversrc_for_session(
                         let repair_damage = video_damage.clone();
                         let repair_stop = cleanup_sent_for_pads.clone();
                         let repair_slot = slot;
+                        let repair_endpoint = endpoint_id_for_pads.clone();
                         if let Err(e) = std::thread::Builder::new()
                             .name(format!("whip-repair-{}", repair_slot))
                             .spawn(move || {
@@ -565,7 +572,7 @@ pub fn create_whipserversrc_for_session(
                                     || epoch.elapsed(),
                                     std::thread::sleep,
                                     |step| {
-                                        log_recovery_step(step, repair_slot);
+                                        log_recovery_step(step, &repair_endpoint, repair_slot);
                                         if let RecoveryStep::Request { .. } = step {
                                             if let Some(pad) = repair_pad.upgrade() {
                                                 pad.send_event(

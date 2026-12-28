@@ -99,8 +99,17 @@ fn every_command_from_every_state_does_what_the_table_says() {
             source: None,
             block: None,
             replace: None,
+            audio_tracks: None,
+            transition: None,
+            fade_out_ms: None,
+            video_transition: None,
+            video_fade_out: None,
         },
         Command::ClearQueue {},
+        Command::Audio {
+            on: false,
+            audio_tracks: None,
+        },
     ];
     let rt = S;
     for follow in [true, false] {
@@ -157,9 +166,12 @@ fn every_command_from_every_state_does_what_the_table_says() {
                     Command::Live { .. } => (BASE + 58_500 * MS, 1.0, None, true, None),
                     Command::End {} => (BASE + 60 * S - 1, 0.0, None, false, None),
                     Command::Mark { .. }
+                    | Command::Audio { .. }
                     | Command::Source { .. }
                     | Command::CueNext { .. }
-                    | Command::ClearQueue {} => (
+                    | Command::ClearQueue {}
+                    | Command::Follow { .. }
+                    | Command::Unfollow {} => (
                         cur,
                         cur_speed,
                         held.map(|r| (r.start, r.end)),

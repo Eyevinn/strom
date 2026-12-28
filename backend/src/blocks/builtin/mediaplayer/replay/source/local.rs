@@ -260,6 +260,7 @@ impl LocalIndex {
                 container: raw.container,
                 codec: raw.codec,
                 absolute_time: raw.absolute_time,
+                audio_ids: None,
             },
             segments,
             max_object_bytes: MAX_OBJECT_BYTES,

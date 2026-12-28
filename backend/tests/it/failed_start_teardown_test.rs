@@ -310,6 +310,7 @@ mod vision_mixer_overlay {
     /// orphaned-appsrc backstop, which fires once the pipeline finalizes whether or
     /// not anything unregistered it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(gl)]
     async fn failed_start_leaves_no_overlay_timer() {
         gstreamer::init().unwrap();
         // The vision mixer's converters ask for the detected GPU mode, which panics

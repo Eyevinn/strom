@@ -8,8 +8,8 @@
 //! source to deliver the Video Format block's size, on the software and the
 //! GL mixer.
 //!
-//! The GL case runs one at a time with the other GL tests (`serial(gl)`): GL
-//! setup in parallel tests races on the Linux runner (#1095).
+//! Both cases run one at a time with the other GL tests (`serial(gl)`), since
+//! both probe GL: GL setup in parallel tests races on the Linux runner (#1095).
 
 use crate::common;
 
@@ -129,6 +129,7 @@ fn assert_block_size(backend: &str, caps: &gst::Caps) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn the_source_delivers_the_video_format_size_into_the_software_mixer() {
     gst::init().unwrap();
     common::require_elements(&["videotestsrc", "compositor", "videoscale", "videoconvert"]);
