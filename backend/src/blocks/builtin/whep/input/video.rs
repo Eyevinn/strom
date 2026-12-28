@@ -315,6 +315,16 @@ impl VideoSlots {
         }
     }
 
+    /// Mark `slot`'s output linked and decode `stream` into it on the calling
+    /// thread, so a test chooses the point in the stream where the relink is
+    /// asked for.
+    #[cfg(test)]
+    pub(super) fn assign_now_for_test(&self, pipeline: &gst::Pipeline, stream: usize, slot: usize) {
+        let _ops = self.ops.lock().unwrap();
+        self.slots[slot].connected.store(true, Ordering::SeqCst);
+        self.assign(pipeline, stream, slot);
+    }
+
     fn now_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
     }
@@ -528,6 +538,15 @@ impl VideoSlots {
         let Some(identity) = identity else {
             return;
         };
+        // Give the decoder the stream's caps before it is linked. The caps
+        // event is not certain to follow the relink: an IDLE probe that runs
+        // as the push of that event ends has the pad record it as received,
+        // and the decoder then has to guess the type from raw RTP (#1338, see
+        // docs/UPSTREAM_NOTES.md). `sink-caps` is used only while no caps
+        // event has arrived.
+        if let Some(caps) = identity.static_pad("src").and_then(|p| p.current_caps()) {
+            decodebin.set_property("sink-caps", caps);
+        }
         if let Err(e) = pipeline.add(&decodebin) {
             error!(
                 "WHEP: Stream {} failed to add its video decoder: {}",

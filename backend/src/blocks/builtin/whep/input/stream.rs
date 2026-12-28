@@ -1105,6 +1105,107 @@ mod tests {
         }
     }
 
+    /// The decoder is relinked in while the parked fakesink is still taking
+    /// the stream's caps event, so the relink runs as that push ends and
+    /// GStreamer records the event as received: the decoder never gets it. It
+    /// must still decode, from the caps it was given up front (#1338).
+    #[test]
+    fn a_decoder_linked_during_the_caps_push_still_decodes() {
+        if !plugins_available() {
+            return;
+        }
+        let mut out = Output::new(Assignment::Fill, 60_000);
+        // Not connected yet, so nothing but the test assigns the slot.
+        let selector = out.pipeline.by_name("selector").unwrap();
+        let tee = out
+            .sink
+            .static_pad("sink")
+            .and_then(|p| p.peer())
+            .and_then(|p| p.parent_element())
+            .unwrap();
+        out.video = VideoSlots::for_test(&[(&selector, &tee, false)], Assignment::Fill, 60_000);
+        let (bin, source_tee, _valve) = out.add_source(320);
+
+        let relinked = Arc::new(AtomicBool::new(false));
+        let raced = Arc::clone(&relinked);
+        let video = Arc::downgrade(&out.video);
+        let pipeline_weak = out.pipeline.downgrade();
+        // Runs inside `gst_bin_add`, before the element is linked. The handler
+        // holds no element.
+        out.pipeline.connect_element_added(move |_, element| {
+            let Some(pad) = element.static_pad("sink") else {
+                return;
+            };
+            if element.name().starts_with("whep:stream_identity_") {
+                // A WebRTC source does not renegotiate when the stream is
+                // relinked. A payloader can, and new caps from it would hide
+                // the loss.
+                pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, info| {
+                    let reconfigure = matches!(
+                        &info.data,
+                        Some(gst::PadProbeData::Event(e))
+                            if e.type_() == gst::EventType::Reconfigure
+                    );
+                    if reconfigure {
+                        gst::PadProbeReturn::Drop
+                    } else {
+                        gst::PadProbeReturn::Ok
+                    }
+                });
+            } else if element.name().starts_with("whep:video_fakesink_") {
+                let raced = Arc::clone(&raced);
+                let video = video.clone();
+                let pipeline_weak = pipeline_weak.clone();
+                pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                    let is_caps = matches!(
+                        &info.data,
+                        Some(gst::PadProbeData::Event(e)) if e.type_() == gst::EventType::Caps
+                    );
+                    if is_caps && !raced.swap(true, Ordering::SeqCst) {
+                        if let (Some(video), Some(pipeline)) =
+                            (video.upgrade(), pipeline_weak.upgrade())
+                        {
+                            video.assign_now_for_test(&pipeline, 0, 0);
+                        }
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+            }
+        });
+
+        out.pipeline.set_state(gst::State::Playing).unwrap();
+        wait_until("the flow to play", || {
+            out.pipeline.current_state() == gst::State::Playing
+        });
+        let pad = expose(&bin, &source_tee);
+        out.connect(&bin, &pad, 0);
+        wait_until_or(
+            "a decoder linked during the caps push to decode",
+            || out.decoded() >= 5 && out.width() == Some(320),
+            || out.describe(&pad, 0) + &pad_snapshot(&out.pipeline),
+        );
+
+        assert!(
+            relinked.load(Ordering::SeqCst),
+            "the decoder was not added during the caps push"
+        );
+        // Without this the test says nothing about a lost caps event.
+        let decodebin = out
+            .pipeline
+            .children()
+            .into_iter()
+            .find(|e| e.name().starts_with("whep:video_decodebin_"))
+            .unwrap();
+        assert!(
+            decodebin
+                .static_pad("sink")
+                .unwrap()
+                .sticky_event::<gst::event::Caps>(0)
+                .is_none(),
+            "the caps event reached the decoder, so the relink did not race it"
+        );
+    }
+
     /// What `run_audio_decoder_case` saw.
     struct AudioCase {
         /// The pipeline posted a state change to PAUSED, while the decoder was

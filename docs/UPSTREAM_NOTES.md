@@ -72,6 +72,27 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** #1341.
 
+### A relink from an IDLE probe can lose the sticky event that was being pushed
+- **Seen on:** Strom's Linux CI (GStreamer 1.28). Read in the 1.22.0 and 1.28.0 source; not
+  measured on 1.22.
+- **Symptom:** a source pad is moved to a new peer from an `IDLE` probe while it pushes a
+  sticky event. The new peer never gets that event, though the source pad still holds it. In
+  WHEP Input the event was caps: the new `decodebin` got stream-start and 136 buffers but no
+  caps, typefind failed on the raw RTP with "Could not determine type of stream", and the
+  error ended the WHEP session.
+- **Repro:** not possible with `gst-launch-1.0`. The Strom test below adds the `IDLE` probe
+  from the old peer's caps event.
+- **Hint:** read in `gstpad.c`, the mechanism not traced in a debug log. When the pad is in
+  use, `gst_pad_add_probe` defers the `IDLE` callback to the thread that ends the push, and
+  `gst_pad_push_event_unchecked` calls it before it returns to `push_sticky`. The callback's
+  `gst_pad_link` marks every sticky event not received (`schedule_events`), then
+  `push_sticky` and `events_foreach` store `received = TRUE` for the push to the old peer.
+  `schedule_events` does not change `events_cookie`, so nothing notices.
+- **Tests:** `a_decoder_linked_during_the_caps_push_still_decodes` in
+  `whep/input/stream.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1338](https://github.com/Eyevinn/strom/issues/1338).
+
 ## Clocks
 
 ### `GstSystemClock` with `clock-type=tai` reads monotonic time on macOS
