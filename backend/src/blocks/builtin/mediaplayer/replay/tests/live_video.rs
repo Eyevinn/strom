@@ -1,7 +1,7 @@
 //! A video transition in a running player (#1767): a real pipeline on its
 //! clock, `cue`, `cue_next`, `play`.
 
-use super::live_load::log_players;
+use super::live_load::{log_players, take_mix_lines};
 use super::video_transitions::{off_the_mix, play};
 use super::*;
 use strom_types::replay::{ReplayCause, ReplayEventKind};
@@ -326,6 +326,8 @@ fn a_cut_with_a_duration_stays_a_cut_in_a_running_player() {
 #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
 fn a_video_transition_leaves_frame_audio_and_event_times_as_a_cut_has_them() {
     gst::init().unwrap();
+    // What the player says of the transition, for a failure's message (#1936).
+    log_players();
     let root = tempfile::tempdir().unwrap();
     // A tone each, so that audio mixed or moved at the boundary is seen.
     for (name, hz) in [("black", 440), ("white", 880)] {
@@ -341,7 +343,11 @@ fn a_video_transition_leaves_frame_audio_and_event_times_as_a_cut_has_them() {
     // attempt in which either fell behind is run again, three at most (#1855).
     rerun_while_behind("video transition", 3, || {
         let plain = run(root.path(), None, true);
+        // Only the lines of the mixed run are wanted.
+        take_mix_lines();
         let mixed = run(root.path(), Some(mix()), true);
+        let log = take_mix_lines()
+            .map_or_else(|| "no player log".into(), |l| l.join("\n"));
         let late = format!("{} and {} late ticks or misses", plain.late, mixed.late);
         if plain.late > 0 || mixed.late > 0 {
             return Err(format!("{late} in the play window (plain and mixed run)"));
@@ -350,9 +356,16 @@ fn a_video_transition_leaves_frame_audio_and_event_times_as_a_cut_has_them() {
         assert_cut(&plain);
         assert!(
             mixed.shown.iter().any(|(_, y)| (26..=226).contains(y)),
-            "no transition: {:?}",
+            "no transition: {:?}\n{log}",
             mixed.shown
         );
+        // On every run that passes: the lines a failure needs are collected.
+        for want in [
+            "pictures for the transition into queued clip 1 are in",
+            "transition into queued clip 1 planned",
+        ] {
+            assert!(log.contains(want), "no `{want}` in the player log:\n{log}");
+        }
         assert_eq!(times(&plain), cut_times(), "{late}");
         assert_eq!(times(&mixed), times(&plain), "{late}");
         assert_eq!(mixed.events, plain.events);

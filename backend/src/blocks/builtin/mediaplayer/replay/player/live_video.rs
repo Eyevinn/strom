@@ -26,6 +26,7 @@ use crate::blocks::builtin::mediaplayer::replay::video_gl::{GlBlender, GlFitter}
 use crate::blocks::builtin::mediaplayer::replay::video_transition::{
     frames_of_ms, Blend, Composite, Room, VideoFade, Window,
 };
+use std::sync::atomic::AtomicU8;
 use strom_types::replay::ReplayVideoTransitionType;
 
 /// How far the cursor may be from where play would have taken it.
@@ -598,12 +599,123 @@ struct Read {
     fitter: Option<GlFitter>,
 }
 
+/// The steps of a read for a transition, in the order it takes them.
+#[derive(Clone, Copy)]
+enum ReadStep {
+    Starting,
+    OpenOutgoing,
+    IndexOutgoing,
+    DecodeOutgoing,
+    OpenIncoming,
+    IndexIncoming,
+    DecodeIncoming,
+    GlSetup,
+}
+
+impl ReadStep {
+    /// Every step, each at its own number.
+    const ALL: [Self; 8] = [
+        Self::Starting,
+        Self::OpenOutgoing,
+        Self::IndexOutgoing,
+        Self::DecodeOutgoing,
+        Self::OpenIncoming,
+        Self::IndexIncoming,
+        Self::DecodeIncoming,
+        Self::GlSetup,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Starting => "starting the thread",
+            Self::OpenOutgoing => "opening the outgoing source",
+            Self::IndexOutgoing => "reading the outgoing index",
+            Self::DecodeOutgoing => "decoding the outgoing pictures",
+            Self::OpenIncoming => "opening the incoming source",
+            Self::IndexIncoming => "reading the incoming index",
+            Self::DecodeIncoming => "decoding the incoming pictures",
+            Self::GlSetup => "GL setup",
+        }
+    }
+}
+
+/// Where one read is (#1936): written by its thread, read for the log.
+struct ReadProgress {
+    asked: Instant,
+    step: AtomicU8,
+    /// When each step began, in microseconds after `asked`.
+    began: [AtomicU64; ReadStep::ALL.len()],
+}
+
+impl ReadProgress {
+    fn new() -> Self {
+        Self {
+            asked: Instant::now(),
+            step: AtomicU8::new(ReadStep::Starting as u8),
+            began: Default::default(),
+        }
+    }
+
+    fn enter(&self, step: ReadStep) {
+        let at = self.asked.elapsed().as_micros() as u64;
+        self.began[step as usize].store(at, Ordering::Relaxed);
+        self.step.store(step as u8, Ordering::Release);
+    }
+
+    /// The step the read is in, and for how long it has been there.
+    fn current(&self) -> (ReadStep, Duration) {
+        let step = self.step.load(Ordering::Acquire) as usize;
+        let began = Duration::from_micros(self.began[step].load(Ordering::Relaxed));
+        (
+            ReadStep::ALL[step],
+            self.asked.elapsed().saturating_sub(began),
+        )
+    }
+
+    /// Each step so far with the time from the ask to its end. The one the
+    /// read is in ends now.
+    fn ends(&self) -> String {
+        let last = self.step.load(Ordering::Acquire) as usize;
+        let now = self.asked.elapsed();
+        let ends: Vec<String> = (0..=last)
+            .map(|i| {
+                let end = if i == last {
+                    now
+                } else {
+                    Duration::from_micros(self.began[i + 1].load(Ordering::Relaxed))
+                };
+                format!("{} {} ms", ReadStep::ALL[i].name(), end.as_millis())
+            })
+            .collect();
+        ends.join(", ")
+    }
+}
+
+/// The line of a read that ended when its request was already dropped.
+fn log_late_read(block_id: &str, seq: u64, progress: &ReadProgress) {
+    info!(
+        "Replay {}: read for the transition into queued clip {} ended after the transition \
+         was given up or replaced; from the ask to the end of each step: {}",
+        block_id,
+        seq,
+        progress.ends()
+    );
+}
+
 /// The pictures asked for one [`Need`].
 struct Request {
     need: Need,
     out_uri: String,
     /// Running time of the latest read.
     asked_rt: i64,
+    /// The reads asked for.
+    asks: u32,
+    /// How long before the boundary the first of them was asked for.
+    first_lead_ms: i64,
+    /// The reads that answered without pictures.
+    failed: u32,
+    /// Where the latest read is.
+    progress: Arc<ReadProgress>,
     /// Where the read under way answers, a channel of its own for each.
     reading: Option<mpsc::Receiver<Option<Read>>>,
     held: Option<(Edge, Edge)>,
@@ -865,14 +977,40 @@ impl LiveVideo {
         self.speed = t.speed;
         let Some(need) = self.shaper.need(t) else {
             // Undecided: the boundary came first, or play left it.
-            if let Some(r) = self.request.take() {
+            if let Some(mut r) = self.request.take() {
                 if !r.decided {
+                    let read = match r.reading.as_ref().map(|c| c.try_recv()) {
+                        Some(Err(mpsc::TryRecvError::Empty)) => {
+                            let (step, there) = r.progress.current();
+                            format!(
+                                "a read was under way, {} for {} ms",
+                                step.name(),
+                                there.as_millis()
+                            )
+                        }
+                        Some(Ok(Some(pictures))) => {
+                            // Freed off the tick, like the rest.
+                            self.retired.push(Box::new(pictures));
+                            "no read was under way, the last one's pictures not yet taken".into()
+                        }
+                        Some(_) => {
+                            r.failed += 1;
+                            "no read was under way".into()
+                        }
+                        None => "no read was under way".to_string(),
+                    };
                     info!(
                         "Replay {}: transition into queued clip {} given up undecided, \
-                         {} ms after its pictures were last asked for",
+                         {} ms after its pictures were last asked for; asked {} time(s), \
+                         first {} ms before the boundary; {} read(s) answered without \
+                         pictures; {}",
                         self.block_id,
                         r.need.next.seq,
-                        (t.rt - r.asked_rt) / 1_000_000
+                        (t.rt - r.asked_rt) / 1_000_000,
+                        r.asks,
+                        r.first_lead_ms,
+                        r.failed,
+                        read
                     );
                 }
                 self.retire_request(r);
@@ -893,6 +1031,10 @@ impl LiveVideo {
                 need: need.clone(),
                 out_uri,
                 asked_rt: t.rt,
+                asks: 1,
+                first_lead_ms: (-need.frame as f64 * t.period_ns() / 1e6).round() as i64,
+                failed: 0,
+                progress: Arc::new(ReadProgress::new()),
                 reading: None,
                 held: None,
                 read_at,
@@ -941,6 +1083,8 @@ impl LiveVideo {
                         self.retired.push(Box::new(old));
                     }
                     r.held_at = r.read_at;
+                } else {
+                    r.failed += 1;
                 }
             }
         }
@@ -1008,6 +1152,8 @@ impl LiveVideo {
                 }
             } else if again && r.reading.is_none() && t.rt - r.asked_rt >= RETRY_NS {
                 r.asked_rt = t.rt;
+                r.asks += 1;
+                r.progress = Arc::new(ReadProgress::new());
                 r.read_at = read_at;
                 ask(self.gl.as_ref(), &mut r);
             }
@@ -1055,6 +1201,13 @@ impl LiveVideo {
         let caps = caps.clone();
         let fitted = fitted.cloned();
         let given_up = Arc::clone(&request.given_up);
+        let progress = Arc::clone(&request.progress);
+        // For the line of a read that ends late, when the job is gone.
+        let late = (
+            Arc::clone(&request.given_up),
+            Arc::clone(&request.progress),
+            player.block_id.clone(),
+        );
         let job = move || -> Result<Read, Option<String>> {
             let started = Instant::now();
             let in_uri = need
@@ -1071,24 +1224,43 @@ impl LiveVideo {
                 Ok(())
             };
             type Side = Result<Edge, Option<String>>;
-            let read = |uri: &str, tai: i64, step: f64, times: &[i64]| -> Side {
+            let read = |uri: &str,
+                        tai: i64,
+                        step: f64,
+                        times: &[i64],
+                        [opening, index, decoding]: [ReadStep; 3]|
+             -> Side {
                 wanted()?;
+                progress.enter(opening);
                 let source = player.edge_source(open.as_ref(), uri)?;
                 let at = tai.saturating_sub(source.offset_ns());
                 let times: Vec<i64> = times.iter().map(|t| at + t).collect();
                 let (lo, hi) = (at - reach(step), at + reach(step));
-                let pictures = player.read_pictures(&source, lo, hi, &times, rate)?;
+                progress.enter(index);
+                let listed = || progress.enter(decoding);
+                let pictures = player.read_pictures(&source, lo, hi, &times, rate, &listed)?;
                 Ok(Edge { pictures, at })
             };
-            let outgoing = read(&out_uri, end_tai, out_step, &out_times)?;
+            let steps = [
+                ReadStep::OpenOutgoing,
+                ReadStep::IndexOutgoing,
+                ReadStep::DecodeOutgoing,
+            ];
+            let outgoing = read(&out_uri, end_tai, out_step, &out_times, steps)?;
             let out_done = started.elapsed();
-            let incoming = read(in_uri, need.next.start, in_step, &in_times)?;
+            let steps = [
+                ReadStep::OpenIncoming,
+                ReadStep::IndexIncoming,
+                ReadStep::DecodeIncoming,
+            ];
+            let incoming = read(in_uri, need.next.start, in_step, &in_times, steps)?;
             let in_done = started.elapsed();
             wanted()?;
             let memory = caps_memory(&caps);
             let mut gl = None;
             let mut fitter = None;
             if memory != FrameMemory::System {
+                progress.enter(ReadStep::GlSetup);
                 // The layout the transition holds the output in.
                 let held = outgoing.pictures.caps_at(outgoing.at - 1);
                 let layout = held.map_or_else(|| caps.clone(), |h| in_layout(&caps, &h, rate));
@@ -1161,6 +1333,10 @@ impl LiveVideo {
                         );
                     }
                 });
+                let (given_up, progress, block_id) = late;
+                if given_up.load(Ordering::Relaxed) {
+                    log_late_read(&block_id, seq, &progress);
+                }
                 // Refused when the request was given up.
                 let _ = tx.send(answer.ok());
             });
