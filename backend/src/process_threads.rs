@@ -115,11 +115,7 @@ impl ProcessThreadSampler {
             .iter()
             .map(|t| (t.tid, t.ticks))
             .collect();
-        let registered: HashMap<u64, crate::thread_registry::ThreadInfo> = registry
-            .get_all()
-            .into_iter()
-            .map(|t| (t.thread_id(), t))
-            .collect();
+        let registered = registry.labels();
 
         let mut threads = Vec::with_capacity(current.threads.len());
         for t in &current.threads {
@@ -138,7 +134,7 @@ impl ProcessThreadSampler {
                 name: t.name.clone(),
                 cpu_usage,
                 element_name: info.map(|i| i.element_name.clone()),
-                flow_id: info.map(|i| i.flow_id),
+                flow_id: info.and_then(|i| i.flow_id),
                 block_id: info.and_then(|i| i.block_id.clone()),
             });
         }
