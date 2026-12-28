@@ -31,6 +31,7 @@ pub(super) fn install_slot_bridge(
     // Resolved here, not per buffer: the pad's media type is fixed.
     let pad_is_audio = media_type == "audio";
     let video_order = VideoPtsOrder::new();
+    let audio_steps = AudioPtsSteps::new(slot);
 
     appsink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
@@ -48,7 +49,7 @@ pub(super) fn install_slot_bridge(
                     &bridge,
                     &main_pipeline_weak,
                     if pad_is_audio {
-                        SlotMedia::Audio
+                        SlotMedia::Audio(&audio_steps)
                     } else {
                         SlotMedia::Video(&video_order)
                     },
@@ -111,17 +112,151 @@ impl VideoPtsOrder {
     }
 }
 
+/// How long after a session's first audio sample a step still counts as
+/// "the session had just started". A publisher that joins a slot starts its
+/// RTP timeline and its jitterbuffer afresh, and the first seconds are where
+/// the PTS resets and replays that this diagnosis looks for show up; 5 s covers
+/// the jitterbuffer's latency and the first RTCP sender report with room to
+/// spare, and is short against a session that runs for minutes.
+const SESSION_START_WINDOW_NS: u64 = 5_000_000_000;
+
+/// Which way an audio sample's PTS stepped against the sample before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioStepKind {
+    /// Starts before the previous sample ends, but not before it starts.
+    Overlap,
+    /// PTS lower than the previous sample's PTS.
+    Backward,
+}
+
+/// One audio PTS step, as [`AudioPtsSteps::observe`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AudioStep {
+    kind: AudioStepKind,
+    /// Previous sample's end minus this sample's PTS, ns.
+    size_ns: u64,
+    /// This sample's PTS minus the session's first audio PTS, ns (0 when it
+    /// is earlier than that first PTS).
+    since_first_ns: u64,
+    /// `since_first_ns` is within [`SESSION_START_WINDOW_NS`].
+    in_start_window: bool,
+}
+
+/// Counts overlapping and backward steps in one session's audio PTS, for
+/// diagnosis only. It observes the PTS as it arrives and never changes it.
+///
+/// Only the appsink's streaming thread calls [`observe`](Self::observe). Per
+/// sample it does atomic loads, stores and adds: no lock, no allocation, no
+/// formatting, no clock read. The time since the session's first sample is
+/// taken from the PTS, not from a wall clock: it costs no system call, and
+/// PTS is the timeline the steps are measured on, so the two agree.
+/// Dropping it (with the appsink's callbacks, when the session ends) logs the
+/// session's totals once.
+struct AudioPtsSteps {
+    slot: usize,
+    /// PTS of the previous sample, `u64::MAX` before the first.
+    last_pts: AtomicU64,
+    /// End of the previous sample (PTS plus duration; PTS when it has none).
+    last_end: AtomicU64,
+    first_pts: AtomicU64,
+    overlaps: AtomicU64,
+    backward: AtomicU64,
+    /// Largest step since the last log line, ns.
+    largest_since_log: AtomicU64,
+    /// Largest step of the whole session, ns, for the summary.
+    largest_total: AtomicU64,
+}
+
+impl AudioPtsSteps {
+    fn new(slot: usize) -> Self {
+        Self {
+            slot,
+            last_pts: AtomicU64::new(u64::MAX),
+            last_end: AtomicU64::new(0),
+            first_pts: AtomicU64::new(0),
+            overlaps: AtomicU64::new(0),
+            backward: AtomicU64::new(0),
+            largest_since_log: AtomicU64::new(0),
+            largest_total: AtomicU64::new(0),
+        }
+    }
+
+    /// Record a sample's PTS and duration; `Some` when it stepped.
+    ///
+    /// A sample that starts exactly where the previous one ends is in order,
+    /// not an overlap.
+    fn observe(&self, pts: u64, duration: Option<u64>) -> Option<AudioStep> {
+        let last_pts = self.last_pts.load(Ordering::Relaxed);
+        let last_end = self.last_end.load(Ordering::Relaxed);
+        self.last_pts.store(pts, Ordering::Relaxed);
+        self.last_end
+            .store(pts.saturating_add(duration.unwrap_or(0)), Ordering::Relaxed);
+
+        if last_pts == u64::MAX {
+            self.first_pts.store(pts, Ordering::Relaxed);
+            return None;
+        }
+        let kind = if pts < last_pts {
+            AudioStepKind::Backward
+        } else if pts < last_end {
+            AudioStepKind::Overlap
+        } else {
+            return None;
+        };
+        match kind {
+            AudioStepKind::Backward => self.backward.fetch_add(1, Ordering::Relaxed),
+            AudioStepKind::Overlap => self.overlaps.fetch_add(1, Ordering::Relaxed),
+        };
+        let size_ns = last_end - pts;
+        self.largest_since_log.fetch_max(size_ns, Ordering::Relaxed);
+        self.largest_total.fetch_max(size_ns, Ordering::Relaxed);
+        let since_first_ns = pts.saturating_sub(self.first_pts.load(Ordering::Relaxed));
+        Some(AudioStep {
+            kind,
+            size_ns,
+            since_first_ns,
+            in_start_window: since_first_ns <= SESSION_START_WINDOW_NS,
+        })
+    }
+
+    /// Steps of both kinds so far.
+    fn total(&self) -> u64 {
+        self.overlaps.load(Ordering::Relaxed) + self.backward.load(Ordering::Relaxed)
+    }
+
+    /// The largest step since the last call, resetting it.
+    fn take_largest_since_log(&self) -> u64 {
+        self.largest_since_log.swap(0, Ordering::Relaxed)
+    }
+}
+
+impl Drop for AudioPtsSteps {
+    fn drop(&mut self) {
+        // A video stream's instance never sees a sample.
+        if *self.last_pts.get_mut() == u64::MAX {
+            return;
+        }
+        info!(
+            "WHIP Input: audio PTS steps for the session on slot {}: {} overlap(s), {} backward, largest {} us",
+            self.slot,
+            *self.overlaps.get_mut(),
+            *self.backward.get_mut(),
+            *self.largest_total.get_mut() / 1_000
+        );
+    }
+}
+
 /// Which of a slot's streams a sample is bridged into.
 #[derive(Clone, Copy)]
 enum SlotMedia<'a> {
-    Audio,
+    Audio(&'a AudioPtsSteps),
     Video(&'a VideoPtsOrder),
 }
 
 impl SlotMedia<'_> {
     fn name(self) -> &'static str {
         match self {
-            SlotMedia::Audio => "audio",
+            SlotMedia::Audio(_) => "audio",
             SlotMedia::Video(_) => "video",
         }
     }
@@ -152,6 +287,43 @@ fn order_video_pts(sample: &gst::Sample, order: &VideoPtsOrder) -> Option<gst::S
     Some(builder.build())
 }
 
+/// Count an overlapping or backward audio PTS step and log it, rate limited.
+/// Changes nothing: the sample goes on exactly as it came.
+fn observe_audio_pts(sample: &gst::Sample, steps: &AudioPtsSteps) {
+    let Some(buffer) = sample.buffer() else {
+        return;
+    };
+    let Some(pts) = buffer.pts() else {
+        return;
+    };
+    let duration = buffer.duration().map(|d| d.nseconds());
+    let Some(step) = steps.observe(pts.nseconds(), duration) else {
+        return;
+    };
+    let total = steps.total();
+    if pipeline_bridge::should_log_drop(total) {
+        let largest = steps.take_largest_since_log();
+        warn!(
+            "WHIP Input: audio PTS {} {} us (slot {}, {} ms into the session, {}); {} overlap(s) and {} backward step(s) so far, largest since the last line {} us; PTS forwarded unchanged",
+            match step.kind {
+                AudioStepKind::Overlap => "overlaps the previous sample by",
+                AudioStepKind::Backward => "stepped back, previous end minus PTS",
+            },
+            step.size_ns / 1_000,
+            steps.slot,
+            step.since_first_ns / 1_000_000,
+            if step.in_start_window {
+                "within the session's first seconds"
+            } else {
+                "after the session's first seconds"
+            },
+            steps.overlaps.load(Ordering::Relaxed),
+            steps.backward.load(Ordering::Relaxed),
+            largest / 1_000
+        );
+    }
+}
+
 /// Bridge one sample from a session's appsink into its slot's appsrc, shifting
 /// its PTS by the offset shared across the session's audio and video.
 ///
@@ -178,7 +350,10 @@ fn forward_sample_to_slot(
 
     let ordered = match media {
         SlotMedia::Video(order) => order_video_pts(sample, order),
-        SlotMedia::Audio => None,
+        SlotMedia::Audio(steps) => {
+            observe_audio_pts(sample, steps);
+            None
+        }
     };
     let sample = ordered.as_ref().unwrap_or(sample);
 
@@ -312,6 +487,7 @@ mod tests {
         // No main pipeline, so the bridge forwards both samples unadjusted.
         let bridge = SessionBridge::new();
         let no_main_pipeline = gst::glib::WeakRef::new();
+        let steps = AudioPtsSteps::new(0);
 
         let displaced = AtomicBool::new(true);
         forward_sample_to_slot(
@@ -320,7 +496,7 @@ mod tests {
             &displaced,
             &bridge,
             &no_main_pipeline,
-            SlotMedia::Audio,
+            SlotMedia::Audio(&steps),
             0,
         )
         .unwrap();
@@ -332,7 +508,7 @@ mod tests {
             &current,
             &bridge,
             &no_main_pipeline,
-            SlotMedia::Audio,
+            SlotMedia::Audio(&steps),
             0,
         )
         .unwrap();
@@ -469,5 +645,128 @@ mod tests {
             vec![1000 * ms, 1033 * ms, 10_000 * ms, 1100 * ms, 1133 * ms],
             "frames after an outlier must keep their own PTS"
         );
+    }
+
+    const MS: u64 = 1_000_000;
+
+    /// Overlap and backward are counted apart; both are sized from the previous
+    /// end; the start-window flag follows the PTS since the first sample.
+    #[test]
+    fn audio_steps_are_classified_and_sized() {
+        let steps = AudioPtsSteps::new(0);
+        // First sample: 1000..1020.
+        assert_eq!(steps.observe(1000 * MS, Some(20 * MS)), None);
+        // Exactly at the previous end: in order.
+        assert_eq!(steps.observe(1020 * MS, Some(20 * MS)), None);
+        // Starts 15 ms before the previous end (1040) but after its start.
+        assert_eq!(
+            steps.observe(1025 * MS, Some(20 * MS)),
+            Some(AudioStep {
+                kind: AudioStepKind::Overlap,
+                size_ns: 15 * MS,
+                since_first_ns: 25 * MS,
+                in_start_window: true,
+            })
+        );
+        // Previous 1025..1045; this one is 100 ms below its PTS.
+        assert_eq!(
+            steps.observe(925 * MS, Some(20 * MS)),
+            Some(AudioStep {
+                kind: AudioStepKind::Backward,
+                size_ns: 120 * MS,
+                since_first_ns: 0,
+                in_start_window: true,
+            })
+        );
+        assert_eq!(steps.overlaps.load(Ordering::Relaxed), 1);
+        assert_eq!(steps.backward.load(Ordering::Relaxed), 1);
+        assert_eq!(steps.total(), 2);
+        assert_eq!(steps.take_largest_since_log(), 120 * MS);
+        assert_eq!(steps.take_largest_since_log(), 0, "reset by the take");
+
+        // Well past the start window, a backward step is flagged as such.
+        assert_eq!(steps.observe(1000 * MS + 10_000 * MS, Some(20 * MS)), None);
+        let late = steps
+            .observe(1000 * MS + 9_000 * MS, Some(20 * MS))
+            .expect("a step back");
+        assert_eq!(late.kind, AudioStepKind::Backward);
+        assert_eq!(late.size_ns, 1_020 * MS);
+        assert!(!late.in_start_window);
+        assert_eq!(late.since_first_ns, 9_000 * MS);
+    }
+
+    /// Without a duration the previous end is its PTS, so only a lower PTS
+    /// steps, and an equal one does not.
+    #[test]
+    fn audio_steps_without_duration_only_count_backward() {
+        let steps = AudioPtsSteps::new(0);
+        assert_eq!(steps.observe(1000 * MS, None), None);
+        assert_eq!(steps.observe(1000 * MS, None), None);
+        let step = steps.observe(990 * MS, None).expect("a step back");
+        assert_eq!(step.kind, AudioStepKind::Backward);
+        assert_eq!(step.size_ns, 10 * MS);
+        assert_eq!(steps.overlaps.load(Ordering::Relaxed), 0);
+    }
+
+    /// Audio and video PTS reach the slot exactly as they arrived, with the
+    /// audio steps counted through the real bridge function.
+    #[test]
+    fn audio_pts_reaches_the_slot_unchanged_and_steps_are_counted() {
+        let _ = gst::init();
+
+        let pipeline = gst::Pipeline::new();
+        let appsrc = gst_app::AppSrc::builder().format(gst::Format::Time).build();
+        let appsink = gst_app::AppSink::builder().sync(false).build();
+        pipeline
+            .add_many([appsrc.upcast_ref::<gst::Element>(), appsink.upcast_ref()])
+            .unwrap();
+        appsrc.link(&appsink).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let caps = gst::Caps::builder("application/x-test").build();
+        // No main pipeline, so the bridge forwards every PTS unadjusted.
+        let bridge = SessionBridge::new();
+        let no_main_pipeline = gst::glib::WeakRef::new();
+        let session_finished = AtomicBool::new(false);
+        let steps = AudioPtsSteps::new(0);
+
+        // 1000..1020, 1020..1040 in order, 1030 overlaps, 900 steps back,
+        // 920 follows it in order.
+        let input_ms = [1000u64, 1020, 1030, 900, 920];
+        let mut out = Vec::new();
+        for ms in input_ms {
+            let mut buffer = gst::Buffer::new();
+            {
+                let buffer = buffer.get_mut().unwrap();
+                buffer.set_pts(gst::ClockTime::from_mseconds(ms));
+                buffer.set_duration(gst::ClockTime::from_mseconds(20));
+            }
+            let sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
+            forward_sample_to_slot(
+                &sample,
+                &appsrc,
+                &session_finished,
+                &bridge,
+                &no_main_pipeline,
+                SlotMedia::Audio(&steps),
+                0,
+            )
+            .unwrap();
+            let pulled = appsink
+                .try_pull_sample(gst::ClockTime::from_seconds(5))
+                .expect("every buffer must reach the slot");
+            out.push(pulled.buffer().unwrap().pts().unwrap().nseconds());
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        assert_eq!(
+            out,
+            input_ms.iter().map(|ms| ms * MS).collect::<Vec<_>>(),
+            "audio PTS must pass through untouched"
+        );
+        assert_eq!(steps.overlaps.load(Ordering::Relaxed), 1, "the 1030 ms one");
+        assert_eq!(steps.backward.load(Ordering::Relaxed), 1, "the 900 ms one");
+        // 1020..1040 then 1030..1050: 10 ms overlap; then 900 against end 1050.
+        assert_eq!(steps.take_largest_since_log(), 150 * MS);
     }
 }

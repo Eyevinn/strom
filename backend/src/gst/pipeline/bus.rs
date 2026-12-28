@@ -1,8 +1,14 @@
 use super::warning_gate::{mask_digits, WarningGate, WARNING_REPEAT_INTERVAL};
 use super::PipelineManager;
+use crate::blocks::builtin::branch_guard::{contain_branch_of, contained_failure_from_details};
+use crate::blocks::builtin::whip::output::whipsink::in_rebuilt_session;
+use crate::gst::error_text::with_reason;
+use crate::gst::flow_error::identify_first_flow_error;
+use crate::redact;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::Instant;
 use strom_types::{PipelineState, StromEvent};
@@ -62,6 +68,10 @@ impl PipelineManager {
         self.bus_signal_watches += 1;
 
         // Set up main pipeline message handler using connect_message
+        self.stopping.store(false, Ordering::SeqCst);
+        self.flow_ended.store(false, Ordering::SeqCst);
+        let stopping = self.stopping.clone();
+        let flow_ended = self.flow_ended.clone();
         let flow_name = self.flow_name.clone();
         let events = self.events.clone();
         let cached_state = self.cached_state.clone();
@@ -119,18 +129,89 @@ impl PipelineManager {
                         return;
                     }
 
-                    let error_msg = err.error().to_string();
-                    let debug_info = err.debug();
+                    // GStreamer may quote a URI with its passphrase or key.
+                    // `text` does not panic, which would abort the process
+                    // here (ADR-003).
+                    let error_msg = redact::text(&err.error().to_string()).into_owned();
+                    let debug_info = err.debug().map(|d| redact::text(&d).into_owned());
                     let source = err.src().map(|s| s.name().to_string());
 
+                    // An error from a WHIP Output session the reconnect supervisor
+                    // rebuilt is part of the recovery the block does by itself, not
+                    // the flow's failure (ADR-020, #1564). A warning, and not a
+                    // contained one: `contained` would mark the output stopped for
+                    // good in a consumer, and the block is still recovering.
+                    if err.src().is_some_and(in_rebuilt_session) {
+                        warn!(
+                            "Error from a rebuilt WHIP Output session in flow '{}', reported as a warning: {} (debug: {:?}, source: {:?})",
+                            flow_name, error_msg, debug_info, source
+                        );
+                        events.broadcast(StromEvent::PipelineWarning {
+                            flow_id,
+                            warning: format!(
+                                "{} (WHIP Output session being reconnected)",
+                                error_msg
+                            ),
+                            source,
+                            contained: None,
+                        });
+                        return;
+                    }
+
+                    // An error from an element in a branch a guard contains is
+                    // the branch's failure, not the flow's: it is reported as a
+                    // warning that says so (#1430, decision 5 of #1423). It
+                    // goes first, before the error log and the event: the
+                    // element posts its error before it returns the flow error
+                    // that would latch its guard, so the guard is usually still
+                    // open here, and `contain_branch_of` latches it. An element
+                    // that is not behind a guard, or has an input that is not,
+                    // gets `None` and is reported as an error below.
+                    if let Some(contained) = err
+                        .src()
+                        .and_then(|s| s.downcast_ref::<gst::Element>())
+                        .and_then(contain_branch_of)
+                    {
+                        warn!(
+                            "Pipeline error in flow '{}' from a contained branch, reported as a warning: {} (debug: {:?}, source: {:?}, block: {}, part: {:?})",
+                            flow_name, error_msg, debug_info, source, contained.block_id, contained.part
+                        );
+                        events.broadcast(StromEvent::PipelineWarning {
+                            flow_id,
+                            warning: format!(
+                                "{} (contained: the branch stays off until the flow restarts)",
+                                error_msg
+                            ),
+                            source,
+                            contained: Some(contained),
+                        });
+                        return;
+                    }
+
+                    // Not the flow's end: a flow can post an error and keep
+                    // running (one branch fails, the rest records on), and
+                    // its stop drains must still run. An error that stops the
+                    // flow ends it with EOS (a failing source sends one) or
+                    // takes the pipeline out of PLAYING, and either skips them.
                     error!(
                         "Pipeline error in flow '{}': {} (debug: {:?}, source: {:?})",
                         flow_name, error_msg, debug_info, source
                     );
 
+                    // The posting element may only have passed on an error an
+                    // element below it returned without posting one (#1413).
+                    if let Some(first) = err.src().and_then(identify_first_flow_error) {
+                        error!(
+                            "Pipeline error in flow '{}': first fatal flow return was {:?} from element {} (pad {} pushed into it)",
+                            flow_name, first.flow, first.element_path, first.pad_name
+                        );
+                    }
+
+                    // Many elements and blocks say why only in the debug
+                    // string (#1766).
                     events.broadcast(StromEvent::PipelineError {
                         flow_id,
-                        error: error_msg,
+                        error: with_reason(&err.error().to_string(), err.debug().as_deref()),
                         source,
                     });
                 }
@@ -138,6 +219,8 @@ impl PipelineManager {
                     let warning_msg = warn.error().to_string();
                     let debug_info = warn.debug();
                     let source = warn.src().map(|s| s.name().to_string());
+                    // Set by a guard that latched, from the message's details.
+                    let contained = contained_failure_from_details(warn.details());
 
                     // The source name is kept as it is: queue3 and queue4 are
                     // different elements. Only the debug text carries values.
@@ -172,6 +255,11 @@ impl PipelineManager {
                         warning_msg
                     };
 
+                    // Masked only here: the gate and the diagnosis read the
+                    // texts as GStreamer wrote them.
+                    let warning_msg = redact::text(&warning_msg).into_owned();
+                    let debug_info = debug_info.map(|d| redact::text(&d).into_owned());
+
                     warn!(
                         "Pipeline warning in flow '{}': {} (debug: {:?}, source: {:?})",
                         flow_name, warning_msg, debug_info, source
@@ -181,10 +269,11 @@ impl PipelineManager {
                         flow_id,
                         warning: warning_msg,
                         source,
+                        contained,
                     });
                 }
                 MessageView::Info(inf) => {
-                    let info_msg = inf.error().to_string();
+                    let info_msg = redact::text(&inf.error().to_string()).into_owned();
                     let source = inf.src().map(|s| s.name().to_string());
 
                     info!(
@@ -199,6 +288,13 @@ impl PipelineManager {
                     });
                 }
                 MessageView::Eos(_) => {
+                    flow_ended.store(true, Ordering::SeqCst);
+                    // A stop drain sends EOS through a muxer; when that reaches
+                    // the pipeline, it is the stop, not the flow ending.
+                    if stopping.load(Ordering::SeqCst) {
+                        debug!("Pipeline '{}' reached end of stream while stopping", flow_name);
+                        return;
+                    }
                     info!("Pipeline '{}' reached end of stream", flow_name);
                     events.broadcast(StromEvent::PipelineEos { flow_id });
                 }
@@ -291,6 +387,27 @@ impl PipelineManager {
 
         // Store main handler ID (we'll disconnect it when stopping)
         self.block_message_handlers.push(main_handler_id);
+
+        // Records an ERROR from an nvcodec element as a GPU session failure
+        // (ADR-021, #1335). A separate handler, not part of the main one's
+        // ERROR arm. It captures only the flow id (Copy), no GStreamer object;
+        // the element is read from the message. It runs on the bus thread, so
+        // it only classifies and records; any re-probe runs on its own thread.
+        // Disconnected with the others in remove_bus_watch.
+        let gpu_handler_id = bus.connect_message(None, move |_bus, msg| {
+            if let gst::MessageView::Error(err) = msg.view() {
+                if let Some(element) = err.src().and_then(|s| s.downcast_ref::<gst::Element>()) {
+                    crate::gpu::note_element_error(flow_id, element, &err.error().to_string());
+                }
+            }
+        });
+        self.block_message_handlers.push(gpu_handler_id);
+
+        // Keeps the ERRORs of a start that fails, for the error `start()`
+        // returns (#1362). Its own handler, like the one above; it captures
+        // only the shared list.
+        let start_errors_handler_id = self.start_errors.connect(&bus);
+        self.block_message_handlers.push(start_errors_handler_id);
         debug!("Bus message handlers set up for flow: {}", self.flow_name);
     }
 

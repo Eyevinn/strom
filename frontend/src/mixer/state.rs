@@ -1,5 +1,10 @@
 use super::*;
 
+/// `chN_return` or `chN_return_include_own`.
+fn is_return_property(name: &str) -> bool {
+    name.starts_with("ch") && (name.ends_with("_return") || name.ends_with("_return_include_own"))
+}
+
 impl MixerEditor {
     /// Create a new mixer editor.
     pub fn new(flow_id: FlowId, block_id: String, num_channels: usize, api: ApiClient) -> Self {
@@ -28,8 +33,9 @@ impl MixerEditor {
             main_comp_knee: DEFAULT_COMP_KNEE,
             main_eq_enabled: false,
             main_eq_bands: DEFAULT_EQ_BANDS,
-            main_limiter_enabled: false,
+            main_limiter_enabled: true,
             main_limiter_threshold: DEFAULT_LIMITER_THRESHOLD,
+            return_properties: HashMap::new(),
             api,
             status: String::new(),
             error: None,
@@ -46,6 +52,12 @@ impl MixerEditor {
 
     /// Load channel values from block properties.
     pub fn load_from_properties(&mut self, properties: &HashMap<String, PropertyValue>) {
+        self.return_properties = properties
+            .iter()
+            .filter(|(name, _)| is_return_property(name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+
         // Load main fader and mute
         if let Some(PropertyValue::Float(f)) = properties.get("main_fader") {
             self.main_fader = *f as f32;
@@ -530,6 +542,8 @@ impl MixerEditor {
             }
         }
 
+        props.extend(self.return_properties.clone());
+
         props
     }
 
@@ -550,7 +564,7 @@ impl MixerEditor {
         self.main_comp_knee = DEFAULT_COMP_KNEE;
         self.main_eq_enabled = false;
         self.main_eq_bands = DEFAULT_EQ_BANDS;
-        self.main_limiter_enabled = false;
+        self.main_limiter_enabled = true;
         self.main_limiter_threshold = DEFAULT_LIMITER_THRESHOLD;
 
         // Aux masters
@@ -596,6 +610,11 @@ impl MixerEditor {
             ch.eq_bands = DEFAULT_EQ_BANDS;
         }
 
+        // A reset keeps the returns, which are outputs of the block, and puts
+        // their include-own switches back to off.
+        self.return_properties
+            .retain(|name, _| name.ends_with("_return"));
+
         self.selection = None;
         self.is_reset = true;
     }
@@ -616,6 +635,42 @@ impl MixerEditor {
             "num_groups".to_string(),
             PropertyValue::Int(self.num_groups as i64),
         );
+        props.extend(self.return_properties.clone());
         props
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_save_keeps_the_return_properties() {
+        let api = ApiClient::new_with_auth("http://127.0.0.1:9", None);
+        let mut editor = MixerEditor::new(FlowId::default(), "mix".to_string(), 2, api);
+        let stored = HashMap::from([
+            ("ch1_return".to_string(), PropertyValue::Bool(true)),
+            (
+                "ch1_return_include_own".to_string(),
+                PropertyValue::Bool(true),
+            ),
+        ]);
+        editor.load_from_properties(&stored);
+
+        let saved = editor.collect_properties();
+        for name in ["ch1_return", "ch1_return_include_own"] {
+            assert!(
+                matches!(saved.get(name), Some(PropertyValue::Bool(true))),
+                "{name} lost by a save"
+            );
+        }
+
+        editor.reset_to_defaults();
+        let reset = editor.collect_structural_properties();
+        assert!(matches!(
+            reset.get("ch1_return"),
+            Some(PropertyValue::Bool(true))
+        ));
+        assert!(!reset.contains_key("ch1_return_include_own"));
     }
 }

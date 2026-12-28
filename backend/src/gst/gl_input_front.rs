@@ -416,14 +416,29 @@ fn on_query(front: &Front, pad: &gst::Pad, info: &mut gst::PadProbeInfo) -> gst:
     match decision {
         Ok(_) => {
             match splice_when_idle(&front_src, &upload, factory, label, SPLICE_WAIT) {
-                Ok(()) => info!(
-                    "{}: input offers {} only ({}), inserted {} in front of {}",
-                    label,
-                    memory,
-                    caps,
-                    factory,
-                    upload.name()
-                ),
+                Ok(()) => {
+                    info!(
+                        "{}: input offers {} only ({}), inserted {} in front of {}",
+                        label,
+                        memory,
+                        caps,
+                        factory,
+                        upload.name()
+                    );
+                    // The splice runs once per input (`download_in`), so this
+                    // warns once per input.
+                    if factory == video_adapt::CUDA_DOWNLOAD_FACTORY
+                        && crate::gpu::cuda_gl_interop_unlikely()
+                    {
+                        warn!(
+                            "{}: CUDA-GL interop is likely unavailable on this host (WSL or a \
+                             GL renderer that is not NVIDIA), so {} may fail or copy through \
+                             system memory. Feed this GL input from a software decoder, or use \
+                             the CPU Vision Mixer",
+                            label, factory
+                        );
+                    }
+                }
                 Err(e) => {
                     // Leave the query to fail as it would have: the flow
                     // reports not-negotiated, and this says why.

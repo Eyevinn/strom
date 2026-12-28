@@ -4,11 +4,14 @@
 //! mode) with `clocksync` for real-time pacing. Appsink callbacks push samples to the
 //! corresponding appsrc in the main pipeline.
 
+use super::source_clock::clear_pcr_where_nobody_seeks;
 use super::state::MediaPlayerState;
 use super::timing;
 use crate::blocks::BlockBuildError;
 use crate::events::EventBroadcaster;
+use crate::gst::error_text::with_reason;
 use crate::gst::{context_forward, rtp_hdrext};
+use crate::redact;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -73,7 +76,7 @@ impl NetworkBuffer {
     /// From the block's `read_ahead_s` property. A negative value means 0,
     /// the element's default.
     pub fn from_properties(properties: &HashMap<String, PropertyValue>) -> Self {
-        let read_ahead_s = match properties.get("read_ahead_s") {
+        let read_ahead_s = match properties.get(strom_types::mediaplayer::READ_AHEAD_PROPERTY) {
             Some(PropertyValue::UInt(u)) => *u,
             Some(PropertyValue::Int(i)) => u64::try_from(*i).unwrap_or(0),
             _ => Self::DEFAULT_READ_AHEAD_S,
@@ -221,6 +224,7 @@ pub fn create_decode_pipeline(
     // Store weak ref to source element in state
     state.source_element.set(Some(&source));
     MediaPlayerState::hold_typefind_while_starting(&source, state);
+    clear_pcr_where_nobody_seeks(&source, state);
 
     pipeline
         .add(&source)
@@ -310,6 +314,7 @@ pub fn create_passthrough_pipeline(
     // Store weak ref to source element in state
     state.source_element.set(Some(&source));
     MediaPlayerState::hold_typefind_while_starting(&source, state);
+    clear_pcr_where_nobody_seeks(&source, state);
 
     pipeline
         .add(&source)
@@ -904,6 +909,9 @@ fn link_pad_through_clocksync(
     let appsrc_weak = appsrc.downgrade();
     let media_type_owned = media_type.to_string();
     let timing = Arc::clone(&state.timing);
+    let is_paused = Arc::clone(&state.is_paused);
+    // Sync off: nothing paces the player, so the consumer does.
+    let backpressure = (!sync).then(|| Arc::clone(&state.backpressure));
     let main_pipeline_weak = state.main_pipeline.clone();
     let internal_pipeline_weak = pipeline.downgrade();
     let instance = clocksync_name
@@ -923,6 +931,13 @@ fn link_pad_through_clocksync(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                // A paused player sends nothing, whatever state its elements
+                // report: a stream that starts late has reached this callback
+                // after a pause (#1469). Before the timing below, so a dropped
+                // buffer sets no baseline.
+                if is_paused.load(Ordering::SeqCst) {
+                    return Ok(gst::FlowSuccess::Ok);
+                }
                 let appsrc = match appsrc_weak.upgrade() {
                     Some(a) => a,
                     None => {
@@ -933,6 +948,16 @@ fn link_pad_through_clocksync(
                         return Err(gst::FlowError::Eos);
                     }
                 };
+                // Before the timing below, and a buffer whose wait a seek
+                // ended is dropped, so that it sets no baseline from before it.
+                if let Some(backpressure) = &backpressure {
+                    let pad = sink.static_pad("sink").ok_or(gst::FlowError::Error)?;
+                    if !backpressure.wait_for_room(&appsrc, &pad, &is_paused)
+                        || is_paused.load(Ordering::SeqCst)
+                    {
+                        return Ok(gst::FlowSuccess::Ok);
+                    }
+                }
 
                 let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                 let pts = buffer.pts();
@@ -1006,6 +1031,15 @@ fn link_pad_through_clocksync(
                     builder = builder.caps(caps);
                 }
                 let push_result = appsrc.push_sample(&builder.build());
+                #[cfg(test)]
+                timing.pushes.record(timing::Push {
+                    video: media_type_owned == "video",
+                    src: stamp.nseconds() as i64,
+                    pts: placed.running_time.max(0),
+                    at: now,
+                    resynced_after: placed.resynced_after,
+                    accepted: push_result.is_ok(),
+                });
 
                 // Don't kill the appsink on transient errors (e.g. FLUSHING while
                 // the main pipeline is still starting). Drop the sample and retry
@@ -1058,12 +1092,25 @@ fn link_pad_through_clocksync(
 
 /// What the operator is told when the internal pipeline fails on `file`.
 /// An `https://` stream on a host whose GIO has no TLS backend fails with only
-/// `Internal data stream error` from `souphttpsrc`, so the reason is added.
-fn internal_error_text(file: Option<&str>, error: &str, tls_available: bool) -> String {
-    let error = error.trim_end_matches('.');
+/// `Internal data stream error` from `souphttpsrc`, so the missing backend is
+/// named. The reason in the error's `debug` string follows the error (#1766).
+/// The text reaches API clients, so the file, which may be a URI with a
+/// secret, is masked as the error and its reason are.
+fn internal_error_text(
+    file: Option<&str>,
+    error: &str,
+    debug: Option<&str>,
+    tls_available: bool,
+) -> String {
+    let cause = with_reason(error.trim_end_matches('.'), debug);
+    let cause = cause.trim_end_matches('.');
     let mut text = match file {
-        Some(file) => format!("Media Player could not play {}: {}", file, error),
-        None => format!("Media Player: {}", error),
+        Some(name) => format!(
+            "Media Player could not play {}: {}",
+            redact::text(name),
+            cause
+        ),
+        None => format!("Media Player: {}", cause),
     };
     if !tls_available && file.is_some_and(crate::gst::tls::needs_tls) {
         text.push_str(". ");
@@ -1203,6 +1250,7 @@ pub fn watch_internal_bus(
                     error: internal_error_text(
                         state_for_bus.current_file().as_deref(),
                         &err.error().to_string(),
+                        err.debug().as_deref(),
                         crate::gst::tls::tls_available(),
                     ),
                     source: Some(block_id.clone()),
@@ -1237,6 +1285,7 @@ pub fn watch_internal_bus(
 #[cfg(test)]
 mod tests {
     use super::super::state::Playlist;
+    use super::super::switch_report::{ReachLog, SwitchRun};
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Mutex, RwLock};
@@ -1245,6 +1294,7 @@ mod tests {
     /// stash a weak ref to the source element, nothing else, before returning.
     fn test_state() -> Arc<MediaPlayerState> {
         Arc::new(MediaPlayerState {
+            backpressure: Default::default(),
             instance_id: uuid::Uuid::new_v4(),
             source_element: gst::glib::WeakRef::new(),
             internal_pipeline: RwLock::new(None),
@@ -1254,8 +1304,10 @@ mod tests {
                 files: Vec::new(),
                 current_index: 0,
             }),
-            is_paused: AtomicBool::new(false),
+            is_paused: Arc::new(AtomicBool::new(false)),
+            ended: AtomicBool::new(false),
             loop_playlist: AtomicBool::new(false),
+            eos_at_end: false,
             block_id: "test".to_string(),
             flow_id: uuid::Uuid::new_v4(),
             control: Mutex::new(()),
@@ -2155,19 +2207,43 @@ mod tests {
         .unwrap();
         *state.internal_pipeline.write().unwrap() = Some(internal.clone());
         state.set_playlist(vec![uri.clone(), uri]);
-        assert!(state.follow_main_clock(&internal));
-        internal.set_state(gst::State::Playing).unwrap();
+        // Before the start, so the clocksyncs of both files are watched.
+        let reaches = ReachLog::watch(&internal, &main);
+        // Start as the block does. One change straight to PLAYING races the
+        // source setting up: decodebin3's video branch then got FLUSHING and
+        // its pad never appeared, so the flow's sinks held the audio until the
+        // next file (#1874).
+        state.start_with_flow();
 
         std::thread::sleep(std::time::Duration::from_millis(1000));
         let switched_at = main.current_running_time().unwrap().nseconds() as i64;
         state.goto(1).unwrap();
+        let returned_at = main.current_running_time().unwrap().nseconds() as i64;
         std::thread::sleep(std::time::Duration::from_millis(1500));
         let _ = internal.set_state(gst::State::Null);
         let _ = main.set_state(gst::State::Null);
 
-        let arrivals = arrivals.lock().unwrap().clone();
+        let run = SwitchRun {
+            switched_at,
+            returned_at,
+            sync_offset: state.timing.sync_offset(),
+            arrivals: arrivals.lock().unwrap().clone(),
+            reaches: reaches.kept(),
+            pushes: state.timing.pushes.kept().collect(),
+            total_pushes: state.timing.pushes.total(),
+        };
+        // Passing runs too: they are what a floor can be measured from.
+        // `writeln!`, because libtest captures `eprintln!`.
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "file switch, {:?}: {}",
+            decoder,
+            run.summary()
+        );
         for kind in ["video", "audio"] {
-            let after = arrivals
+            let after = run
+                .arrivals
                 .iter()
                 .filter(|(k, _, now)| *k == kind && *now > switched_at)
                 .count();
@@ -2176,23 +2252,37 @@ mod tests {
             let expected = if kind == "video" { 20 } else { 40 };
             assert!(
                 after >= expected,
-                "{:?}: only {} {} buffers in 1.5 s after the switch",
+                "{:?}: only {} {} buffers in 1.5 s after the switch\n{}",
                 decoder,
                 after,
-                kind
+                kind,
+                run.report()
+            );
+            // Or the report of a failure would say nothing about where this
+            // stream stopped.
+            let video = kind == "video";
+            assert!(
+                run.reaches
+                    .iter()
+                    .any(|r| r.video == video && r.at > switched_at && run.push_of(r).is_some()),
+                "{:?}: no {} buffer was followed from its clocksync to the bridge\n{}",
+                decoder,
+                kind,
+                run.report()
             );
         }
         // What the bridge lets a buffer run late before it re-syncs, and a
         // little for the hop through the flow on a busy CI runner. The bug
         // this guards left seconds of silence after the switch.
         const SLACK_NS: i64 = timing::LATE_RESYNC_NS + 50_000_000;
-        for (kind, pts, now) in &arrivals {
+        for (kind, pts, now) in &run.arrivals {
             assert!(
                 *pts >= now - SLACK_NS,
-                "{:?}: a {} buffer arrived {} ms after its time in the flow",
+                "{:?}: a {} buffer arrived {} ms after its time in the flow\n{}",
                 decoder,
                 kind,
-                (now - pts) / 1_000_000
+                (now - pts) / 1_000_000,
+                run.report()
             );
         }
     }
@@ -2231,7 +2321,7 @@ mod tests {
     fn an_https_failure_without_tls_names_the_missing_tls_backend() {
         let url = "https://example.com/live/index.m3u8";
         let error = "Internal data stream error.";
-        let without = internal_error_text(Some(url), error, false);
+        let without = internal_error_text(Some(url), error, None, false);
         assert!(without.contains(url), "{}", without);
         assert!(without.contains(error), "{}", without);
         assert!(
@@ -2241,11 +2331,391 @@ mod tests {
         );
 
         for text in [
-            internal_error_text(Some(url), error, true),
-            internal_error_text(Some("http://example.com/index.m3u8"), error, false),
-            internal_error_text(Some("clip.mp4"), error, false),
+            internal_error_text(Some(url), error, None, true),
+            internal_error_text(Some("http://example.com/index.m3u8"), error, None, false),
+            internal_error_text(Some("clip.mp4"), error, None, false),
         ] {
             assert!(!text.contains("TLS"), "{}", text);
+        }
+    }
+
+    /// The reason in an internal error's debug string reaches the event, with
+    /// the passphrase masked there and in the file's address (#1766).
+    #[test]
+    fn an_internal_error_reaches_the_event_with_its_reason_masked() {
+        gst::init().unwrap();
+        static MAIN_LOOP: std::sync::Once = std::sync::Once::new();
+        MAIN_LOOP.call_once(crate::gst::start_glib_main_loop);
+
+        let state = test_state();
+        state.playlist.write().unwrap().files =
+            vec!["srt://192.0.2.1:9000?passphrase=hunter2-file".to_string()];
+        let events = EventBroadcaster::default();
+        let mut rx = events.subscribe();
+        let pipeline = gst::Pipeline::new();
+        watch_internal_bus(
+            &pipeline,
+            state,
+            uuid::Uuid::new_v4(),
+            "player".to_string(),
+            events,
+        );
+        pipeline
+            .bus()
+            .unwrap()
+            .post(
+                gst::message::Error::builder(gst::StreamError::Failed, "boom.")
+                    .debug("open srt://192.0.2.1:9000?passphrase=hunter2-why: refused")
+                    .build(),
+            )
+            .unwrap();
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let error = loop {
+            match rx.try_recv() {
+                Ok(StromEvent::PipelineError { error, .. }) => break error,
+                _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+            assert!(std::time::Instant::now() < until, "no PipelineError");
+        };
+        assert_eq!(
+            error,
+            "Media Player could not play srt://192.0.2.1:9000?passphrase=***: \
+             boom: open srt://192.0.2.1:9000?passphrase=***: refused"
+        );
+    }
+
+    /// A clocksync takes its clock from the pipeline when it is added, and one
+    /// without a clock lets a new stream through at decode speed.
+    #[test]
+    fn an_element_added_before_the_first_play_has_the_flow_clock() {
+        let _ = gst::init();
+        let main = gst::Pipeline::new();
+        main.set_state(gst::State::Playing).unwrap();
+        main.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+        let state = test_state();
+        state.main_pipeline.set(Some(&main));
+
+        let internal = gst::Pipeline::new();
+        assert!(state.follow_main_clock(&internal));
+        let clocksync = gst::ElementFactory::make("clocksync").build().unwrap();
+        internal.add(&clocksync).unwrap();
+
+        assert!(clocksync.clock().is_some());
+        assert_eq!(clocksync.base_time(), main.base_time());
+        main.set_state(gst::State::Null).unwrap();
+    }
+
+    /// The first load of a player that has not had the flow's clock yet: the
+    /// bridge chain the source brings up on its way to PAUSED needs it then,
+    /// not only once the pipeline is told to play.
+    #[test]
+    fn a_first_load_gives_the_bridge_chain_the_flow_clock() {
+        let _ = gst::init();
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("a.wav");
+        let writer = gst::parse::launch(
+            "audiotestsrc num-buffers=50 ! audio/x-raw,rate=48000 ! wavenc ! filesink name=out",
+        )
+        .unwrap();
+        writer
+            .downcast_ref::<gst::Bin>()
+            .unwrap()
+            .by_name("out")
+            .unwrap()
+            .set_property("location", &clip);
+        writer.set_state(gst::State::Playing).unwrap();
+        writer
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(gst::ClockTime::from_seconds(10), &[gst::MessageType::Eos])
+            .expect("writing the clip finishes");
+        writer.set_state(gst::State::Null).unwrap();
+
+        let main = gst::Pipeline::new();
+        main.set_state(gst::State::Playing).unwrap();
+        main.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+        let mut state = Arc::into_inner(test_state()).unwrap();
+        state.audio_appsrcs = vec![gst_app::AppSrc::builder().build()];
+        state.audio_slots = MediaPlayerState::free_slots(1);
+        let state = Arc::new(state);
+        state.main_pipeline.set(Some(&main));
+        let internal = create_decode_pipeline(
+            "first-load",
+            &state,
+            None,
+            Decoder::Decodebin3,
+            NetworkBuffer::default(),
+        )
+        .unwrap();
+        *state.internal_pipeline.write().unwrap() = Some(internal.clone());
+
+        // Read as the element is added: a later `set_clock` on the pipeline
+        // would reach it too.
+        let (tx, rx) = std::sync::mpsc::channel();
+        internal.connect_element_added(move |_, element| {
+            if element.factory().is_some_and(|f| f.name() == "clocksync") {
+                let _ = tx.send((element.clock().is_some(), element.base_time()));
+            }
+        });
+        state.set_playlist(vec![gst::glib::filename_to_uri(&clip, None)
+            .unwrap()
+            .to_string()]);
+        state.goto(0).unwrap();
+
+        let (has_clock, base_time) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the bridge chain was built");
+        assert!(has_clock, "the clocksync was added without a clock");
+        assert_eq!(base_time, main.base_time());
+        state.shutdown();
+        main.set_state(gst::State::Null).unwrap();
+    }
+
+    /// An appsink that gets no further buffer must not stay PLAYING, pending
+    /// PAUSED (#1469).
+    #[test]
+    fn a_pause_completes_when_no_further_buffer_arrives() {
+        let _ = gst::init();
+        let state = test_state();
+        let pipeline = gst::Pipeline::new();
+        let src = gst_app::AppSrc::builder().format(gst::Format::Time).build();
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        pipeline
+            .add_many([src.upcast_ref::<gst::Element>(), sink.upcast_ref()])
+            .unwrap();
+        src.link(&sink).unwrap();
+        *state.internal_pipeline.write().unwrap() = Some(pipeline.clone());
+
+        pipeline.set_state(gst::State::Paused).unwrap();
+        let mut buffer = gst::Buffer::with_size(4).unwrap();
+        buffer.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+        src.push_buffer(buffer).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        pipeline.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+        assert_eq!(sink.current_state(), gst::State::Playing);
+
+        state.pause().unwrap();
+        assert_eq!(sink.current_state(), gst::State::Paused);
+        assert_eq!(sink.pending_state(), gst::State::VoidPending);
+        assert!(
+            sink.property::<bool>("async"),
+            "only the pause is synchronous"
+        );
+        state.shutdown();
+    }
+
+    /// A pipeline that gains a sink while playing loses its state, and a pause
+    /// sent then only changes its target.
+    #[test]
+    fn a_pause_after_a_late_link_reaches_every_appsink() {
+        let _ = gst::init();
+        let mut state = Arc::into_inner(test_state()).unwrap();
+        state.video_appsrcs = vec![gst_app::AppSrc::builder().build()];
+        state.audio_appsrcs = vec![gst_app::AppSrc::builder().build()];
+        state.video_slots = MediaPlayerState::free_slots(1);
+        state.audio_slots = MediaPlayerState::free_slots(1);
+        state.sync = false;
+        let state = Arc::new(state);
+        let pipeline = gst::Pipeline::new();
+        *state.internal_pipeline.write().unwrap() = Some(pipeline.clone());
+
+        let link = |factory: &str, kind: TrackKind| {
+            let bin = gst::parse::bin_from_description(factory, true).unwrap();
+            pipeline.add(&bin).unwrap();
+            let pad = bin.static_pad("src").unwrap();
+            let hold = pad
+                .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
+                    gst::PadProbeReturn::Ok
+                })
+                .unwrap();
+            bin.sync_state_with_parent().unwrap();
+            route_pad(&pipeline, &pad, &state, "late", false, kind, "");
+            pad.remove_probe(hold);
+        };
+        link("audiotestsrc", TrackKind::Audio);
+        pipeline.set_state(gst::State::Playing).unwrap();
+        pipeline.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+
+        link("videotestsrc", TrackKind::Video);
+        state.pause().unwrap();
+        pipeline.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+
+        for sink in pipeline
+            .iterate_elements()
+            .into_iter()
+            .flatten()
+            .filter(|e| e.is::<gst_app::AppSink>())
+        {
+            assert_eq!(sink.current_state(), gst::State::Paused, "{}", sink.name());
+        }
+        state.shutdown();
+    }
+
+    /// A `play` while a bridge waits for room in an appsink callback, under
+    /// the preroll lock that PAUSED to PLAYING needs (#1869, #1852). The wait
+    /// is in the preroll callback here: there it holds that lock in a PAUSED
+    /// pipeline every time, which a player's `new_sample` only does by a race.
+    ///
+    /// Repeated on fresh pipelines, as a stall-recovery test is (`CLAUDE.md`).
+    /// The scenarios run on a thread of their own: `set_state` and `play` have
+    /// no timeout, so a hung one is left behind and the test names its cycle
+    /// and stage.
+    #[test]
+    fn play_returns_while_a_bridge_waits_under_the_preroll_lock() {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        const CYCLES: u32 = 30;
+
+        /// What the scenario thread tells the test thread.
+        enum Step {
+            Ready,
+            Played(Result<(), String>),
+            /// The internal pipeline's current and pending state after `play`.
+            State(gst::State, gst::State),
+            TornDown,
+        }
+
+        fn report(line: &str) {
+            // Written directly, so that libtest does not capture it.
+            let _ = writeln!(
+                std::io::stderr(),
+                "play_returns_while_a_bridge_waits_under_the_preroll_lock: {line}"
+            );
+        }
+
+        let stage = Arc::new(std::sync::Mutex::new((0, "not started")));
+        let (step_tx, steps) = std::sync::mpsc::channel();
+        let scenario_stage = Arc::clone(&stage);
+        std::thread::spawn(move || {
+            gst::init().unwrap();
+            for cycle in 1..=CYCLES {
+                let at = |name: &'static str| {
+                    *scenario_stage.lock().unwrap() = (cycle, name);
+                    report(&format!("cycle {cycle}: {name}"));
+                };
+                at("setup");
+                let state = test_state();
+
+                // An output appsrc that stays full: its pad is blocked.
+                let main = gst::Pipeline::new();
+                let appsrc = gst_app::AppSrc::builder().max_bytes(16).build();
+                let fakesink = gst::ElementFactory::make("fakesink")
+                    .property("async", false)
+                    .build()
+                    .unwrap();
+                main.add_many([appsrc.upcast_ref::<gst::Element>(), &fakesink])
+                    .unwrap();
+                appsrc.link(&fakesink).unwrap();
+                appsrc
+                    .static_pad("src")
+                    .unwrap()
+                    .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
+                        gst::PadProbeReturn::Ok
+                    });
+                at("main pipeline to PLAYING");
+                main.set_state(gst::State::Playing).unwrap();
+                at("pushing buffers");
+                for _ in 0..3 {
+                    appsrc
+                        .push_buffer(gst::Buffer::with_size(64).unwrap())
+                        .unwrap();
+                }
+                state.main_pipeline.set(Some(&main));
+
+                let internal = gst::Pipeline::new();
+                let source = gst::ElementFactory::make("videotestsrc")
+                    .property("num-buffers", 1i32)
+                    .build()
+                    .unwrap();
+                let appsink = gst_app::AppSink::builder().build();
+                appsink.set_property("async", false);
+                // Nothing pulls from this appsink. By default it would then hold
+                // the preroll lock at EOS for good, and `play` would hang on that.
+                appsink.set_property("wait-on-eos", false);
+                internal
+                    .add_many([&source, appsink.upcast_ref::<gst::Element>()])
+                    .unwrap();
+                source.link(&appsink).unwrap();
+                let (waiting_tx, waiting) = std::sync::mpsc::channel();
+                let appsrc_weak = appsrc.downgrade();
+                let backpressure = Arc::clone(&state.backpressure);
+                let is_paused = Arc::clone(&state.is_paused);
+                appsink.set_callbacks(
+                    gst_app::AppSinkCallbacks::builder()
+                        .new_preroll(move |sink| {
+                            let appsrc = appsrc_weak.upgrade().ok_or(gst::FlowError::Eos)?;
+                            let pad = sink.static_pad("sink").ok_or(gst::FlowError::Error)?;
+                            report("preroll callback: waiting for room");
+                            let _ = waiting_tx.send(());
+                            backpressure.wait_for_room(&appsrc, &pad, &is_paused);
+                            report("preroll callback: the wait ended");
+                            Ok(gst::FlowSuccess::Ok)
+                        })
+                        .build(),
+                );
+                at("internal pipeline to PAUSED");
+                internal.set_state(gst::State::Paused).unwrap();
+                *state.internal_pipeline.write().unwrap() = Some(internal.clone());
+                at("waiting for preroll");
+                waiting
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the appsink prerolled");
+
+                at("play");
+                let _ = step_tx.send(Step::Ready);
+                let result = state.play();
+                at("play returned");
+                let _ = step_tx.send(Step::Played(result));
+                at("reading the internal pipeline state");
+                let (_, current, pending) = internal.state(gst::ClockTime::from_seconds(5));
+                let _ = step_tx.send(Step::State(current, pending));
+
+                at("release");
+                state.backpressure.release_for_good();
+                at("internal pipeline to NULL");
+                internal.set_state(gst::State::Null).unwrap();
+                at("main pipeline to NULL");
+                main.set_state(gst::State::Null).unwrap();
+                at("torn down");
+                let _ = step_tx.send(Step::TornDown);
+            }
+        });
+
+        for cycle in 1..=CYCLES {
+            let next = |bound: Duration, failure: &str| {
+                steps.recv_timeout(bound).unwrap_or_else(|e| {
+                    let (at_cycle, stage) = *stage.lock().unwrap();
+                    panic!(
+                        "cycle {cycle}: {failure}: {e}, last stage \"{stage}\" of cycle {at_cycle}"
+                    )
+                })
+            };
+            let Step::Ready = next(Duration::from_secs(60), "the setup did not finish") else {
+                panic!("the scenario skipped the setup step");
+            };
+            let Step::Played(result) = next(Duration::from_secs(10), "play did not return") else {
+                panic!("the scenario skipped the play step");
+            };
+            result.expect("play failed");
+            let Step::State(current, pending) =
+                next(Duration::from_secs(10), "the state read did not return")
+            else {
+                panic!("the scenario skipped the state step");
+            };
+            // `play` also returns `Ok` when it only prerolls, without the change
+            // to PLAYING that this test is about.
+            assert!(
+                current == gst::State::Playing || pending == gst::State::Playing,
+                "play did not take the internal pipeline to PLAYING: {current:?}, pending {pending:?}"
+            );
+            let Step::TornDown = next(
+                Duration::from_secs(60),
+                "play returned, but the teardown hung",
+            ) else {
+                panic!("the scenario skipped the teardown step");
+            };
         }
     }
 }

@@ -2,6 +2,7 @@
 //! (`av1enc`).
 
 use super::set_encoder_property;
+use super::svtav1_version::{svtav1_library_version, SvtAv1Version};
 use crate::blocks::BlockBuildError;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -35,7 +36,12 @@ pub(super) fn set_av1_properties(
         // Low-delay prediction (`pred-struct=1`, `rtc=1`) would go lower, but
         // svtav1enc stalls after its first frames in that mode.
         if tune == "zerolatency" {
-            set_encoder_property(encoder, "parameters-string", SVTAV1_LIVE_PARAMETERS)?;
+            let version = svtav1_library_version(encoder);
+            set_encoder_property(
+                encoder,
+                "parameters-string",
+                svtav1_live_parameters(version),
+            )?;
         }
     } else if encoder_name == "av1enc" {
         // libaom AV1: target-bitrate in kbps
@@ -60,12 +66,27 @@ pub(super) fn set_av1_properties(
     Ok(())
 }
 
-/// svtav1enc `parameters-string` for live output (`tune=zerolatency`): no
-/// look-ahead beyond what the encoder needs, no temporal filtering, the
-/// shallowest prediction hierarchy every SVT-AV1 accepts. SVT-AV1 3.x and
-/// older refuse fewer than 2 levels ("Only hierarchical levels 2-5 is
-/// currently supported"), and svtav1enc then fails to start; 4.x takes 1.
+/// svtav1enc `parameters-string` for live output (`tune=zerolatency`) on
+/// SVT-AV1 3.x and older, and when the version is unknown: no look-ahead
+/// beyond what the encoder needs, no temporal filtering, the shallowest
+/// prediction hierarchy those releases accept. They refuse fewer than 2 levels
+/// ("Only hierarchical levels 2-5 is currently supported"), and svtav1enc then
+/// fails to start.
 pub(super) const SVTAV1_LIVE_PARAMETERS: &str = "lookahead=0:enable-tf=0:hierarchical-levels=2";
+
+/// The same for SVT-AV1 4.0 and later, which take 1 level. With 2 levels 4.2
+/// stops producing output under load ("bug, no frame in undisplayed queue")
+/// and `set_state(Null)` then never returns (#1252).
+pub(super) const SVTAV1_LIVE_PARAMETERS_V4: &str = "lookahead=0:enable-tf=0:hierarchical-levels=1";
+
+/// The live `parameters-string` for the SVT-AV1 `version` the encoder loaded.
+/// An unknown version gets the setting every release accepts.
+pub(super) fn svtav1_live_parameters(version: Option<SvtAv1Version>) -> &'static str {
+    match version {
+        Some((major, _, _)) if major >= 4 => SVTAV1_LIVE_PARAMETERS_V4,
+        _ => SVTAV1_LIVE_PARAMETERS,
+    }
+}
 
 /// libaom `av1enc` properties for live output (`tune=zerolatency`).
 const AV1ENC_LIVE_PROPERTIES: &[(&str, &str)] = &[

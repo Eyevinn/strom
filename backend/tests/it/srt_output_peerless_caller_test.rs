@@ -19,10 +19,11 @@
 //!   by giving up on reconnecting.
 
 use crate::common;
+use crate::common::srt_debug::DebugCapture;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::get_builder;
 use strom_types::PropertyValue;
@@ -220,6 +221,31 @@ fn bus_errors(pipeline: &gst::Pipeline) -> Vec<String> {
     errors
 }
 
+/// How long reading the sink's `stats` may take before the report gives up on it.
+const STATS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The `stats` of the sender's `srtsink`, as text. Read on a helper thread so
+/// that a property that blocks on a connect attempt cannot stall the test.
+fn srtsink_stats(pipeline: &gst::Pipeline) -> String {
+    let Some(sink) = pipeline.iterate_recurse().into_iter().flatten().find(|e| {
+        e.factory()
+            .map(|f| f.name().as_str() == "srtsink")
+            .unwrap_or(false)
+    }) else {
+        return "no srtsink in the sender".to_string();
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let stats = match sink.property::<Option<gst::Structure>>("stats") {
+            Some(stats) => stats.to_string(),
+            None => "no stats".to_string(),
+        };
+        let _ = tx.send(stats);
+    });
+    rx.recv_timeout(STATS_TIMEOUT)
+        .unwrap_or_else(|_| format!("srtsink stats not readable within {STATS_TIMEOUT:?}"))
+}
+
 /// How long the flow branch is watched while the output has no peer: several
 /// ~3 s connect attempts.
 const PEERLESS_WINDOW: Duration = Duration::from_secs(10);
@@ -230,7 +256,7 @@ fn flow_keeps_running_with_no_listener(definition_id: &str) {
         return;
     }
 
-    let sender = build_sender(definition_id, common::free_udp_port());
+    let sender = build_sender(definition_id, common::listener_port());
     sender
         .pipeline
         .set_state(gst::State::Playing)
@@ -250,7 +276,7 @@ fn flow_keeps_running_after_the_listener_goes_away(definition_id: &str) {
         return;
     }
 
-    let port = common::free_udp_port();
+    let port = common::listener_port();
     let (listener, received) = start_listener(port);
     let sender = build_sender(definition_id, port);
     sender
@@ -265,39 +291,57 @@ fn flow_keeps_running_after_the_listener_goes_away(definition_id: &str) {
         bus_errors(&sender.pipeline)
     );
 
-    // The receiver goes away, as in the field case.
+    // The receiver goes away, as in the field case. From here the SRT debug
+    // output is captured, for the failure message of the reconnect below; not
+    // before, so a passing run prints little.
+    let mut capture = DebugCapture::start();
     stop(&listener);
     drop(listener);
+    capture.note("first listener stopped");
 
     let (flow_received, longest_gap) = watch(&sender.flow_buffers, PEERLESS_WINDOW);
     assert_flow_kept_running(definition_id, flow_received, longest_gap, PEERLESS_WINDOW);
 
     // A receiver comes back: the output must reconnect on its own.
+    capture.note("second listener starts");
     let (listener, received) = start_listener(port);
     let reconnected = wait_for_data(&received, Duration::from_secs(15));
+    let listener_errors = bus_errors(&listener);
     let errors = bus_errors(&sender.pipeline);
+    let diagnostics = (!reconnected).then(|| {
+        capture.note(format!(
+            "deadline after 15 s; sink stats: {}",
+            srtsink_stats(&sender.pipeline)
+        ));
+        capture.report()
+    });
     stop(&listener);
     stop(&sender.pipeline);
 
     assert!(errors.is_empty(), "sender errored: {errors:?}");
     assert!(
         reconnected,
-        "{definition_id}: the output did not reconnect to a listener that came back"
+        "{definition_id}: the output did not reconnect to a listener that came back \
+         within 15 s; second listener errors: {listener_errors:?}\n{}",
+        diagnostics.unwrap_or_default()
     );
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn mpegtssrt_output_flow_keeps_running_with_no_listener() {
     flow_keeps_running_with_no_listener("builtin.mpegtssrt_output");
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn mpegtssrt_output_flow_keeps_running_after_the_listener_goes_away() {
     flow_keeps_running_after_the_listener_goes_away("builtin.mpegtssrt_output");
 }
 
 #[cfg(feature = "efp")]
 #[test]
+#[serial_test::serial(srt)]
 fn efpsrt_output_flow_keeps_running_with_no_listener() {
     flow_keeps_running_with_no_listener("builtin.efpsrt_output");
 }

@@ -2,6 +2,7 @@
 
 pub mod blocks;
 pub mod capabilities;
+pub mod debug_fault;
 pub mod devtools;
 pub mod discovery;
 pub mod elements;
@@ -15,12 +16,16 @@ pub mod network;
 pub mod osc;
 pub mod ports;
 pub mod probes;
+pub mod replay;
 pub mod sdp_transform;
 pub mod stinger;
+pub mod strip_switcher;
 pub mod system_clock;
+pub mod system_threads;
 pub mod version;
 pub mod vision_mixer_page;
 pub mod websocket;
+pub mod whep_endpoint;
 pub mod whep_h265_pt;
 pub mod whep_player;
 pub mod whip_ingest;

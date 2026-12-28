@@ -75,7 +75,9 @@
 //!
 //! The offset is applied with `gst_pad_set_offset` on each tsdemux source pad,
 //! only when it changes by [`APPLY_STEP_NS`] or more (or a buffer is late), so
-//! downstream sees a new segment only then. The per-buffer path uses atomics
+//! downstream sees a new segment only then. Each change makes the pad re-send
+//! all its sticky events; the repeated stream-start, caps and tags are dropped
+//! ([`ResentStickyFilter`]). The per-buffer path uses atomics
 //! and one `Instant` read: no allocation and no locks, except the pad's own
 //! object lock inside `set_offset` when the offset changes, and the
 //! calibration. Calibrating reads the pipeline's running time
@@ -86,8 +88,9 @@
 //! instead left an audio-only stream at ~12 packets/s uncalibrated for ~20 s.
 
 use gstreamer as gst;
+use gstreamer::glib::translate::IntoGlib;
 use gstreamer::prelude::*;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tracing::{debug, warn};
@@ -471,6 +474,71 @@ impl ArrivalClock {
     }
 }
 
+/// Sticky events that a pad offset change re-sends and that must not reach
+/// downstream again. A video decoder takes a repeated stream-start as a new
+/// stream: it drains and loses its reference frames, and every frame up to
+/// the next keyframe decodes gray (#1325).
+const RESENT_KINDS: [gst::EventType; 3] = [
+    gst::EventType::StreamStart,
+    gst::EventType::Caps,
+    gst::EventType::Tag,
+];
+
+/// Recognises the sticky events `gst_pad_set_offset` makes a pad send again.
+///
+/// Setting a pad offset marks every sticky event on the pad as not yet
+/// received, and the pad pushes them all again before the next buffer (in
+/// the same push when the offset is set from a buffer probe). The segment
+/// carries the new offset and must go; stream-start, caps and tags are the
+/// same events as before, with the same sequence number.
+///
+/// Repeats are dropped only between an offset change and the next buffer or
+/// link. A link also re-sends the sticky events with their old sequence
+/// numbers, and the new peer needs them. An event with a new sequence number (a new
+/// caller, a new resolution) always passes.
+#[derive(Default)]
+pub struct ResentStickyFilter {
+    /// The pad's offset changed and no buffer has left since.
+    offset_moved: AtomicBool,
+    /// Sequence number of the last event of each kind in [`RESENT_KINDS`]
+    /// that passed. 0 is never a valid sequence number.
+    passed: [AtomicU32; RESENT_KINDS.len()],
+}
+
+impl ResentStickyFilter {
+    /// A buffer is leaving the pad: the re-send of the last change is over.
+    pub fn on_buffer(&self) {
+        if self.offset_moved.load(Ordering::Relaxed) {
+            self.offset_moved.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// The pad was linked to a new peer, which needs every sticky event. The
+    /// pad sends them at its next push, before that buffer's probe runs.
+    pub fn on_linked(&self) {
+        self.offset_moved.store(false, Ordering::Relaxed);
+    }
+
+    /// The pad's offset is about to change.
+    pub fn on_offset_change(&self) {
+        self.offset_moved.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this event, leaving the pad, is a re-send to drop.
+    pub fn is_resent(&self, kind: gst::EventType, seqnum: u32) -> bool {
+        let Some(i) = RESENT_KINDS.iter().position(|k| *k == kind) else {
+            return false;
+        };
+        if self.offset_moved.load(Ordering::Relaxed)
+            && self.passed[i].load(Ordering::Relaxed) == seqnum
+        {
+            return true;
+        }
+        self.passed[i].store(seqnum, Ordering::Relaxed);
+        false
+    }
+}
+
 /// A demuxer pad and the stream it claimed.
 type PadSlot = (gst::glib::WeakRef<gst::Pad>, StreamId);
 
@@ -516,6 +584,29 @@ pub fn retime_demuxer(tsdemux: &gst::Element, clock: &Arc<ArrivalClock>, label: 
         }
         debug!("{}: retiming {} from arrival", label_added, pad.name());
 
+        let resent = Arc::new(ResentStickyFilter::default());
+        let resent_linked = resent.clone();
+        pad.connect_linked(move |_, _| resent_linked.on_linked());
+        let resent_events = resent.clone();
+        let label_resent = label_added.clone();
+        pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |pad, info| {
+            let Some(event) = info.event() else {
+                return gst::PadProbeReturn::Ok;
+            };
+            if !resent_events.is_resent(event.type_(), event.seqnum().into_glib()) {
+                return gst::PadProbeReturn::Ok;
+            }
+            debug!(
+                "{}: {} dropped the re-sent {:?}",
+                label_resent,
+                pad.name(),
+                event.type_()
+            );
+            // Handled, not Drop: a dropped sticky event stays pending and is
+            // re-sent before every buffer; a handled one counts as received.
+            gst::PadProbeReturn::Handled
+        });
+
         let segments = added.clone();
         pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |pad, info| {
             if let Some(gst::EventView::Segment(e)) = info.event().map(|e| e.view()) {
@@ -539,6 +630,7 @@ pub fn retime_demuxer(tsdemux: &gst::Element, clock: &Arc<ArrivalClock>, label: 
             let Some(buffer) = info.buffer() else {
                 return gst::PadProbeReturn::Ok;
             };
+            resent.on_buffer();
             let Some(pts_rt) = buffer
                 .pts()
                 .and_then(|pts| buffers.raw_running_time(id, pts.nseconds()))
@@ -549,6 +641,9 @@ pub fn retime_demuxer(tsdemux: &gst::Element, clock: &Arc<ArrivalClock>, label: 
                 .dts()
                 .and_then(|dts| buffers.raw_running_time(id, dts.nseconds()));
             if let Some(offset) = buffers.on_buffer(id, pts_rt, dts_rt) {
+                // The pad re-sends its sticky events after this probe returns,
+                // before this buffer.
+                resent.on_offset_change();
                 pad.set_offset(offset);
             }
             gst::PadProbeReturn::Ok
@@ -878,6 +973,91 @@ mod tests {
     }
 
     #[test]
+    fn coarse_arrivals_give_video_and_audio_the_same_offset_at_every_moment() {
+        // #1493: on Windows the integration test saw video 15 ms off audio.
+        // Data arrives there in steps of the ~15.6 ms timer tick. This feeds
+        // arrivals rounded down to that tick, H.264 with two B-frames in
+        // decode order (30 fps) and AAC in 1024-sample frames at 48 kHz, and
+        // compares the offset each pad has at the same moment.
+        //
+        // A move of the common anchor reaches each pad on its own next buffer,
+        // so the two may differ for up to one buffer interval. A difference
+        // above one apply step that lasts longer than that is a product bug.
+        // If this passes, the integration test's comparison against one
+        // median audio value is what fails on the runner.
+        const TICK_NS: i64 = 15_625_000;
+        const VIDEO_FRAME_NS: i64 = 1_000_000_000 / 30;
+        const AUDIO_FRAME_NS: i64 = 1024 * 1_000_000_000 / 48_000;
+        const RUN_NS: i64 = 12_000 * MS;
+        const SETTLED_NS: i64 = 2_500 * MS;
+        const MAX_DISAGREE_NS: i64 = 50 * MS;
+
+        let c = two_streams(100);
+        // (send time, slot, raw running time by PTS, by DTS), in send order.
+        let mut buffers: Vec<(i64, usize, i64, Option<i64>)> = Vec::new();
+        let mut k = 0;
+        while k * VIDEO_FRAME_NS < RUN_NS {
+            let t = k * VIDEO_FRAME_NS;
+            let dts = t + 500 * MS;
+            let pts = dts + if k % 3 == 0 { 2 * VIDEO_FRAME_NS } else { 0 };
+            buffers.push((t, 0, pts, Some(dts)));
+            k += 1;
+        }
+        k = 0;
+        while k * AUDIO_FRAME_NS < RUN_NS {
+            let t = k * AUDIO_FRAME_NS;
+            buffers.push((t, 1, t + 350 * MS, None));
+            k += 1;
+        }
+        buffers.sort_by_key(|b| b.0);
+
+        let mut offsets = [0i64; MAX_STREAMS];
+        let mut applied_once = [false; MAX_STREAMS];
+        let mut changes: Vec<String> = Vec::new();
+        let mut disagree_since: Option<i64> = None;
+        let mut longest_ns = 0;
+        let mut longest_at_ms = 0;
+        for &(t, slot, pts, dts) in &buffers {
+            let arrival = t - t % TICK_NS;
+            let a = arrival.max(0);
+            if c.arrive(a as u64, a) {
+                c.calibrate_at(a as u64, a);
+            }
+            if let Some(o) = c.on_buffer(id(&c, slot), pts, dts) {
+                offsets[slot] = o;
+                applied_once[slot] = true;
+                let name = if slot == 0 { "video" } else { "audio" };
+                changes.push(format!("{} {name}={}", t / MS, o / MS));
+            }
+            if t < SETTLED_NS || !applied_once.iter().all(|&x| x) {
+                continue;
+            }
+            if (offsets[0] - offsets[1]).abs() > APPLY_STEP_NS {
+                let since = *disagree_since.get_or_insert(t);
+                if t - since > longest_ns {
+                    longest_ns = t - since;
+                    longest_at_ms = since / MS;
+                }
+            } else {
+                disagree_since = None;
+            }
+        }
+        println!("offset changes (send ms, stream=offset ms): {changes:?}");
+        println!(
+            "longest video/audio disagreement above {} ms: {} ms, from {longest_at_ms} ms",
+            APPLY_STEP_NS / MS,
+            longest_ns / MS
+        );
+        assert!(
+            longest_ns <= MAX_DISAGREE_NS,
+            "video and audio offsets differ by more than {} ms for {} ms from {longest_at_ms} ms; \
+             changes (send ms, stream=offset ms): {changes:?}",
+            APPLY_STEP_NS / MS,
+            longest_ns / MS
+        );
+    }
+
+    #[test]
     fn small_changes_are_not_applied() {
         // ±2 ms jitter must not send a new segment every buffer.
         let c = two_streams(100);
@@ -979,6 +1159,37 @@ mod tests {
         // Releasing the old claim again leaves the new one in use.
         c.release(old);
         assert!(c.streams[new.slot].in_use.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn an_offset_change_drops_only_the_repeated_announcements() {
+        use gst::EventType::{Caps, Segment, StreamStart, Tag};
+        let f = ResentStickyFilter::default();
+        for (kind, seqnum) in [(StreamStart, 1), (Caps, 2), (Segment, 3), (Tag, 4)] {
+            assert!(!f.is_resent(kind, seqnum), "first {kind:?} passes");
+        }
+        f.on_offset_change();
+        assert!(f.is_resent(StreamStart, 1));
+        assert!(f.is_resent(Caps, 2));
+        assert!(!f.is_resent(Segment, 3), "the segment carries the offset");
+        assert!(f.is_resent(Tag, 4));
+        // A new caller or a new resolution: new events, while marked.
+        assert!(!f.is_resent(StreamStart, 5), "a new stream-start passes");
+        assert!(!f.is_resent(Caps, 6), "new caps pass");
+        assert!(f.is_resent(Caps, 6), "and their own re-send does not");
+        // After a buffer, a re-send is a relink, and the new peer needs it.
+        f.on_buffer();
+        assert!(!f.is_resent(StreamStart, 5));
+        assert!(!f.is_resent(Caps, 6));
+        // A link between an offset change and the next buffer: the new peer
+        // gets its events at the next push, before that buffer's probe.
+        f.on_offset_change();
+        f.on_linked();
+        assert!(
+            !f.is_resent(StreamStart, 5),
+            "a linked peer gets stream-start"
+        );
+        assert!(!f.is_resent(Caps, 6), "a linked peer gets caps");
     }
 
     #[test]

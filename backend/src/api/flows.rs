@@ -505,7 +505,7 @@ pub async fn create_flow(
     }
 
     info!("Received create flow request: name='{}'", flow.name);
-    debug!("Create flow request body: {:?}", flow);
+    debug!("Create flow request body: {:?}", crate::redact::flow(&flow));
 
     // Honour the client-supplied id. The schema requires it, so silently replacing
     // it left callers unable to POST a flow and then start it by the id they chose.
@@ -604,7 +604,7 @@ pub async fn update_flow(
     ))?;
 
     info!("Updating flow: {} ({})", flow.name, flow.id);
-    debug!("Update flow request body: {:?}", flow);
+    debug!("Update flow request body: {:?}", crate::redact::flow(&flow));
 
     if let Err(details) = prepare_flow(&mut flow) {
         return Err((
@@ -620,6 +620,12 @@ pub async fn update_flow(
     flow.properties.last_modified = Some(Local::now().to_rfc3339());
     if flow.properties.created_at.is_none() {
         flow.properties.created_at = old_flow.properties.created_at.clone();
+    }
+    // A body without source offsets (a client that does not know them, or
+    // a copy taken before they were set) keeps the stored ones; they are
+    // removed through `/api/flows/{id}/source-offsets`.
+    if flow.properties.source_offsets_ms.is_empty() {
+        flow.properties.source_offsets_ms = old_flow.properties.source_offsets_ms.clone();
     }
 
     // Check if the flow is currently running
@@ -652,7 +658,10 @@ pub async fn update_flow(
                         for (prop_name, prop_value) in properties {
                             info!(
                                 "Applying live update: {}:{}:{} = {:?}",
-                                element.id, pad_name, prop_name, prop_value
+                                element.id,
+                                pad_name,
+                                prop_name,
+                                crate::redact::value(prop_name, prop_value)
                             );
 
                             // Try to update the pad property - ignore errors since some properties
@@ -1509,7 +1518,10 @@ pub async fn update_flow_properties(
     JsonBody(req): JsonBody<UpdateFlowPropertiesRequest>,
 ) -> Result<Json<FlowResponse>, (StatusCode, Json<ErrorResponse>)> {
     info!("Updating properties for flow {}", id);
-    debug!("Update flow properties request body: {:?}", req);
+    debug!(
+        "Update flow properties request body: {:?}",
+        crate::redact::flow_properties(&req.properties)
+    );
 
     // Get the flow
     let mut flow = state.get_flow(&id).await.ok_or_else(|| {
@@ -1519,12 +1531,16 @@ pub async fn update_flow_properties(
         )
     })?;
 
-    // Update properties while preserving timestamps
+    // Update properties while preserving timestamps and the source offsets
+    // (those change through `/api/flows/{id}/source-offsets`: a body that
+    // leaves them out must not move running replay players back).
     let old_created_at = flow.properties.created_at.clone();
     let old_started_at = flow.properties.started_at.clone();
+    let old_source_offsets = std::mem::take(&mut flow.properties.source_offsets_ms);
     flow.properties = req.properties;
     flow.properties.created_at = old_created_at;
     flow.properties.started_at = old_started_at;
+    flow.properties.source_offsets_ms = old_source_offsets;
     flow.properties.last_modified = Some(Local::now().to_rfc3339());
 
     // Save the updated flow
@@ -1796,6 +1812,10 @@ pub async fn get_flow_pad_caps(
 /// Trigger a scene transition on a compositor block.
 ///
 /// Animates the transition between two inputs on a compositor/mixer block.
+///
+/// A vision mixer takes between its own authoritative PGM/PVW bus state and
+/// ignores `from_input`/`to_input`. A block with no live state requires them.
+///
 /// Supported transition types:
 /// - `cut`: Instant switch (no animation)
 /// - `fade`: Cross-fade via alpha blending
@@ -1850,21 +1870,12 @@ pub async fn trigger_transition(
         }));
     }
 
-    let (Some(from_input), Some(to_input)) = (req.from_input, req.to_input) else {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse::with_details(
-                "Failed to trigger transition",
-                "from_input and to_input are required (only a stinger may leave them out)",
-            )),
-        ));
-    };
-    let actual_transition_type = state
+    let (actual_transition_type, old_pgm, new_pgm) = state
         .trigger_transition(
             &flow_id,
             &block_id,
-            from_input,
-            to_input,
+            req.from_input,
+            req.to_input,
             &req.transition_type,
             req.duration_ms,
         )
@@ -1880,11 +1891,18 @@ pub async fn trigger_transition(
             )
         })?;
 
-    Ok(Json(TransitionResponse {
-        message: format!(
+    // Report the sources the take actually ran between, not the request —
+    // on a vision mixer those differ. Neither is named when a bus is a PiP.
+    let message = match (old_pgm, new_pgm) {
+        (Some(from), Some(to)) => format!(
             "Transition {} started: input {} -> {}",
-            req.transition_type, from_input, to_input
+            req.transition_type, from, to
         ),
+        _ => format!("Transition {} started", req.transition_type),
+    };
+
+    Ok(Json(TransitionResponse {
+        message,
         transition_type: req.transition_type,
         actual_transition_type,
         duration_ms: req.duration_ms,

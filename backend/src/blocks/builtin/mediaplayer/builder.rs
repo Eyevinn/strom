@@ -18,8 +18,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use strom_types::block::{ExternalPad, ExternalPads};
 use strom_types::element::ElementPadRef;
+use strom_types::mediaplayer::{migrate_legacy_properties, PlayerMode};
 use strom_types::{FlowId, MediaType, PropertyValue, StromEvent};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 /// Media player block builder.
@@ -37,6 +38,11 @@ pub(super) fn track_counts(properties: &HashMap<String, PropertyValue>) -> (usiz
     )
 }
 
+/// The request pad template of the `tee` that ends each output slot, in every mode.
+/// The tee has `allow-not-linked=true`, so an output nobody wired is dropped
+/// quietly instead of posting `not-linked` on the slot's queue (#1032, #1404).
+const OUT_TEE_PAD: &str = "src_%u";
+
 /// The suffix that names a track slot's elements and pads. Slot 0 has none, so
 /// `video_out` and `audio_out` stay what they were and existing flows link as
 /// before; slot 1 is `_1`, and so on.
@@ -53,7 +59,15 @@ impl BlockBuilder for MediaPlayerBuilder {
         &self,
         properties: &HashMap<String, PropertyValue>,
     ) -> Option<ExternalPads> {
-        let (num_video, num_audio) = track_counts(properties);
+        // A timeline player has one video output, and an audio output when
+        // its `audio` property is on, with `audio_out_tracks` more pads for
+        // the single tracks. An invalid mode fails the build; until
+        // then show the playlist pads. Every mode ends its outputs in a tee.
+        let (num_video, num_audio) = match PlayerMode::from_properties(properties) {
+            Ok(PlayerMode::Timeline) => (1, usize::from(super::replay::audio_wanted(properties))),
+            _ => track_counts(properties),
+        };
+        let out_pad = OUT_TEE_PAD;
         let mut outputs = Vec::new();
         for (count, media_type, kind, tag) in [
             (num_video, MediaType::Video, "video", "V"),
@@ -66,7 +80,23 @@ impl BlockBuilder for MediaPlayerBuilder {
                     name: name.clone(),
                     media_type,
                     internal_element_id: name,
-                    internal_pad_name: "src".to_string(),
+                    internal_pad_name: out_pad.to_string(),
+                });
+            }
+        }
+        let timeline = matches!(
+            PlayerMode::from_properties(properties),
+            Ok(PlayerMode::Timeline)
+        );
+        if timeline && num_audio > 0 {
+            for k in 0..super::replay::audio_tracks::pads_wanted(properties) {
+                let name = super::replay::audio_tracks::pad_name(k);
+                outputs.push(ExternalPad {
+                    label: Some(format!("A{}", k)),
+                    name: name.clone(),
+                    media_type: MediaType::Audio,
+                    internal_element_id: name,
+                    internal_pad_name: out_pad.to_string(),
                 });
             }
         }
@@ -84,6 +114,25 @@ impl BlockBuilder for MediaPlayerBuilder {
     ) -> Result<BlockBuildResult, BlockBuildError> {
         info!("Building Media Player block instance: {}", instance_id);
 
+        // Flows are migrated when they are loaded or saved; a property
+        // written by other means may still carry a legacy name.
+        let mut migrated = properties.clone();
+        let changes = migrate_legacy_properties(&mut migrated);
+        if !changes.is_empty() {
+            warn!(
+                "Media Player {}: legacy properties read as current ones: {}",
+                instance_id,
+                changes.join("; ")
+            );
+        }
+        let properties = &migrated;
+
+        let mode = PlayerMode::from_properties(properties)
+            .map_err(|e| BlockBuildError::InvalidProperty(format!("Media Player: {}", e)))?;
+        if mode == PlayerMode::Timeline {
+            return super::replay::build(instance_id, properties, ctx.session_thread_config());
+        }
+
         let loop_playlist = properties
             .get("loop_playlist")
             .and_then(|v| match v {
@@ -92,14 +141,21 @@ impl BlockBuilder for MediaPlayerBuilder {
             })
             .unwrap_or(true);
 
+        let eos_at_end = properties
+            .get("eos_at_end")
+            .and_then(|v| match v {
+                PropertyValue::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(false);
+
         // A stinger clip source feeds a vision mixer's stinger input: raw
         // frames, paced, one play per take. It overrides what would get in
         // the way of that.
-        let stinger_mode = matches!(
-            properties.get(strom_types::stinger::STINGER_MODE_PROPERTY),
-            Some(PropertyValue::Bool(true))
-        );
+        let stinger_mode = mode == PlayerMode::Stinger;
         let loop_playlist = loop_playlist && !stinger_mode;
+        // Its outputs carry the next take: they must never end.
+        let eos_at_end = eos_at_end && !stinger_mode;
 
         let decode = stinger_mode
             || properties
@@ -139,7 +195,8 @@ impl BlockBuilder for MediaPlayerBuilder {
         let position_update_interval_ms = properties
             .get("position_update_interval")
             .and_then(|v| match v {
-                PropertyValue::Int(i) => Some(*i as u64),
+                PropertyValue::Int(i) => u64::try_from(*i).ok(),
+                PropertyValue::UInt(u) => Some(*u),
                 _ => None,
             })
             .unwrap_or(200);
@@ -208,6 +265,7 @@ impl BlockBuilder for MediaPlayerBuilder {
             flow_id,
             stinger_mode,
             loop_playlist,
+            eos_at_end,
             decode,
             decoder,
             sync,
@@ -234,6 +292,7 @@ fn build_media_player(
     flow_id: FlowId,
     stinger_mode: bool,
     loop_playlist: bool,
+    eos_at_end: bool,
     decode: bool,
     decoder: bridge::Decoder,
     sync: bool,
@@ -246,9 +305,11 @@ fn build_media_player(
     num_audio_tracks: usize,
     thread_config: SessionThreadConfig,
 ) -> Result<BlockBuildResult, BlockBuildError> {
-    // --- Main pipeline elements, per track slot: appsrc → queue → identity ---
+    // --- Main pipeline elements, per track slot: appsrc → queue → tee ---
     // The queue keeps downstream sinks (e.g. srtsink) from warning about
-    // insufficient buffering for their processing deadline.
+    // insufficient buffering for their processing deadline. The tee, named
+    // `{kind}_out`, is the block's output; `allow-not-linked` lets a slot
+    // nobody wired drop its buffers instead of failing the flow (#1032).
     let mut elements: Vec<(String, gst::Element)> = Vec::new();
     let mut internal_links = Vec::new();
     let mut video_appsrcs = Vec::new();
@@ -263,16 +324,26 @@ fn build_media_player(
             let queue_id = format!("{}:queue_{}{}", instance_id, kind, sfx);
             let out_id = format!("{}:{}_out{}", instance_id, kind, sfx);
 
+            // A full queue drops the new buffer. With sync off nothing paces
+            // the player, so there the bridge waits for room instead (see
+            // `backpressure`), and what it pushes when a control call ends
+            // that wait must be kept.
+            let leaky = if sync {
+                gst_app::AppLeakyType::Upstream
+            } else {
+                gst_app::AppLeakyType::None
+            };
             let appsrc = live_bridge_appsrc(max_bytes)
                 .name(&appsrc_id)
-                .leaky_type(gst_app::AppLeakyType::Upstream)
+                .leaky_type(leaky)
                 .build();
             let queue = gst::ElementFactory::make("queue")
                 .name(&queue_id)
                 .build()
                 .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", queue_id, e)))?;
-            let out = gst::ElementFactory::make("identity")
+            let out = gst::ElementFactory::make("tee")
                 .name(&out_id)
+                .property("allow-not-linked", true)
                 .build()
                 .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", out_id, e)))?;
 
@@ -300,6 +371,7 @@ fn build_media_player(
     let player_instance_id = Uuid::new_v4();
     let source_element_weak = gst::glib::WeakRef::new();
     let state = Arc::new(MediaPlayerState {
+        backpressure: Default::default(),
         instance_id: player_instance_id,
         source_element: source_element_weak,
         internal_pipeline: RwLock::new(None),
@@ -310,8 +382,10 @@ fn build_media_player(
             current_index: 0,
         }),
         // A stinger source starts parked: it plays only when a take says so.
-        is_paused: AtomicBool::new(stinger_mode),
+        is_paused: Arc::new(AtomicBool::new(stinger_mode)),
+        ended: AtomicBool::new(false),
         loop_playlist: AtomicBool::new(loop_playlist),
+        eos_at_end,
         block_id: block_id.to_string(),
         flow_id,
         control: std::sync::Mutex::new(()),
@@ -347,7 +421,11 @@ fn build_media_player(
         if crate::blocks::builtin::srt_uri_check::is_srt_uri(uri) {
             crate::blocks::builtin::srt_uri_check::check_srt_uri_query("playlist", uri)?;
         }
-        info!("Media Player {}: Initial URI: {}", instance_id, uri);
+        info!(
+            "Media Player {}: Initial URI: {}",
+            instance_id,
+            crate::redact::url(uri)
+        );
     }
     *state
         .stinger
@@ -605,6 +683,39 @@ mod tests {
             pad_names(&[("num_audio_tracks", 99)]).len(),
             1 + 8,
             "capped at 8"
+        );
+    }
+
+    #[test]
+    fn a_timeline_player_gets_a_pad_per_track_beside_audio_out() {
+        let names = |tracks: u64| -> Vec<String> {
+            let props: HashMap<String, PropertyValue> = [
+                (
+                    "mode".to_string(),
+                    PropertyValue::String("timeline".to_string()),
+                ),
+                ("audio".to_string(), PropertyValue::Bool(true)),
+                ("audio_out_tracks".to_string(), PropertyValue::UInt(tracks)),
+            ]
+            .into();
+            MediaPlayerBuilder
+                .get_external_pads(&props)
+                .unwrap()
+                .outputs
+                .into_iter()
+                .map(|p| p.name)
+                .collect()
+        };
+        assert_eq!(names(0), ["video_out", "audio_out"]);
+        assert_eq!(
+            names(3),
+            [
+                "video_out",
+                "audio_out",
+                "audio_out_0",
+                "audio_out_1",
+                "audio_out_2"
+            ]
         );
     }
 
@@ -1040,5 +1151,89 @@ mod tests {
             1,
             "a stale EOS advanced the playlist past the file jumped to"
         );
+    }
+
+    fn props_of(list: &[(&str, PropertyValue)]) -> HashMap<String, PropertyValue> {
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
+    }
+
+    fn mode(m: &str) -> (&'static str, PropertyValue) {
+        ("mode", PropertyValue::String(m.to_string()))
+    }
+
+    fn build_error(props: &HashMap<String, PropertyValue>) -> String {
+        let _ = gst::init();
+        match MediaPlayerBuilder.build(
+            "mp",
+            props,
+            &crate::blocks::BlockBuildContext::new(Vec::new(), "all".to_string()),
+        ) {
+            Ok(_) => panic!("build succeeded"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_timeline_player_has_one_video_output() {
+        let names = |props: &HashMap<String, PropertyValue>| -> Vec<String> {
+            MediaPlayerBuilder
+                .get_external_pads(props)
+                .unwrap()
+                .outputs
+                .into_iter()
+                .map(|p| p.name)
+                .collect()
+        };
+        // Track counts are playlist properties; a timeline player ignores them.
+        let timeline = props_of(&[
+            mode("timeline"),
+            ("num_audio_tracks", PropertyValue::UInt(2)),
+        ]);
+        assert_eq!(names(&timeline), ["video_out"]);
+        // `audio` adds the audio output, an export too.
+        let with_audio = |extra: &[(&str, PropertyValue)]| {
+            let mut v = vec![mode("timeline"), ("audio", PropertyValue::Bool(true))];
+            v.extend(extra.iter().cloned());
+            names(&props_of(&v))
+        };
+        assert_eq!(with_audio(&[]), ["video_out", "audio_out"]);
+        assert_eq!(
+            with_audio(&[("pacing", PropertyValue::String("offline".to_string()))]),
+            ["video_out", "audio_out"]
+        );
+        // So does a player that only the legacy properties put in timeline mode.
+        let legacy = props_of(&[("replay_group", PropertyValue::String("g".to_string()))]);
+        assert_eq!(names(&legacy), ["video_out"]);
+        // Stinger keeps the playlist pads.
+        assert_eq!(
+            names(&props_of(&[mode("stinger")])),
+            ["video_out", "audio_out"]
+        );
+    }
+
+    #[test]
+    fn a_timeline_player_is_built_by_the_timeline_engine() {
+        // The flow builder injects `_flow_id`; `replay::build` refuses without it.
+        let flow_id = (
+            "_flow_id",
+            PropertyValue::String(uuid::Uuid::new_v4().to_string()),
+        );
+        // Only `replay::build` asks for a source.
+        let err = build_error(&props_of(&[mode("timeline"), flow_id.clone()]));
+        assert!(err.contains("timeline mode: source is required"), "{}", err);
+        // A flow written with the legacy names, not migrated on load.
+        let err = build_error(&props_of(&[
+            ("replay_group", PropertyValue::String("g".to_string())),
+            flow_id,
+        ]));
+        assert!(err.contains("timeline mode: source is required"), "{}", err);
+    }
+
+    #[test]
+    fn an_unknown_mode_fails_the_build() {
+        let err = build_error(&props_of(&[mode("scrub")]));
+        assert!(err.contains("unknown mode 'scrub'"), "{}", err);
     }
 }

@@ -3,11 +3,17 @@
 //! Include it as `pub mod common;`. The `pub` is what keeps the helpers a given
 //! test binary does not call from being reported as dead code.
 
+pub mod abort_trace;
 pub mod block;
+pub mod bounded;
 pub mod bus;
+#[cfg(windows)]
+pub mod crash_trace_windows;
 pub mod download;
 pub mod latency;
 pub mod manager;
+pub mod media_player;
+pub mod srt_debug;
 pub mod state;
 
 use gstreamer as gst;
@@ -29,6 +35,7 @@ pub fn missing_elements<'a>(required: &[&'a str]) -> Vec<&'a str> {
 /// Skipping on a missing element passes green and guards nothing, so CI sets
 /// `STROM_REQUIRE_GST_PLUGINS=1` to turn a skip into a failure. Every skip on a
 /// missing element goes through here, so none can quietly opt out of that.
+/// The exception is [`cef_available`], which has its own `STROM_REQUIRE_CEF`.
 pub fn require_or_skip(missing: &[&str]) -> bool {
     if missing.is_empty() {
         return true;
@@ -38,10 +45,10 @@ pub fn require_or_skip(missing: &[&str]) -> bool {
         "STROM_REQUIRE_GST_PLUGINS is set but these elements are missing: {}",
         missing.join(", ")
     );
-    eprintln!(
+    skip_notice(&format!(
         "SKIP: required GStreamer elements missing: {}",
         missing.join(", ")
-    );
+    ));
     false
 }
 
@@ -75,8 +82,19 @@ pub fn skip_known_ci_failure(platforms: &[&str], reason: &str) -> bool {
     {
         return false;
     }
-    eprintln!("SKIP: known CI runner failure: {reason}");
+    skip_notice(&format!("SKIP: known CI runner failure: {reason}"));
     true
+}
+
+/// Print a skip line so it reaches the CI log of a passing test.
+///
+/// libtest captures output from the `print!`/`eprint!` macros of a passing
+/// test, so `eprintln!` hides a skip: the log shows only `... ok` and a skip
+/// cannot be told from a pass. A direct write to the stderr handle bypasses
+/// that capture (#1528).
+pub fn skip_notice(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// Fail outright if any element in `required` is missing, whatever
@@ -94,8 +112,13 @@ pub fn require_elements(required: &[&str]) {
 /// Register the plugins the server links in statically (the `gst-plugins-rs`
 /// WebRTC, inter, rtp and isobmff elements, strom-dsp, and EFP when the `efp`
 /// feature is on) through `strom::gst::register_static_plugins()`, the call
-/// the server makes at startup. Also initialises GStreamer. Safe to call
+/// the server makes at startup. Also initialises GStreamer, and turns the
+/// TAMS parking limits off (see the call below). Safe to call
 /// repeatedly, from any thread.
+///
+/// Each call also lists the calling thread for the crash report of
+/// [`abort_trace`] (SIGABRT on Unix, an access violation on Windows), so a test
+/// that takes the process down is named.
 ///
 /// Every test registers static plugins through here, never with a plugin's own
 /// `plugin_register_static()`: the integration tests share one process, and
@@ -112,10 +135,15 @@ pub fn require_elements(required: &[&str]) {
 pub fn init_static_plugins() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
+    abort_trace::watch_this_thread();
     ONCE.call_once(|| {
         gst::init().expect("GStreamer initialises");
         strom::gst::demote_qsv_plugin();
         strom::gst::register_static_plugins();
+        // TAMS Output parks segments under limits that follow the host
+        // volume's free space; a test must not depend on that, so they are
+        // off. The limits are tested on their own in `strom::tams::park`.
+        strom::tams::park::parking().set_limits(Some(strom::tams::park::ParkLimits::UNLIMITED));
     });
 }
 
@@ -206,18 +234,69 @@ pub fn gl_available(required: &[&str]) -> bool {
          platform is supposed to render, so a skip here would hide a GL regression",
         error
     );
-    eprintln!("SKIP: GL environment unavailable ({})", error);
+    skip_notice(&format!("SKIP: GL environment unavailable ({})", error));
     false
 }
 
-/// A free UDP port on 127.0.0.1. Binding one and dropping it races with
-/// anything else on the host, so a caller whose listener fails to bind should
-/// name the element in its error rather than read it as the regression.
-pub fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|s| s.local_addr())
-        .map(|a| a.port())
-        .expect("no free UDP port")
+/// Returns whether `cefsrc` can run here. Panics instead of returning false when
+/// `STROM_REQUIRE_CEF` is set, so the CI job cannot pass by skipping.
+///
+/// The one skip that does not go through [`require_or_skip`], on purpose: the
+/// Linux jobs set `STROM_REQUIRE_GST_PLUGINS` but only `Test (Linux, cefsrc)` has
+/// the element, so `cefsrc` needs its own switch.
+pub fn cef_available() -> bool {
+    gst::init().unwrap();
+    let required = strom_types::env::var_opt("STROM_REQUIRE_CEF").is_some();
+
+    // On macOS CEF needs a Cocoa run loop on the main thread, which the test
+    // harness does not provide: starting a cefsrc blocks forever.
+    if !cfg!(target_os = "linux") {
+        assert!(
+            !required,
+            "STROM_REQUIRE_CEF is set, but these tests run on Linux only"
+        );
+        skip_notice("SKIP: cefsrc tests run on Linux only");
+        return false;
+    }
+
+    if gst::ElementFactory::find("cefsrc").is_some() {
+        return true;
+    }
+    assert!(
+        !required,
+        "STROM_REQUIRE_CEF is set but the cefsrc element is not installed \
+         (check GST_PLUGIN_PATH)"
+    );
+    skip_notice("SKIP: cefsrc not installed (set STROM_REQUIRE_CEF=1 to fail instead)");
+    false
+}
+
+/// A UDP port for a listener a test starts later, such as an SRT listener.
+///
+/// The port is below every OS's ephemeral range (Linux from 32768, macOS and
+/// Windows from 49152), so no socket that binds port 0 is handed it while the
+/// listener does not hold it yet. A port from port 0 could be taken by a test
+/// running beside this one, and the listener then failed to start (#1681).
+///
+/// A counter keeps two calls in one process apart, and the process id spreads
+/// processes over the range. A port that is bound right now is skipped; another
+/// process can still take one later.
+pub fn listener_port() -> u16 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let spread = (std::process::id() % 500) * 20;
+    (0..1000)
+        .map(|_| 20_000 + ((spread + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000) as u16)
+        .find(|&port| std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok())
+        .expect("no free UDP port for a listener")
+}
+
+/// [`listener_port`] for a TCP listener: the port is also free on TCP now.
+pub fn tcp_listener_port() -> u16 {
+    (0..1000)
+        .map(|_| listener_port())
+        .find(|&port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
+        .expect("no free TCP port for a listener")
 }
 
 /// What takes one entry of a GPU Vision Mixer input's answer to a CAPS query.

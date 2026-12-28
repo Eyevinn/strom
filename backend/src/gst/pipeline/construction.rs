@@ -1,4 +1,7 @@
 use super::{PipelineError, PipelineManager, QoSAggregator};
+use crate::blocks::builtin::branch_guard::{
+    branch_guard_mixer_output, branch_guard_mixer_output_flushing,
+};
 use crate::blocks::builtin::html_input;
 use crate::blocks::BlockRegistry;
 use crate::events::EventBroadcaster;
@@ -24,7 +27,8 @@ fn is_sink_element(element: &gst::Element) -> bool {
 ///
 /// Used on qos-enabled sink pads to stop the per-buffer upstream QoS event
 /// storm from propagating (and leaking) into the rest of the pipeline. See the
-/// call site in `add_element` for the rationale.
+/// call site in `add_element` for the rationale. MPEG-TS/SRT Output uses it on
+/// its `srtsink` too (#1876).
 ///
 /// Returns `Handled`, not `Drop`. gstreamer-rs takes the event out of the
 /// probe info and frees it itself either way; after `Drop`, GStreamer before
@@ -33,7 +37,7 @@ fn is_sink_element(element: &gst::Element) -> bool {
 /// 'mini_object != NULL' failed` — once per QoS event, i.e. per buffer at
 /// every qos-enabled sink. `Handled` means "consumed by the probe": the core
 /// does not touch the event again, and the push still counts as a success.
-fn drop_upstream_qos_events(pad: &gst::Pad) {
+pub(crate) fn drop_upstream_qos_events(pad: &gst::Pad) {
     pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_pad, info| {
         if let Some(gst::PadProbeData::Event(ref event)) = info.data {
             if event.type_() == gst::EventType::Qos {
@@ -89,12 +93,18 @@ impl PipelineManager {
             elements: HashMap::new(),
             events,
             pending_links: Vec::new(),
+            unformed_links: Default::default(),
             properties: flow.properties.clone(),
             pad_properties: HashMap::new(),
             block_message_handlers: Vec::new(),
+            start_errors: Default::default(),
             bus_signal_watches: 0,
             block_message_connect_fns: Vec::new(),
             element_setup_fns: Vec::new(),
+            stop_drain_fns: Vec::new(),
+            absolute_pts_warning: None,
+            stopping: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            flow_ended: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             thread_priority_state: None,
             thread_registry: None,
             assigned_cpus: None,
@@ -102,6 +112,8 @@ impl PipelineManager {
             cached_state: std::sync::Arc::new(std::sync::RwLock::new(PipelineState::Null)),
             qos_aggregator: QoSAggregator::new(),
             qos_broadcast_task: None,
+            block_health: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
+            block_health_task: None,
             ptp_clock: None,
             ptp_stats: std::sync::Arc::new(std::sync::RwLock::new(None)),
             ntp_clock: None,
@@ -109,6 +121,7 @@ impl PipelineManager {
             dynamic_pad_tees: std::sync::Arc::new(std::sync::RwLock::new(HashMap::new())),
             whep_endpoints: Vec::new(),
             whip_endpoints: Vec::new(),
+            whip_session_manager: None,
             whip_endpoint_configs: Vec::new(),
             dynamic_webrtcbins: Arc::clone(&dynamic_webrtcbins),
             thumbnail_taps: crate::gst::new_tap_store(),
@@ -117,6 +130,7 @@ impl PipelineManager {
             blocks: flow.blocks.clone(),
             block_definitions: HashMap::new(),
             volume_ramps: crate::gst::volume_ramp::VolumeRampManager::new(),
+            return_taps: Default::default(),
             null_state_wedged: false,
         };
 
@@ -216,6 +230,7 @@ impl PipelineManager {
             );
         }
         manager.element_setup_fns = expanded.element_setups;
+        manager.stop_drain_fns = expanded.stop_drains;
 
         // Merge pad properties from blocks with existing pad properties
         info!(
@@ -249,7 +264,14 @@ impl PipelineManager {
         manager.whip_endpoint_configs = expanded.whip_endpoint_configs;
 
         // Analyze links and auto-insert tee elements where needed
-        let all_links = expanded.links;
+        // Each consumer of a mixer's outputs gets a guard first, so the
+        // tee, if one is needed, feeds the guards (#1429).
+        let guarded = Self::guard_mixer_output_consumers(expanded.links, &flow.blocks);
+        for guard_id in &guarded.guards {
+            let contain_flushing = guarded.contain_flushing.contains(guard_id);
+            manager.add_mixer_output_guard(guard_id, contain_flushing)?;
+        }
+        let all_links = manager.drop_repeated_links(&guarded.links);
         debug!("Analyzing links and inserting tee elements if needed...");
         let processed_links = Self::insert_tees_if_needed(&all_links);
         info!(
@@ -287,6 +309,27 @@ impl PipelineManager {
                     "Could not link immediately: {} -> {} (error: {}). Will retry when pad becomes available.",
                     link.from, link.to, e
                 );
+                // Nothing retries a link whose source pad is already there.
+                let (from_ref, _) = link.to_pad_refs();
+                let pad_name = from_ref.pad_name.as_deref().unwrap_or("src");
+                if manager
+                    .elements
+                    .get(&from_ref.element_id)
+                    .is_some_and(|src| Self::source_pad_is_available(src, pad_name))
+                {
+                    let declared = Self::declared_link(link, &processed_links.tees);
+                    // The failure lands on the block this end belongs to (a
+                    // guard is named for the consumer); the message names the
+                    // link the flow declares.
+                    let block = super::health::owning_block(&declared.to_pad_refs().0.element_id)
+                        .to_string();
+                    manager.unformed_links.record_for_block(
+                        &block,
+                        &Self::unguarded_link(declared, &guarded.guards, &all_links),
+                        pad_name,
+                        false,
+                    );
+                }
                 // Store as pending link
                 manager.pending_links.push(link.clone());
             } else {
@@ -300,7 +343,7 @@ impl PipelineManager {
 
         // Set up dynamic pad handlers for all elements that might have dynamic pads
         debug!("Setting up dynamic pad handlers...");
-        manager.setup_dynamic_pad_handlers();
+        manager.setup_dynamic_pad_handlers(&processed_links.tees);
         debug!("Dynamic pad handlers set up");
 
         // Note: Pad properties are applied in start() after reaching READY state
@@ -452,6 +495,41 @@ impl PipelineManager {
         })?;
 
         self.elements.insert(element_def.id.clone(), element);
+        Ok(())
+    }
+
+    /// Add the guard that stands between a vision mixer's output and one of
+    /// its consumers (#1429).
+    ///
+    /// `guard_id` starts with the consumer's id, not the mixer's: Open Live
+    /// attributes a warning to the part before the first colon, and ends the
+    /// production on an error from the mixer's block. The guard posts one
+    /// warning when it latches, which the bus handler sends as a
+    /// `PipelineWarning`, and stays off until the flow restarts.
+    pub(super) fn add_mixer_output_guard(
+        &mut self,
+        guard_id: &str,
+        contain_flushing: bool,
+    ) -> Result<(), PipelineError> {
+        debug!("Creating mixer output guard: {}", guard_id);
+
+        let made = if contain_flushing {
+            branch_guard_mixer_output_flushing(guard_id)
+        } else {
+            branch_guard_mixer_output(guard_id)
+        };
+        let guard = made.map_err(|e| {
+            PipelineError::ElementCreation(format!("Failed to create guard {}: {}", guard_id, e))
+        })?;
+
+        self.pipeline.add(&guard).map_err(|e| {
+            PipelineError::ElementCreation(format!(
+                "Failed to add guard {} to pipeline: {}",
+                guard_id, e
+            ))
+        })?;
+
+        self.elements.insert(guard_id.to_string(), guard);
         Ok(())
     }
 
@@ -656,6 +734,17 @@ impl PipelineManager {
             }
         }
 
+        // Independent of direct media timing: blocks that write or read absolute
+        // timestamps need a clock whose time means something off this machine.
+        self.absolute_pts_warning = absolute_pts_warning_for_blocks(
+            &self.flow_name,
+            self.properties.clock_type,
+            &self.blocks,
+        );
+        if let Some(message) = &self.absolute_pts_warning {
+            warn!("{}", message);
+        }
+
         // Direct media timing (opt-in per flow). When enabled, the pipeline's
         // base_time is forced to zero and start_time disabled so buffer PTS
         // corresponds directly to the selected pipeline clock — required for
@@ -679,5 +768,110 @@ impl PipelineManager {
         }
 
         Ok(())
+    }
+}
+
+/// The warning for a flow's blocks: asks each block's builder whether it declares
+/// absolute timestamps (`BlockBuilder::uses_absolute_timestamps`) and builds the
+/// message from the declaring block ids. A block type with no builtin builder
+/// (a user-defined block) is skipped, with a `debug!`.
+fn absolute_pts_warning_for_blocks(
+    flow_name: &str,
+    clock_type: strom_types::flow::GStreamerClockType,
+    blocks: &[strom_types::block::BlockInstance],
+) -> Option<String> {
+    let mut declaring: Vec<&str> = Vec::new();
+    for block in blocks {
+        match crate::blocks::builtin::get_builder(&block.block_definition_id) {
+            Some(builder) => {
+                if builder.uses_absolute_timestamps(&block.properties) {
+                    declaring.push(block.id.as_str());
+                }
+            }
+            None => debug!(
+                "Flow '{}': block '{}' ({}) has no built-in builder; not checked for absolute timestamps",
+                flow_name, block.id, block.block_definition_id
+            ),
+        }
+    }
+    absolute_pts_clock_warning(flow_name, clock_type, &declaring)
+}
+
+/// The warning for a flow whose clock type cannot carry wall-clock PTS while
+/// blocks declare that they write or read absolute timestamps. `None` when no
+/// block declares or the clock type supports wall-clock PTS.
+fn absolute_pts_clock_warning(
+    flow_name: &str,
+    clock_type: strom_types::flow::GStreamerClockType,
+    declaring_block_ids: &[&str],
+) -> Option<String> {
+    if declaring_block_ids.is_empty() || clock_type.supports_wall_clock_pts() {
+        return None;
+    }
+    Some(format!(
+        "Flow '{}': clock_type={:?} has no wall-clock time, but block(s) [{}] write or read \
+         absolute timestamps. Those timestamps are local to this machine (seconds since boot) \
+         and mean nothing elsewhere. Use realtime, tai, ntp or ptp for this flow.",
+        flow_name,
+        clock_type,
+        declaring_block_ids.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod absolute_pts_tests {
+    use super::{absolute_pts_clock_warning, absolute_pts_warning_for_blocks};
+    use strom_types::flow::GStreamerClockType;
+
+    #[test]
+    fn warns_only_when_a_block_declares_and_the_clock_has_no_wall_clock() {
+        for clock in GStreamerClockType::all() {
+            let none = absolute_pts_clock_warning("f", *clock, &[]);
+            assert!(none.is_none(), "{clock:?}: no declaring block, no warning");
+
+            let some = absolute_pts_clock_warning("f", *clock, &["ts1", "rx"]);
+            assert_eq!(
+                some.is_some(),
+                !clock.supports_wall_clock_pts(),
+                "{clock:?}: warning iff the clock has no wall-clock time"
+            );
+        }
+    }
+
+    fn instance(id: &str, definition: &str) -> strom_types::block::BlockInstance {
+        strom_types::block::BlockInstance {
+            id: id.to_string(),
+            block_definition_id: definition.to_string(),
+            name: None,
+            properties: std::collections::HashMap::new(),
+            position: strom_types::block::Position { x: 0.0, y: 0.0 },
+            runtime_data: None,
+            computed_external_pads: None,
+        }
+    }
+
+    #[test]
+    fn block_lookup_finds_reference_timestamp_and_skips_unknown_types() {
+        let blocks = [
+            instance("user", "user.custom_block"),
+            instance("ts1", "builtin.reference_timestamp"),
+        ];
+        let msg = absolute_pts_warning_for_blocks("f", GStreamerClockType::Monotonic, &blocks)
+            .expect("reference timestamp on monotonic warns");
+        assert!(msg.contains("[ts1]"), "{msg}");
+        assert!(!msg.contains("user"), "{msg}");
+        assert!(
+            absolute_pts_warning_for_blocks("f", GStreamerClockType::Realtime, &blocks).is_none()
+        );
+    }
+
+    #[test]
+    fn warning_names_flow_clock_and_declaring_blocks() {
+        let msg =
+            absolute_pts_clock_warning("my-flow", GStreamerClockType::Monotonic, &["ts1", "rx"])
+                .expect("monotonic with a declaring block warns");
+        assert!(msg.contains("my-flow"), "{msg}");
+        assert!(msg.contains("Monotonic"), "{msg}");
+        assert!(msg.contains("ts1, rx"), "{msg}");
     }
 }

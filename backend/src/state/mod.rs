@@ -9,11 +9,13 @@ use crate::discovery::DiscoveryService;
 use crate::events::EventBroadcaster;
 use crate::gst::{ElementDiscovery, PipelineError, PipelineManager};
 use crate::ports::{PortPool, PortReservationStore};
+use crate::process_threads::{ProcessThreadSampler, MIN_WINDOW};
 use crate::ptp_monitor::PtpMonitor;
 use crate::sharing::ChannelRegistry;
 use crate::storage::{JsonFileStorage, Storage};
 use crate::system_monitor::{SystemMonitor, ThreadCpuSampler};
 use crate::thread_registry::ThreadRegistry;
+use crate::turn_credentials::TurnAuth;
 use crate::whep_registry::WhepRegistry;
 use crate::whip_registry::WhipRegistry;
 use crate::whip_session_manager::WhipSessionManager;
@@ -31,6 +33,11 @@ use tracing_subscriber::EnvFilter;
 /// Handle for reloading the log filter at runtime.
 pub type LogReloadHandle = reload::Handle<EnvFilter, tracing_subscriber::Registry>;
 
+/// How long a teardown waits for a stopped flow's TAMS uploaders (their queue
+/// and final segment) before it frees the flow's TAMS flow ids anyway. A final
+/// segment takes about a second against a gateway that answers.
+const TAMS_WRITERS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The endpoint registrations a teardown is allowed to remove.
 ///
 /// Only ever narrower than "everything the flow declares", and only for a
@@ -47,7 +54,10 @@ pub(crate) mod stinger;
 #[doc(hidden)]
 pub use crate::gst::pipeline::effects::stinger::fail_stinger_programming_for_tests;
 #[doc(hidden)]
-pub use stinger::{hold_takes_for_tests, takes_held_for_tests};
+pub use stinger::{
+    hold_page_triggers_for_tests, hold_takes_for_tests, page_triggers_held_for_tests,
+    stinger_take_timing_for_tests, takes_held_for_tests,
+};
 
 /// Shared application state.
 #[derive(Clone)]
@@ -66,6 +76,13 @@ struct AppStateInner {
     cached_elements: RwLock<Vec<ElementInfo>>,
     /// Active pipelines
     pipelines: RwLock<HashMap<FlowId, PipelineManager>>,
+    /// Set once a graceful shutdown of the process begins. No flow starts
+    /// after that: its stop drains would never run.
+    shutting_down: std::sync::atomic::AtomicBool,
+    /// Held while graceful shutdown runs the flows' stop drains. A flow
+    /// stopped meanwhile waits for it before its pipeline goes to NULL, so a
+    /// stop cannot pull the pipeline out from under a running shutdown drain.
+    shutdown_drains: tokio::sync::Mutex<()>,
     /// Event broadcaster for real-time updates
     events: EventBroadcaster,
     /// Block registry
@@ -78,6 +95,8 @@ struct AppStateInner {
     affinity_manager: AffinityManager,
     /// Thread CPU sampler for measuring per-thread CPU usage
     thread_cpu_sampler: parking_lot::Mutex<ThreadCpuSampler>,
+    /// Sampler for the CPU use of every thread in the process (`/api/system/threads`)
+    process_thread_sampler: parking_lot::Mutex<ProcessThreadSampler>,
     /// Channel registry for inter-pipeline sharing
     channel_registry: ChannelRegistry,
     /// AES67 stream discovery service (SAP/mDNS)
@@ -98,6 +117,8 @@ struct AppStateInner {
     ice_servers: Vec<String>,
     /// ICE transport policy for WebRTC connections ("all" or "relay")
     ice_transport_policy: String,
+    /// Mints TURN credentials. `None` until main configures a secret.
+    turn_auth: parking_lot::RwLock<Option<TurnAuth>>,
     /// Flows pending save (debounced to avoid excessive disk writes)
     pending_saves: RwLock<HashSet<FlowId>>,
     /// Handle for reloading the tracing EnvFilter at runtime
@@ -130,6 +151,8 @@ struct AppStateInner {
     relays: parking_lot::RwLock<crate::relay::Relays>,
     /// Whether locally bound ports are reachable from outside.
     reachability: parking_lot::Mutex<crate::capabilities::ReachabilitySettings>,
+    /// Whether the fault injection route is on. Off until main switches it on.
+    fault_injection: std::sync::atomic::AtomicBool,
 }
 
 /// Pick the ramp_ms that should apply to a single property in a batched
@@ -167,22 +190,26 @@ impl AppState {
                 element_discovery: RwLock::new(ElementDiscovery::new()),
                 cached_elements: RwLock::new(Vec::new()),
                 pipelines: RwLock::new(HashMap::new()),
+                shutting_down: std::sync::atomic::AtomicBool::new(false),
+                shutdown_drains: tokio::sync::Mutex::new(()),
                 events: events.clone(),
                 block_registry: BlockRegistry::new(blocks_path),
                 system_monitor: SystemMonitor::new(num_cores),
                 thread_registry: ThreadRegistry::new(),
                 affinity_manager,
                 thread_cpu_sampler: parking_lot::Mutex::new(ThreadCpuSampler::new()),
+                process_thread_sampler: parking_lot::Mutex::new(ProcessThreadSampler::new()),
                 channel_registry: ChannelRegistry::new(),
-                discovery: DiscoveryService::new(events, sap_multicast_addresses.clone()),
+                discovery: DiscoveryService::new(events.clone(), sap_multicast_addresses.clone()),
                 ptp_monitor: PtpMonitor::new(),
                 media_path: media_path.into(),
                 media_downloads: Arc::new(crate::media_download::MediaDownloads::new()),
                 whep_registry: WhepRegistry::new(),
                 whip_registry: WhipRegistry::new(),
-                whip_session_manager: Arc::new(WhipSessionManager::new()),
+                whip_session_manager: Arc::new(WhipSessionManager::with_events(events)),
                 ice_servers,
                 ice_transport_policy,
+                turn_auth: parking_lot::RwLock::new(None),
                 pending_saves: RwLock::new(HashSet::new()),
                 log_reload_handle: parking_lot::Mutex::new(None),
                 default_log_filter: parking_lot::Mutex::new("info".to_string()),
@@ -197,6 +224,7 @@ impl AppState {
                 port_probe: parking_lot::Mutex::new(true),
                 relays: parking_lot::RwLock::new(Default::default()),
                 reachability: parking_lot::Mutex::new(Default::default()),
+                fault_injection: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -355,10 +383,48 @@ impl AppState {
         &self.inner.ice_transport_policy
     }
 
+    /// Set what mints TURN credentials. Called once from main after the
+    /// configuration is loaded.
+    pub fn set_turn_auth(&self, turn_auth: Option<TurnAuth>) {
+        *self.inner.turn_auth.write() = turn_auth;
+    }
+
+    /// What mints TURN credentials, if a secret is configured.
+    pub fn turn_auth(&self) -> Option<TurnAuth> {
+        self.inner.turn_auth.read().clone()
+    }
+
+    /// The ICE servers to build a flow with: the configured list, with fresh
+    /// server credentials on TURN URLs that have none, if a secret is set.
+    pub fn pipeline_ice_servers(&self) -> Vec<String> {
+        match self.turn_auth() {
+            Some(auth) => {
+                auth.pipeline_ice_servers(self.ice_servers(), std::time::SystemTime::now())
+            }
+            None => self.inner.ice_servers.clone(),
+        }
+    }
+
     /// Set whether locally bound ports are reachable from outside. Called
     /// once from main after the configuration is loaded.
     pub fn set_reachability(&self, settings: crate::capabilities::ReachabilitySettings) {
         *self.inner.reachability.lock() = settings;
+    }
+
+    /// Switch the fault injection route (`POST /api/flows/{id}/debug/fault`)
+    /// on or off. Called once from main after the configuration is loaded.
+    /// Testing only.
+    pub fn set_fault_injection(&self, enabled: bool) {
+        self.inner
+            .fault_injection
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the fault injection route is on.
+    pub fn fault_injection_enabled(&self) -> bool {
+        self.inner
+            .fault_injection
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// What this Strom can do on the network it runs on.
@@ -385,6 +451,25 @@ impl AppState {
     pub fn get_thread_stats(&self) -> strom_types::ThreadStats {
         let mut sampler = self.inner.thread_cpu_sampler.lock();
         sampler.sample(&self.inner.thread_registry)
+    }
+
+    /// Get CPU use of the process and of every thread in it.
+    ///
+    /// Samples on the request path, at most once per second. The first call
+    /// after start takes a baseline and waits one second for a window to
+    /// measure; later calls answer at once. Returns `None` when the platform
+    /// cannot be read.
+    pub async fn get_process_thread_stats(&self) -> Option<strom_types::ProcessThreadStats> {
+        if let Some(stats) = self.refresh_process_threads() {
+            return Some(stats);
+        }
+        tokio::time::sleep(MIN_WINDOW + std::time::Duration::from_millis(50)).await;
+        self.refresh_process_threads()
+    }
+
+    fn refresh_process_threads(&self) -> Option<strom_types::ProcessThreadStats> {
+        let mut sampler = self.inner.process_thread_sampler.lock();
+        sampler.refresh(&self.inner.thread_registry)
     }
 
     /// Start background services (SAP discovery, etc).
@@ -517,6 +602,20 @@ impl AppState {
                     }
                 }
 
+                // Media Players saved before `mode`: stinger_mode and replay_*.
+                for flow in flows.values_mut() {
+                    crate::blocks::builtin::mediaplayer::migrate_flow(flow);
+                }
+
+                // TAMS Outputs saved with segment_duration_secs. Written back
+                // below, so the migration (and its log line) runs once.
+                let mut migrated = Vec::new();
+                for flow in flows.values_mut() {
+                    if crate::blocks::builtin::tams_output::migrate_flow(flow) {
+                        migrated.push(flow.id);
+                    }
+                }
+
                 // Reset all flow states to None on server restart since pipelines aren't running
                 // This prevents showing stale "Playing" states from before the server stopped
                 for flow in flows.values_mut() {
@@ -526,6 +625,18 @@ impl AppState {
                             flow.name, flow.gst_state
                         );
                         flow.set_gst_state(None);
+                    }
+                }
+
+                for id in &migrated {
+                    if let Some(flow) = flows.get(id) {
+                        if let Err(e) = self.inner.storage.save_flow(flow).await {
+                            warn!(
+                                "Failed to save migrated flow '{}': {} (migrated again on \
+                                 the next start)",
+                                flow.name, e
+                            );
+                        }
                     }
                 }
 
@@ -686,9 +797,11 @@ impl AppState {
                     }
                     flow.properties.ntp_info = pipeline.get_ntp_info();
                     flow.properties.thread_priority_status = pipeline.get_thread_priority_status();
+                    flow.block_health = pipeline.get_block_health();
                 } else {
                     // Clear runtime-only status when no pipeline is running
                     flow.set_gst_state(None);
+                    flow.block_health.clear();
                     flow.properties.thread_priority_status = None;
                     flow.properties.clock_sync_status = None;
                     flow.properties.ptp_info = None;
@@ -720,9 +833,11 @@ impl AppState {
                 }
                 flow.properties.ntp_info = pipeline.get_ntp_info();
                 flow.properties.thread_priority_status = pipeline.get_thread_priority_status();
+                flow.block_health = pipeline.get_block_health();
             } else {
                 // Clear runtime-only status when no pipeline is running
                 flow.set_gst_state(None);
+                flow.block_health.clear();
                 flow.properties.thread_priority_status = None;
                 flow.properties.clock_sync_status = None;
                 flow.properties.ptp_info = None;
@@ -741,6 +856,10 @@ impl AppState {
         // this, an explicit save from the frontend would re-engage transient
         // state (e.g. PFL/AFL solo) on the next restart.
         self.strip_transient_properties(&mut flow).await;
+        // A client may still send legacy Media Player or TAMS Output
+        // properties.
+        crate::blocks::builtin::mediaplayer::migrate_flow(&mut flow);
+        crate::blocks::builtin::tams_output::migrate_flow(&mut flow);
 
         // Update in-memory state. `insert` reports whether the id was already
         // taken, so newness is decided under the same lock that writes it.
@@ -748,8 +867,52 @@ impl AppState {
             let mut flows = self.inner.flows.write().await;
             flows.insert(flow.id, flow.clone()).is_none()
         };
+        // Running replay players follow the flow's source offsets at once.
+        crate::blocks::builtin::mediaplayer::replay::source_offsets::set_flow(
+            flow.id,
+            &flow.properties.source_offsets_ms,
+        );
 
         self.persist_flow(&flow, is_new).await
+    }
+
+    /// Change the flow's source offsets (`source_offsets_ms`): set each
+    /// `Some`, remove each `None`, keep the others. The read, the change and
+    /// the save happen under one `flows` write lock, so two concurrent
+    /// changes (or a change racing a flow save) cannot lose one another.
+    /// Entries must be checked by the caller. `Ok(None)`: no such flow.
+    pub async fn patch_source_offsets(
+        &self,
+        id: &FlowId,
+        changes: std::collections::BTreeMap<String, Option<i64>>,
+    ) -> anyhow::Result<Option<std::collections::BTreeMap<String, i64>>> {
+        let mut flows = self.inner.flows.write().await;
+        let Some(flow) = flows.get_mut(id) else {
+            return Ok(None);
+        };
+        let offsets = &mut flow.properties.source_offsets_ms;
+        for (key, value) in changes {
+            match value {
+                Some(ms) => {
+                    offsets.insert(key, ms);
+                }
+                None => {
+                    offsets.remove(&key);
+                }
+            }
+        }
+        let offsets_ms = offsets.clone();
+        flow.properties.last_modified = Some(Local::now().to_rfc3339());
+        let flow = flow.clone();
+        crate::blocks::builtin::mediaplayer::replay::source_offsets::set_flow(
+            flow.id,
+            &flow.properties.source_offsets_ms,
+        );
+        // Saved while the lock is held, so saves land in the order of the
+        // changes.
+        self.persist_flow(&flow, false).await?;
+        drop(flows);
+        Ok(Some(offsets_ms))
     }
 
     /// Insert a flow only if its id is not already taken.
@@ -760,6 +923,8 @@ impl AppState {
     /// cannot both succeed and overwrite one another.
     pub async fn insert_flow_if_absent(&self, mut flow: Flow) -> anyhow::Result<bool> {
         self.strip_transient_properties(&mut flow).await;
+        crate::blocks::builtin::mediaplayer::migrate_flow(&mut flow);
+        crate::blocks::builtin::tams_output::migrate_flow(&mut flow);
 
         {
             let mut flows = self.inner.flows.write().await;
@@ -860,6 +1025,7 @@ impl AppState {
 
         // Unregister from PTP monitor
         self.inner.ptp_monitor.unregister_flow(*id);
+        crate::blocks::builtin::mediaplayer::replay::source_offsets::remove_flow(*id);
 
         // The flow is stopped, so its pages are closed. Their profiles hold
         // whatever they were logged in to; nothing would use them again. A
@@ -954,6 +1120,10 @@ impl AppState {
     pub async fn start_flow(&self, id: &FlowId) -> Result<PipelineState, PipelineError> {
         info!("start_flow called for flow ID: {}", id);
 
+        if self.is_shutting_down() {
+            return Err(Self::shutting_down_error(id));
+        }
+
         // Get the flow definition
         info!("Acquiring flows read lock...");
         let flow = {
@@ -967,6 +1137,11 @@ impl AppState {
             error!("Flow not found: {}", id);
             return Err(PipelineError::FlowNotFound(id.to_string()));
         };
+        // The players built below take their sources' offsets from here.
+        crate::blocks::builtin::mediaplayer::replay::source_offsets::set_flow(
+            *id,
+            &flow.properties.source_offsets_ms,
+        );
 
         // Check if pipeline is already running
         info!("Checking if pipeline is already running...");
@@ -978,6 +1153,11 @@ impl AppState {
             }
         }
         info!("Pipeline not running, proceeding with start");
+
+        // TAMS claims and uploaders taken from here on belong to this run, so
+        // the teardown of a previous run still waiting for its uploaders
+        // leaves them alone.
+        let tams_run = crate::tams::flow_claims::begin_run(*id);
 
         info!("Starting flow: {} ({})", flow.name, id);
 
@@ -1021,7 +1201,7 @@ impl AppState {
             &flow,
             self.inner.events.clone(),
             &self.inner.block_registry,
-            self.inner.ice_servers.clone(),
+            self.pipeline_ice_servers(),
             self.inner.ice_transport_policy.clone(),
             Some(self.inner.whip_registry.clone()),
             self.inner.media_path.clone(),
@@ -1033,7 +1213,7 @@ impl AppState {
                 // There is no pipeline to stop, but blocks built before the
                 // failing one may already have registered themselves.
                 error!("Failed to build pipeline for flow {}: {}", id, e);
-                let _ = self.teardown_flow(id, None, None).await;
+                let _ = self.teardown_flow(id, tams_run, None, None).await;
                 return Err(e);
             }
         };
@@ -1041,6 +1221,7 @@ impl AppState {
 
         // Set thread registry for CPU monitoring
         manager.set_thread_registry(self.inner.thread_registry.clone());
+        manager.set_whip_session_manager(self.inner.whip_session_manager.clone());
 
         // Allocate CPU core for SingleCore affinity
         if matches!(
@@ -1059,7 +1240,12 @@ impl AppState {
                 error!("Failed to start flow {}: {}", id, e);
                 // No endpoints are registered yet, so the flow owns none.
                 if let Err(teardown_err) = self
-                    .teardown_flow(id, Some(manager), Some(RegisteredEndpoints::default()))
+                    .teardown_flow(
+                        id,
+                        tams_run,
+                        Some(manager),
+                        Some(RegisteredEndpoints::default()),
+                    )
                     .await
                 {
                     warn!(
@@ -1072,14 +1258,42 @@ impl AppState {
         };
         info!("manager.start() returned with state: {:?}", state);
 
-        // Store pipeline manager and keep a reference for SDP generation
-        let pipelines_guard = {
+        // Store pipeline manager and keep a reference for SDP generation.
+        // Shutdown sets its flag before it takes this lock to collect the
+        // flows' drains, so a flow inserted here is either seen by it or
+        // refused: one inserted after the take would exit without its drains.
+        let refused = {
             let mut pipelines = self.inner.pipelines.write().await;
-            pipelines.insert(*id, manager);
-            // Drop write lock and get read lock
-            drop(pipelines);
-            self.inner.pipelines.read().await
+            if self.is_shutting_down() {
+                Some(manager)
+            } else {
+                pipelines.insert(*id, manager);
+                None
+            }
         };
+        if let Some(manager) = refused {
+            warn!(
+                "Flow {} started while Strom is shutting down, stopping it",
+                id
+            );
+            // No endpoints are registered yet, so the flow owns none.
+            if let Err(e) = self
+                .teardown_flow(
+                    id,
+                    tams_run,
+                    Some(manager),
+                    Some(RegisteredEndpoints::default()),
+                )
+                .await
+            {
+                warn!(
+                    "Cleanup of flow {} started during shutdown could not stop the pipeline: {}",
+                    id, e
+                );
+            }
+            return Err(Self::shutting_down_error(id));
+        }
+        let pipelines_guard = self.inner.pipelines.read().await;
 
         // Get PTP clock identity from pipeline if available (for SDP generation)
         let ptp_clock_identity = pipelines_guard
@@ -1121,7 +1335,9 @@ impl AppState {
                     };
                     drop(pipelines_guard);
                     let manager = self.inner.pipelines.write().await.remove(id);
-                    if let Err(teardown_err) = self.teardown_flow(id, manager, Some(owned)).await {
+                    if let Err(teardown_err) =
+                        self.teardown_flow(id, tams_run, manager, Some(owned)).await
+                    {
                         warn!(
                             "Cleanup after WHEP endpoint conflict on flow {} could not stop the pipeline: {}",
                             id, teardown_err
@@ -1162,7 +1378,9 @@ impl AppState {
                     };
                     drop(pipelines_guard);
                     let manager = self.inner.pipelines.write().await.remove(id);
-                    if let Err(teardown_err) = self.teardown_flow(id, manager, Some(owned)).await {
+                    if let Err(teardown_err) =
+                        self.teardown_flow(id, tams_run, manager, Some(owned)).await
+                    {
                         warn!(
                             "Cleanup after WHIP endpoint conflict on flow {} could not stop the pipeline: {}",
                             id, teardown_err
@@ -1188,6 +1406,7 @@ impl AppState {
                     for (endpoint_id, mut config) in configs {
                         config.pipeline_weak = manager.pipeline_weak();
                         config.endpoint_id = endpoint_id.clone();
+                        config.flow_id = *id;
                         info!(
                             "Registering WHIP endpoint config '{}' with session manager",
                             endpoint_id
@@ -1511,14 +1730,65 @@ impl AppState {
     /// Returns the state the pipeline reached, or the error `stop()` gave. The
     /// rest of the teardown runs either way — a pipeline that refuses to stop
     /// is exactly when leaking its cores and its registry entries hurts most.
+    ///
+    /// Runs on a task of its own: a caller dropped halfway (an HTTP client
+    /// that disconnects during a stop) does not cancel it. Cancelled during
+    /// the drains, the teardown would skip everything after them and leak the
+    /// overlay thread, endpoints, the bus watch and the CPU cores.
     async fn teardown_flow(
         &self,
         id: &FlowId,
+        tams_run: crate::tams::flow_claims::Run,
         manager: Option<PipelineManager>,
         endpoints: Option<RegisteredEndpoints>,
     ) -> Result<PipelineState, PipelineError> {
-        // Before anything else, and on every path including the one below where
-        // no pipeline was built: the vision mixer's overlay timer thread has no
+        let this = self.clone();
+        let id = *id;
+        tokio::spawn(async move {
+            this.teardown_flow_now(&id, tams_run, manager, endpoints)
+                .await
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(PipelineError::StateChange(format!(
+                "Teardown task failed: {}",
+                e
+            )))
+        })
+    }
+
+    /// The body of [`Self::teardown_flow`]. Call that instead, unless already
+    /// on a task no request can cancel.
+    async fn teardown_flow_now(
+        &self,
+        id: &FlowId,
+        tams_run: crate::tams::flow_claims::Run,
+        mut manager: Option<PipelineManager>,
+        endpoints: Option<RegisteredEndpoints>,
+    ) -> Result<PipelineState, PipelineError> {
+        // The blocks' stop drains first, while the flow's sources (WHIP
+        // sessions, Media Players, the overlay timer) still feed it: a drain
+        // that sends EOS through a muxer needs data to carry it. Bounded by
+        // STOP_DRAIN_TIMEOUT. stop() below finds none left to run.
+        if let Some(manager) = manager.as_mut() {
+            let drains = manager.take_stop_drains();
+            if !drains.is_empty() {
+                if let Err(e) = tokio::task::spawn_blocking(move || drains.run()).await {
+                    warn!("Stop drains for flow {} did not complete: {}", id, e);
+                }
+            }
+        }
+
+        // Graceful shutdown may have taken this flow's drains before it was
+        // removed, and be running them now. Wait for them (bounded by
+        // STOP_DRAIN_TIMEOUT): going on would take away the drains' sources
+        // and set the pipeline to NULL under them.
+        if self.is_shutting_down() {
+            drop(self.inner.shutdown_drains.lock().await);
+        }
+
+        // Before anything else but the drains, and on every path including the
+        // one below where no pipeline was built: the vision mixer's overlay timer thread has no
         // exit condition other than this unregistration, so a teardown that
         // skips it leaves a thread rendering at full framerate for the life of
         // the process. Doing it first also means the thread is not pushing into
@@ -1531,6 +1801,7 @@ impl AppState {
             // may already be held; deallocate() ignores an id it does not know.
             Self::unregister_media_players(*id).await;
             self.inner.affinity_manager.deallocate(id);
+            Self::release_tams_claims(tams_run).await;
             return Ok(PipelineState::Null);
         };
 
@@ -1617,6 +1888,8 @@ impl AppState {
         // Release the cores before returning, whatever stop() said. A flow that
         // fails to stop would otherwise hold them until the process restarts.
         self.inner.affinity_manager.deallocate(id);
+        // Only now: the pipeline has stopped writing segments.
+        Self::release_tams_claims(tams_run).await;
 
         match stopped {
             Ok((result, flow_name, pipeline_survived, leaked_elements)) => {
@@ -1638,7 +1911,128 @@ impl AppState {
         }
     }
 
+    /// Release the TAMS Output claims run `run` of a flow holds on TAMS flow
+    /// ids (see `crate::tams::flow_claims`), on every teardown path, so a failed start
+    /// never blocks another flow. Called once the pipeline has stopped, and
+    /// after its uploaders have sent their queue and final segment: a flow
+    /// that claimed the ids before then would write next to them. An
+    /// uploader that takes longer than [`TAMS_WRITERS_WAIT`] (a gateway that
+    /// does not answer) does not keep the ids from other flows any longer.
+    /// Only this run's uploaders and claims: a new run of the same flow,
+    /// started while this one waits, keeps its own.
+    async fn release_tams_claims(run: crate::tams::flow_claims::Run) {
+        if !crate::tams::flow_claims::writers_done(run, TAMS_WRITERS_WAIT).await {
+            warn!(
+                "Flow {}: TAMS uploads still running {} s after stop; releasing its TAMS \
+                 flow ids anyway",
+                run.flow_id,
+                TAMS_WRITERS_WAIT.as_secs()
+            );
+        }
+        crate::tams::flow_claims::release_run(run);
+    }
+
+    /// Run the stop drains of every running flow, for a graceful shutdown of
+    /// the process (SIGINT/SIGTERM).
+    ///
+    /// Without this a restart or deploy truncates the output a block finishes
+    /// in its drain, such as a recorder's open fragment. All flows' drains run
+    /// in parallel and are waited for at most [`STOP_DRAIN_TIMEOUT`] in all,
+    /// so a hung drain cannot hold up exit. The pipelines stay in place and
+    /// the flows' saved state is not touched: a flow with auto-restart starts
+    /// again with the next process.
+    ///
+    /// [`STOP_DRAIN_TIMEOUT`]: crate::gst::pipeline::STOP_DRAIN_TIMEOUT
+    pub async fn run_stop_drains_for_shutdown(&self) {
+        self.run_stop_drains_for_shutdown_within(crate::gst::pipeline::STOP_DRAIN_TIMEOUT)
+            .await;
+    }
+
+    pub(crate) async fn run_stop_drains_for_shutdown_within(
+        &self,
+        deadline: std::time::Duration,
+    ) -> crate::gst::pipeline::StopDrainOutcome {
+        // Before the take below: a flow that starts from here on is refused,
+        // and one stopped from here on waits for the drains taken below.
+        self.inner
+            .shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _draining = self.inner.shutdown_drains.lock().await;
+        let flows: Vec<_> = {
+            let mut pipelines = self.inner.pipelines.write().await;
+            // This sets `stopping` on every pipeline, also those with no
+            // drains, so an EOS posted from here on is not reported as the
+            // flow ending. Right for a process about to exit; a caller that
+            // keeps the flows running would have to clear it again.
+            pipelines
+                .values_mut()
+                .map(PipelineManager::take_stop_drains)
+                .filter(|drains| !drains.is_empty())
+                .collect()
+        };
+        if flows.is_empty() {
+            return Default::default();
+        }
+        info!(
+            "Shutdown: running the stop drains of {} flow(s), at most {:.1}s",
+            flows.len(),
+            deadline.as_secs_f64()
+        );
+        // Every drain runs on its own plain thread and run_all returns by the
+        // deadline, so this blocking task cannot outlive it.
+        match tokio::task::spawn_blocking(move || {
+            crate::gst::pipeline::StopDrains::run_all(flows, deadline)
+        })
+        .await
+        {
+            Ok(outcome) => {
+                info!(
+                    "Shutdown: stop drains done ({} finished, {} panicked, {} abandoned)",
+                    outcome.finished, outcome.panicked, outcome.abandoned
+                );
+                outcome
+            }
+            Err(e) => {
+                warn!("Shutdown: stop drains did not complete: {}", e);
+                Default::default()
+            }
+        }
+    }
+
+    /// Whether a graceful shutdown of the process has begun.
+    pub fn is_shutting_down(&self) -> bool {
+        self.inner
+            .shutting_down
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn shutting_down_error(id: &FlowId) -> PipelineError {
+        PipelineError::StateChange(format!(
+            "Strom is shutting down, flow {} was not started",
+            id
+        ))
+    }
+
+    /// Stop a flow: run its stop drains, tear its pipeline down and save it
+    /// as stopped.
+    ///
+    /// Runs on a task of its own, so dropping the caller (an HTTP client that
+    /// disconnects during the drains) does not cancel the stop halfway: the
+    /// pipeline is removed, torn down and saved as stopped all the same.
     pub async fn stop_flow(&self, id: &FlowId) -> Result<PipelineState, PipelineError> {
+        let this = self.clone();
+        let id = *id;
+        tokio::spawn(async move { this.stop_flow_now(&id).await })
+            .await
+            .unwrap_or_else(|e| {
+                Err(PipelineError::StateChange(format!(
+                    "Stop task failed: {}",
+                    e
+                )))
+            })
+    }
+
+    async fn stop_flow_now(&self, id: &FlowId) -> Result<PipelineState, PipelineError> {
         info!("Stopping flow: {}", id);
 
         // Drop any cached mixer solo intent — PFL/AFL bools are `persist: false`
@@ -1652,10 +2046,12 @@ impl AppState {
         // alone.
         stinger::forget_flow(id);
 
-        // Get and remove the pipeline
-        let manager = {
+        // Get and remove the pipeline, with the run it belongs to. Read under
+        // the lock: a new start begins its run only once it finds no pipeline.
+        let (manager, tams_run) = {
             let mut pipelines = self.inner.pipelines.write().await;
-            pipelines.remove(id)
+            let manager = pipelines.remove(id);
+            (manager, crate::tams::flow_claims::current_run(*id))
         };
 
         let Some(manager) = manager else {
@@ -1682,7 +2078,10 @@ impl AppState {
         };
 
         // Endpoints, Media Player registry, pipeline, leak check, CPU cores.
-        let state = self.teardown_flow(id, Some(manager), None).await?;
+        // Already on stop_flow's own task, which no request can cancel.
+        let state = self
+            .teardown_flow_now(id, tams_run, Some(manager), None)
+            .await?;
         crate::cef_pages::report_leftover_pages(id).await;
         crate::cef_pages::forget_flow(id);
 
@@ -1908,6 +2307,14 @@ impl AppState {
         // We update the per-block solo-intent cache below as those writes
         // succeed, then run the monitor-gate refresh once.
         let mut mixer_solo_changed = false;
+
+        // A Strip Switcher PATCH can carry `program`, `preview` and
+        // `strip_set` together: they are applied in that order, one call, so
+        // the result does not depend on the order of the JSON object.
+        let mut properties: Vec<(String, PropertyValue)> = properties.into_iter().collect();
+        if definition_id == crate::blocks::builtin::strip_switcher::BLOCK_ID {
+            crate::blocks::builtin::strip_switcher::order_patch(&mut properties);
+        }
 
         for (name, value) in properties {
             let Some(exposed) = definition
@@ -2416,17 +2823,25 @@ impl AppState {
     }
 
     /// Trigger a transition on a compositor/mixer block.
+    ///
+    /// `from_input`/`to_input` are honoured only for a block with no live
+    /// PGM/PVW state; see [`TriggerTransitionRequest`].
+    ///
+    /// Returns `(actual_kind, old_pgm, new_pgm)` — the latter two are the
+    /// sources the take actually ran between, `None` when that bus is a PiP.
+    ///
+    /// [`TriggerTransitionRequest`]: strom_types::api::TriggerTransitionRequest
     pub async fn trigger_transition(
         &self,
         flow_id: &FlowId,
         block_instance_id: &str,
-        from_input: usize,
-        to_input: usize,
+        from_input: Option<usize>,
+        to_input: Option<usize>,
         transition_type: &str,
         duration_ms: u64,
-    ) -> Result<String, PipelineError> {
+    ) -> Result<(String, Option<usize>, Option<usize>), PipelineError> {
         debug!(
-            "Triggering {} transition on block {} in flow {} ({} -> {}, {}ms)",
+            "Triggering {} transition on block {} in flow {} ({:?} -> {:?}, {}ms)",
             transition_type, block_instance_id, flow_id, from_input, to_input, duration_ms
         );
 
@@ -2469,7 +2884,7 @@ impl AppState {
         )
         .await;
 
-        Ok(actual_kind)
+        Ok((actual_kind, old_pgm, new_pgm))
     }
 
     /// What every take does once the mixer has been told: persist which
@@ -2479,8 +2894,8 @@ impl AppState {
         &self,
         flow_id: &FlowId,
         block_instance_id: &str,
-        from_input: usize,
-        to_input: usize,
+        from_input: Option<usize>,
+        to_input: Option<usize>,
         transition_type: &str,
         duration_ms: u64,
         ftb_cancelled: bool,
@@ -2578,7 +2993,17 @@ impl AppState {
             }
         }
 
-        // Broadcast transition event
+        // Report the pair the take ran between. A PiP bus has no input index,
+        // and then the request's pair is reported if it sent both, else the
+        // bus's with 0 for the PiP. Filling one field from each would name a
+        // pair that is neither.
+        let (from_input, to_input) = match (old_pgm, new_pgm) {
+            (Some(from), Some(to)) => (from, to),
+            _ => match (from_input, to_input) {
+                (Some(from), Some(to)) => (from, to),
+                _ => (old_pgm.unwrap_or(0), new_pgm.unwrap_or(0)),
+            },
+        };
         self.inner
             .events
             .broadcast(StromEvent::TransitionTriggered {
@@ -2653,6 +3078,23 @@ impl AppState {
             PipelineError::InvalidFlow(format!("Pipeline not running for flow: {}", flow_id))
         })?;
         manager.select_vision_mixer_pip_for_preview(block_instance_id, pip_idx)?;
+        drop(pipelines);
+
+        // PVW is a PiP now. The overlay keeps the PiP's bg in `pvw_input`, the event says None.
+        let overlay = crate::blocks::builtin::vision_mixer::overlay::get_overlay_state(
+            flow_id,
+            block_instance_id,
+        );
+        self.inner
+            .events
+            .broadcast(StromEvent::VisionMixerStateChanged {
+                flow_id: *flow_id,
+                block_id: block_instance_id.to_string(),
+                preview_input: None,
+                program_input: overlay.as_ref().and_then(|s| s.pgm_input()),
+                preview_pip: overlay.as_ref().and_then(|s| s.pvw_pip()),
+                program_pip: overlay.as_ref().and_then(|s| s.pgm_pip()),
+            });
         Ok(())
     }
 
@@ -2671,6 +3113,24 @@ impl AppState {
             PipelineError::InvalidFlow(format!("Pipeline not running for flow: {}", flow_id))
         })?;
         manager.apply_vision_mixer_pip_config(block_instance_id, pip_idx, bg, zones, transforms)?;
+        drop(pipelines);
+
+        // Broadcast what is now in effect (rects and crops are clamped on the way in).
+        if let Some(s) = crate::blocks::builtin::vision_mixer::overlay::get_overlay_state(
+            flow_id,
+            block_instance_id,
+        ) {
+            self.inner
+                .events
+                .broadcast(StromEvent::VisionMixerPipChanged {
+                    flow_id: *flow_id,
+                    block_id: block_instance_id.to_string(),
+                    pip_index: pip_idx,
+                    bg: s.pip_bg_input(pip_idx),
+                    zones: s.pip_zones(pip_idx),
+                    transforms: s.pip_transforms(pip_idx),
+                });
+        }
         Ok(())
     }
 
@@ -3390,5 +3850,356 @@ mod ramp_ms_resolution_tests {
             resolve_ramp_ms("ch1_fader_db", Some(&overrides), None),
             Some(500)
         );
+    }
+}
+
+/// Every way a flow enters the state migrates its Media Players' legacy
+/// properties (`stinger_mode`, `replay_*`) to `mode` and the current names.
+#[cfg(test)]
+mod mediaplayer_migration_tests {
+    use super::*;
+    use crate::blocks::builtin::mediaplayer::{assert_legacy_test_flow_migrated, legacy_test_flow};
+    use crate::storage::JsonFileStorage;
+
+    fn state_with_storage(storage_file: &std::path::Path) -> AppState {
+        let _ = gstreamer::init();
+        let blocks_file = tempfile::NamedTempFile::new().unwrap();
+        AppState::new(
+            JsonFileStorage::new(storage_file),
+            blocks_file.path(),
+            std::env::temp_dir(),
+            vec![],
+            "all".to_string(),
+            vec![],
+            false,
+            false,
+        )
+    }
+
+    #[tokio::test]
+    async fn load_from_storage_migrates_media_players() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flows.json");
+        let flow = legacy_test_flow();
+        let id = flow.id;
+        std::fs::write(
+            &path,
+            serde_json::json!({ "version": 1, "flows": [flow] }).to_string(),
+        )
+        .unwrap();
+        let state = state_with_storage(&path);
+        state.load_from_storage().await.unwrap();
+        assert_legacy_test_flow_migrated(&state.get_flow(&id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn upsert_flow_migrates_media_players() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flows.json");
+        let state = state_with_storage(&path);
+        let flow = legacy_test_flow();
+        let id = flow.id;
+        state.upsert_flow(flow).await.unwrap();
+        assert_legacy_test_flow_migrated(&state.get_flow(&id).await.unwrap());
+
+        // What was written to storage is migrated too.
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let saved: Flow = serde_json::from_value(saved["flows"][0].clone()).unwrap();
+        assert_legacy_test_flow_migrated(&saved);
+    }
+
+    #[tokio::test]
+    async fn insert_flow_if_absent_migrates_media_players() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_storage(&dir.path().join("flows.json"));
+        let flow = legacy_test_flow();
+        let id = flow.id;
+        assert!(state.insert_flow_if_absent(flow).await.unwrap());
+        assert_legacy_test_flow_migrated(&state.get_flow(&id).await.unwrap());
+    }
+}
+
+#[cfg(test)]
+mod shutdown_drain_tests {
+    use super::*;
+    use crate::storage::JsonFileStorage;
+    use gstreamer::prelude::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use strom_types::{Element, Link};
+    use tempfile::NamedTempFile;
+
+    fn new_state() -> AppState {
+        gstreamer::init().expect("gstreamer init failed in test");
+        let storage_file = NamedTempFile::new().unwrap();
+        let blocks_file = NamedTempFile::new().unwrap();
+        AppState::new(
+            JsonFileStorage::new(storage_file.path()),
+            blocks_file.path(),
+            std::env::temp_dir(),
+            vec![],
+            "all".to_string(),
+            vec![],
+            false,
+            false,
+        )
+    }
+
+    /// A playing videotestsrc ! fakesink pipeline, with `drains` queued as a
+    /// block would queue them at build time.
+    fn playing_manager(
+        state: &AppState,
+        drains: Vec<crate::blocks::StopDrainFn>,
+    ) -> PipelineManager {
+        let mut flow = Flow::new("Shutdown drain test");
+        flow.elements = vec![
+            Element {
+                id: "src".to_string(),
+                element_type: "videotestsrc".to_string(),
+                properties: HashMap::from([(
+                    "is-live".to_string(),
+                    strom_types::PropertyValue::Bool(true),
+                )]),
+                pad_properties: HashMap::new(),
+                position: (0.0, 0.0),
+            },
+            Element {
+                id: "sink".to_string(),
+                element_type: "fakesink".to_string(),
+                properties: HashMap::new(),
+                pad_properties: HashMap::new(),
+                position: (100.0, 0.0),
+            },
+        ];
+        flow.links = vec![Link {
+            from: "src".to_string(),
+            to: "sink".to_string(),
+        }];
+        let mut manager = PipelineManager::new(
+            &flow,
+            state.inner.events.clone(),
+            &state.inner.block_registry,
+            vec![],
+            "all".to_string(),
+            None,
+            std::env::temp_dir(),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
+        )
+        .unwrap();
+        for drain in drains {
+            manager.push_stop_drain_for_test(drain);
+        }
+        manager.start().unwrap();
+        let (result, current, _) = manager
+            .pipeline_weak()
+            .upgrade()
+            .unwrap()
+            .state(gstreamer::ClockTime::from_seconds(10));
+        assert!(
+            result.is_ok() && current == gstreamer::State::Playing,
+            "{current:?}"
+        );
+        manager
+    }
+
+    fn flag_drain(ran: &Arc<AtomicBool>) -> crate::blocks::StopDrainFn {
+        let ran = ran.clone();
+        Box::new(move || ran.store(true, Ordering::SeqCst))
+    }
+
+    /// Stop every pipeline still in `state`, off the runtime.
+    async fn stop_all(state: &AppState) {
+        let managers: Vec<_> = state.inner.pipelines.write().await.drain().collect();
+        tokio::task::spawn_blocking(move || {
+            for (_, mut manager) in managers {
+                manager.stop().unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The shutdown sequence both signal paths in main.rs run: it runs the
+    /// flows' stop drains, and no flow starts after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_drains_run_from_the_shared_sequence() {
+        let state = new_state();
+        let ran = Arc::new(AtomicBool::new(false));
+        let manager = playing_manager(&state, vec![flag_drain(&ran)]);
+        state
+            .inner
+            .pipelines
+            .write()
+            .await
+            .insert(FlowId::new_v4(), manager);
+
+        let handle = axum_server::Handle::new();
+        crate::shutdown::shutdown(&handle, &state).await;
+
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "the shutdown sequence did not run the stop drains"
+        );
+        assert!(state.is_shutting_down());
+        let started = state.start_flow(&FlowId::new_v4()).await;
+        assert!(
+            matches!(&started, Err(PipelineError::StateChange(m)) if m.contains("shutting down")),
+            "a flow start during shutdown was not refused: {started:?}"
+        );
+        stop_all(&state).await;
+    }
+
+    /// A client that disconnects while its stop request waits for the drains
+    /// drops the request future. The stop still completes: drains, teardown,
+    /// and the flow reported as stopped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_drains_and_teardown_survive_a_dropped_stop_request() {
+        let state = new_state();
+        let mut rx = state.inner.events.subscribe();
+        let drained = Arc::new(AtomicBool::new(false));
+        let drained_in_drain = drained.clone();
+        let manager = playing_manager(
+            &state,
+            vec![Box::new(move || {
+                std::thread::sleep(Duration::from_millis(700));
+                drained_in_drain.store(true, Ordering::SeqCst);
+            })],
+        );
+        let id = FlowId::new_v4();
+        state.inner.pipelines.write().await.insert(id, manager);
+
+        let dropped = tokio::time::timeout(Duration::from_millis(200), state.stop_flow(&id)).await;
+        assert!(dropped.is_err(), "the stop returned before its drain did");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await {
+                    Ok(StromEvent::FlowStopped { flow_id }) if flow_id == id => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        panic!("event channel closed")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the teardown did not complete after the stop request was dropped");
+        assert!(drained.load(Ordering::SeqCst), "the drain did not finish");
+        assert!(state.inner.pipelines.read().await.is_empty());
+    }
+
+    /// A flow stopped while graceful shutdown runs its drains waits for them:
+    /// its pipeline stays PLAYING until the drain is done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_drain_is_not_cut_off_by_a_concurrent_stop() {
+        let state = new_state();
+        let pipeline: Arc<std::sync::Mutex<Option<gstreamer::glib::WeakRef<gstreamer::Pipeline>>>> =
+            Arc::default();
+        let still_playing = Arc::new(AtomicBool::new(false));
+        let (pipeline_in_drain, playing_in_drain) = (pipeline.clone(), still_playing.clone());
+        let manager = playing_manager(
+            &state,
+            vec![Box::new(move || {
+                std::thread::sleep(Duration::from_millis(800));
+                let pipeline = pipeline_in_drain
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .upgrade();
+                let playing =
+                    pipeline.is_some_and(|p| p.current_state() == gstreamer::State::Playing);
+                playing_in_drain.store(playing, Ordering::SeqCst);
+            })],
+        );
+        *pipeline.lock().unwrap() = Some(manager.pipeline_weak());
+        let id = FlowId::new_v4();
+        state.inner.pipelines.write().await.insert(id, manager);
+
+        let shutdown = tokio::spawn({
+            let state = state.clone();
+            async move {
+                state
+                    .run_stop_drains_for_shutdown_within(Duration::from_secs(5))
+                    .await
+            }
+        });
+        // Let shutdown take the drains, then stop the flow while they run.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.inner.shutdown_drains.try_lock().is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        state.stop_flow(&id).await.unwrap();
+
+        let outcome = shutdown.await.unwrap();
+        assert_eq!(outcome.finished, 1, "{outcome:?}");
+        assert!(
+            still_playing.load(Ordering::SeqCst),
+            "a concurrent stop set the pipeline to NULL under a running shutdown drain"
+        );
+    }
+
+    /// Graceful shutdown runs the stop drains of every running flow, and a
+    /// hung drain in one flow does not keep shutdown waiting past the deadline.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_runs_the_stop_drains_of_every_flow() {
+        let state = new_state();
+        let ran_a = Arc::new(AtomicBool::new(false));
+        let ran_b = Arc::new(AtomicBool::new(false));
+        let a = playing_manager(&state, vec![flag_drain(&ran_a)]);
+        let b = playing_manager(
+            &state,
+            vec![
+                flag_drain(&ran_b),
+                Box::new(|| std::thread::sleep(Duration::from_secs(30))),
+            ],
+        );
+        {
+            let mut pipelines = state.inner.pipelines.write().await;
+            pipelines.insert(FlowId::new_v4(), a);
+            pipelines.insert(FlowId::new_v4(), b);
+        }
+
+        let started = Instant::now();
+        let outcome = state
+            .run_stop_drains_for_shutdown_within(Duration::from_millis(500))
+            .await;
+
+        assert!(ran_a.load(Ordering::SeqCst), "flow A's drain did not run");
+        assert!(ran_b.load(Ordering::SeqCst), "flow B's drain did not run");
+        assert_eq!(
+            outcome,
+            crate::gst::pipeline::StopDrainOutcome {
+                finished: 2,
+                panicked: 0,
+                abandoned: 1
+            }
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "shutdown waited {:?} for a hung drain",
+            started.elapsed()
+        );
+
+        // Taken once: stopping the pipelines afterwards runs none again.
+        let again = state
+            .run_stop_drains_for_shutdown_within(Duration::from_millis(500))
+            .await;
+        assert_eq!(again, Default::default());
+
+        let managers: Vec<_> = state.inner.pipelines.write().await.drain().collect();
+        tokio::task::spawn_blocking(move || {
+            for (_, mut manager) in managers {
+                manager.stop().unwrap();
+            }
+        })
+        .await
+        .unwrap();
     }
 }
