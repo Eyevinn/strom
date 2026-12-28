@@ -36,6 +36,7 @@
 use super::refusal::{audio_refusal, refuse_input, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use crate::gst::aac_delay;
+use crate::gst::pipeline::drop_upstream_qos_events;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
@@ -312,6 +313,12 @@ impl BlockBuilder for MpegTsSrtOutputBuilder {
         // Fixed: 2025-12-01
         srtsink.set_property("sync", sync);
         srtsink.set_property("qos", true);
+        // Keep the upstream QoS events at the sink, as the flow does for the
+        // sinks it adds itself: they would pass the muxer into every input
+        // chain (#1876). QoS bus messages, behind QoSStats, are not affected.
+        if let Some(sink_pad) = srtsink.static_pad("sink") {
+            drop_upstream_qos_events(&sink_pad);
+        }
         // async=false: don't block pipeline preroll waiting for the first buffer.
         // In listener mode without a connected client, the sink would otherwise
         // hold PAUSED->PLAYING indefinitely. Matches WHEP/WHIP/AES67 sinks.

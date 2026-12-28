@@ -27,7 +27,8 @@ fn is_sink_element(element: &gst::Element) -> bool {
 ///
 /// Used on qos-enabled sink pads to stop the per-buffer upstream QoS event
 /// storm from propagating (and leaking) into the rest of the pipeline. See the
-/// call site in `add_element` for the rationale.
+/// call site in `add_element` for the rationale. MPEG-TS/SRT Output uses it on
+/// its `srtsink` too (#1876).
 ///
 /// Returns `Handled`, not `Drop`. gstreamer-rs takes the event out of the
 /// probe info and frees it itself either way; after `Drop`, GStreamer before
@@ -36,7 +37,7 @@ fn is_sink_element(element: &gst::Element) -> bool {
 /// 'mini_object != NULL' failed` — once per QoS event, i.e. per buffer at
 /// every qos-enabled sink. `Handled` means "consumed by the probe": the core
 /// does not touch the event again, and the push still counts as a success.
-fn drop_upstream_qos_events(pad: &gst::Pad) {
+pub(crate) fn drop_upstream_qos_events(pad: &gst::Pad) {
     pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_pad, info| {
         if let Some(gst::PadProbeData::Event(ref event)) = info.data {
             if event.type_() == gst::EventType::Qos {

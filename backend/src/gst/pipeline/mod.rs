@@ -2,6 +2,7 @@
 
 mod bus;
 mod construction;
+pub(crate) use construction::drop_upstream_qos_events;
 pub(crate) mod effects;
 mod health;
 mod lifecycle;

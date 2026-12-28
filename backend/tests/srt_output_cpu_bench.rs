@@ -32,8 +32,10 @@
 //!   by the block's own AAC chain, beside the video.
 //! - `audio-4-tee`: each input reaches the block through a `tee` with a second
 //!   branch, as Strom links a block output to several blocks.
-//! - `audio-4-tee-noqos`: the same, with upstream QoS events dropped at
-//!   `srtsink`'s sink pad, as the flow does for the sinks it adds itself.
+//! - `audio-4-tee-noqos`: the same, with the block's own `srtsink`, which
+//!   drops upstream QoS events at its sink pad. Every other variant swaps it
+//!   for an `srtsink` with the same settings that lets them through, as the
+//!   block did before, so those rows stay comparable.
 //! - `no-peer`: a caller to a port where nothing listens.
 //! - `passphrase`: both ends encrypted, with a passphrase made for the run.
 //!
@@ -591,6 +593,45 @@ fn add_audio(
     }
 }
 
+/// Replace the block's `srtsink`, which drops upstream QoS events, with one set
+/// up the same way that does not.
+fn let_qos_events_through(
+    pipeline: &gst::Pipeline,
+    by_id: &mut HashMap<String, gst::Element>,
+    uri: &str,
+) {
+    let name = format!("{INSTANCE_ID}:srtsink");
+    let old = by_id[&name].clone();
+    let upstream = old
+        .static_pad("sink")
+        .and_then(|pad| pad.peer())
+        .and_then(|pad| pad.parent_element());
+    let new = gst::ElementFactory::make("srtsink")
+        .name(&name)
+        .property("uri", uri)
+        .build()
+        .expect("srtsink");
+    for property in [
+        "latency",
+        "wait-for-connection",
+        "auto-reconnect",
+        "sync",
+        "qos",
+        "async",
+    ] {
+        if old.has_property(property) {
+            new.set_property_from_value(property, &old.property_value(property));
+        }
+    }
+    pipeline.remove(&old).expect("remove the block's srtsink");
+    pipeline.add(&new).expect("add srtsink");
+    // Without a queue or a muxer link yet, `apply` links it.
+    if let Some(upstream) = upstream {
+        upstream.link(&new).expect("link the replacement srtsink");
+    }
+    by_id.insert(name, new);
+}
+
 /// Change the installed block as `variant` asks. The block itself is unchanged.
 fn apply(variant: Variant, pipeline: &gst::Pipeline, by_id: &HashMap<String, gst::Element>) {
     let element = |name: &str| {
@@ -605,22 +646,10 @@ fn apply(variant: Variant, pipeline: &gst::Pipeline, by_id: &HashMap<String, gst
         | Variant::Audio1
         | Variant::Audio4
         | Variant::Audio4Tee
+        | Variant::Audio4TeeNoQos
         | Variant::NoPeer
         | Variant::Passphrase
         | Variant::BlockAgain => {}
-        Variant::Audio4TeeNoQos => {
-            let pad = element("srtsink").static_pad("sink").expect("srtsink pad");
-            pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, info| {
-                if let Some(gst::PadProbeData::Event(ref event)) = info.data {
-                    if event.type_() == gst::EventType::Qos {
-                        // Not `Drop`: see `drop_upstream_qos_events` in the
-                        // pipeline construction.
-                        return gst::PadProbeReturn::Handled;
-                    }
-                }
-                gst::PadProbeReturn::Pass
-            });
-        }
         Variant::SingleBuffers => {
             // identity takes no buffer lists, so its sink pad splits them.
             let (queue, sink) = (element("srtsink_queue"), element("srtsink"));
@@ -669,13 +698,11 @@ fn run(variant: Variant, caps: &gst::Caps, frames: &[gst::Buffer]) -> Outcome {
     let receiver = (!no_peer).then(|| Receiver::spawn(port, passphrase.as_deref()));
 
     let mut props: HashMap<String, PropertyValue> = HashMap::new();
-    props.insert(
-        "srt_uri".to_string(),
-        PropertyValue::String(format!(
-            "srt://127.0.0.1:{port}?mode=caller{}",
-            encryption(passphrase.as_deref())
-        )),
+    let uri = format!(
+        "srt://127.0.0.1:{port}?mode=caller{}",
+        encryption(passphrase.as_deref())
     );
+    props.insert("srt_uri".to_string(), PropertyValue::String(uri.clone()));
     props.insert("num_video_tracks".to_string(), PropertyValue::UInt(1));
     props.insert(
         "num_audio_tracks".to_string(),
@@ -692,11 +719,14 @@ fn run(variant: Variant, caps: &gst::Caps, frames: &[gst::Buffer]) -> Outcome {
 
     let pipeline = gst::Pipeline::new();
     let queue_id = format!("{INSTANCE_ID}:srtsink_queue");
-    let by_id = if matches!(variant, Variant::PlainQueue | Variant::NoQueue) {
+    let mut by_id = if matches!(variant, Variant::PlainQueue | Variant::NoQueue) {
         common::block::install_except(&pipeline, &built, &[queue_id.as_str()])
     } else {
         common::block::install(&pipeline, &built)
     };
+    if variant != Variant::Audio4TeeNoQos {
+        let_qos_events_through(&pipeline, &mut by_id, &uri);
+    }
     apply(variant, &pipeline, &by_id);
     common::block::run_setups(&ctx);
 
