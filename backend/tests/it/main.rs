@@ -56,6 +56,7 @@ pub mod failed_start_teardown_test;
 pub mod first_flow_error_test;
 pub mod flow_debug_wall_clock_test;
 pub mod flow_id_honoured_test;
+pub mod gl_context_thread_test;
 pub mod gl_memory_link_test;
 pub mod gl_probe_test;
 pub mod gpu_selection_test;

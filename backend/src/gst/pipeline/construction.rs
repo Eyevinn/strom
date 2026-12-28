@@ -107,6 +107,7 @@ impl PipelineManager {
             flow_ended: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             thread_priority_state: None,
             thread_registry: None,
+            gl_watch: None,
             assigned_cpus: None,
             session_thread_config: session_thread_config.clone(),
             cached_state: std::sync::Arc::new(std::sync::RwLock::new(PipelineState::Null)),

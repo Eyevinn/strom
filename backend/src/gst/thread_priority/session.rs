@@ -2,6 +2,7 @@
 //! blocks run of their own.
 
 use super::{ThreadPriorityState, ThreadSetup};
+use crate::gst::gl_context_threads::GlWatch;
 use crate::thread_handle::ThreadHandle;
 use crate::thread_registry::ThreadRegistry;
 use gstreamer as gst;
@@ -140,6 +141,15 @@ impl SessionThreadConfig {
             setup,
             name: name.to_string(),
         })
+    }
+
+    /// File the GL context threads of `pipeline`, a pipeline block `block_id`
+    /// runs of its own, under the flow and the block, until what is returned
+    /// is dropped. `None` when the flow keeps no thread registry.
+    pub fn watch_gl_threads(&self, pipeline: &gst::Pipeline, block_id: &str) -> Option<GlWatch> {
+        let setup = self.setup()?;
+        let registry = setup.thread_registry.clone()?;
+        GlWatch::start(pipeline, setup.flow_id, Some(block_id), registry)
     }
 
     /// Returns true if thread priority or registration is configured.
