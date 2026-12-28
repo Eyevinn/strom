@@ -56,7 +56,7 @@ The published Docker images are multi-arch (amd64 and arm64). The `Dockerfile` a
 cross-compiles the backend with Zig against glibc 2.36, so an ARM64 image can be built with:
 
 ```bash
-docker buildx build --platform linux/arm64 -t strom:arm64 .
+docker buildx build --platform linux/arm64 --target runtime -t strom:arm64 .
 
 # Extract the binary
 docker create --name temp strom:arm64
