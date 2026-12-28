@@ -168,8 +168,8 @@ fn meter(pipeline: &gst::Pipeline, name: &str) -> Meter {
                     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                     let mut seen = seen.lock().unwrap();
-                    for bytes in map.chunks_exact(4) {
-                        let value = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    for bytes in map.as_slice().as_chunks::<4>().0 {
+                        let value = f32::from_le_bytes(*bytes);
                         seen.0 += f64::from(value) * f64::from(value);
                         seen.1 += 1;
                     }
