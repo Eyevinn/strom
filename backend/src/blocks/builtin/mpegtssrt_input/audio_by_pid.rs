@@ -165,12 +165,7 @@ impl Stream {
     /// Whether `element` is one of the tees that give out this stream.
     fn gives_out_through(&self, element: &gst::Element) -> bool {
         self.tee.upgrade().as_ref() == Some(element)
-            || self
-                .decoder
-                .as_ref()
-                .and_then(|d| d.tee.upgrade())
-                .as_ref()
-                == Some(element)
+            || self.decoder.as_ref().and_then(|d| d.tee.upgrade()).as_ref() == Some(element)
     }
 }
 

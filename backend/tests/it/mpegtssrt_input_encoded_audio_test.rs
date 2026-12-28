@@ -465,7 +465,10 @@ fn in_arrival_order_both_outputs_of_a_track_carry_one_stream() {
         .collect();
     assert_eq!(ids[0], ids[1], "track 0: {ids:?}");
     assert_eq!(ids[2], ids[3], "track 1: {ids:?}");
-    assert_ne!(ids[0], ids[2], "the tracks carry different streams: {ids:?}");
+    assert_ne!(
+        ids[0], ids[2],
+        "the tracks carry different streams: {ids:?}"
+    );
     stop(&[&pipeline, &caller.pipeline]);
 }
 
