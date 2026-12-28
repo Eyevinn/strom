@@ -1757,7 +1757,9 @@ pub fn caps_frame_rate(caps: &gst::Caps) -> Option<(u32, u32)> {
 pub(super) mod tests {
     use super::*;
     use crate::blocks::builtin::mediaplayer::replay::audio;
+    use crate::blocks::builtin::mediaplayer::replay::known_ci_failure;
     use crate::blocks::builtin::mediaplayer::replay::source::Location;
+    use std::sync::mpsc::RecvTimeoutError;
 
     const BASE: i64 = 1_800_000_000_000_000_000;
 
@@ -2387,7 +2389,6 @@ pub(super) mod tests {
     /// vtdec_hw into a GL consumer: frames in GL memory, as many as in
     /// system memory (macOS only; skipped where vtdec_hw is missing).
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1495")]
     fn gl_memory_session_decodes_with_vtdec() {
         gst::init().unwrap();
         if gst::ElementFactory::find("vtdec_hw").is_none() {
@@ -2406,21 +2407,46 @@ pub(super) mod tests {
             .iter()
             .map(|s| s.decoded.load(Ordering::Relaxed))
             .collect();
+        // On the macOS CI runner a decode that comes up short is reported on
+        // one line and passes (#1495). It is still asserted on a Mac without
+        // STROM_SKIP_KNOWN_CI_FAILURES; in no CI job.
+        let report_only = known_ci_failure(&["macos"]);
+        let say = |report: &str| {
+            use std::io::Write as _;
+            let line = report.replace('\n', " ");
+            let _ = writeln!(std::io::stderr(), "#1495 {line}");
+        };
         let d = match got {
             Ok(Ok(d)) => d,
-            Ok(Err(e)) => panic!(
-                "decode failed after {} ms: {e}; buffers at the decoder's src pad {decoder_src:?}",
-                started.elapsed().as_millis()
-            ),
-            Err(e) => panic!(
-                "decode did not return ({e}); buffers at the decoder's src pad {decoder_src:?}"
-            ),
+            Ok(Err(e)) => {
+                let report = format!(
+                    "decode failed after {} ms: {e}; \
+                     buffers at the decoder's src pad {decoder_src:?}",
+                    started.elapsed().as_millis()
+                );
+                if report_only {
+                    say(&report);
+                    return;
+                }
+                panic!("{report}");
+            }
+            Err(e) => {
+                let report = format!(
+                    "decode did not return ({e}); buffers at the decoder's src pad {decoder_src:?}"
+                );
+                // Only a stall: a decode thread that panicked still fails.
+                if report_only && e == RecvTimeoutError::Timeout {
+                    say(&report);
+                    return;
+                }
+                panic!("{report}");
+            }
         };
         // A short count is one of two things: the decoder put out too few
         // frames, or it put out frames with no PTS that were dropped. The
         // message tells which (#1495).
-        assert!(
-            d.frames.len() >= 24,
+        let needed = 24;
+        let report = format!(
             "{} timed frames of 25, {} frames reached the appsink without a PTS, \
              {} in all, decode returned Ok after {} ms, \
              buffers at the decoder's src pad {decoder_src:?}",
@@ -2429,6 +2455,11 @@ pub(super) mod tests {
             d.frames.len() + d.untimed,
             started.elapsed().as_millis()
         );
+        if d.frames.len() < needed && report_only {
+            say(&report);
+        } else {
+            assert!(d.frames.len() >= needed, "{report}");
+        }
         assert!(in_device_memory(Some(d.caps.as_ref())), "caps {}", d.caps);
     }
 
