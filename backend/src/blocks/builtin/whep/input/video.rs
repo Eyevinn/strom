@@ -538,15 +538,6 @@ impl VideoSlots {
         let Some(identity) = identity else {
             return;
         };
-        // Give the decoder the stream's caps before it is linked. The caps
-        // event is not certain to follow the relink: an IDLE probe that runs
-        // as the push of that event ends has the pad record it as received,
-        // and the decoder then has to guess the type from raw RTP (#1338, see
-        // docs/UPSTREAM_NOTES.md). `sink-caps` is used only while no caps
-        // event has arrived.
-        if let Some(caps) = identity.static_pad("src").and_then(|p| p.current_caps()) {
-            decodebin.set_property("sink-caps", caps);
-        }
         if let Err(e) = pipeline.add(&decodebin) {
             error!(
                 "WHEP: Stream {} failed to add its video decoder: {}",
