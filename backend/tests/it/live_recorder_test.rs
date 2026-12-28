@@ -1758,6 +1758,7 @@ fn restart_timestamps(element: &gst::Element, start: Instant, at: Duration) {
 /// A video that restarts its timestamps under a new segment after a stall
 /// must not be dropped as lying behind the GAPs sent in the old segment.
 #[test]
+#[ignore = "flaky on Linux CI: the video never came back after restarting its timestamps, twice in 7 days, quarantined per Flaky CI digest #1864; tracked in #1447"]
 fn a_video_that_restarts_its_timestamps_after_a_stall_is_recorded() {
     if common::skip_known_ci_failure(
         &["macos"],

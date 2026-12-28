@@ -72,8 +72,6 @@ struct PlannedGap {
     /// Where the GAP starts and ends, in segment time (ns).
     start: u64,
     position: u64,
-    /// The `segment_generation` they were worked out in.
-    generation: u64,
 }
 
 /// One track of the recording, shared by its probes and the keepalive thread.
@@ -104,9 +102,6 @@ pub struct Track {
     wait_keyframe: AtomicBool,
     /// The queue's input segment, from its sink pad's segment events.
     segment: Mutex<Option<gst::FormattedSegment<gst::ClockTime>>>,
-    /// How often the mapping of `segment` has changed. Read and written only
-    /// with `segment` locked.
-    segment_generation: AtomicU64,
 }
 
 impl Track {
@@ -132,7 +127,6 @@ impl Track {
             gap_until_ns: AtomicU64::new(0),
             wait_keyframe: AtomicBool::new(false),
             segment: Mutex::new(None),
-            segment_generation: AtomicU64::new(0),
         })
     }
 
@@ -320,8 +314,6 @@ impl Track {
                             track.last_end_ns.store(NONE, Ordering::Relaxed);
                             track.gap_until_ns.store(0, Ordering::Relaxed);
                             track.last_seen_ts_ns.store(NONE, Ordering::Relaxed);
-                            // And a GAP planned in them must not be sent.
-                            track.segment_generation.fetch_add(1, Ordering::Relaxed);
                         }
                         *current = Some(segment.clone());
                     }
@@ -457,12 +449,9 @@ impl Track {
     /// The GAP [`Track::fill_gap`] would send, if any.
     fn plan_gap(&self, running_time: gst::ClockTime, lag: gst::ClockTime) -> Option<PlannedGap> {
         let target = running_time.checked_sub(GAP_MARGIN + lag)?;
-        let (segment, generation) = {
-            let segment = self.segment.lock().unwrap();
-            let generation = self.segment_generation.load(Ordering::Relaxed);
-            (segment.clone()?, generation)
-        };
-        let position = segment.position_from_running_time(target)?;
+        let position = self
+            .segment()
+            .and_then(|s| s.position_from_running_time(target))?;
         let last_end = self.last_end_ns.load(Ordering::Relaxed);
         let gap_until = self.gap_until_ns.load(Ordering::Relaxed);
         let start = match (last_end, gap_until) {
@@ -481,21 +470,12 @@ impl Track {
         if position <= start {
             return None;
         }
-        Some(PlannedGap {
-            start,
-            position,
-            generation,
-        })
+        Some(PlannedGap { start, position })
     }
 
-    /// Send a planned GAP, unless the segment has changed since it was
-    /// planned. Returns whether it went out.
+    /// Send a planned GAP. Returns whether it went out.
     fn send_gap(&self, planned: PlannedGap) -> bool {
-        let PlannedGap {
-            start,
-            position,
-            generation,
-        } = planned;
+        let PlannedGap { start, position } = planned;
         let Some(queue) = self.queue.upgrade() else {
             return false;
         };
@@ -512,17 +492,7 @@ impl Track {
         let gap = gst::event::Gap::builder(gst::ClockTime::from_nseconds(start))
             .duration(gst::ClockTime::from_nseconds(position - start))
             .build();
-        {
-            // The segment probe resets `gap_until_ns` under this lock, so a
-            // position in the old segment's time cannot be stored after it
-            // (#1447). Not held for the send: the probe takes it with the pad's
-            // stream lock held, which the send waits for.
-            let _segment = self.segment.lock().unwrap();
-            if self.segment_generation.load(Ordering::Relaxed) != generation {
-                return false;
-            }
-            self.gap_until_ns.store(position, Ordering::Relaxed);
-        }
+        self.gap_until_ns.store(position, Ordering::Relaxed);
         queue_sink.send_event(gap)
     }
 }
