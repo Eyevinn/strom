@@ -226,7 +226,10 @@ fn install(scale: &gst::Element, fit: &gst::Element, bounds: (u32, u32)) {
         if let Some(gst::PadProbeData::Event(event)) = &info.data {
             if let gst::EventView::Caps(c) = event.view() {
                 // The pad still holds the caps before these.
-                if pad.current_caps().is_some_and(|old| old.as_ref() != c.caps()) {
+                if pad
+                    .current_caps()
+                    .is_some_and(|old| old.as_ref() != c.caps())
+                {
                     if let Some(scale) = pad
                         .parent_element()
                         .and_then(|e| e.downcast::<gstreamer_base::BaseTransform>().ok())
