@@ -12,6 +12,7 @@ use crate::common;
 use crate::stinger as rig;
 
 use gstreamer::prelude::*;
+use gstreamer_base::prelude::AggregatorExt;
 use rig::*;
 use strom_types::stinger::{StingerLayout, StingerVariant};
 
@@ -634,6 +635,48 @@ async fn a_late_cut_frame_is_reported() {
     assert!(
         report.frames_arrived < n,
         "late frames counted as arrived: {report:?}"
+    );
+    r.state.stop_flow(&r.flow_id).await.unwrap();
+}
+
+/// A clip frame is late only once the mixer has stopped waiting for it: its
+/// timestamp plus the mixer's whole latency, upstream's as well as the
+/// mixer's own `latency` property (#1858).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
+#[serial_test::serial(stinger)]
+async fn lateness_is_measured_against_the_mixers_whole_latency() {
+    if !common::plugins_available(CODEC_ELEMENTS) {
+        return;
+    }
+    let r = start("latency", "cpu").await;
+    let (own_ms, whole_ms) = {
+        let pipelines = r.state.pipelines_read().await;
+        let mixer = pipelines
+            .get(&r.flow_id)
+            .and_then(|m| m.pipeline().by_name(&format!("{}:mixer", r.mixer())))
+            .expect("mixer");
+        let whole = mixer
+            .downcast_ref::<gstreamer_base::Aggregator>()
+            .and_then(|a| a.latency())
+            .expect("the mixer's latency");
+        let own = mixer.property::<u64>("latency") / 1_000_000;
+        (own, whole.mseconds())
+    };
+    assert!(
+        whole_ms > own_ms,
+        "the live inputs add no latency, so this would test nothing: {whole_ms} ms"
+    );
+    r.state
+        .stinger_take(&r.flow_id, &r.mixer(), Some(0), None)
+        .await
+        .expect("take");
+    r.wait_for_report(0).await;
+    let timing = strom::state::stinger_take_timing_for_tests(r.flow_id, &r.mixer())
+        .expect("the take's timing");
+    assert!(
+        timing.contains(&format!("latency {whole_ms} ms,")),
+        "margins must be measured against {whole_ms} ms, not the mixer's own {own_ms} ms: {timing}"
     );
     r.state.stop_flow(&r.flow_id).await.unwrap();
 }
