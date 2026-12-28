@@ -6,11 +6,12 @@
 //! the screen. It is not to be changed when `layout.rs` is refactored: a
 //! difference means stored flows would see another picture.
 
-use super::layout::{self, OverlayLayout, Point, Rect};
+use super::layout::{self, MultiviewLayout, OverlayLayout, Point, Rect};
 
 /// The default layout as built today.
 fn current(w: u32, h: u32, inputs: usize, pips: usize, aspect: f64, swap: bool) -> OverlayLayout {
-    layout::compute_layout(w, h, inputs, pips, aspect, swap)
+    let mode = MultiviewLayout::Standard;
+    layout::compute_layout(w, h, inputs, pips, aspect, swap, mode)
 }
 
 fn flatten(l: &OverlayLayout) -> Vec<f64> {

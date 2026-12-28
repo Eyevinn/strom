@@ -51,6 +51,7 @@ pub(super) fn build_cpu_pipeline(
         p.num_pips,
         source_aspect,
         p.swap_pvw_pgm,
+        p.multiview_layout,
     );
 
     // --- Distribution output chain: mixer → capsfilter_dist → tee_pgm → queue_dist_out ---

@@ -26,6 +26,8 @@ pub(crate) mod activity;
 mod builder;
 mod definition;
 mod elements;
+#[cfg(test)]
+mod fill_layout_tests;
 pub(crate) mod geometry;
 #[cfg(test)]
 mod golden_layout_tests;

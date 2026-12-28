@@ -262,6 +262,16 @@ impl VisionMixerOverlayState {
         }
     }
 
+    /// The thumbnail grid of this mixer's multiview, as built.
+    pub fn multiview_grid(&self) -> strom_types::api::MultiviewGrid {
+        strom_types::api::MultiviewGrid {
+            rows: self.layout.rows,
+            columns: self.layout.cols,
+            inputs: self.layout.num_inputs,
+            pips: self.layout.num_pips,
+        }
+    }
+
     /// Stamp input `i` as having just delivered a buffer.
     ///
     /// Called from a BUFFER pad probe — the hottest path in the pipeline — so
