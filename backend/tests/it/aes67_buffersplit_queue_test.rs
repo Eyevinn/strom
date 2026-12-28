@@ -13,6 +13,10 @@
 //! It also prints where along the way audio went missing, one `aes67 loss
 //! diag:` line per measuring point, to tell a loss in Strom's pipeline from one
 //! on the runner (#1786). The probes only count.
+//!
+//! A second test runs the same measurement with the queue taken out of the
+//! built block and asserts nothing about the audio: its log shows whether the
+//! first test would still notice the queue missing on that platform.
 
 use crate::common;
 
@@ -32,6 +36,7 @@ const BYTES_PER_FRAME: u64 = CHANNELS * 3;
 /// The sender's RTP header: no CSRC and no extension.
 const RTP_HEADER_BYTES: u64 = 12;
 const DIAG: &str = "aes67 loss diag:";
+const QUEUE: &str = "aes67:audiobuffersplit_queue";
 
 /// The measuring points, in the order the audio passes them.
 const STAGES: [&str; 9] = [
@@ -164,8 +169,59 @@ fn udp_full_socket_drops() -> Option<u64> {
     }
 }
 
+/// Hold the calling thread for `duration`. The macOS CI runner stretched 25 ms
+/// sleeps to about 103 ms (#1786), which left the sink slower than real time, so
+/// there the thread spins until the deadline.
+fn stall(duration: Duration) {
+    if cfg!(target_os = "macos") {
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+    } else {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Audio frames the sink got in the measuring window, and how many were sent in
+/// a window of that length.
+struct Measured {
+    received: u64,
+    expected: u64,
+}
+
 #[test]
+#[serial_test::serial(aes67_buffersplit)]
 fn aes67_input_keeps_all_audio_when_downstream_blocks() {
+    let Some(Measured { received, expected }) = measure(true) else {
+        return;
+    };
+    assert!(
+        received * 100 >= expected * 90,
+        "AES67 Input delivered {received} of {expected} frames ({}%) while downstream \
+         blocked now and then; audio is lost before the buffer split",
+        received * 100 / expected
+    );
+}
+
+/// Measuring only: the same run without the queue after the split (#1786).
+#[test]
+#[serial_test::serial(aes67_buffersplit)]
+fn aes67_input_without_the_split_queue_is_measured() {
+    let Some(Measured { received, expected }) = measure(false) else {
+        return;
+    };
+    common::skip_notice(&format!(
+        "{DIAG} without_queue received_frames={received} expected_frames={expected} \
+         percent={}",
+        received * 100 / expected
+    ));
+}
+
+/// Build the AES67 Input, feed it over loopback behind a sink that stalls, and
+/// count what comes out. `with_queue = false` links around the queue after
+/// `audiobuffersplit`. Returns `None` if a plugin is missing.
+fn measure(with_queue: bool) -> Option<Measured> {
     if !common::plugins_available(&[
         "filesrc",
         "sdpdemux",
@@ -183,8 +239,9 @@ fn aes67_input_keeps_all_audio_when_downstream_blocks() {
         "audiotestsrc",
         "fakesink",
     ]) {
-        return;
+        return None;
     }
+    common::skip_notice(&format!("{DIAG} run with_queue={with_queue}"));
 
     let port = common::listener_port();
     let sdp = format!(
@@ -209,9 +266,24 @@ fn aes67_input_keeps_all_audio_when_downstream_blocks() {
 
     let pipeline = gst::Pipeline::new();
     for (_, element) in &built.elements {
-        pipeline.add(element).expect("add block element");
+        if with_queue || element.name() != QUEUE {
+            pipeline.add(element).expect("add block element");
+        }
     }
-    for (from, to) in &built.internal_links {
+    let mut links = built.internal_links.clone();
+    if !with_queue {
+        let into = links
+            .iter()
+            .position(|(_, to)| to.element_id == QUEUE)
+            .expect("a link into the split queue");
+        let (before, _) = links.remove(into);
+        let out_of = links
+            .iter()
+            .position(|(from, _)| from.element_id == QUEUE)
+            .expect("a link out of the split queue");
+        links[out_of].0 = before;
+    }
+    for (from, to) in &links {
         let src = pipeline
             .by_name(&from.element_id)
             .expect("internal link source is in the pipeline");
@@ -257,7 +329,7 @@ fn aes67_input_keeps_all_audio_when_downstream_blocks() {
     for (name, pad, stage) in [
         ("aes67:audiobuffersplit", "sink", SPLIT_IN),
         ("aes67:audiobuffersplit", "src", SPLIT_OUT),
-        ("aes67:audiobuffersplit_queue", "src", QUEUE_OUT),
+        (QUEUE, "src", QUEUE_OUT),
         ("aes67:audioresample", "src", BLOCK_OUT),
     ] {
         match pipeline.by_name(name) {
@@ -283,8 +355,8 @@ fn aes67_input_keeps_all_audio_when_downstream_blocks() {
             }
         });
     }
-    // How long the sink's sleeps really take: a runner that oversleeps makes a
-    // slower consumer than the test means to be.
+    // How long the sink's stalls really take: a runner that overshoots them
+    // makes a slower consumer than the test means to be.
     let sleeps = Arc::new(AtomicU64::new(0));
     let slept_us = Arc::new(AtomicU64::new(0));
     let longest_sleep_us = Arc::new(AtomicU64::new(0));
@@ -306,7 +378,7 @@ fn aes67_input_keeps_all_audio_when_downstream_blocks() {
                     frames.fetch_add(buffer.size() as u64 / BYTES_PER_FRAME, Ordering::Relaxed);
                     if buffers.fetch_add(1, Ordering::Relaxed) % 5 == 4 {
                         let before = Instant::now();
-                        std::thread::sleep(Duration::from_millis(25));
+                        stall(Duration::from_millis(25));
                         let took = before.elapsed().as_micros() as u64;
                         sleeps.fetch_add(1, Ordering::Relaxed);
                         slept_us.fetch_add(took, Ordering::Relaxed);
@@ -402,11 +474,8 @@ fn aes67_input_keeps_all_audio_when_downstream_blocks() {
         .expect("receiver to NULL");
     assert!(error.is_none(), "receiver posted an error: {:?}", error);
 
-    let expected = RATE * window.as_secs();
-    assert!(
-        received * 100 >= expected * 90,
-        "AES67 Input delivered {received} of {expected} frames ({}%) while downstream \
-         blocked now and then; audio is lost before the buffer split",
-        received * 100 / expected
-    );
+    Some(Measured {
+        received,
+        expected: RATE * window.as_secs(),
+    })
 }
