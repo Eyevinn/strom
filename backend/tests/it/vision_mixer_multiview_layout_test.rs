@@ -44,10 +44,7 @@ fn build_flow(
         name: None,
         properties: HashMap::from([
             ("compositor_preference".to_string(), text("cpu")),
-            (
-                "num_inputs".to_string(),
-                PropertyValue::UInt(inputs as u64),
-            ),
+            ("num_inputs".to_string(), PropertyValue::UInt(inputs as u64)),
             ("num_pips".to_string(), PropertyValue::UInt(pips as u64)),
             ("multiview_layout".to_string(), text(layout)),
             ("pgm_resolution".to_string(), text("320x180")),
@@ -304,10 +301,9 @@ async fn measure_multiview_cpu_per_frame() {
         // Thread CPU time at each output frame, read on the thread itself.
         let times = Arc::new(Mutex::new(Vec::with_capacity(SKIP + FRAMES)));
         let seen = Arc::clone(&times);
-        compositor
-            .static_pad("src")
-            .expect("src pad")
-            .add_probe(gstreamer::PadProbeType::BUFFER, move |_, _| {
+        compositor.static_pad("src").expect("src pad").add_probe(
+            gstreamer::PadProbeType::BUFFER,
+            move |_, _| {
                 let mut now = libc::timespec {
                     tv_sec: 0,
                     tv_nsec: 0,
@@ -319,7 +315,8 @@ async fn measure_multiview_cpu_per_frame() {
                     seen.push(now.tv_sec as f64 * 1e3 + now.tv_nsec as f64 / 1e6);
                 }
                 gstreamer::PadProbeReturn::Ok
-            });
+            },
+        );
         manager.start().expect("CPU vision mixer should start");
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
