@@ -107,8 +107,8 @@ pub(super) fn watch_this_thread() {
             // SAFETY: `handler` has the signature `signal` expects and lives
             // for the whole process.
             unsafe { libc::signal(libc::SIGABRT, handler) };
-            chain_fault_handler(libc::SIGSEGV, &PREVIOUS_SEGV);
-            chain_fault_handler(libc::SIGBUS, &PREVIOUS_BUS);
+            // TEMPORARY revert check: the two install calls are removed.
+            let _ = chain_fault_handler;
         }
         #[cfg(windows)]
         super::crash_trace_windows::install();
