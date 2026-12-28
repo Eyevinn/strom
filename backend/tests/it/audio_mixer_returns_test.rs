@@ -358,15 +358,7 @@ fn wait_for_sums(meters: &Meters, expected: [&[usize]; 3], step: &str) {
             } else {
                 "deadline"
             };
-            report_step(
-                step,
-                outcome,
-                windows,
-                window,
-                &returns,
-                expected,
-                &inputs,
-            );
+            report_step(step, outcome, windows, window, &returns, expected, &inputs);
         }
         assert!(
             now < deadline,
