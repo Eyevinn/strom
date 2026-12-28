@@ -28,6 +28,11 @@ const SCENARIO_TIMEOUT: Duration = Duration::from_secs(60);
 /// fires first where it can, and far under the CI job's own limit (#1339).
 pub const STINGER_TIMEOUT: Duration = Duration::from_secs(240);
 
+/// The scenario thread's stack. The default 2 MiB is what libtest gives a test
+/// thread, and a large async body of a debug build overflowed it there once it
+/// was run through [`run_async_within`] (#1959).
+const SCENARIO_STACK: usize = 8 * 1024 * 1024;
+
 /// How long the report of [`Progress::on_timeout`] may take before the failure
 /// goes on without it.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -180,10 +185,9 @@ where
     run_within(timeout, move |progress| {
         progress.at("the test body");
         // Called inside the runtime, as the code of a `#[tokio::test]` is.
-        block_on_runtime(async move {
-            let future = body();
-            future.await
-        })
+        // Boxed, so that a large body is not moved by value into `block_on`:
+        // in a debug build each such move can take its size in stack again.
+        block_on_runtime(async move { Box::pin(body()).await })
     })
 }
 
@@ -214,6 +218,7 @@ pub fn run_within<T: Send + 'static>(
         let progress = progress.clone();
         std::thread::Builder::new()
             .name(test.clone())
+            .stack_size(SCENARIO_STACK)
             .spawn(move || {
                 SCENARIO.with(|this| {
                     let _ = this.set(progress.clone());
