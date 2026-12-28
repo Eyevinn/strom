@@ -357,7 +357,7 @@ impl MediaPlayerState {
     /// Whether the playlist plays its files once, start to end, and then ends
     /// the outputs: nobody seeks in such a player.
     pub(super) fn plays_once(&self) -> bool {
-        self.eos_at_end && !self.loop_playlist.load(Ordering::SeqCst)
+        false
     }
 
     /// Take the control lock. A panic in another control call must not leave
