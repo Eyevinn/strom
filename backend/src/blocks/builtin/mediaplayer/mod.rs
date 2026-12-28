@@ -20,6 +20,8 @@ mod builder;
 mod definition;
 pub mod replay;
 mod state;
+#[cfg(test)]
+mod switch_report;
 mod timing;
 
 #[doc(hidden)]

@@ -909,6 +909,25 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** [#1290](https://github.com/Eyevinn/strom/pull/1290)
 
+### `whepserversink` (webrtcsink): the WHEP server does not listen until codec discovery is done
+- **Seen on:** gst-plugin-webrtc 0.15.4 (source read). The delay was measured on Strom's Windows
+  CI runner with GStreamer 1.28; the plugin version in those runs was not recorded.
+- **Symptom:** after the pipeline goes to PLAYING, connections to the signaller's `host-addr`
+  are refused until every input has been through codec discovery. With raw 1920x1080p30 video
+  on a GitHub Windows runner, the test that does this took 6.6 s and 9.3 s in two passing runs,
+  and in eight runs nothing was listening 10 s after the first connect. Pre-encoded H.264 in
+  the same runs was served within the 10 s.
+- **Repro:** not tried with `gst-launch-1.0`; feed `whepserversink` raw 1080p video and connect
+  to its `host-addr` in a loop from the moment the pipeline starts.
+- **Hint:** read in `src/webrtcsink/imp.rs`: `should_start_signaller` requires
+  `codec_discovery_done`, and for raw input `lookup_caps` runs one discovery pipeline, with a
+  real encoder, per codec. That discovery is what takes the time on the runner is a guess from
+  the source and the timing, not traced.
+- **Tests:** `whep_output_profile_filter_test::level_3_1_offer_gets_1080p_video_encoded_by_the_block`
+  waits longer on Windows.
+- **Upstream:** not searched.
+- **Found in:** [#1789](https://github.com/Eyevinn/strom/issues/1789)
+
 ### `whepsrc` (webrtcsrc, WHEP signaller): not finalized after NULL and removal
 - **Seen on:** gst-plugin-webrtc 0.15.4, GStreamer 1.28 (Linux CI image). Other platforms and
   1.22 not checked.

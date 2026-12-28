@@ -1031,6 +1031,7 @@ fn link_pad_through_clocksync(
                 #[cfg(test)]
                 timing.pushes.record(timing::Push {
                     video: media_type_owned == "video",
+                    src: stamp.nseconds() as i64,
                     pts: placed.running_time.max(0),
                     at: now,
                     resynced_after: placed.resynced_after,
@@ -1281,6 +1282,7 @@ pub fn watch_internal_bus(
 #[cfg(test)]
 mod tests {
     use super::super::state::Playlist;
+    use super::super::switch_report::{ReachLog, SwitchRun};
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Mutex, RwLock};
@@ -2202,6 +2204,8 @@ mod tests {
         .unwrap();
         *state.internal_pipeline.write().unwrap() = Some(internal.clone());
         state.set_playlist(vec![uri.clone(), uri]);
+        // Before the start, so the clocksyncs of both files are watched.
+        let reaches = ReachLog::watch(&internal, &main);
         // Start as the block does. One change straight to PLAYING races the
         // source setting up: decodebin3's video branch then got FLUSHING and
         // its pad never appeared, so the flow's sinks held the audio until the
@@ -2216,76 +2220,27 @@ mod tests {
         let _ = internal.set_state(gst::State::Null);
         let _ = main.set_state(gst::State::Null);
 
-        let arrivals = arrivals.lock().unwrap().clone();
-        // What a failure needs to say: what each output got on either side
-        // of the switch, and every buffer that was late, with when the bridge
-        // pushed it, which shows whether it was held before or after that.
-        let report = || {
-            const MS: i64 = 1_000_000;
-            let pushes: Vec<_> = state.timing.pushes.kept().collect();
-            let mut text = format!(
-                "switch from {} to {} ms, offset after it {:?} ms",
-                switched_at / MS,
-                returned_at / MS,
-                state.timing.sync_offset().map(|o| o / MS),
-            );
-            for kind in ["video", "audio"] {
-                let of_kind = || arrivals.iter().filter(|(k, _, _)| *k == kind);
-                text += &format!(
-                    "\n{}: {} buffers before the switch, {} after, first (pts, arrival) {:?} ms",
-                    kind,
-                    of_kind().filter(|(_, _, now)| *now <= switched_at).count(),
-                    of_kind().filter(|(_, _, now)| *now > switched_at).count(),
-                    of_kind().next().map(|(_, pts, now)| (pts / MS, now / MS)),
-                );
-            }
-            for (kind, pts, now) in &arrivals {
-                if now - pts <= timing::LATE_RESYNC_NS {
-                    continue;
-                }
-                text += &format!("\nlate: {} pts {} arrived {}", kind, pts / MS, now / MS);
-                let video = *kind == "video";
-                match pushes.iter().find(|p| p.video == video && p.pts == *pts) {
-                    Some(p) => {
-                        text += &format!(
-                            ", bridge pushed it at {} ({} ms after its pts, {} ms before arrival)",
-                            p.at / MS,
-                            (p.at - p.pts) / MS,
-                            (now - p.at) / MS,
-                        );
-                    }
-                    None => text += ", no bridge push recorded",
-                }
-            }
-            // A buffer the bridge got very late is re-stamped, so it does not
-            // show as late above; and one the appsrc refused never arrives.
-            for p in &pushes {
-                if p.resynced_after.is_some() || !p.accepted {
-                    text += &format!(
-                        "\nbridge: {} pts {} pushed {}, re-synced after {:?} ms, accepted {}",
-                        if p.video { "video" } else { "audio" },
-                        p.pts / MS,
-                        p.at / MS,
-                        p.resynced_after.map(|l| l / MS),
-                        p.accepted,
-                    );
-                }
-            }
-            // Every audio push: the main clock time the bridge pushed it at.
-            let audio: Vec<_> = pushes
-                .iter()
-                .filter(|p| !p.video)
-                .map(|p| (p.pts / MS, p.at / MS))
-                .collect();
-            text += &format!(
-                "\n{} pushes; audio (pts, pushed) ms: {:?}",
-                state.timing.pushes.total(),
-                audio,
-            );
-            text
+        let run = SwitchRun {
+            switched_at,
+            returned_at,
+            sync_offset: state.timing.sync_offset(),
+            arrivals: arrivals.lock().unwrap().clone(),
+            reaches: reaches.kept(),
+            pushes: state.timing.pushes.kept().collect(),
+            total_pushes: state.timing.pushes.total(),
         };
+        // Passing runs too: they are what a floor can be measured from.
+        // `writeln!`, because libtest captures `eprintln!`.
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "file switch, {:?}: {}",
+            decoder,
+            run.summary()
+        );
         for kind in ["video", "audio"] {
-            let after = arrivals
+            let after = run
+                .arrivals
                 .iter()
                 .filter(|(k, _, now)| *k == kind && *now > switched_at)
                 .count();
@@ -2298,21 +2253,33 @@ mod tests {
                 decoder,
                 after,
                 kind,
-                report()
+                run.report()
+            );
+            // Or the report of a failure would say nothing about where this
+            // stream stopped.
+            let video = kind == "video";
+            assert!(
+                run.reaches
+                    .iter()
+                    .any(|r| r.video == video && r.at > switched_at && run.push_of(r).is_some()),
+                "{:?}: no {} buffer was followed from its clocksync to the bridge\n{}",
+                decoder,
+                kind,
+                run.report()
             );
         }
         // What the bridge lets a buffer run late before it re-syncs, and a
         // little for the hop through the flow on a busy CI runner. The bug
         // this guards left seconds of silence after the switch.
         const SLACK_NS: i64 = timing::LATE_RESYNC_NS + 50_000_000;
-        for (kind, pts, now) in &arrivals {
+        for (kind, pts, now) in &run.arrivals {
             assert!(
                 *pts >= now - SLACK_NS,
                 "{:?}: a {} buffer arrived {} ms after its time in the flow\n{}",
                 decoder,
                 kind,
                 (now - pts) / 1_000_000,
-                report()
+                run.report()
             );
         }
     }
