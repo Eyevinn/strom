@@ -2,11 +2,15 @@
 //! again, while the other two keep theirs (#1938). No input may stop.
 //!
 //! The block is built as the flow builds it (`StripSwitcherBuilder`) with two
-//! buses, one changing input on program and the other on preview, and four live
-//! `appsrc` inputs. A new size travels with the first buffer in it, as a sample
-//! with caps, which is how the replay player sends one. The run is made on the
-//! GPU backend with system-memory and with GL-memory inputs, and on the CPU
-//! backend.
+//! buses and four live `appsrc` inputs. A new size travels with the first buffer
+//! in it, as a sample with caps. The changing inputs wait for each other before
+//! each new size. The run is made on the GPU backend with system-memory and with
+//! GL-memory inputs, and on the CPU backend, with one changing input on program
+//! and the other on preview.
+//!
+//! The control runs put program and preview on the two inputs that keep their
+//! size, so neither bus's `glfit` gets new caps. A failure there does not come
+//! from the bus scalers.
 //!
 //! CUDA input is not covered: CI has no `cudadownload`, so the adapter named in
 //! #1938's log is not in these pipelines.
@@ -17,17 +21,23 @@
 //!
 //! The probes are the test's own: they count buffers and events and change
 //! nothing.
+//!
+//! When an element reports a negotiation failure, the failure message carries
+//! the caps around it, what each branch behind its input allows, and its own
+//! debug lines. Keeping those lines replaces GStreamer's log function and raises
+//! debug thresholds for the whole process, hence the target of its own.
 
-use crate::common;
-use crate::common::bounded::{pipeline_report, run_within, Progress};
+pub mod common;
+
+use common::bounded::{pipeline_report, run_within, Progress};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::strip_switcher::StripSwitcherBuilder;
 use strom::blocks::{BlockBuildContext, BlockBuilder};
@@ -42,9 +52,10 @@ const GL_ELEMENTS: &[&str] = &[
 ];
 
 const INPUTS: usize = 4;
-/// The inputs that change size: on preview and program. 0 and 1 are the ones
-/// that keep theirs.
+/// The inputs that change size. 0 and 1 are the ones that keep theirs.
 const CHANGING: [usize; 2] = [2, 3];
+/// The inputs on program and preview in the control runs.
+const UNCHANGING: [usize; 2] = [0, 1];
 const LARGE: (i32, i32) = (1920, 1080);
 const SMALL: (i32, i32) = (320, 240);
 const KEPT: (i32, i32) = (640, 360);
@@ -57,6 +68,24 @@ const CHANGES: usize = 50;
 const STALL: Duration = Duration::from_secs(5);
 /// The whole run, teardown included.
 const LIMIT: Duration = Duration::from_secs(180);
+/// How long a changing input waits for the other before it changes alone.
+const MEET_LIMIT: Duration = Duration::from_secs(1);
+/// The debug categories kept for a failure message.
+const DEBUG_CATEGORIES: &[&str] = &[
+    "basetransform",
+    "capsfilter",
+    "glfilter",
+    "glupload",
+    "gluploadelement",
+    "glcolorconvert",
+    "glcolorconvertelement",
+];
+/// The most debug lines kept per object, and the most a failure message shows.
+const DEBUG_LINES: usize = 150;
+
+/// The last debug lines of each of the block's objects, numbered in the order
+/// they were logged.
+static DEBUG_LOG: Mutex<BTreeMap<String, VecDeque<(u64, String)>>> = Mutex::new(BTreeMap::new());
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Memory {
@@ -70,7 +99,9 @@ fn inputs_changing_size_together_stop_no_input_on_the_gpu_backend() {
     if !common::gl_available(GL_ELEMENTS) {
         return;
     }
-    run_within(LIMIT, |progress| scenario(progress, "gpu", Memory::System));
+    run_within(LIMIT, |progress| {
+        scenario(progress, "gpu", Memory::System, CHANGING)
+    });
 }
 
 #[test]
@@ -79,7 +110,31 @@ fn gl_inputs_changing_size_together_stop_no_input_on_the_gpu_backend() {
     if !common::gl_available(GL_ELEMENTS) {
         return;
     }
-    run_within(LIMIT, |progress| scenario(progress, "gpu", Memory::Gl));
+    run_within(LIMIT, |progress| {
+        scenario(progress, "gpu", Memory::Gl, CHANGING)
+    });
+}
+
+#[test]
+#[serial_test::serial(gl)]
+fn control_inputs_off_the_buses_change_size_on_the_gpu_backend() {
+    if !common::gl_available(GL_ELEMENTS) {
+        return;
+    }
+    run_within(LIMIT, |progress| {
+        scenario(progress, "gpu", Memory::System, UNCHANGING)
+    });
+}
+
+#[test]
+#[serial_test::serial(gl)]
+fn control_gl_inputs_off_the_buses_change_size_on_the_gpu_backend() {
+    if !common::gl_available(GL_ELEMENTS) {
+        return;
+    }
+    run_within(LIMIT, |progress| {
+        scenario(progress, "gpu", Memory::Gl, UNCHANGING)
+    });
 }
 
 #[test]
@@ -89,7 +144,9 @@ fn inputs_changing_size_together_stop_no_input_on_the_cpu_backend() {
     if !common::plugins_available(&["compositor", "videoconvert", "videoscale", "videorate"]) {
         return;
     }
-    run_within(LIMIT, |progress| scenario(progress, "cpu", Memory::System));
+    run_within(LIMIT, |progress| {
+        scenario(progress, "cpu", Memory::System, CHANGING)
+    });
 }
 
 fn pad_of(pipeline: &gst::Pipeline, id: &str, pad: &str) -> gst::Pad {
@@ -113,15 +170,16 @@ fn count(pad: &gst::Pad, name: String) -> (String, Arc<AtomicUsize>) {
     (name, counter)
 }
 
-/// The block on `backend` in a pipeline, with its outputs in sinks.
-fn block_pipeline(backend: &str) -> (gst::Pipeline, Vec<(String, String)>) {
+/// The block on `backend` in a pipeline, with its outputs in sinks and the
+/// inputs `buses` on program and preview.
+fn block_pipeline(backend: &str, buses: [usize; 2]) -> (gst::Pipeline, Vec<(String, String)>) {
     let properties: HashMap<String, PV> = [
         ("backend", PV::String(backend.to_string())),
         ("num_inputs", PV::UInt(INPUTS as u64)),
         ("strip_inputs", PV::UInt(INPUTS as u64)),
         ("buses", PV::UInt(2)),
-        ("program", PV::UInt(CHANGING[0] as u64)),
-        ("preview", PV::UInt(CHANGING[1] as u64)),
+        ("program", PV::UInt(buses[0] as u64)),
+        ("preview", PV::UInt(buses[1] as u64)),
         ("tile_width", PV::UInt(64)),
         ("tile_height", PV::UInt(36)),
         ("pgm_resolution", PV::String("640x360".to_string())),
@@ -211,28 +269,66 @@ fn frame(size: (i32, i32)) -> (gst::Caps, gst::Buffer) {
     (caps, gst::Buffer::from_slice(vec![128u8; bytes]))
 }
 
-/// Push frames until `stop`. A changing input takes its size from the time
-/// since `start`, so both changing inputs change at the same instant.
+/// Where the changing inputs wait for each other: how many are waiting, and how
+/// many times they have all met.
+#[derive(Default)]
+struct Meet {
+    state: Mutex<(usize, u64)>,
+    all: Condvar,
+}
+
+impl Meet {
+    /// Return when every changing input is here, on `stop`, or after
+    /// [`MEET_LIMIT`], so that a stopped input does not hold the other back.
+    fn wait(&self, stop: &AtomicBool) {
+        let mut state = self.state.lock().unwrap();
+        state.0 += 1;
+        if state.0 == CHANGING.len() {
+            *state = (0, state.1 + 1);
+            self.all.notify_all();
+            return;
+        }
+        let met = state.1;
+        let limit = Instant::now() + MEET_LIMIT;
+        while state.1 == met {
+            if stop.load(Ordering::SeqCst) || Instant::now() > limit {
+                state.0 -= 1;
+                return;
+            }
+            let wait = Duration::from_millis(20);
+            state = self.all.wait_timeout(state, wait).unwrap().0;
+        }
+    }
+}
+
+/// Push frames until `stop`. An input with `meet` changes size every [`ROUND`],
+/// after meeting the other changing input.
 fn push(
     src: gst::glib::WeakRef<gst_app::AppSrc>,
-    changing: bool,
-    start: Instant,
+    meet: Option<Arc<Meet>>,
     changes: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
 ) {
     let mut sent = None;
-    let mut due = start;
+    let mut due = Instant::now();
+    let mut change_at = due + ROUND;
+    let mut large = true;
     while !stop.load(Ordering::SeqCst) {
         if let Some(wait) = due.checked_duration_since(Instant::now()) {
             std::thread::sleep(wait);
         }
+        if let Some(meet) = &meet {
+            if Instant::now() >= change_at {
+                meet.wait(&stop);
+                large = !large;
+                change_at = Instant::now() + ROUND;
+            }
+        }
         due = (due + FRAME).max(Instant::now());
-        let size = if !changing {
-            KEPT
-        } else if (start.elapsed().as_millis() / ROUND.as_millis()) & 1 == 0 {
-            LARGE
-        } else {
-            SMALL
+        let size = match (&meet, large) {
+            (None, _) => KEPT,
+            (Some(_), true) => LARGE,
+            (Some(_), false) => SMALL,
         };
         let (caps, buffer) = frame(size);
         let sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
@@ -247,28 +343,129 @@ fn push(
     }
 }
 
+/// Keep the debug lines of the block's objects. With `GST_DEBUG` set, nothing is
+/// changed. The default log function is removed so that the raised thresholds do
+/// not fill the CI log.
+fn capture_debug() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("GST_DEBUG").is_some() {
+            return;
+        }
+        gst::log::remove_default_log_function();
+        let sequence = AtomicU64::new(0);
+        // Never removed: it lasts as long as the test process.
+        let _ = gst::log::add_log_function(
+            move |category, level, _file, function, _line, object, message| {
+                if !DEBUG_CATEGORIES.contains(&category.name()) {
+                    return;
+                }
+                let object = object.map(|o| o.to_string()).unwrap_or_default();
+                if !object.contains("t:") {
+                    return;
+                }
+                let text = message.get().map(|m| m.to_string()).unwrap_or_default();
+                let line = format!("{level:?} {} {function} {object}: {text}", category.name());
+                let number = sequence.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut log) = DEBUG_LOG.lock() {
+                    let lines = log.entry(object).or_default();
+                    if lines.len() >= DEBUG_LINES {
+                        lines.pop_front();
+                    }
+                    lines.push_back((number, line));
+                }
+            },
+        );
+        for name in DEBUG_CATEGORIES {
+            gst::log::set_threshold_for_name(name, gst::DebugLevel::Debug);
+        }
+    });
+}
+
+/// The last debug lines of `element` and its pads.
+fn debug_lines(element: &str) -> String {
+    let (of_element, of_pad) = (format!("{}>", element), format!("{}:", element));
+    let mut lines: Vec<(u64, String)> = DEBUG_LOG
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(object, _)| object.contains(&of_element) || object.contains(&of_pad))
+        .flat_map(|(_, lines)| lines.iter().cloned())
+        .collect();
+    lines.sort_by_key(|(number, _)| *number);
+    let skipped = lines.len().saturating_sub(DEBUG_LINES);
+    lines
+        .into_iter()
+        .skip(skipped)
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn text_of(caps: Option<gst::Caps>) -> String {
+    caps.map_or_else(|| "none".to_string(), |c| c.to_string())
+}
+
+/// What surrounds `element` as it reports a negotiation failure: its caps and
+/// what its peer allows, what each branch behind its input's tee allows, the
+/// bus scalers' filters, and its debug lines.
+fn diagnose(pipeline: &gst::Pipeline, element: &str) -> String {
+    let mut out = vec![format!("--- at the negotiation failure of {}", element)];
+    if let Some(failing) = pipeline.by_name(element) {
+        if let Some(sink) = failing.static_pad("sink") {
+            out.push(format!("sink caps: {}", text_of(sink.current_caps())));
+        }
+        if let Some(src) = failing.static_pad("src") {
+            out.push(format!("src caps: {}", text_of(src.current_caps())));
+            out.push(format!("peer allows: {}", src.peer_query_caps(None)));
+        }
+    }
+    let input = element.rsplit('_').next().unwrap_or_default();
+    if let Some(tee) = pipeline.by_name(&format!("t:tee_{}", input)) {
+        for pad in tee.src_pads() {
+            let branch = pad.peer().and_then(|p| p.parent_element());
+            out.push(format!(
+                "branch {:?} allows: {}",
+                branch.map(|e| e.name()),
+                pad.peer_query_caps(None)
+            ));
+        }
+    }
+    for id in ["t:pgm_glfit", "t:prv_glfit"] {
+        if let Some(fit) = pipeline.by_name(id) {
+            let caps = fit.property::<gst::Caps>("caps");
+            out.push(format!("{} filter: {}", id, caps));
+        }
+    }
+    out.push(debug_lines(element));
+    out.join("\n")
+}
+
+/// An error, or a warning about negotiation.
+fn failure_of(message: &gst::Message) -> Option<String> {
+    let (kind, text) = match message.view() {
+        gst::MessageView::Error(e) => (
+            "error",
+            format!("{} ({})", e.error(), e.debug().unwrap_or_default()),
+        ),
+        gst::MessageView::Warning(w) => {
+            let text = format!("{} ({})", w.error(), w.debug().unwrap_or_default());
+            if !text.contains("not negotiated") && !text.contains("not-negotiated") {
+                return None;
+            }
+            ("warning", text)
+        }
+        _ => return None,
+    };
+    let from = message.src().map(|s| s.path_string());
+    Some(format!("{} from {:?}: {}", kind, from, text))
+}
+
 /// Errors, and warnings about negotiation, on the bus.
 fn failures(bus: &gst::Bus) -> Vec<String> {
-    let mut found = Vec::new();
-    while let Some(message) = bus.pop() {
-        let (kind, text) = match message.view() {
-            gst::MessageView::Error(e) => (
-                "error",
-                format!("{} ({})", e.error(), e.debug().unwrap_or_default()),
-            ),
-            gst::MessageView::Warning(w) => {
-                let text = format!("{} ({})", w.error(), w.debug().unwrap_or_default());
-                if !text.contains("not negotiated") && !text.contains("not-negotiated") {
-                    continue;
-                }
-                ("warning", text)
-            }
-            _ => continue,
-        };
-        let from = message.src().map(|s| s.path_string());
-        found.push(format!("{} from {:?}: {}", kind, from, text));
-    }
-    found
+    std::iter::from_fn(|| bus.pop())
+        .filter_map(|message| failure_of(&message))
+        .collect()
 }
 
 fn report(counters: &[(String, Arc<AtomicUsize>)]) -> String {
@@ -279,11 +476,24 @@ fn report(counters: &[(String, Arc<AtomicUsize>)]) -> String {
         .join(", ")
 }
 
-fn scenario(progress: &Progress, backend: &str, memory: Memory) {
-    let what = format!("{} backend, {:?} memory inputs", backend, memory);
+fn scenario(progress: &Progress, backend: &str, memory: Memory, buses: [usize; 2]) {
+    let what = format!(
+        "{} backend, {:?} memory inputs, program and preview on {:?}",
+        backend,
+        memory,
+        buses
+    );
+    capture_debug();
+    DEBUG_LOG.lock().unwrap().clear();
     progress.at("build");
-    let (pipeline, mixer_pads) = block_pipeline(backend);
+    let (pipeline, mixer_pads) = block_pipeline(backend, buses);
     progress.on_timeout(pipeline_report(&pipeline));
+    // A fallback to the CPU chain must not pass as the GPU one.
+    assert_eq!(
+        pipeline.by_name("t:upload_0").is_some(),
+        backend == "gpu",
+        "the GL chain is built on the gpu backend only"
+    );
 
     let mut flowing = Vec::new();
     let mut reconfigures = Vec::new();
@@ -313,11 +523,30 @@ fn scenario(progress: &Progress, backend: &str, memory: Memory) {
     }
 
     let sources: Vec<_> = (0..INPUTS).map(|i| source(&pipeline, i, memory)).collect();
+    // Taken on the thread that posts the first negotiation failure, while the
+    // caps are still those it failed on.
+    let diagnosis = Arc::new(Mutex::new(String::new()));
+    let bus = pipeline.bus().unwrap();
+    let (found, weak) = (diagnosis.clone(), pipeline.downgrade());
+    let taken = AtomicBool::new(false);
+    bus.set_sync_handler(move |_, message| {
+        let negotiation = failure_of(message)
+            .is_some_and(|f| f.contains("not negotiated") || f.contains("not-negotiated"));
+        if negotiation && !taken.swap(true, Ordering::SeqCst) {
+            if let (Some(pipeline), Some(source)) = (weak.upgrade(), message.src()) {
+                // Not under the lock: a query could post on this thread.
+                let text = diagnose(&pipeline, &source.name());
+                *found.lock().unwrap() = text;
+            }
+        }
+        gst::BusSyncReply::Pass
+    });
     progress.at("to PLAYING");
     pipeline.set_state(gst::State::Playing).unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
     let start = Instant::now();
+    let meet = Arc::new(Meet::default());
     let mut changes = Vec::new();
     let mut threads = Vec::new();
     for (i, src) in sources.iter().enumerate() {
@@ -327,13 +556,11 @@ fn scenario(progress: &Progress, backend: &str, memory: Memory) {
             changes.push(counter.clone());
         }
         let (src, stop) = (src.downgrade(), stop.clone());
-        threads.push(std::thread::spawn(move || {
-            push(src, changing, start, counter, stop)
-        }));
+        let meet = changing.then(|| meet.clone());
+        threads.push(std::thread::spawn(move || push(src, meet, counter, stop)));
     }
 
     progress.at("size changes");
-    let bus = pipeline.bus().unwrap();
     let deadline = start + Duration::from_secs(120);
     let mut seen: Vec<usize> = vec![0; flowing.len()];
     let mut checked = Instant::now();
@@ -394,6 +621,6 @@ fn scenario(progress: &Progress, backend: &str, memory: Memory) {
     // `writeln!`, not `eprintln!`: the line must reach the log of a passing run.
     let _ = writeln!(std::io::stderr(), "{}", summary);
     if let Some(failure) = failure {
-        panic!("{}\n{}", summary, failure);
+        panic!("{}\n{}\n{}", summary, failure, diagnosis.lock().unwrap());
     }
 }
