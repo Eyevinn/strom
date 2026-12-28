@@ -15,6 +15,7 @@ use crate::thread_registry::{GlClaim, ThreadRegistry};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_gl::prelude::*;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -83,9 +84,7 @@ impl GlWatch {
         let dispatch = tracing::dispatcher::get_default(tracing::Dispatch::clone);
         let spawned = std::thread::Builder::new()
             .name("strom-gl-watch".into())
-            .spawn(move || {
-                tracing::dispatcher::with_default(&dispatch, || watcher.run(woken))
-            });
+            .spawn(move || tracing::dispatcher::with_default(&dispatch, || watcher.run(woken)));
         match spawned {
             Ok(_) => Some(Self {
                 shared,
@@ -169,9 +168,9 @@ impl Watcher {
             }
             let block_id = self.block_id.clone().or_else(|| block_of(&element));
             let path = element.path_string().to_string();
-            if !self.counters.contains_key(&path) {
+            if let Entry::Vacant(entry) = self.counters.entry(path) {
                 if let Some(counter) = Counter::install(&element, block_id.as_deref()) {
-                    self.counters.insert(path, counter);
+                    entry.insert(counter);
                 }
             }
             if let Some(context) = element.property::<Option<gstreamer_gl::GLContext>>("context") {
