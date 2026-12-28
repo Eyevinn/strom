@@ -20,11 +20,13 @@
 //! the track queues do not show that the muxer still writes them. The Recorder's
 //! same-codec case reads its file back too, as a control on that read-back.
 //!
-//! A refusal must not end the flow either: when no other track is recording,
-//! ending the refused one in the muxer would post EOS from the only sink, which
-//! the flow reports as `PipelineEos`. Those cases record video only (or with an
-//! audio input that never carries anything), and have no other sink: an
-//! `appsink` that never ends would hide a pipeline EOS.
+//! A refusal must not end the flow either: a pipeline EOS from the block's only
+//! sink is reported as `PipelineEos`. The Live Recorder posted one when it ended
+//! its only track, and the video-only Live Recorder case guards that. The
+//! video-only Recorder case and the silent-audio case pin behaviour that already
+//! held. All three record video only (or with an audio input that never carries
+//! anything), and have no other sink: an `appsink` that never ends would hide a
+//! pipeline EOS.
 //!
 //! The tests need `x264enc` (gst-plugins-ugly) and `x265enc` (gst-plugins-bad).
 //! They fail when an element is missing instead of skipping, so a CI image that
@@ -34,7 +36,6 @@ use crate::recorder::{self, add_mp4_recorder, audio_source};
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -121,9 +122,6 @@ struct Under {
     video_input: gst::Element,
     audio_input: Option<gst::Element>,
     setups: Box<dyn Fn()>,
-    /// The block's stop drains. The Live Recorder registers none: its sink
-    /// drains on the way down.
-    stop_drains: Box<dyn Fn()>,
 }
 
 fn build_block(
@@ -135,17 +133,15 @@ fn build_block(
 ) -> Under {
     match block {
         Block::Recorder => {
-            let rec = Rc::new(add_mp4_recorder(pipeline, id, media_root, 1, num_audio));
-            let drained = Rc::clone(&rec);
+            let rec = add_mp4_recorder(pipeline, id, media_root, 1, num_audio);
             Under {
                 video_input: rec.input("video_input_0"),
                 audio_input: (num_audio > 0).then(|| rec.input("audio_input_0")),
                 setups: Box::new(move || rec.run_setups()),
-                stop_drains: Box::new(move || drained.run_stop_drains()),
             }
         }
         Block::LiveRecorder => {
-            let ctx = Rc::new(crate::common::block::context());
+            let ctx = crate::common::block::context();
             let properties: HashMap<String, PropertyValue> = [
                 ("num_video_tracks", PropertyValue::UInt(1)),
                 ("num_audio_tracks", PropertyValue::UInt(num_audio)),
@@ -169,16 +165,10 @@ fn build_block(
                     .unwrap_or_else(|| panic!("Live Recorder has no {name}"))
                     .clone()
             };
-            let drained = Rc::clone(&ctx);
             Under {
                 video_input: input("video_input_0"),
                 audio_input: (num_audio > 0).then(|| input("audio_input_0")),
                 setups: Box::new(move || crate::common::block::run_setups(&ctx)),
-                stop_drains: Box::new(move || {
-                    for drain in drained.take_stop_drains() {
-                        drain();
-                    }
-                }),
             }
         }
     }
@@ -648,9 +638,7 @@ fn run(block: Block, tracks: Tracks, id: &str, second: (&str, i32, i32), refused
             "the flow should still be running"
         );
         let since_switch = switched.elapsed();
-        // Stop as a flow stop does: the blocks' stop drains, then NULL, with no
-        // EOS from the sources.
-        (under.stop_drains)();
+        // Stop as a flow stop does: to NULL, with no EOS from the sources.
         pipeline
             .set_state(gst::State::Null)
             .expect("pipeline stops");
@@ -674,7 +662,6 @@ fn run(block: Block, tracks: Tracks, id: &str, second: (&str, i32, i32), refused
         // file, stopped the same way, gives both tracks.
         if matches!(block, Block::Recorder) {
             std::thread::sleep(AFTER_SWITCH.saturating_sub(switched.elapsed()));
-            (under.stop_drains)();
             pipeline
                 .set_state(gst::State::Null)
                 .expect("pipeline stops");
@@ -749,6 +736,8 @@ fn a_live_recorder_video_track_that_keeps_its_codec_is_not_refused() {
     );
 }
 
+/// A pin: the Recorder already kept the flow running, so this passes without a
+/// change to it.
 #[test]
 fn a_video_only_recorder_that_refuses_a_codec_change_does_not_end_the_flow() {
     run(
@@ -779,8 +768,8 @@ fn a_video_only_live_recorder_that_refuses_a_codec_change_does_not_end_the_flow(
 }
 
 /// The audio track has a muxer pad but never carries anything, so it is given
-/// up on after `NO_DATA_TIMEOUT`. Releasing it after the video was refused must
-/// not end the flow either.
+/// up on after `NO_DATA_TIMEOUT`. Releasing it after the video was refused does
+/// not end the flow either. A pin: it passes without the #931 change too.
 #[test]
 fn a_live_recorder_that_refuses_video_while_audio_is_silent_does_not_end_the_flow() {
     // As above: isofmp4mux on the macOS runner, #1571.

@@ -88,8 +88,6 @@ pub struct Track {
     has_caps: AtomicBool,
     /// Out of the recording: the input drops everything.
     retired: AtomicBool,
-    /// Its stream in the muxer has been ended with EOS.
-    ended: AtomicBool,
     /// Milliseconds since `epoch` when the queue last took a buffer. 0 = never.
     last_buffer_ms: AtomicU64,
     /// Milliseconds since `epoch` when a buffer last arrived, kept or dropped.
@@ -127,7 +125,6 @@ impl Track {
             epoch: Instant::now(),
             has_caps: AtomicBool::new(false),
             retired: AtomicBool::new(false),
-            ended: AtomicBool::new(false),
             last_buffer_ms: AtomicU64::new(0),
             last_seen_ms: AtomicU64::new(0),
             last_end_ns: AtomicU64::new(NONE),
@@ -252,7 +249,6 @@ impl Track {
         let Some(queue_sink) = self.queue.upgrade().and_then(|q| q.static_pad("sink")) else {
             return;
         };
-        self.ended.store(true, Ordering::SeqCst);
         if !queue_sink.send_event(gst::event::Eos::new()) {
             warn!(
                 "Live Recorder: {} refused the EOS that would end its track — the recording may stall",
@@ -602,15 +598,6 @@ impl Lag {
     }
 }
 
-/// Whether releasing a track that never delivered would end the muxer: a track
-/// has been ended with EOS and none that has delivered is still recording.
-fn release_would_end_muxer(tracks: &[Arc<Track>]) -> bool {
-    tracks.iter().any(|t| t.ended.load(Ordering::SeqCst))
-        && !tracks
-            .iter()
-            .any(|t| t.is_open() && t.has_caps.load(Ordering::SeqCst))
-}
-
 fn error_no_pad(block_id: &str, label: &str) {
     tracing::error!(
         "Live Recorder {}: the muxer refused a pad for {} — it will not be recorded",
@@ -662,9 +649,7 @@ fn run(block_id: &str, mux: gst::glib::WeakRef<gst::Element>, tracks: &[Arc<Trac
             }
 
             if !track.has_caps.load(Ordering::SeqCst) {
-                let waited_out = first_data.is_some_and(|t| t.elapsed() >= NO_DATA_TIMEOUT);
-                // Otherwise kept: it may still arrive, and the stop drain ends it.
-                if waited_out && !release_would_end_muxer(tracks) {
+                if first_data.is_some_and(|t| t.elapsed() >= NO_DATA_TIMEOUT) {
                     warn!(
                         "Live Recorder {}: {} has carried nothing for {}s while other tracks record — recording without it",
                         block_id,
