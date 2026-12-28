@@ -6,14 +6,17 @@
 //! the baseline, and both get the same picture. The caller, the TAMS gateway
 //! and the measuring are those of `mpegtssrt_input_aac_to_tams_test`.
 //!
+//! Shorter runs with counting sinks check both audio orders, unconnected
+//! outputs, spare outputs, an absent caller and a caller that reconnects.
+//!
 //! With the option off, the block's pads, elements and links are compared
 //! with a list taken from `main` before the option existed (`a5d2168c`).
 
 use crate::audioenc_delay_test::aac_encoder_available;
 use crate::common;
 use crate::mpegtssrt_input_aac_to_tams_test::{
-    add_tams_output, assert_no_error, caller, median, queue, read_back, tee_after, FPS, PIDS, RATE,
-    REQUIRED, SECONDS, TOLERANCE_NS,
+    add_tams_output, assert_no_error, caller, median, queue, read_back, tee_after, Caller, FPS,
+    PIDS, RATE, REQUIRED, SECONDS, TOLERANCE_NS,
 };
 use crate::tams_output_offline_test::{runtime, start_gateway, x264_with_bframes};
 
@@ -21,6 +24,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::audioenc::AudioEncBuilder;
@@ -69,6 +73,20 @@ fn watch_stream_id(element: &gst::Element) -> Arc<Mutex<String>> {
 fn caps_name(element: &gst::Element) -> Option<String> {
     let caps = element.static_pad("src")?.current_caps()?;
     caps.structure(0).map(|s| s.name().to_string())
+}
+
+fn audio_decoders(pipeline: &gst::Pipeline) -> usize {
+    pipeline
+        .iterate_recurse()
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            e.factory().is_some_and(|f| {
+                f.metadata("klass")
+                    .is_some_and(|k| k.contains("Decoder") && k.contains("Audio"))
+            })
+        })
+        .count()
 }
 
 /// What the test watches in the receiving pipeline.
@@ -183,6 +201,11 @@ fn check_outputs(receiver: &Receiver) {
     };
     assert_eq!(count("srtsrc"), 1, "the input is fetched once");
     assert_eq!(count("tsdemux"), 1, "the input is demuxed once");
+    assert_eq!(
+        audio_decoders(&receiver.pipeline),
+        2,
+        "each track is decoded once"
+    );
 }
 
 #[test]
@@ -213,20 +236,7 @@ fn encoded_audio_outputs_record_the_sound_as_it_arrived() {
     let caller = caller(port);
     caller.pipeline.set_state(gst::State::Playing).unwrap();
 
-    // Send in real time: the input stamps what arrives from when it arrives.
-    let started = Instant::now();
-    let mut sample = 0;
-    for frame in 0..SECONDS * FPS {
-        let due = Duration::from_nanos(frame * 1_000_000_000 / FPS);
-        std::thread::sleep(due.saturating_sub(started.elapsed()));
-        caller.push_frame(frame);
-        while sample * FPS <= frame * RATE {
-            caller.push_audio(sample);
-            sample += 1024;
-        }
-        assert_no_error(&receiver.pipeline, "receiving");
-        assert_no_error(&caller.pipeline, "sending");
-    }
+    send(&receiver.pipeline, &caller, SECONDS);
     std::thread::sleep(Duration::from_millis(500));
     check_outputs(&receiver);
 
@@ -291,6 +301,278 @@ fn encoded_audio_outputs_record_the_sound_as_it_arrived() {
                 encoded as f64 / 1e6
             );
         }
+    }
+}
+
+/// Send for `seconds`, in real time: the input stamps what arrives from when
+/// it arrives.
+fn send(receiver: &gst::Pipeline, caller: &Caller, seconds: u64) {
+    let started = Instant::now();
+    let mut sample = 0;
+    for frame in 0..seconds * FPS {
+        let due = Duration::from_nanos(frame * 1_000_000_000 / FPS);
+        std::thread::sleep(due.saturating_sub(started.elapsed()));
+        caller.push_frame(frame);
+        while sample * FPS <= frame * RATE {
+            caller.push_audio(sample);
+            sample += 1024;
+        }
+        assert_no_error(receiver, "receiving");
+        assert_no_error(&caller.pipeline, "sending");
+    }
+}
+
+/// One connected audio output: the buffers that left it and its stream-id.
+struct Output {
+    name: String,
+    buffers: Arc<AtomicUsize>,
+    stream_id: Arc<Mutex<String>>,
+}
+
+impl Output {
+    fn buffers(&self) -> usize {
+        self.buffers.load(Ordering::Relaxed)
+    }
+}
+
+/// End `from` in a sink that does not wait for preroll.
+fn sink_after(pipeline: &gst::Pipeline, from: &gst::Element) -> Arc<AtomicUsize> {
+    let sink = gst::ElementFactory::make("fakesink")
+        .property("sync", false)
+        .property("async", false)
+        .build()
+        .unwrap();
+    pipeline.add(&sink).unwrap();
+    from.link(&sink).unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let writer = count.clone();
+    let pad = sink.static_pad("sink").unwrap();
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        writer.fetch_add(1, Ordering::Relaxed);
+        gst::PadProbeReturn::Ok
+    });
+    count
+}
+
+/// The SRT input with the option on and `tracks` audio tracks, PLAYING, with a
+/// sink on each element in `connect` (`audio_output_k` or
+/// `audio_enc_output_k`). The other audio outputs are left unconnected.
+fn playing_input(
+    port: u16,
+    tracks: u64,
+    by_pid: bool,
+    connect: &[String],
+) -> (gst::Pipeline, Vec<Output>) {
+    let properties = HashMap::from([
+        (
+            "srt_uri".to_string(),
+            PropertyValue::String(format!("srt://127.0.0.1:{port}?mode=listener")),
+        ),
+        (
+            "encoded_audio_outputs".to_string(),
+            PropertyValue::Bool(true),
+        ),
+        ("keep_listening".to_string(), PropertyValue::Bool(true)),
+        ("num_video_tracks".to_string(), PropertyValue::UInt(1)),
+        ("num_audio_tracks".to_string(), PropertyValue::UInt(tracks)),
+        ("map_audio_by_pid".to_string(), PropertyValue::Bool(by_pid)),
+    ]);
+    let ctx = common::block::context();
+    let built = MpegTsSrtInputBuilder
+        .build("tsin", &properties, &ctx)
+        .expect("MPEG-TS/SRT Input block builds");
+    let pipeline = gst::Pipeline::new();
+    let input = common::block::install(&pipeline, &built);
+    sink_after(&pipeline, &input["tsin:video_output"]);
+    let outputs = connect
+        .iter()
+        .map(|name| {
+            let element = &input[&format!("tsin:{name}")];
+            Output {
+                name: name.clone(),
+                buffers: sink_after(&pipeline, element),
+                stream_id: watch_stream_id(element),
+            }
+        })
+        .collect();
+    common::block::run_setups(&ctx);
+    pipeline.set_state(gst::State::Playing).unwrap();
+    (pipeline, outputs)
+}
+
+/// Both outputs of each track, decoded first.
+fn all_outputs(tracks: u64) -> Vec<String> {
+    (0..tracks)
+        .flat_map(|k| [format!("audio_output_{k}"), format!("audio_enc_output_{k}")])
+        .collect()
+}
+
+fn assert_playing(pipeline: &gst::Pipeline) {
+    let (result, current, pending) = pipeline.state(gst::ClockTime::from_seconds(5));
+    assert!(
+        result.is_ok() && current == gst::State::Playing,
+        "not PLAYING: {result:?}, current {current:?}, pending {pending:?}"
+    );
+}
+
+/// Every output in `outputs` got more buffers from two seconds of `caller`.
+fn assert_all_flow(pipeline: &gst::Pipeline, caller: &Caller, outputs: &[Output]) {
+    let before: Vec<usize> = outputs.iter().map(Output::buffers).collect();
+    send(pipeline, caller, 2);
+    for (output, before) in outputs.iter().zip(before) {
+        assert!(
+            output.buffers() > before,
+            "{} stopped at {before} buffers",
+            output.name
+        );
+    }
+}
+
+fn elements_missing() -> bool {
+    common::init_static_plugins();
+    let decode = ["decodebin", "audioresample", "fakesink"];
+    !common::plugins_available(REQUIRED)
+        || !common::plugins_available(&decode)
+        || !aac_encoder_available()
+}
+
+fn start_caller(port: u16) -> Caller {
+    let caller = caller(port);
+    caller.pipeline.set_state(gst::State::Playing).unwrap();
+    caller
+}
+
+fn stop(pipelines: &[&gst::Pipeline]) {
+    for pipeline in pipelines {
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
+}
+
+#[test]
+#[serial_test::serial(srt)]
+fn in_arrival_order_both_outputs_of_a_track_carry_one_stream() {
+    if elements_missing() {
+        return;
+    }
+    let port = common::listener_port();
+    let (pipeline, outputs) = playing_input(port, 2, false, &all_outputs(2));
+    let caller = start_caller(port);
+    send(&pipeline, &caller, 2);
+    assert_all_flow(&pipeline, &caller, &outputs);
+    let ids: Vec<String> = outputs
+        .iter()
+        .map(|o| o.stream_id.lock().unwrap().clone())
+        .collect();
+    assert_eq!(ids[0], ids[1], "track 0: {ids:?}");
+    assert_eq!(ids[2], ids[3], "track 1: {ids:?}");
+    assert_ne!(ids[0], ids[2], "the tracks carry different streams: {ids:?}");
+    stop(&[&pipeline, &caller.pipeline]);
+}
+
+#[test]
+#[serial_test::serial(srt)]
+fn an_unconnected_output_does_not_stop_the_flow() {
+    if elements_missing() {
+        return;
+    }
+    for by_pid in [false, true] {
+        let port = common::listener_port();
+        // Track 0 has no decoded consumer, track 1 none for the sound as it
+        // arrived.
+        let connect = ["audio_enc_output_0", "audio_output_1"].map(String::from);
+        let (pipeline, outputs) = playing_input(port, 2, by_pid, &connect);
+        let caller = start_caller(port);
+        send(&pipeline, &caller, 2);
+        assert_all_flow(&pipeline, &caller, &outputs);
+        assert_playing(&pipeline);
+        stop(&[&pipeline, &caller.pipeline]);
+    }
+}
+
+#[test]
+#[serial_test::serial(srt)]
+fn outputs_that_share_a_stream_share_its_decoder() {
+    if elements_missing() {
+        return;
+    }
+    let port = common::listener_port();
+    let (pipeline, outputs) = playing_input(port, 4, true, &all_outputs(4));
+    let caller = start_caller(port);
+    send(&pipeline, &caller, 2);
+    assert_all_flow(&pipeline, &caller, &outputs);
+    assert_playing(&pipeline);
+    // Two streams on 0x42 and 0x43: outputs 2 and 3 carry the first.
+    let pids = [0x42, 0x42, 0x43, 0x43, 0x42, 0x42, 0x42, 0x42];
+    for (output, pid) in outputs.iter().zip(pids) {
+        let id = output.stream_id.lock().unwrap().clone();
+        // A decoded output's stream-id passes through its decoder.
+        assert!(
+            id.contains(&format!("/{pid:08x}")),
+            "{}: stream-id {id}, not PID {pid:#x}",
+            output.name
+        );
+    }
+    assert_eq!(
+        audio_decoders(&pipeline),
+        2,
+        "two streams feed four outputs, so two decoders"
+    );
+    stop(&[&pipeline, &caller.pipeline]);
+}
+
+#[test]
+#[serial_test::serial(srt)]
+fn outputs_the_feed_has_no_stream_for_do_not_hold_the_flow() {
+    if elements_missing() {
+        return;
+    }
+    let port = common::listener_port();
+    let (pipeline, outputs) = playing_input(port, 4, false, &all_outputs(4));
+    let caller = start_caller(port);
+    send(&pipeline, &caller, 2);
+    // Two streams, so the first two tracks are fed.
+    assert_all_flow(&pipeline, &caller, &outputs[..4]);
+    assert_playing(&pipeline);
+    for output in &outputs[4..] {
+        assert_eq!(output.buffers(), 0, "{}", output.name);
+    }
+    stop(&[&pipeline, &caller.pipeline]);
+}
+
+#[test]
+#[serial_test::serial(srt)]
+fn an_absent_caller_does_not_hold_the_flow() {
+    if elements_missing() {
+        return;
+    }
+    for by_pid in [false, true] {
+        let port = common::listener_port();
+        let (pipeline, _outputs) = playing_input(port, 2, by_pid, &all_outputs(2));
+        assert_playing(&pipeline);
+        assert_no_error(&pipeline, "waiting");
+        stop(&[&pipeline]);
+    }
+}
+
+#[test]
+#[serial_test::serial(srt)]
+fn both_outputs_resume_when_the_caller_reconnects() {
+    if elements_missing() {
+        return;
+    }
+    for by_pid in [false, true] {
+        let port = common::listener_port();
+        let (pipeline, outputs) = playing_input(port, 2, by_pid, &all_outputs(2));
+        let first = start_caller(port);
+        send(&pipeline, &first, 2);
+        assert_all_flow(&pipeline, &first, &outputs);
+        stop(&[&first.pipeline]);
+        // Let the listener notice the caller is gone before the next dials.
+        std::thread::sleep(Duration::from_millis(700));
+        let second = start_caller(port);
+        send(&pipeline, &second, 2);
+        assert_all_flow(&pipeline, &second, &outputs);
+        stop(&[&pipeline, &second.pipeline]);
     }
 }
 
