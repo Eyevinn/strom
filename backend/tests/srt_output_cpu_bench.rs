@@ -25,6 +25,23 @@
 //! - `no-queue`: `mpegtsmux` linked to `srtsink`, so it runs on the muxer's
 //!   thread.
 //!
+//! The next variants add what a replay flow on a server has and the ones above
+//! lack:
+//!
+//! - `audio-1`, `audio-4`: one or four live raw 48 kHz stereo inputs, encoded
+//!   by the block's own AAC chain, beside the video.
+//! - `audio-4-tee`: each input reaches the block through a `tee` with a second
+//!   branch, as Strom links a block output to several blocks.
+//! - `audio-4-tee-noqos`: the same, with upstream QoS events dropped at
+//!   `srtsink`'s sink pad, as the flow does for the sinks it adds itself.
+//! - `no-peer`: a caller to a port where nothing listens.
+//! - `passphrase`: both ends encrypted, with a passphrase made for the run.
+//!
+//! Every variant also reports the upstream QoS events per second that pass
+//! `mpegtsmux`'s src pad, and the QoS bus messages of the run. The receiver
+//! reports the PIDs, continuity counter errors and largest PCR gap of the
+//! stream it got.
+//!
 //! Each row also has the user and system CPU and the voluntary context switches
 //! per second (how often the thread slept and woke), from `/proc`.
 //!
@@ -42,8 +59,8 @@ pub mod common;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -82,6 +99,15 @@ const WINDOW: Duration = Duration::from_secs(8);
 /// `/proc` reports CPU time in `USER_HZ` ticks, 100 a second on Linux.
 const TICKS_PER_SECOND: f64 = 100.0;
 
+/// Passphrase of the receiver child in the `passphrase` variant. Never printed.
+const CHILD_PASSPHRASE: &str = "STROM_SRT_BENCH_RECEIVER_PASSPHRASE";
+/// Nothing listens here.
+const NO_PEER_PORT: u16 = 9;
+
+const TS_PACKET: usize = 188;
+const TS_PIDS: usize = 8192;
+const NULL_PID: usize = 0x1fff;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Variant {
     Block,
@@ -90,17 +116,29 @@ enum Variant {
     Alignment70,
     PlainQueue,
     NoQueue,
+    Audio1,
+    Audio4,
+    Audio4Tee,
+    Audio4TeeNoQos,
+    NoPeer,
+    Passphrase,
     BlockAgain,
 }
 
 impl Variant {
-    const ALL: [Variant; 7] = [
+    const ALL: [Variant; 13] = [
         Variant::Block,
         Variant::SyncOff,
         Variant::SingleBuffers,
         Variant::Alignment70,
         Variant::PlainQueue,
         Variant::NoQueue,
+        Variant::Audio1,
+        Variant::Audio4,
+        Variant::Audio4Tee,
+        Variant::Audio4TeeNoQos,
+        Variant::NoPeer,
+        Variant::Passphrase,
         Variant::BlockAgain,
     ];
 
@@ -112,8 +150,26 @@ impl Variant {
             Variant::Alignment70 => "alignment-70",
             Variant::PlainQueue => "plain-queue",
             Variant::NoQueue => "no-queue",
+            Variant::Audio1 => "audio-1",
+            Variant::Audio4 => "audio-4",
+            Variant::Audio4Tee => "audio-4-tee",
+            Variant::Audio4TeeNoQos => "audio-4-tee-noqos",
+            Variant::NoPeer => "no-peer",
+            Variant::Passphrase => "passphrase",
             Variant::BlockAgain => "block-again",
         }
+    }
+
+    fn audio_tracks(self) -> usize {
+        match self {
+            Variant::Audio1 => 1,
+            Variant::Audio4 | Variant::Audio4Tee | Variant::Audio4TeeNoQos => 4,
+            _ => 0,
+        }
+    }
+
+    fn tee(self) -> bool {
+        matches!(self, Variant::Audio4Tee | Variant::Audio4TeeNoQos)
     }
 }
 
@@ -125,6 +181,71 @@ struct Received {
     largest: AtomicU64,
     /// Messages that were not [`PAYLOAD`] bytes.
     other_size: AtomicU64,
+    cc_errors: AtomicU64,
+    pcr_max_gap_us: AtomicU64,
+    /// The PIDs seen, comma separated.
+    pids: Mutex<String>,
+}
+
+/// What the receiver child reads from the TS packets. One thread writes it.
+struct TsStats {
+    /// Per PID: 0 before the first packet, else the last continuity counter + 1.
+    counters: Vec<AtomicU8>,
+    cc_errors: AtomicU64,
+    /// The last PCR in 27 MHz ticks, plus 1.
+    last_pcr: AtomicU64,
+    pcr_max_gap: AtomicU64,
+}
+
+impl TsStats {
+    fn new() -> Self {
+        TsStats {
+            counters: (0..TS_PIDS).map(|_| AtomicU8::new(0)).collect(),
+            cc_errors: AtomicU64::new(0),
+            last_pcr: AtomicU64::new(0),
+            pcr_max_gap: AtomicU64::new(0),
+        }
+    }
+
+    fn packet(&self, p: &[u8]) {
+        if p.len() != TS_PACKET || p[0] != 0x47 {
+            self.cc_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let pid = (usize::from(p[1] & 0x1f) << 8) | usize::from(p[2]);
+        let counter = p[3] & 0x0f;
+        // The counter steps only on packets with a payload.
+        let has_payload = p[3] & 0x10 != 0;
+        let last = self.counters[pid].swap(counter + 1, Ordering::Relaxed);
+        if pid != NULL_PID && last != 0 {
+            let expected = (last - 1 + u8::from(has_payload)) & 0x0f;
+            if counter != expected {
+                self.cc_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // Adaptation field with the PCR flag.
+        if p[3] & 0x20 != 0 && p[4] >= 7 && p[5] & 0x10 != 0 {
+            let high = u64::from(u32::from_be_bytes([p[6], p[7], p[8], p[9]]));
+            let base = (high << 1) | u64::from(p[10] >> 7);
+            let pcr = base * 300 + ((u64::from(p[10] & 1) << 8) | u64::from(p[11]));
+            let last = self.last_pcr.swap(pcr + 1, Ordering::Relaxed);
+            if last != 0 {
+                let gap = pcr.saturating_sub(last - 1);
+                self.pcr_max_gap.fetch_max(gap, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn pids(&self) -> String {
+        let seen: Vec<String> = self
+            .counters
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.load(Ordering::Relaxed) != 0)
+            .map(|(pid, _)| pid.to_string())
+            .collect();
+        seen.join(",")
+    }
 }
 
 /// The receiver child process. Dropping this kills it, so a failed assertion
@@ -135,9 +256,13 @@ struct Receiver {
 }
 
 impl Receiver {
-    fn spawn(port: u16) -> Self {
+    fn spawn(port: u16, passphrase: Option<&str>) -> Self {
         let exe = std::env::current_exe().expect("path of this test binary");
-        let mut child = Command::new(exe)
+        let mut command = Command::new(exe);
+        if let Some(passphrase) = passphrase {
+            command.env(CHILD_PASSPHRASE, passphrase);
+        }
+        let mut child = command
             .args(["receiver_child", "--exact", "--ignored", "--nocapture"])
             .env(CHILD_PORT, port.to_string())
             .stdout(Stdio::piped())
@@ -159,6 +284,10 @@ impl Receiver {
                     let Some((key, value)) = field.split_once('=') else {
                         continue;
                     };
+                    if key == "pids" {
+                        *totals.pids.lock().unwrap() = value.to_string();
+                        continue;
+                    }
                     let Ok(value) = value.parse::<u64>() else {
                         continue;
                     };
@@ -167,6 +296,8 @@ impl Receiver {
                         "messages" => &totals.messages,
                         "largest" => &totals.largest,
                         "other_size" => &totals.other_size,
+                        "cc_errors" => &totals.cc_errors,
+                        "pcr_max_gap_us" => &totals.pcr_max_gap_us,
                         _ => continue,
                     };
                     total.store(value, Ordering::SeqCst);
@@ -204,7 +335,13 @@ fn receiver_child() {
     gst::init().unwrap();
     let pipeline = gst::Pipeline::new();
     let src = gst::ElementFactory::make("srtsrc")
-        .property("uri", format!("srt://127.0.0.1:{port}?mode=listener"))
+        .property(
+            "uri",
+            format!(
+                "srt://127.0.0.1:{port}?mode=listener{}",
+                encryption(std::env::var(CHILD_PASSPHRASE).ok().as_deref())
+            ),
+        )
         .build()
         .expect("srtsrc");
     let sink = gst::ElementFactory::make("fakesink")
@@ -217,6 +354,8 @@ fn receiver_child() {
 
     let received = Arc::new(Received::default());
     let totals = received.clone();
+    let ts = Arc::new(TsStats::new());
+    let stats = ts.clone();
     // Test receiver: a buffer probe is how it counts what arrived.
     sink.static_pad("sink").expect("fakesink pad").add_probe(
         gst::PadProbeType::BUFFER,
@@ -228,6 +367,11 @@ fn receiver_child() {
                 totals.largest.fetch_max(size, Ordering::Relaxed);
                 if size != PAYLOAD {
                     totals.other_size.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Ok(map) = buffer.map_readable() {
+                    for packet in map.chunks(TS_PACKET) {
+                        stats.packet(packet);
+                    }
                 }
             }
             gst::PadProbeReturn::Ok
@@ -243,12 +387,16 @@ fn receiver_child() {
     while Instant::now() < deadline {
         let line = writeln!(
             out,
-            "{}bytes={} messages={} largest={} other_size={}",
+            "{}bytes={} messages={} largest={} other_size={} cc_errors={} \
+             pcr_max_gap_us={} pids={}",
             CHILD_LINE,
             received.bytes.load(Ordering::Relaxed),
             received.messages.load(Ordering::Relaxed),
             received.largest.load(Ordering::Relaxed),
-            received.other_size.load(Ordering::Relaxed)
+            received.other_size.load(Ordering::Relaxed),
+            ts.cc_errors.load(Ordering::Relaxed),
+            ts.pcr_max_gap.load(Ordering::Relaxed) / 27,
+            ts.pids()
         );
         if line.and_then(|()| out.flush()).is_err() {
             break;
@@ -256,6 +404,13 @@ fn receiver_child() {
         sleep(Duration::from_millis(100));
     }
     let _ = pipeline.set_state(gst::State::Null);
+}
+
+/// The URI query that turns encryption on, empty without a passphrase.
+fn encryption(passphrase: Option<&str>) -> String {
+    passphrase
+        .map(|p| format!("&passphrase={p}&pbkeylen=16"))
+        .unwrap_or_default()
 }
 
 /// `FRAMES` frames of 10 Mbit/s CBR H.264 and their caps. Not live, so fast.
@@ -373,6 +528,11 @@ struct Outcome {
     messages_per_second: f64,
     largest_message: u64,
     other_size_messages: u64,
+    qos_events_per_second: f64,
+    qos_messages: u64,
+    cc_errors: u64,
+    pcr_max_gap_us: u64,
+    pids: String,
     errors: Vec<String>,
 }
 
@@ -387,6 +547,50 @@ impl Outcome {
     }
 }
 
+/// Feed `tracks` live raw 48 kHz stereo sources into the block's audio inputs,
+/// with `tee` through a tee that also feeds a second sink.
+fn add_audio(
+    pipeline: &gst::Pipeline,
+    by_id: &HashMap<String, gst::Element>,
+    tracks: usize,
+    tee: bool,
+) {
+    let make = |factory: &str| {
+        let element = gst::ElementFactory::make(factory)
+            .build()
+            .unwrap_or_else(|_| panic!("{factory}"));
+        pipeline.add(&element).expect("add audio element");
+        element
+    };
+    for track in 0..tracks {
+        let source = make("audiotestsrc");
+        source.set_property("is-live", true);
+        let caps = make("capsfilter");
+        caps.set_property(
+            "caps",
+            gst::Caps::builder("audio/x-raw")
+                .field("rate", 48_000i32)
+                .field("channels", 2i32)
+                .build(),
+        );
+        source.link(&caps).expect("link audio source");
+        let input = by_id
+            .get(&format!("{INSTANCE_ID}:audio_input_{track}"))
+            .expect("block exposes the audio input");
+        if tee {
+            let split = make("tee");
+            let other = make("fakesink");
+            other.set_property("sync", false);
+            other.set_property("async", false);
+            caps.link(&split).expect("link audio -> tee");
+            split.link(input).expect("link tee -> SRT output");
+            split.link(&other).expect("link tee -> fakesink");
+        } else {
+            caps.link(input).expect("link audio -> SRT output");
+        }
+    }
+}
+
 /// Change the installed block as `variant` asks. The block itself is unchanged.
 fn apply(variant: Variant, pipeline: &gst::Pipeline, by_id: &HashMap<String, gst::Element>) {
     let element = |name: &str| {
@@ -396,7 +600,27 @@ fn apply(variant: Variant, pipeline: &gst::Pipeline, by_id: &HashMap<String, gst
             .clone()
     };
     match variant {
-        Variant::Block | Variant::SyncOff | Variant::BlockAgain => {}
+        Variant::Block
+        | Variant::SyncOff
+        | Variant::Audio1
+        | Variant::Audio4
+        | Variant::Audio4Tee
+        | Variant::NoPeer
+        | Variant::Passphrase
+        | Variant::BlockAgain => {}
+        Variant::Audio4TeeNoQos => {
+            let pad = element("srtsink").static_pad("sink").expect("srtsink pad");
+            pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, info| {
+                if let Some(gst::PadProbeData::Event(ref event)) = info.data {
+                    if event.type_() == gst::EventType::Qos {
+                        // Not `Drop`: see `drop_upstream_qos_events` in the
+                        // pipeline construction.
+                        return gst::PadProbeReturn::Handled;
+                    }
+                }
+                gst::PadProbeReturn::Pass
+            });
+        }
         Variant::SingleBuffers => {
             // identity takes no buffer lists, so its sink pad splits them.
             let (queue, sink) = (element("srtsink_queue"), element("srtsink"));
@@ -433,16 +657,30 @@ fn apply(variant: Variant, pipeline: &gst::Pipeline, by_id: &HashMap<String, gst
 }
 
 fn run(variant: Variant, caps: &gst::Caps, frames: &[gst::Buffer]) -> Outcome {
-    let port = common::listener_port();
-    let receiver = Receiver::spawn(port);
+    let no_peer = variant == Variant::NoPeer;
+    // Random per run; a UUID's 32 characters are inside SRT's 10 to 79.
+    let passphrase =
+        (variant == Variant::Passphrase).then(|| FlowId::new_v4().simple().to_string());
+    let port = if no_peer {
+        NO_PEER_PORT
+    } else {
+        common::listener_port()
+    };
+    let receiver = (!no_peer).then(|| Receiver::spawn(port, passphrase.as_deref()));
 
     let mut props: HashMap<String, PropertyValue> = HashMap::new();
     props.insert(
         "srt_uri".to_string(),
-        PropertyValue::String(format!("srt://127.0.0.1:{port}?mode=caller")),
+        PropertyValue::String(format!(
+            "srt://127.0.0.1:{port}?mode=caller{}",
+            encryption(passphrase.as_deref())
+        )),
     );
     props.insert("num_video_tracks".to_string(), PropertyValue::UInt(1));
-    props.insert("num_audio_tracks".to_string(), PropertyValue::UInt(0));
+    props.insert(
+        "num_audio_tracks".to_string(),
+        PropertyValue::UInt(variant.audio_tracks() as u64),
+    );
     props.insert(
         "sync".to_string(),
         PropertyValue::Bool(variant != Variant::SyncOff),
@@ -475,6 +713,23 @@ fn run(variant: Variant, caps: &gst::Caps, frames: &[gst::Buffer]) -> Outcome {
                 .expect("block exposes a video input"),
         )
         .expect("link appsrc -> SRT output");
+    add_audio(&pipeline, &by_id, variant.audio_tracks(), variant.tee());
+
+    // Upstream QoS events that get past srtsink's queue to the muxer. The
+    // probe fires per event, not per buffer.
+    let qos_events = Arc::new(AtomicU64::new(0));
+    let counted = qos_events.clone();
+    by_id[&format!("{INSTANCE_ID}:mpegtsmux")]
+        .static_pad("src")
+        .expect("muxer src pad")
+        .add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
+            if let Some(gst::PadProbeData::Event(ref event)) = info.data {
+                if event.type_() == gst::EventType::Qos {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
 
     // Register the streaming threads as a flow does.
     let registry = ThreadRegistry::new();
@@ -520,9 +775,13 @@ fn run(variant: Variant, caps: &gst::Caps, frames: &[gst::Buffer]) -> Outcome {
         })
     };
 
-    let received = &receiver.received;
+    // With no peer this stays at zero.
+    let received = receiver
+        .as_ref()
+        .map(|r| r.received.clone())
+        .unwrap_or_default();
     let deadline = Instant::now() + Duration::from_secs(15);
-    while received.bytes.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+    while !no_peer && received.bytes.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
         sleep(Duration::from_millis(20));
     }
     sleep(SETTLE);
@@ -532,6 +791,7 @@ fn run(variant: Variant, caps: &gst::Caps, frames: &[gst::Buffer]) -> Outcome {
     let before = read_proc_threads();
     let bytes_before = received.bytes.load(Ordering::SeqCst);
     let messages_before = received.messages.load(Ordering::SeqCst);
+    let qos_before = qos_events.load(Ordering::Relaxed);
     let started = Instant::now();
     sleep(WINDOW);
     let stats = sampler
@@ -541,6 +801,16 @@ fn run(variant: Variant, caps: &gst::Caps, frames: &[gst::Buffer]) -> Outcome {
     let seconds = started.elapsed().as_secs_f64();
     let bytes = received.bytes.load(Ordering::SeqCst) - bytes_before;
     let messages = received.messages.load(Ordering::SeqCst) - messages_before;
+    let qos = qos_events.load(Ordering::Relaxed) - qos_before;
+    for track in 0..variant.audio_tracks() {
+        assert!(
+            pipeline
+                .by_name(&format!("{INSTANCE_ID}:audio_encoder_{track}"))
+                .is_some(),
+            "{}: audio track {track} got no encoder",
+            variant.name()
+        );
+    }
 
     let mut block: BTreeMap<String, Row> = BTreeMap::new();
     let mut send_queue = Row::default();
@@ -573,9 +843,17 @@ fn run(variant: Variant, caps: &gst::Caps, frames: &[gst::Buffer]) -> Outcome {
 
     let mut errors = Vec::new();
     let bus = pipeline.bus().expect("pipeline bus");
-    while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
-        if let gst::MessageView::Error(err) = msg.view() {
-            errors.push(format!("{} ({:?})", err.error(), err.debug()));
+    let mut qos_messages = 0;
+    while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Qos]) {
+        match msg.view() {
+            gst::MessageView::Error(err) => {
+                let mut error = format!("{} ({:?})", err.error(), err.debug());
+                if let Some(passphrase) = &passphrase {
+                    error = error.replace(passphrase.as_str(), "<passphrase>");
+                }
+                errors.push(error);
+            }
+            _ => qos_messages += 1,
         }
     }
 
@@ -588,6 +866,11 @@ fn run(variant: Variant, caps: &gst::Caps, frames: &[gst::Buffer]) -> Outcome {
         messages_per_second: messages as f64 / seconds,
         largest_message: received.largest.load(Ordering::SeqCst),
         other_size_messages: received.other_size.load(Ordering::SeqCst),
+        qos_events_per_second: qos as f64 / seconds,
+        qos_messages,
+        cc_errors: received.cc_errors.load(Ordering::SeqCst),
+        pcr_max_gap_us: received.pcr_max_gap_us.load(Ordering::SeqCst),
+        pids: received.pids.lock().unwrap().clone(),
         errors,
     };
     stop.store(true, Ordering::Relaxed);
@@ -605,6 +888,16 @@ fn report(variant: Variant, outcome: &Outcome) -> String {
             outcome.messages_per_second,
             outcome.largest_message,
             outcome.other_size_messages
+        ),
+        format!(
+            "stream: PIDs {}, {} continuity errors, largest PCR gap {:.1} ms",
+            outcome.pids,
+            outcome.cc_errors,
+            outcome.pcr_max_gap_us as f64 / 1000.0
+        ),
+        format!(
+            "upstream QoS events at mpegtsmux: {:.0}/s, QoS bus messages in the run: {}",
+            outcome.qos_events_per_second, outcome.qos_messages
         ),
         format!(
             "{:<28} {:>7} {:>7} {:>7} {:>7} {:>10}",
@@ -630,14 +923,15 @@ fn report(variant: Variant, outcome: &Outcome) -> String {
         out.push(format!("pipeline error: {error}"));
     }
     out.push(format!(
-        "SRT_BENCH_RESULT variant={} output={:.1} block={:.1} sndq={:.1} process={:.1} mbit={:.2} messages_per_s={:.0}",
+        "SRT_BENCH_RESULT variant={} output={:.1} block={:.1} sndq={:.1} process={:.1} mbit={:.2} messages_per_s={:.0} qos_events_per_s={:.0}",
         variant.name(),
         outcome.output_cpu(),
         outcome.block_cpu(),
         outcome.send_queue.cpu,
         outcome.process_cpu,
         outcome.mbit,
-        outcome.messages_per_second
+        outcome.messages_per_second,
+        outcome.qos_events_per_second
     ));
     out.join("\n")
 }
@@ -662,6 +956,13 @@ fn output_cpu() {
         "queue",
         "identity",
         "fakesink",
+        "audiotestsrc",
+        "capsfilter",
+        "tee",
+        "audioconvert",
+        "audioresample",
+        "avenc_aac",
+        "aacparse",
     ];
     if !common::plugins_available(&required) {
         return;
@@ -683,6 +984,7 @@ fn output_cpu() {
         WINDOW.as_secs()
     );
 
+    let mut pids = HashMap::new();
     for variant in Variant::ALL {
         let outcome = run(variant, &caps, &frames);
         let _ = writeln!(std::io::stderr(), "{}", report(variant, &outcome));
@@ -690,6 +992,24 @@ fn output_cpu() {
         // this variant finds out, so it is reported and not asserted.
         if variant == Variant::Alignment70 {
             continue;
+        }
+        // A caller with no peer may report that; nothing arrives to check.
+        if variant == Variant::NoPeer {
+            assert!(
+                !outcome.block.is_empty(),
+                "{}: no thread of the block is in the thread registry",
+                variant.name()
+            );
+            continue;
+        }
+        if variant.tee() {
+            assert_eq!(
+                (outcome.cc_errors, outcome.other_size_messages),
+                (0, 0),
+                "{}: continuity errors, or messages that are not {PAYLOAD} bytes",
+                variant.name()
+            );
+            pids.insert(variant.name(), outcome.pids.clone());
         }
         assert!(
             outcome.errors.is_empty(),
@@ -708,4 +1028,10 @@ fn output_cpu() {
             variant.name()
         );
     }
+    // Dropping the QoS events must not change which streams arrive.
+    assert_eq!(
+        pids[Variant::Audio4Tee.name()],
+        pids[Variant::Audio4TeeNoQos.name()],
+        "the PIDs differ with and without upstream QoS events"
+    );
 }
