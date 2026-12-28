@@ -1059,6 +1059,11 @@ fn play_once(root: &Path, extra: &serde_json::Value) -> Played {
 /// `points` has a gap, three times at most. An attempt that fell behind or has
 /// a gap anywhere is reported.
 fn play(root: &Path, extra: &serde_json::Value, points: &[usize]) -> Played {
+    play_reported(root, extra, points).0
+}
+
+/// [`play`], with the reports of all its attempts.
+fn play_reported(root: &Path, extra: &serde_json::Value, points: &[usize]) -> (Played, String) {
     let mut attempts = Vec::new();
     loop {
         let played = play_once(root, extra);
@@ -1081,7 +1086,7 @@ fn play(root: &Path, extra: &serde_json::Value, points: &[usize]) -> Played {
                 extra,
                 attempts.join("\n")
             );
-            return played;
+            return (played, attempts.join("\n"));
         }
     }
 }
@@ -1107,6 +1112,80 @@ fn an_attempt_reports_where_its_audio_is_missing() {
         played.report(1),
         "attempt 1: behind=3 (late_ticks=2, misses=1), \
          audio gaps in ms after play: [1.00..1.50, 9.00..10.00]"
+    );
+}
+
+/// Why `played` does not have the levels of `exported`: `None` when each tone,
+/// as a gain of its amplitude in `tones`, is within 0.08 of the export's at
+/// every point. Else the first that is not, then the gains of every tone at
+/// every point.
+///
+/// Past the boundary the outgoing clip is heard from the join only. Its tone
+/// gone with the incoming one at full level is a cut: there was no join, or it
+/// was dropped. The audio of a join is read on a thread of its own, which
+/// [`Played::behind`] does not count. The incoming tone as exported with the
+/// outgoing one gone is a join without the outgoing audio.
+fn levels_differ(
+    played: &Export,
+    exported: &Export,
+    tones: [(f64, f64); 2],
+    points: &[usize],
+    what: &str,
+) -> Option<String> {
+    let mut first = None;
+    let mut table = Vec::new();
+    for &ms in points {
+        for (hz, reference) in tones {
+            let got = played.tone(ms, hz) / reference;
+            let want = exported.tone(ms, hz) / reference;
+            let row = format!(
+                "{} Hz at {} ms has gain {:.3} played, {:.3} exported",
+                hz, ms, got, want
+            );
+            let close = (got - want).abs() <= 0.08;
+            if !close && first.is_none() {
+                first = Some(row.clone());
+            }
+            table.push(row);
+        }
+    }
+    let (row, table) = (first?, table.join("\n"));
+    Some(format!("{what}: {row}\nevery point:\n{table}"))
+}
+
+/// The failure of the levels names the first point that differs and has both
+/// tones at every point, those that agree too.
+#[test]
+fn a_difference_in_levels_reports_every_point() {
+    fn export(amplitude: fn(usize) -> f64) -> Export {
+        let sample = |i: usize| {
+            let turn = std::f64::consts::TAU * HZ_A * i as f64 / 48_000.0;
+            (amplitude(i) * turn.sin()) as f32
+        };
+        Export {
+            video: Vec::new(),
+            audio: (0..4800).map(sample).collect(),
+            peak: 0.5,
+        }
+    }
+    let exported = export(|_| 0.5);
+    // Silent from 50 ms on.
+    let played = export(|i| if i < 2400 { 0.5 } else { 0.0 });
+    let tones = [(HZ_A, 0.5), (HZ_B, 0.5)];
+    assert_eq!(
+        levels_differ(&exported, &exported, tones, &[20, 80], "same"),
+        None
+    );
+    assert_eq!(
+        levels_differ(&played, &exported, tones, &[20, 80], "cut").as_deref(),
+        Some(
+            "cut: 440 Hz at 80 ms has gain 0.000 played, 1.000 exported\n\
+             every point:\n\
+             440 Hz at 20 ms has gain 1.000 played, 1.000 exported\n\
+             880 Hz at 20 ms has gain 0.000 played, 0.000 exported\n\
+             440 Hz at 80 ms has gain 0.000 played, 1.000 exported\n\
+             880 Hz at 80 ms has gain 0.000 played, 0.000 exported"
+        )
     );
 }
 
@@ -1146,27 +1225,16 @@ fn a_player_and_an_export_give_the_same_levels() {
         // Where each clip plays alone, then the transition.
         let points = [1500, 2500, levels[0].0, levels[1].0, levels[2].0];
         let extra = serde_json::json!({ "transition": transition });
-        let played = play(root, &extra, &points);
+        let (played, attempts) = play_reported(root, &extra, &points);
         let (a, b) = (exported.tone(1500, HZ_A), exported.tone(2500, HZ_B));
         assert!(a > 0.3 && b > 0.3, "{what}: tones {a} and {b}");
         for (ms, old, new) in levels {
             exported.assert_gain(ms, HZ_A, a, old, &what);
             exported.assert_gain(ms, HZ_B, b, new, &what);
         }
-        for ms in points {
-            for (hz, reference) in [(HZ_A, a), (HZ_B, b)] {
-                let got = played.out.tone(ms, hz) / reference;
-                let want = exported.tone(ms, hz) / reference;
-                assert!(
-                    (got - want).abs() <= 0.08,
-                    "{}: {} Hz at {} ms has gain {:.3} played, {:.3} exported",
-                    what,
-                    hz,
-                    ms,
-                    got,
-                    want
-                );
-            }
+        let tones = [(HZ_A, a), (HZ_B, b)];
+        if let Some(difference) = levels_differ(&played.out, &exported, tones, &points, &what) {
+            panic!("{difference}\n{attempts}");
         }
     }
 }
