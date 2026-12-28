@@ -479,9 +479,7 @@ fn report(counters: &[(String, Arc<AtomicUsize>)]) -> String {
 fn scenario(progress: &Progress, backend: &str, memory: Memory, buses: [usize; 2]) {
     let what = format!(
         "{} backend, {:?} memory inputs, program and preview on {:?}",
-        backend,
-        memory,
-        buses
+        backend, memory, buses
     );
     capture_debug();
     DEBUG_LOG.lock().unwrap().clear();
