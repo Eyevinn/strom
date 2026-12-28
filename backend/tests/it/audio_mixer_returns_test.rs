@@ -8,6 +8,9 @@
 //! channels has a level of its own. Routing is changed on the running flow
 //! through the elements the block definition maps each property to.
 //!
+//! Each step writes what its last window measured to stderr, at the returns
+//! and at the channels' inputs (#1958).
+//!
 //! A return consumer that ends is covered by
 //! `audio_mixer_output_containment_test`.
 
@@ -54,8 +57,39 @@ const ELEMENTS: &[&str] = &[
     "appsink",
 ];
 
-/// Sum of squares and number of the samples seen since the last reset.
-type Meter = Arc<Mutex<(f64, u64)>>;
+/// What one pad or appsink has seen since the last reset.
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    squares: f64,
+    samples: u64,
+    /// Samples that are exactly 0.0.
+    zeros: u64,
+    /// Buffers flagged `GAP`.
+    gaps: u64,
+    /// The sample format of the last buffer at an input.
+    format: &'static str,
+}
+
+impl Counts {
+    fn add(&mut self, value: f64) {
+        self.squares += value * value;
+        self.samples += 1;
+        self.zeros += u64::from(value == 0.0);
+    }
+
+    fn db(&self) -> f64 {
+        10.0 * (self.squares / self.samples.max(1) as f64).log10()
+    }
+}
+
+type Meter = Arc<Mutex<Counts>>;
+
+/// The returns as their consumers get them, and the channels as they leave the
+/// test's own `caps{n}`, both in channel order.
+struct Meters {
+    returns: [Meter; 3],
+    inputs: [Meter; 3],
+}
 
 /// Stops the flow and the main loop when the test ends, also on a failed
 /// assertion.
@@ -173,15 +207,69 @@ fn meter(pipeline: &gst::Pipeline, name: &str) -> Meter {
                     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                     let mut seen = seen.lock().unwrap();
+                    seen.gaps += u64::from(buffer.flags().contains(gst::BufferFlags::GAP));
                     for bytes in map.as_slice().as_chunks::<4>().0 {
-                        let value = f32::from_le_bytes(*bytes);
-                        seen.0 += f64::from(value) * f64::from(value);
-                        seen.1 += 1;
+                        seen.add(f64::from(f32::from_le_bytes(*bytes)));
                     }
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
         );
+    meter
+}
+
+/// Count what leaves the src pad of the element `name`. The format there is
+/// whatever negotiation picks; one not read here counts no samples.
+fn input_meter(pipeline: &gst::Pipeline, name: &str) -> Meter {
+    let meter = Meter::default();
+    let seen = Arc::clone(&meter);
+    pipeline
+        .by_name(name)
+        .and_then(|element| element.static_pad("src"))
+        .expect("a channel's capsfilter has a src pad")
+        .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let Some(gst::PadProbeData::Buffer(ref buffer)) = info.data else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let (Ok(map), Ok(mut seen)) = (buffer.map_readable(), seen.lock()) else {
+                return gst::PadProbeReturn::Ok;
+            };
+            seen.gaps += u64::from(buffer.flags().contains(gst::BufferFlags::GAP));
+            let data = map.as_slice();
+            let caps = pad.current_caps();
+            let format = caps
+                .as_ref()
+                .and_then(|caps| caps.structure(0))
+                .and_then(|s| s.get::<&str>("format").ok());
+            match format {
+                Some("S16LE") => {
+                    seen.format = "S16LE";
+                    for bytes in data.as_chunks::<2>().0 {
+                        seen.add(f64::from(i16::from_le_bytes(*bytes)) / 32768.0);
+                    }
+                }
+                Some("S32LE") => {
+                    seen.format = "S32LE";
+                    for bytes in data.as_chunks::<4>().0 {
+                        seen.add(f64::from(i32::from_le_bytes(*bytes)) / 2_147_483_648.0);
+                    }
+                }
+                Some("F32LE") => {
+                    seen.format = "F32LE";
+                    for bytes in data.as_chunks::<4>().0 {
+                        seen.add(f64::from(f32::from_le_bytes(*bytes)));
+                    }
+                }
+                Some("F64LE") => {
+                    seen.format = "F64LE";
+                    for bytes in data.as_chunks::<8>().0 {
+                        seen.add(f64::from_le_bytes(*bytes));
+                    }
+                }
+                _ => seen.format = "a format not read",
+            }
+            gst::PadProbeReturn::Ok
+        });
     meter
 }
 
@@ -194,22 +282,67 @@ fn sum_db(channels: &[usize]) -> f64 {
     10.0 * mean_square.log10()
 }
 
+/// Write what a step's last window measured. Stderr reaches the CI log of a
+/// passing test.
+fn report_step(
+    step: &str,
+    outcome: &str,
+    windows: u32,
+    window: Duration,
+    returns: &[Counts; 3],
+    expected: [&[usize]; 3],
+    inputs: &[Counts; 3],
+) {
+    use std::io::Write;
+
+    let measured = |counts: &Counts, channels: &[usize]| {
+        format!(
+            "{:.2} dB (expected {:.2}), {} samples, {} zero, {} GAP buffers",
+            counts.db(),
+            sum_db(channels),
+            counts.samples,
+            counts.zeros,
+            counts.gaps
+        )
+    };
+    let mut line = format!(
+        "mixer returns diag: step \"{step}\", {outcome}, window {windows} of {} ms",
+        window.as_millis()
+    );
+    for (index, (counts, channels)) in returns.iter().zip(expected).enumerate() {
+        line += &format!("; return {}: {}", index + 1, measured(counts, channels));
+    }
+    for (index, counts) in inputs.iter().enumerate() {
+        let channel = index + 1;
+        line += &format!(
+            "; input {channel} ({}): {}",
+            counts.format,
+            measured(counts, &[channel])
+        );
+    }
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// Wait until every return holds the sum of its channels in `expected` for two
 /// windows in a row.
-fn wait_for_sums(meters: &[Meter; 3], expected: [&[usize]; 3], step: &str) {
+fn wait_for_sums(meters: &Meters, expected: [&[usize]; 3], step: &str) {
     let deadline = Instant::now() + DEADLINE;
     let mut matched = 0;
+    let mut windows = 0;
     while matched < 2 {
-        for meter in meters {
-            *meter.lock().unwrap() = (0.0, 0);
+        let window_start = Instant::now();
+        for meter in meters.returns.iter().chain(&meters.inputs) {
+            *meter.lock().unwrap() = Counts::default();
         }
         std::thread::sleep(WINDOW);
-        let levels: Vec<(f64, u64)> = meters
+        let window = window_start.elapsed();
+        windows += 1;
+        let read = |meter: &Meter| *meter.lock().unwrap();
+        let returns = meters.returns.each_ref().map(read);
+        let inputs = meters.inputs.each_ref().map(read);
+        let levels: Vec<(f64, u64)> = returns
             .iter()
-            .map(|meter| {
-                let (squares, samples) = *meter.lock().unwrap();
-                (10.0 * (squares / samples.max(1) as f64).log10(), samples)
-            })
+            .map(|counts| (counts.db(), counts.samples))
             .collect();
         let all = levels
             .iter()
@@ -218,8 +351,25 @@ fn wait_for_sums(meters: &[Meter; 3], expected: [&[usize]; 3], step: &str) {
                 *samples > 0 && (db - sum_db(channels)).abs() < TOLERANCE_DB
             });
         matched = if all { matched + 1 } else { 0 };
+        let now = Instant::now();
+        if matched >= 2 || now >= deadline {
+            let outcome = if now < deadline {
+                "matched"
+            } else {
+                "deadline"
+            };
+            report_step(
+                step,
+                outcome,
+                windows,
+                window,
+                &returns,
+                expected,
+                &inputs,
+            );
+        }
         assert!(
-            Instant::now() < deadline,
+            now < deadline,
             "{step}: returns did not reach the expected sums {:?} dB; (dB, samples): {levels:?}",
             expected.map(sum_db)
         );
@@ -274,11 +424,18 @@ async fn each_return_holds_the_programme_without_its_own_channel() {
         thread: Some(thread),
     };
     let pipeline = started.manager.pipeline().clone();
-    let meters = [
-        meter(&pipeline, "ret1"),
-        meter(&pipeline, "ret2"),
-        meter(&pipeline, "ret3"),
-    ];
+    let meters = Meters {
+        returns: [
+            meter(&pipeline, "ret1"),
+            meter(&pipeline, "ret2"),
+            meter(&pipeline, "ret3"),
+        ],
+        inputs: [
+            input_meter(&pipeline, "caps1"),
+            input_meter(&pipeline, "caps2"),
+            input_meter(&pipeline, "caps3"),
+        ],
+    };
     // `start` changes state with no timeout of its own, and spawns tasks.
     let runtime = tokio::runtime::Handle::current();
     let started = run_bounded(move |progress| {
