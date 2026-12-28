@@ -718,9 +718,10 @@ mod tests {
         send_segment(&pad, gst::ClockTime::ZERO);
         // Set rather than pushed: a buffer still in the queue would hold the
         // GAP back, and whether it has left is up to the queue's thread.
-        track
-            .last_end_ns
-            .store(gst::ClockTime::from_seconds(2).nseconds(), Ordering::Relaxed);
+        track.last_end_ns.store(
+            gst::ClockTime::from_seconds(2).nseconds(),
+            Ordering::Relaxed,
+        );
         (pipeline, pad, track)
     }
 
