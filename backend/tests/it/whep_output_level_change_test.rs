@@ -105,7 +105,9 @@ fn whep_output_starts_and_follows_a_size_change_av1() {
     // each time on a fresh pipeline.
     for cycle in 1..=AV1_CYCLES {
         size_change("av1", "auto", None, "av1parse", false);
-        common::skip_notice(&format!("AV1 size change: cycle {cycle} of {AV1_CYCLES} passed"));
+        common::skip_notice(&format!(
+            "AV1 size change: cycle {cycle} of {AV1_CYCLES} passed"
+        ));
     }
 }
 
