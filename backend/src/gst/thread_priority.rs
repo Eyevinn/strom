@@ -675,17 +675,10 @@ impl ThreadSetup {
             let result = test_outcome::get().unwrap_or(result);
             match result {
                 Ok(()) => {
-                    if short_lived {
-                        debug!(
-                            "Set {:?} priority for streaming thread {} (element: {}, pipeline: {})",
-                            self.priority, thread_id, owner, pipeline
-                        );
-                    } else {
-                        info!(
-                            "Set {:?} priority for streaming thread {} (element: {}, pipeline: {})",
-                            self.priority, thread_id, owner, pipeline
-                        );
-                    }
+                    info!(
+                        "Set {:?} priority for streaming thread {} (element: {}, pipeline: {})",
+                        self.priority, thread_id, owner, pipeline
+                    );
                     self.state.record_success(thread_id);
                 }
                 Err(e) => {
