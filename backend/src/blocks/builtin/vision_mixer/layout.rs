@@ -293,6 +293,10 @@ pub fn compute_layout(
     swap_pvw_pgm: bool,
     mode: MultiviewLayout,
 ) -> OverlayLayout {
+    // TEMPORARY revert check: fill behaves as standard.
+    let mode = match mode {
+        MultiviewLayout::Standard | MultiviewLayout::Fill => MultiviewLayout::Standard,
+    };
     let cw = canvas_width as f64;
     let ch = canvas_height as f64;
     let scale = ch / 720.0;

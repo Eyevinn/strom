@@ -2226,7 +2226,7 @@ pub async fn get_vision_mixer_state(
         input_effects,
         master_effect,
         input_media_age_ms,
-        multiview_grid: Some(overlay.multiview_grid()),
+        multiview_grid: None,
     }))
 }
 
