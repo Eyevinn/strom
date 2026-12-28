@@ -1028,7 +1028,9 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>], pcr_on_video:
         let start = heard.frames.iter().map(|f| f.0).min().unwrap_or(0);
         let video = heard.frames.iter().map(|f| f.0 - start).collect();
         let steps = uneven(video, frame_ns(1) as i64);
-        report(format!("{case}: player output, uneven video steps {steps:?}"));
+        report(format!(
+            "{case}: player output, uneven video steps {steps:?}"
+        ));
     }
     for pair in at_player.lock().unwrap().pairs() {
         report(format!(
@@ -1134,7 +1136,7 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>], pcr_on_video:
     else {
         panic!("{case}: no video stored");
     };
-    let stored_ts: Vec<&[u8]> = segments.iter().map(|(_, ts)| ts.as_slice()).collect();
+    let stored_ts: Vec<&[u8]> = segments.iter().map(|(_, ts)| &ts[..]).collect();
     let mut faults = video_timeline_faults(
         &pes_times([source_ts.as_slice()], VIDEO_PID, base),
         &pes_times(stored_ts.iter().copied(), VIDEO_PID, stored_base),
