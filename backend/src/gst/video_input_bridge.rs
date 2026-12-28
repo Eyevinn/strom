@@ -532,7 +532,7 @@ fn build_adapters(plan: &Plan, name_prefix: &str) -> Result<Vec<gst::Element>, S
                 .build()
                 .map_err(|e| format!("capsfilter could not be created: {}", e))?,
         );
-    } else if !adapters.is_empty() && plan.memory.last() != Some(&Adapter::SystemMemoryPin) {
+    } else if !adapters.is_empty() {
         // A download alone does not leave the GPU: `gldownload` passes GL
         // memory through to a peer that advertises it, and `cudadownload` can
         // output GL memory, and whepserversink advertises GL memory. Pin the

@@ -269,12 +269,6 @@ fn decide_with(
             }
             Ok(adapters)
         }
-        Consumer::ScaleConvert(output) if is_dmabuf_video(producer) => {
-            let uploaded = dmabuf_upload(producer, &available, templates)?;
-            let mut adapters = vec![Adapter::GlUpload];
-            adapters.extend(scale_convert(&uploaded, output, available, templates)?);
-            Ok(adapters)
-        }
         Consumer::ScaleConvert(output) => scale_convert(producer, output, available, templates),
         Consumer::SystemMemory => {
             if offers_only(producer, GL_MEMORY_FEATURE) {
@@ -282,17 +276,6 @@ fn decide_with(
             }
             if let Some(download) = device_download(producer) {
                 return require(download, available);
-            }
-            if offers_only(producer, DMABUF_MEMORY_FEATURE) {
-                let uploaded = dmabuf_upload(producer, &available, templates)?;
-                let mut adapters = vec![Adapter::GlUpload];
-                adapters.extend(pinned_download(
-                    Adapter::GlDownload,
-                    &uploaded,
-                    available,
-                    templates,
-                )?);
-                return Ok(adapters);
             }
             if let Some(media) = offers_no_raw_video(producer) {
                 return Err(Refusal::NotRawVideo { media });
@@ -417,34 +400,6 @@ fn scale_convert(
         Adapter::SystemMemoryPin,
         Adapter::VideoConvert,
     ])
-}
-
-/// True when the first structure of `caps` is raw video in DMABuf.
-fn is_dmabuf_video(caps: &gst::CapsRef) -> bool {
-    caps.structure(0)
-        .is_some_and(|structure| structure.name() == "video/x-raw")
-        && caps
-            .features(0)
-            .is_some_and(|features| features.contains(DMABUF_MEMORY_FEATURE))
-}
-
-/// The GL memory caps `glupload` makes of DMABuf `producer`, when it is
-/// installed and its sink template takes them. The template is the GStreamer
-/// version gate: `format=DMA_DRM` is taken from 1.24.
-fn dmabuf_upload(
-    producer: &gst::CapsRef,
-    available: impl Fn(&str) -> bool,
-    templates: SinkTemplates<'_>,
-) -> Result<gst::Caps, Refusal> {
-    require(Adapter::GlUpload, available)?;
-    if !templates(Adapter::GlUpload).is_some_and(|sink| producer.can_intersect(&sink)) {
-        return Err(Refusal::UnsupportedMemory {
-            feature: DMABUF_MEMORY_FEATURE.to_string(),
-        });
-    }
-    Ok(gst::Caps::builder("video/x-raw")
-        .features([GL_MEMORY_FEATURE])
-        .build())
 }
 
 /// `download`, pinned to system memory, when its element is installed and
