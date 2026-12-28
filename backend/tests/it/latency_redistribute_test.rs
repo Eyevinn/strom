@@ -17,8 +17,6 @@ use crate::common;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use strom::events::EventBroadcaster;
 use strom_types::{Flow, PropertyValue as PV, StromEvent};
@@ -41,9 +39,15 @@ const REQUIRED: &[&str] = &[
 const SETTLE: Duration = Duration::from_secs(3);
 /// How long drops are counted for.
 const WINDOW: Duration = Duration::from_secs(5);
-/// Consecutive windows measured on one running flow. macOS takes several, so
-/// that one CI run gives several samples for its bound (#1784).
-const WINDOWS: usize = if cfg!(target_os = "macos") { 5 } else { 1 };
+/// Most buffers that may be dropped to QoS in [`WINDOW`].
+///
+/// Without latency redistribution about 11 buffers a second are dropped on the
+/// video capsfilter; a loaded runner may drop a frame or two for real. The
+/// virtual macOS runner wakes timed waits late (#1249) and drops frames with
+/// redistribution too, so it has its own bound (#1784). Measured per window on
+/// `Build (macOS)` (job 161547841068): 28 to 38 with redistribution, 86 to 99
+/// with the pipeline's `do-latency` signal swallowed.
+const MAX_DROPS: u64 = if cfg!(target_os = "macos") { 60 } else { 5 };
 
 fn elem(id: &str, ty: &str, props: Vec<(&str, PV)>) -> strom_types::Element {
     strom_types::Element {
@@ -137,13 +141,9 @@ fn issue_flow(port: u16) -> Flow {
     flow
 }
 
-/// Run the issue's flow and return the QoS drops per element for each of the
-/// [`WINDOWS`] windows after [`SETTLE`], printing one line per window.
-///
-/// With `redistribute` false, the pipeline's `do-latency` signal is taken over
-/// once `start()` has returned, so the bus handler's latency recalculation does
-/// nothing. That stands in for the handler before #1183 without changing it.
-async fn measure_qos_drops(redistribute: bool) -> Vec<HashMap<String, u64>> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
+async fn a_live_flow_into_srt_output_drops_no_frames_to_qos() {
     gst::init().unwrap();
     let missing: Vec<_> = REQUIRED
         .iter()
@@ -166,35 +166,21 @@ async fn measure_qos_drops(redistribute: bool) -> Vec<HashMap<String, u64>> {
     // The bus watch is a glib signal watch, so it only dispatches while a
     // main loop runs. The real app has one; a test does not.
     let main_loop = gst::glib::MainLoop::new(None, false);
-    let run_main_loop = || {
+    let main_loop_thread = {
         let ml = main_loop.clone();
         std::thread::spawn(move || ml.run())
     };
-    // Without redistribution the loop starts only once `do-latency` is taken
-    // over, so that no LATENCY message is handled before that.
-    let early_main_loop_thread = redistribute.then(run_main_loop);
 
     let events = EventBroadcaster::with_capacity(4096);
     let mut event_rx = events.subscribe();
     let mut manager = common::manager::build_with(&issue_flow(port), events, std::env::temp_dir())
         .expect("build pipeline");
     manager.start().expect("start pipeline");
-    let swallowed = Arc::new(AtomicU64::new(0));
-    if !redistribute {
-        let swallowed = swallowed.clone();
-        // The first handler's return value ends the emission, so GstBin's own
-        // latency distribution does not run.
-        manager.pipeline().connect("do-latency", false, move |_| {
-            swallowed.fetch_add(1, Ordering::Relaxed);
-            Some(true.to_value())
-        });
-    }
-    let main_loop_thread = early_main_loop_thread.unwrap_or_else(run_main_loop);
 
     let start = Instant::now();
-    let mut windows: Vec<HashMap<String, u64>> = vec![HashMap::new(); WINDOWS];
+    let mut drops: HashMap<String, u64> = HashMap::new();
     let mut errors = Vec::new();
-    let _ = tokio::time::timeout(SETTLE + WINDOW * WINDOWS as u32, async {
+    let _ = tokio::time::timeout(SETTLE + WINDOW, async {
         loop {
             match event_rx.recv().await {
                 Ok(StromEvent::QoSStats {
@@ -202,9 +188,7 @@ async fn measure_qos_drops(redistribute: bool) -> Vec<HashMap<String, u64>> {
                     event_count,
                     ..
                 }) if start.elapsed() >= SETTLE => {
-                    let index = (start.elapsed() - SETTLE).as_millis() / WINDOW.as_millis();
-                    let index = (index as usize).min(windows.len() - 1);
-                    *windows[index].entry(element_name).or_default() += event_count;
+                    *drops.entry(element_name).or_default() += event_count;
                 }
                 Ok(StromEvent::PipelineError { error, source, .. }) => {
                     errors.push(format!("{error} (from {source:?})"))
@@ -222,56 +206,18 @@ async fn measure_qos_drops(redistribute: bool) -> Vec<HashMap<String, u64>> {
     main_loop_thread.join().unwrap();
     let _ = receiver.set_state(gst::State::Null);
 
-    let path = if redistribute {
-        "fixed".to_string()
-    } else {
-        format!(
-            "unfixed swallowed_do_latency={}",
-            swallowed.load(Ordering::Relaxed)
-        )
-    };
-    // Printed before any assertion, past libtest's capture, so the CI log has
-    // the counts whether the test passes or fails.
-    for (index, drops) in windows.iter().enumerate() {
-        let total: u64 = drops.values().sum();
-        let mut per_element: Vec<_> = drops.iter().collect();
-        per_element.sort();
-        common::skip_notice(&format!(
-            "latency_redistribute qos drops: total={total} window_ms={} \
-             per_element={per_element:?} window={}/{WINDOWS} path={path}",
-            WINDOW.as_millis(),
-            index + 1
-        ));
-    }
+    let total: u64 = drops.values().sum();
+    // Printed past libtest's capture, so that the CI log of a passing run shows
+    // how far the count was from the bound.
+    common::skip_notice(&format!(
+        "latency_redistribute qos drops: total={total} max={MAX_DROPS}"
+    ));
 
     assert!(errors.is_empty(), "the flow failed: {errors:?}");
-    windows
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(srt)]
-async fn a_live_flow_into_srt_output_drops_no_frames_to_qos() {
-    let windows = measure_qos_drops(true).await;
-
-    // Only the first window is asserted; later ones are samples for #1784.
-    let drops = &windows[0];
-    let total: u64 = drops.values().sum();
-    // About 11 drops a second on the video capsfilter alone when latency is
-    // not redistributed. A loaded runner may drop a frame or two for real.
-    // The macOS runner wakes timed waits late (#1249); its bound will be set
-    // from the counts measured on `Build (macOS)`, under #1784.
     assert!(
-        total <= 5,
+        total <= MAX_DROPS,
         "{total} buffers dropped to QoS in {WINDOW:?} of steady state: {drops:?}. \
          The flow's bus handler has to recalculate the pipeline latency when an \
          element posts a LATENCY message."
     );
-}
-
-/// Measurement only, asserts nothing about the drops: the counts without
-/// latency redistribution, which a macOS bound has to stay below (#1784).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial(srt)]
-async fn measure_qos_drops_without_latency_redistribution() {
-    measure_qos_drops(false).await;
 }
