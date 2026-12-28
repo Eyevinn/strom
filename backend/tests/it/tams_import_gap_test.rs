@@ -33,7 +33,7 @@ use gstreamer::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
@@ -870,6 +870,48 @@ fn video_timeline_faults(file: &[i64], stored: &[i64]) -> Vec<String> {
     faults
 }
 
+/// CPU seconds of this process so far, user and system, from `/proc` (Linux).
+fn process_cpu_seconds() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // utime and stime are the 12th and 13th field after the name, in ticks of
+    // which there are 100 a second.
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace().skip(11);
+    let user: u64 = fields.next()?.parse().ok()?;
+    let system: u64 = fields.next()?.parse().ok()?;
+    Some((user + system) as f64 / 100.0)
+}
+
+/// The `/proc` directory of the thread on which the player's `tsdemux` reads
+/// its source (Linux).
+fn demux_thread(player: &MediaPlayerState) -> Option<PathBuf> {
+    let demux = player
+        .internal_pipeline
+        .read()
+        .ok()?
+        .as_ref()?
+        .iterate_recurse()
+        .into_iter()
+        .flatten()
+        .find(|e| e.factory().is_some_and(|f| f.name() == "tsdemux"))?;
+    // A thread's name is its task's, cut to 15 bytes.
+    let name: String = format!("{}:sink", demux.name()).chars().take(15).collect();
+    std::fs::read_dir("/proc/self/task")
+        .ok()?
+        .flatten()
+        .map(|task| task.path())
+        .find(|task| {
+            std::fs::read_to_string(task.join("comm")).is_ok_and(|comm| comm.trim_end() == name)
+        })
+}
+
+/// CPU milliseconds so far of the thread at `task`.
+fn thread_cpu_ms(task: &Path) -> Option<f64> {
+    let schedstat = std::fs::read_to_string(task.join("schedstat")).ok()?;
+    let ns: u64 = schedstat.split_whitespace().next()?.parse().ok()?;
+    Some(ns as f64 / 1e6)
+}
+
 /// Import a file with the video frames in `gaps` left out and compare the
 /// stored segments with the file.
 fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>], pcr_on_video: bool) {
@@ -944,13 +986,21 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>], pcr_on_video:
     let uri = gst::glib::filename_to_uri(&source, None)
         .unwrap()
         .to_string();
+    let cpu_before = process_cpu_seconds();
     player.set_playlist(vec![uri]);
     player.goto(0).expect("goto failed");
 
+    // What the player says about itself while it imports.
+    let (mut duration, mut position) = (None, None);
+    let (mut demux, mut demux_cpu) = (None, None);
     // Offline reports the end of the write; live only the end of stream.
     let deadline = Instant::now() + DEADLINE;
     loop {
         assert!(Instant::now() < deadline, "{case}: the import did not end");
+        duration = player.duration().or(duration);
+        position = player.position().max(position);
+        demux = demux.or_else(|| demux_thread(&player));
+        demux_cpu = demux.as_deref().and_then(thread_cpu_ms).or(demux_cpu);
         match events.try_recv() {
             Ok(StromEvent::PipelineEos { flow_id: f }) if f == flow_id && !offline => break,
             Ok(StromEvent::TamsWriteFinished {
@@ -971,6 +1021,19 @@ fn import(progress: &Progress, offline: bool, gaps: &[Range<u64>], pcr_on_video:
             Err(TryRecvError::Closed) => panic!("{case}: event channel closed"),
         }
     }
+
+    report(format!(
+        "{case}: during the import: duration {:?} ms, last position {:?} ms",
+        duration.map(|ns| ns / 1_000_000),
+        position.map(|ns| ns / 1_000_000)
+    ));
+    let cpu = process_cpu_seconds()
+        .zip(cpu_before)
+        .map(|(after, before)| after - before);
+    report(format!(
+        "{case}: CPU over the import: process {cpu:?} s (with the tests beside it), \
+         demuxer thread {demux_cpu:?} ms"
+    ));
 
     progress.at("stopping the flow");
     runtime.block_on(async {
