@@ -14,6 +14,8 @@
 //! - Monitor bus that follows Main when no PFL/AFL is engaged and switches
 //!   to the solo mix as soon as any channel/aux/group toggles PFL or AFL
 //! - Main stereo bus with compressor, EQ, limiter, and master fader
+//! - N-1 returns: an output per opted-in channel with the programme channels
+//!   summed without it (see `returns.rs`)
 //! - Per-channel and bus metering. Convention: channel (input) meters are
 //!   tapped pre-fader; bus (output) meters are tapped post-master.
 //!
@@ -71,6 +73,8 @@ mod elements;
 pub(crate) use elements::make_audiomixer;
 mod metering;
 mod properties;
+mod returns;
+pub(crate) use returns::ReturnTaps;
 #[cfg(test)]
 mod tests;
 

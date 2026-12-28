@@ -288,6 +288,8 @@ pub struct PipelineManager {
     /// audio `volume` elements. Eliminates zipper noise on fader drags and
     /// click artifacts on mute toggles.
     volume_ramps: crate::gst::volume_ramp::VolumeRampManager,
+    /// Audio mixer return taps, which follow several routing gates each.
+    return_taps: crate::blocks::builtin::mixer::ReturnTaps,
     /// Set when `stop()` gave up on `set_state(Null)`. The abandoned thread
     /// still holds the pipeline's state lock, so `Drop` must not try again.
     null_state_wedged: bool,
