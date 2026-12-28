@@ -26,15 +26,24 @@ fn is_progressive(caps: Option<&gst::CapsRef>) -> bool {
 /// Whether the caps a video decoder works from say the stream is progressive.
 ///
 /// Raw caps, which the pad has once the decoder has chosen, follow
-/// [`is_progressive`]. Encoded caps must say so: `h264parse` never writes
+/// [`is_progressive`], as do encoded caps that state `interlace-mode`. VP8,
+/// VP9 and AV1 have no interlaced coding, so their caps need not say anything
+/// (#2005). Other encoded caps must say so: `h264parse` never writes
 /// `interlace-mode`, it writes `coded-picture-structure=frame` or `field`, so
-/// there a missing `interlace-mode` says nothing (#1971).
+/// there a missing `interlace-mode` says nothing (#1971). `h265parse` writes
+/// neither, so HEVC is not taken for progressive.
 fn decoder_stream_is_progressive(caps: Option<&gst::CapsRef>) -> bool {
     let Some(structure) = caps.and_then(|c| c.structure(0)) else {
         return false;
     };
     if structure.name() == "video/x-raw" || structure.has_field("interlace-mode") {
         return is_progressive(caps);
+    }
+    if matches!(
+        structure.name().as_str(),
+        "video/x-vp8" | "video/x-vp9" | "video/x-av1"
+    ) {
+        return true;
     }
     matches!(
         structure.get::<&str>("coded-picture-structure"),
@@ -537,16 +546,12 @@ mod tests {
         true
     }
 
-    /// The caps `h264parse` gives a decoder for what `x264enc` makes of
-    /// `source`, after MPEG-TS. Linked directly to the encoder, `h264parse`
-    /// keeps the `interlace-mode` the encoder set, which an MPEG-TS input does
-    /// not have (#1971).
-    fn parsed_h264_caps(source: &str) -> gst::Caps {
+    /// The caps at the end of `chain`, fed 30 frames of raw progressive video.
+    fn caps_after(chain: &str) -> gst::Caps {
         let pipeline = gst::parse::launch(&format!(
             "videotestsrc num-buffers=30 ! video/x-raw,format=I420,width=320,height=240 \
-             ! {} ! video/x-h264,stream-format=byte-stream ! mpegtsmux ! tsdemux \
-             ! h264parse ! fakesink name=sink",
-            source
+             ! {} ! fakesink name=sink",
+            chain
         ))
         .unwrap()
         .downcast::<gst::Pipeline>()
@@ -567,10 +572,21 @@ mod tests {
                 Some(gst::MessageView::Eos(_))
             ),
             "no EOS from {}: {:?}",
-            source,
+            chain,
             message
         );
-        caps.expect("h264parse set no caps")
+        caps.unwrap_or_else(|| panic!("no caps after {}", chain))
+    }
+
+    /// The caps `h264parse` gives a decoder for what `x264enc` makes of
+    /// `source`, after MPEG-TS. Linked directly to the encoder, `h264parse`
+    /// keeps the `interlace-mode` the encoder set, which an MPEG-TS input does
+    /// not have (#1971).
+    fn parsed_h264_caps(source: &str) -> gst::Caps {
+        caps_after(&format!(
+            "{} ! video/x-h264,stream-format=byte-stream ! mpegtsmux ! tsdemux ! h264parse",
+            source
+        ))
     }
 
     /// Whether a video decoder fed `stream_caps` has its caps query forwarded,
@@ -644,6 +660,87 @@ mod tests {
         assert_eq!(forwarded(&decoder, &caps), (true, 1), "{}", caps);
     }
 
+    /// `caps` are named `name`, say nothing about interlacing, and a decoder
+    /// fed them has its caps query forwarded.
+    fn assert_silent_caps_are_forwarded(name: &str, caps: &gst::Caps) {
+        let structure = caps.structure(0).unwrap();
+        assert_eq!(structure.name().as_str(), name, "{}", caps);
+        assert!(!structure.has_field("interlace-mode"), "{}", caps);
+        assert!(!structure.has_field("coded-picture-structure"), "{}", caps);
+        let decoder = gst::ElementFactory::find("avdec_h264").unwrap();
+        assert_eq!(forwarded(&decoder, caps), (true, 1), "{}", caps);
+    }
+
+    /// The WHIP Input path: no parser, the depayloader makes the caps (#2005).
+    #[test]
+    fn a_vp8_stream_from_the_depayloader_is_forwarded() {
+        if !require_elements(&[
+            "videotestsrc",
+            "vp8enc",
+            "rtpvp8pay",
+            "rtpvp8depay",
+            "avdec_h264",
+        ]) {
+            return;
+        }
+        let caps = caps_after("vp8enc deadline=1 ! rtpvp8pay ! rtpvp8depay");
+        assert_silent_caps_are_forwarded("video/x-vp8", &caps);
+    }
+
+    #[test]
+    fn a_vp9_stream_from_vp9parse_is_forwarded() {
+        if !require_elements(&["videotestsrc", "vp9enc", "vp9parse", "avdec_h264"]) {
+            return;
+        }
+        let caps = caps_after("vp9enc deadline=1 ! vp9parse");
+        assert_silent_caps_are_forwarded("video/x-vp9", &caps);
+    }
+
+    #[test]
+    fn an_av1_stream_from_av1parse_is_forwarded() {
+        gst::init().unwrap();
+        // Either software AV1 encoder will do.
+        let (encoder, launch) = if gst::ElementFactory::find("svtav1enc").is_some() {
+            ("svtav1enc", "svtav1enc")
+        } else {
+            ("av1enc", "av1enc cpu-used=8")
+        };
+        if !require_elements(&["videotestsrc", encoder, "av1parse", "avdec_h264"]) {
+            return;
+        }
+        let caps = caps_after(&format!("{} ! av1parse", launch));
+        assert_silent_caps_are_forwarded("video/x-av1", &caps);
+    }
+
+    /// HEVC can be interlaced, and `h265parse` puts nothing in the caps that
+    /// tells the two apart: it takes a stream without a `pic_struct` SEI for
+    /// progressive (`gsth265parse.c`) without saying so. CI has no interlaced
+    /// HEVC source (`x265enc` has no interlaced mode), so HEVC is not forwarded
+    /// (#2005).
+    #[test]
+    fn a_progressive_stream_from_h265parse_is_not_forwarded() {
+        if !require_elements(&[
+            "videotestsrc",
+            "x265enc",
+            "mpegtsmux",
+            "tsdemux",
+            "h265parse",
+            "avdec_h264",
+        ]) {
+            return;
+        }
+        let decoder = gst::ElementFactory::find("avdec_h264").unwrap();
+        let caps = caps_after(
+            "x265enc ! video/x-h265,stream-format=byte-stream ! mpegtsmux ! tsdemux ! h265parse",
+        );
+        let structure = caps.structure(0).unwrap();
+        assert_eq!(structure.name().as_str(), "video/x-h265", "{}", caps);
+        assert!(!structure.has_field("interlace-mode"), "{}", caps);
+        assert!(!structure.has_field("coded-picture-structure"), "{}", caps);
+
+        assert_eq!(forwarded(&decoder, &caps), (false, 0), "{}", caps);
+    }
+
     #[test]
     fn encoded_caps_must_say_progressive_and_raw_caps_need_not() {
         if !require_elements(&["avdec_h264"]) {
@@ -658,6 +755,13 @@ mod tests {
                 "video/x-h264, interlace-mode=mixed, coded-picture-structure=frame",
                 false,
             ),
+            // The same for the codecs that need not say anything.
+            ("video/x-vp8, interlace-mode=interleaved", false),
+            ("video/x-vp8, interlace-mode=mixed", false),
+            ("video/x-vp9, interlace-mode=interleaved", false),
+            ("video/x-vp9, interlace-mode=mixed", false),
+            ("video/x-av1, interlace-mode=interleaved", false),
+            ("video/x-av1, interlace-mode=mixed", false),
             // The decoder's output, when it asks again after choosing.
             ("video/x-raw, format=NV12", true),
         ] {
