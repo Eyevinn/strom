@@ -532,7 +532,7 @@ fn build_adapters(plan: &Plan, name_prefix: &str) -> Result<Vec<gst::Element>, S
                 .build()
                 .map_err(|e| format!("capsfilter could not be created: {}", e))?,
         );
-    } else if !adapters.is_empty() {
+    } else if !adapters.is_empty() && plan.memory.last() != Some(&Adapter::SystemMemoryPin) {
         // A download alone does not leave the GPU: `gldownload` passes GL
         // memory through to a peer that advertises it, and `cudadownload` can
         // output GL memory, and whepserversink advertises GL memory. Pin the
@@ -899,9 +899,11 @@ mod tests {
     }
 
     /// Memory nothing here can download, refused by the sink, is a refusal.
+    /// DMABuf is not listed: whether `glupload` takes it depends on the
+    /// GStreamer version and platform (see the `video_adapt` tests).
     #[test]
     fn other_memory_the_sink_refuses_is_a_refusal() {
-        for feature in ["memory:NVMM", "memory:VAMemory", "memory:DMABuf"] {
+        for feature in ["memory:NVMM", "memory:VAMemory"] {
             assert_eq!(
                 plan(
                     &caps(&format!("video/x-raw({}), format=NV12", feature)),
@@ -1033,6 +1035,34 @@ mod tests {
         assert_eq!(factories(&adapters), ["gldownload", "capsfilter"]);
         let pin = adapters[1].property::<gst::Caps>("caps");
         assert_eq!(pin, gst::Caps::new_empty_simple("video/x-raw"));
+    }
+
+    /// The DMABuf chain ends in its own system-memory pin: a second one would
+    /// have the same element name.
+    #[test]
+    fn a_chain_that_is_already_pinned_gets_no_second_pin() {
+        let _ = gst::init();
+        if !video_adapt::factory_available("glupload")
+            || !video_adapt::factory_available("gldownload")
+        {
+            return;
+        }
+        let adapters = build_adapters(
+            &Plan {
+                memory: vec![
+                    Adapter::GlUpload,
+                    Adapter::GlDownload,
+                    Adapter::SystemMemoryPin,
+                ],
+                convert: None,
+            },
+            "video_queue",
+        )
+        .expect("adapters");
+        assert_eq!(
+            factories(&adapters),
+            ["glupload", "gldownload", "capsfilter"]
+        );
     }
 
     /// The download has to come first: the converter takes system memory.
