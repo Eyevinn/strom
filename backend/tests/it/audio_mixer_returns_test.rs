@@ -19,6 +19,7 @@ use crate::common::bounded::run_bounded;
 use crate::vision_mixer_input_format::{elem, link};
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -371,15 +372,20 @@ fn wait_for_sums(meters: &Meters, expected: [&[usize]; 3], step: &str) {
 /// Write the block property `name` on the running flow, on the element the
 /// block definition maps it to.
 fn set(manager: &PipelineManager, name: &str, on: bool) {
+    write_property(manager, name, PV::Bool(on));
+}
+
+/// `set` for any value. A `bool_to_volume` property takes a `Bool`.
+fn write_property(manager: &PipelineManager, name: &str, value: PV) {
     let definition = strom::blocks::builtin::mixer::get_blocks().remove(0);
     let property = definition
         .exposed_properties
         .iter()
         .find(|p| p.name == name)
         .unwrap_or_else(|| panic!("the mixer has no property {name}"));
-    let value = match property.mapping.transform.as_deref() {
-        Some("bool_to_volume") => PV::Float(if on { 1.0 } else { 0.0 }),
-        _ => PV::Bool(on),
+    let value = match (property.mapping.transform.as_deref(), value) {
+        (Some("bool_to_volume"), PV::Bool(on)) => PV::Float(if on { 1.0 } else { 0.0 }),
+        (_, value) => value,
     };
     manager
         .update_element_property(
@@ -485,6 +491,246 @@ async fn each_return_holds_the_programme_without_its_own_channel() {
 
     set(manager, "ch3_mute", true);
     wait_for_sums(&meters, [&[2], &[1], &[1, 2]], "channel 3 muted");
+}
+
+/// Tones for the step measurement: low frequencies, so that a tone itself
+/// changes its slope very little, and most of the level on channel 3, which is
+/// the one switched. Their peaks add up to 0.65, below the -3 dB (0.708)
+/// limiter on Main and the returns, so limiting hides no level change.
+const STEP_TONES: [(f64, f64); 3] = [(0.05, 300.0), (0.25, 200.0), (0.35, 100.0)];
+
+/// The largest second difference that is not a step. The tones give less than
+/// 0.0005, and the corner of a 20 ms ramp of the loudest one about 0.0004.
+const MAX_SECOND_DIFFERENCE: f32 = 0.01;
+
+/// The left channel of everything a consumer got, and where in it the buffers
+/// flagged `GAP` are.
+type Recorded = (Vec<f32>, Vec<Range<usize>>);
+type Recording = Arc<Mutex<Recorded>>;
+
+fn record(pipeline: &gst::Pipeline, name: &str) -> Recording {
+    let recording = Recording::default();
+    let seen = Arc::clone(&recording);
+    pipeline
+        .by_name(name)
+        .and_then(|element| element.downcast::<gstreamer_app::AppSink>().ok())
+        .expect("a consumer is an appsink")
+        .set_callbacks(
+            gstreamer_app::AppSinkCallbacks::builder()
+                .new_sample(move |sink| {
+                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    let format = sample
+                        .caps()
+                        .and_then(|caps| caps.structure(0))
+                        .and_then(|s| s.get::<String>("format").ok());
+                    if format.as_deref() != Some("F32LE") {
+                        return Err(gst::FlowError::NotNegotiated);
+                    }
+                    let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
+                    let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+                    let mut seen = seen.lock().unwrap();
+                    let (samples, gaps) = &mut *seen;
+                    let start = samples.len();
+                    for frame in map.as_slice().as_chunks::<8>().0 {
+                        samples.push(f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]));
+                    }
+                    if buffer.flags().contains(gst::BufferFlags::GAP) {
+                        gaps.push(start..samples.len());
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+    recording
+}
+
+fn largest_second_difference(samples: &[f32]) -> f32 {
+    samples
+        .windows(3)
+        .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+        .fold(0.0, f32::max)
+}
+
+fn rms_db(samples: &[f32]) -> f32 {
+    let squares: f32 = samples.iter().map(|s| s * s).sum();
+    10.0 * (squares / samples.len().max(1) as f32).log10()
+}
+
+/// The consumers a step measurement records, in the order of its results.
+const OUTPUTS: [&str; 2] = ["Main", "return 1"];
+
+/// Write what the two level windows of one write hold in each of `OUTPUTS`,
+/// counted as `Meter` counts, on the recorded left channel.
+fn report_write(name: &str, value: &PV, offset: Duration, recorded: &[Recorded; 2]) {
+    use std::io::Write;
+
+    let mut line = format!(
+        "mixer returns step diag: {name} {value:?}, offset {} us",
+        offset.as_micros()
+    );
+    for (output, (samples, gaps)) in OUTPUTS.iter().zip(recorded) {
+        let measured = |window: Range<usize>| {
+            let mut counts = Counts::default();
+            for sample in &samples[window.clone()] {
+                counts.add(f64::from(*sample));
+            }
+            counts.gaps = gaps
+                .iter()
+                .filter(|gap| gap.start < window.end && window.start < gap.end)
+                .count() as u64;
+            format!(
+                "{:.2} dB, {} samples, {} zero, {} GAP buffers",
+                counts.db(),
+                counts.samples,
+                counts.zeros,
+                counts.gaps
+            )
+        };
+        let length = samples.len();
+        line += &format!(
+            "; {output}: before {}; after {}",
+            measured(0..length.min(9600)),
+            measured(length.saturating_sub(9600)..length)
+        );
+    }
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// Start a fresh flow, make `writes` on it and return, for each write, the
+/// largest second difference in each of `OUTPUTS`. Each write must change the
+/// level in Main, and in return 1 too if `in_return`.
+fn steps_of_writes(writes: &[(&str, PV)], in_return: bool, offset: Duration) -> Vec<[f32; 2]> {
+    let mut flow = returns_flow();
+    for (index, (amplitude, frequency)) in STEP_TONES.iter().enumerate() {
+        let id = format!("tone{}", index + 1);
+        let tone = flow
+            .elements
+            .iter_mut()
+            .find(|e| e.id == id)
+            .expect("a tone");
+        tone.properties
+            .insert("volume".to_string(), PV::Float(*amplitude));
+        tone.properties
+            .insert("freq".to_string(), PV::Float(*frequency));
+    }
+    flow.blocks[0]
+        .properties
+        .insert("group1_fader".to_string(), PV::Float(1.0));
+    flow.elements.push(elem(
+        "main",
+        "appsink",
+        vec![("sync", PV::Bool(false)), ("async", PV::Bool(false))],
+    ));
+    link(&mut flow, "mix:main_out", "main:sink");
+
+    let main_loop = gst::glib::MainLoop::new(None, false);
+    let thread = {
+        let ml = main_loop.clone();
+        std::thread::spawn(move || ml.run())
+    };
+    let manager = common::manager::build_with(
+        &flow,
+        EventBroadcaster::with_capacity(4096),
+        std::env::temp_dir(),
+    )
+    .expect("build the flow with returns");
+    let mut started = Started {
+        manager,
+        main_loop,
+        thread: Some(thread),
+    };
+    let pipeline = started.manager.pipeline().clone();
+    let recordings = [record(&pipeline, "main"), record(&pipeline, "ret1")];
+    let runtime = tokio::runtime::Handle::current();
+    let started = run_bounded(move |progress| {
+        let _runtime = runtime.enter();
+        progress.at("start the flow");
+        started.manager.start().expect("start the flow");
+        started
+    });
+
+    std::thread::sleep(Duration::from_secs(1) + offset);
+    writes
+        .iter()
+        .map(|(name, value)| {
+            for recording in &recordings {
+                let (samples, gaps) = &mut *recording.lock().unwrap();
+                samples.clear();
+                gaps.clear();
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            write_property(&started.manager, name, value.clone());
+            std::thread::sleep(Duration::from_millis(500));
+            let recorded = recordings
+                .each_ref()
+                .map(|recording| recording.lock().unwrap().clone());
+            // Before the assertions, so that a failing run shows the line.
+            report_write(name, value, offset, &recorded);
+            let mut largest = [0.0_f32; 2];
+            for (index, (samples, _)) in recorded.into_iter().enumerate() {
+                let output = OUTPUTS[index];
+                assert!(samples.len() > 24_000, "{name}, {output}: too short");
+                // A write that did nothing would show no step either. A group
+                // control does not reach a return, so only Main changes then.
+                if index == 0 || in_return {
+                    let before = rms_db(&samples[..9600]);
+                    let after = rms_db(&samples[samples.len() - 9600..]);
+                    assert!(
+                        (before - after).abs() > 0.5,
+                        "{name}, {output}: level did not change, {before:.2} to {after:.2} dB"
+                    );
+                }
+                largest[index] = largest_second_difference(&samples);
+            }
+            largest
+        })
+        .collect()
+}
+
+/// The first live change of a gate or fader after a start makes no step in
+/// Main or in a return (#1993), and neither does any mute or unmute of a group
+/// (#2015). A step's size depends on the phase of the tone when it lands, and
+/// on how far behind the mixer is then, so each change is made on several fresh
+/// flows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_change_after_a_start_makes_no_step() {
+    use std::io::Write;
+
+    gst::init().unwrap();
+    common::init_static_plugins();
+    if !common::plugins_available(ELEMENTS) {
+        return;
+    }
+    let mute = |on| ("group1_mute", PV::Bool(on));
+    // Each case: the writes, whether they reach return 1, and on how many
+    // flows they are made.
+    let cases = [
+        (vec![("ch3_to_main", PV::Bool(false))], true, 4_u32),
+        (vec![("ch3_fader", PV::Float(0.25))], true, 4),
+        (
+            [true, false, true, false, true, false].map(mute).to_vec(),
+            false,
+            8,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (writes, in_return, runs) in cases {
+        for run in 0..runs {
+            let offset = Duration::from_micros(2700) * run;
+            let steps = steps_of_writes(&writes, in_return, offset);
+            for (index, ((name, _), [main, ret])) in writes.iter().zip(steps).enumerate() {
+                let line = format!(
+                    "first ramp: run {run}, write {index} {name}: \
+                     second difference Main {main:.4}, return 1 {ret:.4}"
+                );
+                let _ = writeln!(std::io::stderr(), "{line}");
+                if main.max(ret) > MAX_SECOND_DIFFERENCE {
+                    failures.push(line);
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "steps: {failures:#?}");
 }
 
 /// A mixer with no return configured has the elements it had before returns

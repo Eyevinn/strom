@@ -44,10 +44,10 @@ on:
 # builds macOS/Windows twice at once (a label run used to be left running on
 # the old commit next to the push run). On main a running build is left to
 # finish, and only the newest waiting push is kept. A push to main runs the
-# Linux jobs only (about 11 minutes), so that wait is short; macOS and Windows
-# run in the nightly run, which has a group of its own so a 45-minute run never
-# holds a merge's Linux gate back. Any other label gets a group of its own,
-# cancels nothing, and its run skips every job.
+# Linux jobs only, the slowest of which are the two Check (Linux) test jobs;
+# macOS and Windows run in the nightly run, which has a group of its own so
+# their long runs never hold a merge's Linux gate back. Any other label gets a
+# group of its own, cancels nothing, and its run skips every job.
 concurrency:
   group: ci-${{ github.ref }}${{ (github.event.action == 'labeled' && !startsWith(github.event.label.name, 'ci:')) && format('-unrelated-label-{0}', github.run_id) || (github.event_name == 'schedule' && '-nightly' || '') }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -388,7 +388,13 @@ jobs:
       - name: Load cefsrc through the entrypoint
         run: docker run --rm strom-full:ci gst-inspect-1.0 cefsrc > /dev/null
 
-  # Tests on Linux (fmt and clippy run in clippy-linux)
+  # Tests on Linux (fmt and clippy run in clippy-linux), in two parallel jobs
+  # because one after the other they took most of 40 minutes (#1969):
+  #   check-linux              the `it` binary, the longest single target;
+  #   check-linux-own-process  everything else: lib, bins, doctests, every
+  #                            other [[test]] target, strom-types, frontend.
+  # The two benches run only nightly and on demand, in the second job.
+  # A change to one job's setup belongs in the other too.
   check-linux:
     name: Check (Linux)
     # See preflight for the label condition. `github.event.action` is unset
@@ -439,13 +445,12 @@ jobs:
         uses: ./.github/actions/sccache-guard
 
       # --no-fail-fast: without it cargo stops at the first failing test
-      # binary, and every binary after it alphabetically never runs, so one
-      # flaky or crashing test hides the rest of the suite.
+      # binary, so one flaky or crashing test hides the rest.
       # name-crashed-test.sh names the tests that were running when a test
       # binary stops without a `test result:` line (#1422); it adds no run time
       # unless that happens, and keeps cargo's exit status.
-      - name: Run tests on backend
-        run: .github/scripts/name-crashed-test.sh cargo test --no-fail-fast --package strom --features efp
+      - name: Run the it tests on backend
+        run: .github/scripts/name-crashed-test.sh cargo test --no-fail-fast --package strom --features efp --test it
         env:
           # Turn a missing-element skip into a failure — see plugins_available().
           STROM_REQUIRE_GST_PLUGINS: 1
@@ -454,6 +459,90 @@ jobs:
           # So they must run here rather than skip green — see gl_available().
           STROM_REQUIRE_GL: 1
           # Skip tests that list "linux" — see common::skip_known_ci_failure().
+          STROM_SKIP_KNOWN_CI_FAILURES: 1
+
+  check-linux-own-process:
+    name: Check (Linux, lib and own-process tests)
+    # See preflight for the label condition. `github.event.action` is unset
+    # for push and workflow_dispatch, so it is a no-op there.
+    if: github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:')
+    needs: [preflight, ci-images]
+    # Same setup as check-linux; the reasons are given there.
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.ci-images.outputs.linux }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 60
+    env:
+      RUSTC_WRAPPER: ${{ needs.preflight.outputs.cache_ok == 'true' && 'sccache' || '' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check GStreamer is the baseline
+        run: .github/scripts/check-gst-baseline.sh
+
+      # check-linux's key, restore only: both jobs build the same dependencies,
+      # and rust-cache saves once per key, so check-linux alone saves it.
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-x86_64-ubuntu-26.04
+          cache-on-failure: true
+          save-if: false
+
+      - name: Setup sccache
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: mozilla-actions/sccache-action@v0.0.10
+
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
+
+      # Every backend test target but `it` and the two benches, plus lib, bins
+      # and doctests. Cargo cannot exclude a test target, so the list is read
+      # from `cargo metadata`: a new [[test]] target runs here with no edit.
+      # --doc cannot be combined with other target flags, hence two runs.
+      - name: Run lib, own-process and doc tests on backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The CI image has no jq: each target is one JSON object with "kind"
+          # first and no nested object, so grep can cut them out.
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          targets=$(grep -oE '\{"kind":\[[^]]*\][^{}]*\}' <<<"$metadata")
+          # Every target has one "src_path": fail if the pattern missed any.
+          if [ "$(grep -c . <<<"$targets")" -ne "$(grep -o '"src_path":' <<<"$metadata" | grep -c .)" ]; then
+            echo "::error::could not read every target from cargo metadata"
+            exit 1
+          fi
+          strom=$(grep -E '"src_path":"[^"]*/backend/' <<<"$targets")
+          # A kind of target `cargo test` would run that no flag below selects.
+          missed=$(grep -F '"test":true' <<<"$strom" | grep -vE '^\{"kind":\["(lib|bin|test)"\]' || true)
+          if [ -n "$missed" ]; then
+            echo "::error::no Linux test job runs these targets: $missed"
+            exit 1
+          fi
+          own=$(grep -E '^\{"kind":\["test"\]' <<<"$strom" | sed -E 's/.*"name":"([^"]*)".*/\1/' \
+            | grep -vxE 'it|srt_output_cpu_bench|whep_fanout_bench' || true)
+          if [ -z "$own" ]; then
+            echo "::error::found no own-process test targets in cargo metadata"
+            exit 1
+          fi
+          echo "Own-process test targets:"
+          echo "$own"
+          args=()
+          for name in $own; do args+=(--test "$name"); done
+          status=0
+          .github/scripts/name-crashed-test.sh cargo test --no-fail-fast --package strom --features efp --lib --bins "${args[@]}" || status=$?
+          .github/scripts/name-crashed-test.sh cargo test --no-fail-fast --package strom --features efp --doc || status=$?
+          exit "$status"
+        env:
+          # The three variables of check-linux's test step.
+          STROM_REQUIRE_GST_PLUGINS: 1
+          STROM_REQUIRE_GL: 1
           STROM_SKIP_KNOWN_CI_FAILURES: 1
 
       - name: Run tests on shared types
@@ -466,6 +555,21 @@ jobs:
       # so without this step frontend test code is neither run nor compiled.
       - name: Run tests on frontend
         run: .github/scripts/name-crashed-test.sh cargo test --package strom-frontend
+
+      # The benches, nightly and on demand only (#1969): together they took
+      # about 3 minutes of every change's run. They assert no CPU figures; they
+      # fail when their setup no longer works, and whep_smoke_encoded when the
+      # WHEP Output encodes input that is already encoded. macOS and Windows
+      # run every target in their own jobs.
+      - name: Run CPU benches
+        if: >-
+          !cancelled()
+          && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        run: .github/scripts/name-crashed-test.sh cargo test --no-fail-fast --package strom --features efp --test srt_output_cpu_bench --test whep_fanout_bench
+        env:
+          STROM_REQUIRE_GST_PLUGINS: 1
+          STROM_REQUIRE_GL: 1
+          STROM_SKIP_KNOWN_CI_FAILURES: 1
 
   # fmt + clippy on Linux, in parallel with check-linux's tests. Clippy only
   # type-checks, so it shares no build output with the test build and gains
@@ -1117,9 +1221,8 @@ jobs:
   build-macos:
     name: Build (macOS)
     # Nightly on main, not on every merge: a push to main is gated by the Linux
-    # jobs alone, so a merge does not wait on a 45-minute run and the agents
-    # that build main see a result in about 11 minutes. A pull request that
-    # touches this platform asks for it with the ci:macos label.
+    # jobs alone, so a merge does not wait on a 45-minute run. A pull request
+    # that touches this platform asks for it with the ci:macos label.
     if: >-
       github.event_name == 'schedule'
       || (github.event_name == 'pull_request'
