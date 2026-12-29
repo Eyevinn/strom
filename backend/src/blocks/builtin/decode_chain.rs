@@ -285,6 +285,7 @@ fn decoder_input_is_interlaced(caps: &gst::CapsRef) -> Option<bool> {
 /// `mode=interlaced` `deinterlace` offers system memory only. A decoder gets
 /// its input caps before it picks its output, so the mode is set in time. A
 /// progressive stream stays on `mode=auto` and keeps its GPU memory (#952).
+#[allow(dead_code)]
 fn set_deinterlace_mode_from_decoder_input(raw_src: &gst::Pad, deinterlace: &gst::Element) {
     let Some(decoder_sink) = raw_src
         .parent_element()
@@ -451,11 +452,6 @@ pub(crate) fn link_raw_video_through_deinterlace(
     raw_src
         .link(&first_sink)
         .map_err(|e| format!("link pad -> deinterlace chain: {:?}", e))?;
-
-    // No data has flowed yet, so the probe is in place before the first caps.
-    if raw_caps.is_none() {
-        set_deinterlace_mode_from_decoder_input(raw_src, &deinterlace);
-    }
 
     Ok(())
 }
