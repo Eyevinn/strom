@@ -544,11 +544,58 @@ fn record(pipeline: &gst::Pipeline, name: &str) -> Recording {
     recording
 }
 
+/// The second difference at the middle one of three samples.
+fn second_difference(w: &[f32]) -> f32 {
+    (w[2] - 2.0 * w[1] + w[0]).abs()
+}
+
 fn largest_second_difference(samples: &[f32]) -> f32 {
     samples
         .windows(3)
-        .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+        .map(second_difference)
         .fold(0.0, f32::max)
+}
+
+/// The start and length of the longest run of samples that are exactly 0.0,
+/// the first of them if several are as long.
+fn longest_zero_run(samples: &[f32]) -> Option<(usize, usize)> {
+    let mut longest: Option<(usize, usize)> = None;
+    let mut start = 0;
+    for run in samples.split(|sample| *sample != 0.0) {
+        if !run.is_empty() && longest.is_none_or(|(_, length)| run.len() > length) {
+            longest = Some((start, run.len()));
+        }
+        // The run and the one sample that ended it.
+        start += run.len() + 1;
+    }
+    longest
+}
+
+/// Where in the whole recording of one write the largest second difference and
+/// the longest run of zeros are (#2015). `written` is how many samples the
+/// recording held when the write was made; times are counted from there.
+fn describe_recording((samples, gaps): &Recorded, written: usize) -> String {
+    let ms = |index: usize| (index as f64 - written as f64) / 48.0;
+    let largest = largest_second_difference(samples);
+    let at = samples
+        .windows(3)
+        .position(|w| second_difference(w) == largest)
+        .map_or(0, |first| first + 1);
+    let zeros = match longest_zero_run(samples) {
+        Some((start, length)) => format!(
+            "longest zero run {length} samples from sample {start} ({:.1} ms from the write)",
+            ms(start)
+        ),
+        None => "no zero samples".to_string(),
+    };
+    format!(
+        "{} samples, written at sample {written}, \
+         largest second difference {largest:.4} at sample {at} ({:.1} ms from the write), \
+         {zeros}, {} GAP buffers",
+        samples.len(),
+        ms(at),
+        gaps.len()
+    )
 }
 
 fn rms_db(samples: &[f32]) -> f32 {
@@ -560,8 +607,15 @@ fn rms_db(samples: &[f32]) -> f32 {
 const OUTPUTS: [&str; 2] = ["Main", "return 1"];
 
 /// Write what the two level windows of one write hold in each of `OUTPUTS`,
-/// counted as `Meter` counts, on the recorded left channel.
-fn report_write(name: &str, value: &PV, offset: Duration, recorded: &[Recorded; 2]) {
+/// counted as `Meter` counts, on the recorded left channel, and what
+/// `describe_recording` finds in the whole of Main's.
+fn report_write(
+    name: &str,
+    value: &PV,
+    offset: Duration,
+    recorded: &[Recorded; 2],
+    written: usize,
+) {
     use std::io::Write;
 
     let mut line = format!(
@@ -593,6 +647,10 @@ fn report_write(name: &str, value: &PV, offset: Duration, recorded: &[Recorded; 
             measured(length.saturating_sub(9600)..length)
         );
     }
+    line += &format!(
+        "; Main, whole recording: {}",
+        describe_recording(&recorded[0], written)
+    );
     let _ = writeln!(std::io::stderr(), "{line}");
 }
 
@@ -659,13 +717,14 @@ fn steps_of_writes(writes: &[(&str, PV)], in_return: bool, offset: Duration) -> 
                 gaps.clear();
             }
             std::thread::sleep(Duration::from_millis(300));
+            let written = recordings[0].lock().unwrap().0.len();
             write_property(&started.manager, name, value.clone());
             std::thread::sleep(Duration::from_millis(500));
             let recorded = recordings
                 .each_ref()
                 .map(|recording| recording.lock().unwrap().clone());
             // Before the assertions, so that a failing run shows the line.
-            report_write(name, value, offset, &recorded);
+            report_write(name, value, offset, &recorded, written);
             let mut largest = [0.0_f32; 2];
             for (index, (samples, _)) in recorded.into_iter().enumerate() {
                 let output = OUTPUTS[index];
@@ -731,6 +790,33 @@ async fn the_first_change_after_a_start_makes_no_step() {
         }
     }
     assert!(failures.is_empty(), "steps: {failures:#?}");
+}
+
+/// `describe_recording` on a tone with 10 ms of zeros, one mixer buffer, at a
+/// known place. The hole starts on a peak of the tone and ends on a zero
+/// crossing, so the largest second difference is at the last sample before it.
+#[test]
+fn a_step_diagnostic_places_a_hole_in_a_tone() {
+    gst::init().unwrap();
+    // 125 Hz at 48 kHz: 384 samples a period, so sample 4704 is a peak.
+    let mut samples: Vec<f32> = (0..9600_u32)
+        .map(|index| {
+            let phase = std::f64::consts::TAU * f64::from(index) / 384.0;
+            (0.5 * phase.sin()) as f32
+        })
+        .collect();
+    samples[4704..5184].fill(0.0);
+    // A shorter run, later, which is not the one to report.
+    samples[6000..6100].fill(0.0);
+
+    let recorded = (samples, vec![4704..4944, 4944..5184]);
+    assert_eq!(
+        describe_recording(&recorded, 2400),
+        "9600 samples, written at sample 2400, \
+         largest second difference 0.5001 at sample 4703 (48.0 ms from the write), \
+         longest zero run 480 samples from sample 4704 (48.0 ms from the write), \
+         2 GAP buffers"
+    );
 }
 
 /// A mixer with no return configured has the elements it had before returns

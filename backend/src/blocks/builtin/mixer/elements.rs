@@ -12,6 +12,26 @@ use strom_types::mixer::{
     STROMDSP_COMP_THRESHOLD_OFFSET_DB,
 };
 
+/// The id of the gate in the send branch whose `volume` element is `send_id`.
+pub(crate) fn send_gate_id(send_id: &str) -> String {
+    format!("{send_id}_sendgate")
+}
+
+/// The gate of a send branch, between its `volume` and its `queue`. A closed
+/// gate drops the buffers, so the queue's thread and the bus pad have nothing
+/// to do. The ramp manager drives it with the send's volume.
+pub(super) fn make_send_gate(name: &str, open: bool) -> Result<gst::Element, BlockBuildError> {
+    let gate = gst::ElementFactory::make("valve")
+        .name(name)
+        .property("drop", !open)
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("send gate {name}: {e}")))?;
+    // Caps and segment must still reach the bus pad of a send that starts
+    // closed.
+    gate.set_property_from_str("drop-mode", "forward-sticky-events");
+    Ok(gate)
+}
+
 /// Cached result of checking whether audiomixer supports the force-live property.
 static AUDIOMIXER_HAS_FORCE_LIVE: OnceLock<bool> = OnceLock::new();
 
