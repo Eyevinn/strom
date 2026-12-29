@@ -38,21 +38,25 @@ fn build_flow(
     source: (u32, u32),
 ) -> Flow {
     let mut flow = Flow::new("vm_multiview_layout_test");
+    let properties = HashMap::from([
+        ("compositor_preference".to_string(), text("cpu")),
+        ("num_inputs".to_string(), PropertyValue::UInt(inputs as u64)),
+        ("num_pips".to_string(), PropertyValue::UInt(pips as u64)),
+        ("multiview_layout".to_string(), text(layout)),
+        ("pgm_resolution".to_string(), text("320x180")),
+        ("multiview_resolution".to_string(), text("1280x720")),
+    ]);
+    // The static definition has fewer inputs than some of these mixers.
+    let computed_external_pads = strom::blocks::builtin::get_builder("builtin.vision_mixer")
+        .and_then(|builder| builder.get_external_pads(&properties));
     flow.blocks.push(strom_types::BlockInstance {
         id: BLOCK.to_string(),
         block_definition_id: "builtin.vision_mixer".to_string(),
         name: None,
-        properties: HashMap::from([
-            ("compositor_preference".to_string(), text("cpu")),
-            ("num_inputs".to_string(), PropertyValue::UInt(inputs as u64)),
-            ("num_pips".to_string(), PropertyValue::UInt(pips as u64)),
-            ("multiview_layout".to_string(), text(layout)),
-            ("pgm_resolution".to_string(), text("320x180")),
-            ("multiview_resolution".to_string(), text("1280x720")),
-        ]),
+        properties,
         position: strom_types::block::Position { x: 100.0, y: 100.0 },
         runtime_data: None,
-        computed_external_pads: None,
+        computed_external_pads,
     });
 
     let mut links = Vec::new();
@@ -352,7 +356,8 @@ async fn overlay_alpha_0_leaves_nothing_of_the_names_on_the_tiles() {
                 std::time::Instant::now() < deadline,
                 "no multiview frame with {what} within 20s"
             );
-            let Some(sample) = sink.try_pull_sample(gstreamer::ClockTime::from_mseconds(500)) else {
+            let Some(sample) = sink.try_pull_sample(gstreamer::ClockTime::from_mseconds(500))
+            else {
                 continue;
             };
             let map = sample
@@ -389,9 +394,8 @@ async fn overlay_alpha_0_leaves_nothing_of_the_names_on_the_tiles() {
     wait_for("nothing but the source in the tiles", &|frame: &[u8]| {
         tiles.iter().all(|&(x, y, w, h)| {
             // Two pixels in: a subsampled blend format rounds odd positions.
-            (y + 2..y + h - 2).all(|py| {
-                (x + 2..x + w - 2).all(|px| rgb(frame, px, py).iter().all(|&c| c >= 245))
-            })
+            (y + 2..y + h - 2)
+                .all(|py| (x + 2..x + w - 2).all(|px| rgb(frame, px, py).iter().all(|&c| c >= 245)))
         })
     });
 
