@@ -40,6 +40,9 @@ const DEADLINE: Duration = Duration::from_secs(30);
 /// A send must be heard this soon after it is opened, in stream time.
 const HEARD_WITHIN: u64 = 100_000_000;
 
+/// How often the group and the aux send are opened again.
+const REOPENS: usize = 8;
+
 /// -40 dBFS.
 const AUDIBLE: f32 = 0.01;
 
@@ -406,6 +409,26 @@ fn wait_for_stream_time(tap: &Tap, time: u64) {
     });
 }
 
+/// Where the largest step is, for the message of a failed assertion: its
+/// stream time after `from` and the samples around it.
+fn step_report(samples: &[(u64, f32)], from: u64) -> String {
+    let at = samples
+        .windows(2)
+        .enumerate()
+        .max_by(|(_, a), (_, b)| (a[1].1 - a[0].1).abs().total_cmp(&(b[1].1 - b[0].1).abs()))
+        .map_or(0, |(i, _)| i);
+    let around: Vec<f32> = samples[at.saturating_sub(4)..(at + 6).min(samples.len())]
+        .iter()
+        .map(|(_, s)| *s)
+        .collect();
+    let time = samples.get(at).map_or(from, |(t, _)| *t);
+    format!(
+        "{} at {} us after the write, sample {at} of the window: {around:?}",
+        largest_step(samples),
+        (time as i64 - from as i64) / 1000
+    )
+}
+
 fn largest_step(samples: &[(u64, f32)]) -> f32 {
     samples
         .windows(2)
@@ -442,14 +465,18 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
     let start = started.running_time();
     let latency = started.min_latency("main");
 
-    // The group twice: a bus pad that has been closed resumes differently from
-    // one that never had data.
-    for (send, bus, what) in [
-        ("mix:to_grp0_vol_0", &group, "group"),
-        ("mix:aux_send_0_0", &aux, "aux"),
-        ("mix:pfl_volume_0", &solo, "solo"),
-        ("mix:to_grp0_vol_0", &group, "group again"),
-    ] {
+    // The group and the aux bus again and again: a bus pad that has been closed
+    // resumes differently from one that never had data, and a ramp lost at the
+    // gate does not show on every opening.
+    let group_send = ("mix:to_grp0_vol_0", &group, "group");
+    let aux_send = ("mix:aux_send_0_0", &aux, "aux");
+    let mut steps = vec![group_send, aux_send, ("mix:pfl_volume_0", &solo, "solo")];
+    for _ in 0..REOPENS {
+        steps.push(group_send);
+        steps.push(aux_send);
+    }
+    for (round, (send, bus, what)) in steps.into_iter().enumerate() {
+        let what = &format!("{what}, step {round}");
         let opened = started.running_time();
         started.set_volume(send, 1.0);
         wait_for_stream_time(bus, opened + 700_000_000);
@@ -467,7 +494,7 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
         assert!(
             largest_step(&around) <= MAX_STEP,
             "{what}: opening stepped by {}",
-            largest_step(&around)
+            step_report(&around, opened)
         );
 
         // Longer than `discont-wait`, so a late resync would show.
@@ -480,7 +507,7 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
         assert!(
             largest_step(&around) <= MAX_STEP,
             "{what}: closing stepped by {}",
-            largest_step(&around)
+            step_report(&around, closed)
         );
         assert!(
             around
@@ -603,12 +630,14 @@ fn cpu_time_of_idle_buses_is_reported() {
     if !common::plugins_available(ELEMENTS) {
         return;
     }
-    let without = streaming_thread_ticks(0);
-    let with = streaming_thread_ticks(2);
-    let _ = writeln!(
-        std::io::stderr(),
-        "mixer idle buses CPU, 12 channels, 5 s: no groups or aux {without} ticks, \
-         2 groups and 2 aux {with} ticks (1 tick = 10 ms)"
-    );
-    assert!(with > 0, "no CPU time was read from the streaming threads");
+    for run in 1..=3 {
+        let without = streaming_thread_ticks(0);
+        let with = streaming_thread_ticks(2);
+        let _ = writeln!(
+            std::io::stderr(),
+            "mixer idle buses CPU, 12 channels, 5 s, run {run}: no groups or aux {without} \
+             ticks, 2 groups and 2 aux {with} ticks (1 tick = 10 ms)"
+        );
+        assert!(with > 0, "no CPU time was read from the streaming threads");
+    }
 }
