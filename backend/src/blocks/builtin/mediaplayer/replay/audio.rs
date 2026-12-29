@@ -333,6 +333,32 @@ impl TrackClips {
             out[(a - from) as usize * CHANNELS..(b - from) as usize * CHANNELS]
                 .copy_from_slice(src);
         }
+        self.bridge(from, out);
+    }
+
+    /// Fill the holes of at most [`SEAM`] samples between two clips, in a line
+    /// from the one to the other. Such a hole comes from placing each clip on
+    /// the sample grid by its own time, and counts as no gap (see
+    /// [`merge_spans`]), so nothing fades there: left at zero it clicks.
+    fn bridge(&self, from: i64, out: &mut [f32]) {
+        let to = from + (out.len() / CHANNELS) as i64;
+        let mut next: Option<&AudioClip> = None;
+        for c in self.clips.range(..to + SEAM).map(|(_, c)| c).rev().take(9) {
+            if let Some(n) = next.replace(c) {
+                let hole = n.start - c.end();
+                if hole <= 0 || hole > SEAM || c.frames() == 0 || n.frames() == 0 {
+                    continue;
+                }
+                let last = &c.data[c.data.len() - CHANNELS..];
+                for s in c.end().max(from)..n.start.min(to) {
+                    let w = (s - c.end() + 1) as f32 / (hole + 1) as f32;
+                    let at = (s - from) as usize * CHANNELS;
+                    for ch in 0..CHANNELS {
+                        out[at + ch] = last[ch] + (n.data[ch] - last[ch]) * w;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1058,6 +1084,33 @@ mod tests {
             assert!((ns_of(sample_of(t)) - t).abs() <= 21_000);
         }
         assert_eq!(sample_of(1_000_000_000), RATE);
+    }
+
+    /// Clips whose starts round to a sample or two after the end of the one
+    /// before leave no zero samples between them (#1976).
+    #[test]
+    fn a_hole_of_a_sample_or_two_between_clips_is_bridged() {
+        let mut s = AudioStore::default();
+        s.insert(clip(1, 0, 1000, 0.25));
+        // One sample missing at 1000, two at 2000 and 2001.
+        s.insert(clip(2, 1001, 999, 0.25));
+        s.insert(clip(3, 2002, 998, 0.25));
+        // Each hole inside a read, at its start and at its end.
+        for (from, len) in [
+            (900, 200),
+            (1000, 100),
+            (901, 100),
+            (1950, 100),
+            (2001, 100),
+            (1901, 100),
+        ] {
+            let mut out = vec![0.0f32; len * CHANNELS];
+            assert!(s.read_faded(from, TrackMask::ALL, &mut out));
+            assert!(
+                out.iter().all(|v| (v - 0.25).abs() < 1e-6),
+                "a hole in the {len} samples from {from}"
+            );
+        }
     }
 
     #[test]
