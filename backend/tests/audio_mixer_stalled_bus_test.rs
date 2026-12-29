@@ -249,6 +249,10 @@ impl Started {
 struct Counts {
     squares: f64,
     samples: u64,
+    /// Samples that are exactly zero.
+    zeros: u64,
+    /// Buffers flagged as GAP.
+    gap_buffers: u64,
 }
 
 impl Counts {
@@ -278,10 +282,14 @@ fn meter(started: &Started, name: &str) -> Meter {
                 let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                 let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                 let mut seen = seen.lock().unwrap();
+                if buffer.flags().contains(gst::BufferFlags::GAP) {
+                    seen.gap_buffers += 1;
+                }
                 for bytes in map.as_slice().as_chunks::<4>().0 {
                     let value = f64::from(f32::from_le_bytes(*bytes));
                     seen.squares += value * value;
                     seen.samples += 1;
+                    seen.zeros += u64::from(value == 0.0);
                 }
                 Ok(gst::FlowSuccess::Ok)
             })
@@ -359,9 +367,27 @@ fn assert_only_the_stalled_bus_drops(block: &'static str, stalled: &'static str)
             for (_, _, meter) in &measured {
                 *meter.lock().unwrap() = Counts::default();
             }
+            let window_start = Instant::now();
             std::thread::sleep(WINDOW);
-            for ((output, channels, meter), total) in measured.iter().zip(&mut totals) {
-                let counts = *meter.lock().unwrap();
+            let wall = window_start.elapsed();
+            // All read before any line is written, so writing does not lengthen
+            // the window of a later output.
+            let snapshot: Vec<Counts> = measured
+                .iter()
+                .map(|(_, _, meter)| *meter.lock().unwrap())
+                .collect();
+            let outputs = measured.iter().zip(&snapshot).zip(&mut totals);
+            for (((output, channels, _), counts), total) in outputs {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "stalled {stalled}: window {window}: {output}: {:.2} dB, {} samples, \
+                     {} exact zeros, {} GAP buffers, window {:.1} ms",
+                    counts.db(),
+                    counts.samples,
+                    counts.zeros,
+                    counts.gap_buffers,
+                    wall.as_secs_f64() * 1000.0
+                );
                 total.squares += counts.squares;
                 total.samples += counts.samples;
                 // Wide, for a busy runner: the total below is the tight one.
