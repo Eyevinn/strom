@@ -483,21 +483,8 @@ impl Default for VolumeRampManager {
 /// included (#1977). Nothing about the format changes with a gate, so the
 /// event is dropped. The probe sits on the pad only for the write.
 fn set_gate_drop(gate: &gst::Element, drop: bool) {
-    let probe = gate.static_pad("sink").and_then(|pad| {
-        let id = pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, info| {
-            if let Some(gst::PadProbeData::Event(ref event)) = info.data {
-                if event.type_() == gst::EventType::Reconfigure {
-                    return gst::PadProbeReturn::Drop;
-                }
-            }
-            gst::PadProbeReturn::Ok
-        })?;
-        Some((pad, id))
-    });
+    // TEMPORARY revert check for #1982: the RECONFIGURE filter is removed.
     gate.set_property("drop", drop);
-    if let Some((pad, id)) = probe {
-        pad.remove_probe(id);
-    }
 }
 
 /// Insert keyframes between `(now, start)` and `(now+duration, target)`.
