@@ -133,9 +133,7 @@ impl Format {
             Format::F32 => f64::from(f32::from_le_bytes(bytes.try_into().ok()?)),
             Format::F64 => f64::from_le_bytes(bytes.try_into().ok()?),
             Format::S16 => f64::from(i16::from_le_bytes(bytes.try_into().ok()?)) / 32768.0,
-            Format::S32 => {
-                f64::from(i32::from_le_bytes(bytes.try_into().ok()?)) / 2_147_483_648.0
-            }
+            Format::S32 => f64::from(i32::from_le_bytes(bytes.try_into().ok()?)) / 2_147_483_648.0,
         })
     }
 }
@@ -336,9 +334,8 @@ impl Watch {
             let duration = ms(clock_time(load(&slot.duration)));
             let stream_time = ms(clock_time(load(&slot.stream_time)));
             let running_time = ms(clock_time(load(&slot.arrived_running_time)));
-            line += &format!(
-                " [{pts}+{duration} stream {stream_time} in {arrived:+.3}/{running_time}"
-            );
+            line +=
+                &format!(" [{pts}+{duration} stream {stream_time} in {arrived:+.3}/{running_time}");
             let left = slot.left.load(Ordering::Acquire);
             if left == NOT_OUT {
                 line += " not out]";
