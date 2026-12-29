@@ -213,12 +213,7 @@ struct Cell {
 /// Inside a column x row box, reserve a label band at the bottom unless the
 /// names go on the pictures, then pick the largest `source_aspect` rect that
 /// fits in what remains.
-fn size_cell(
-    column_box_w: f64,
-    row_box_h: f64,
-    source_aspect: f64,
-    mode: MultiviewLayout,
-) -> Cell {
+fn size_cell(column_box_w: f64, row_box_h: f64, source_aspect: f64, mode: MultiviewLayout) -> Cell {
     let label_font_size = (row_box_h * LABEL_FONT_FRACTION).max(1.0);
     let label_area_h = match mode {
         MultiviewLayout::Standard => label_font_size * LABEL_AREA_FACTOR,
@@ -275,7 +270,12 @@ fn pick_fill_grid(
         let column_box_w = column_box_width(area_w, gap, cols);
         let max_row_h = fill_max_row_height(column_box_w, source_aspect, standard_max_h);
         let row_box_h = row_box_height(area_h, gap, rows, max_row_h);
-        let cell = size_cell(column_box_w, row_box_h, source_aspect, MultiviewLayout::Fill);
+        let cell = size_cell(
+            column_box_w,
+            row_box_h,
+            source_aspect,
+            MultiviewLayout::Fill,
+        );
         let area = cell.video_w * cell.video_h;
         let empty = cols * rows - total_slots;
         let better = match best {
@@ -385,13 +385,15 @@ pub fn compute_layout(
 
     let names_in_tiles = mode == MultiviewLayout::Fill;
     let thumb_border_width = strom_types::vision_mixer::THUMBNAIL_BORDER_WIDTH * scale;
-    // Label baseline, measured from the top of the tile.
-    let label_dy = if names_in_tiles {
-        let tile = Rect::new(0.0, 0.0, video_w, video_h);
-        let strip = tile_name_strip(&tile, label_font_size, thumb_border_width);
-        strip.y + strip.h / 2.0 + label_font_size * 0.35
-    } else {
-        video_h + label_area_h / 2.0 + label_font_size * 0.35
+    // Label baseline of the tile whose top is at `y`. The standard layout adds
+    // from `y` left to right: another order changes the last digit.
+    let label_y = |y: f64| match mode {
+        MultiviewLayout::Standard => y + video_h + label_area_h / 2.0 + label_font_size * 0.35,
+        MultiviewLayout::Fill => {
+            let tile = Rect::new(0.0, y, video_w, video_h);
+            let strip = tile_name_strip(&tile, label_font_size, thumb_border_width);
+            strip.y + strip.h / 2.0 + label_font_size * 0.35
+        }
     };
 
     // Center the row group horizontally within the grid area when the
@@ -420,7 +422,7 @@ pub fn compute_layout(
         thumbnail_slot_rects.push(Rect::new(x, y, slot_w, slot_h));
         label_positions.push(Point {
             x: x + slot_w / 2.0,
-            y: y + label_dy,
+            y: label_y(y),
         });
     }
 
@@ -430,7 +432,7 @@ pub fn compute_layout(
         pip_tile_slot_rects.push(Rect::new(x, y, slot_w, slot_h));
         pip_label_positions.push(Point {
             x: x + slot_w / 2.0,
-            y: y + label_dy,
+            y: label_y(y),
         });
     }
 

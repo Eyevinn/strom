@@ -70,8 +70,8 @@ type Renderer = fn(
 fn draw(renderer: Renderer, state: &VisionMixerOverlayState, ftb: bool) -> Image {
     let width = state.layout.canvas_width as i32;
     let height = state.layout.canvas_height as i32;
-    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)
-        .expect("overlay surface");
+    let mut surface =
+        cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).expect("overlay surface");
     {
         let cr = cairo::Context::new(&surface).expect("cairo context");
         renderer(state, &cr, Some(0), Some(1), ftb, 12, 34, 56);
@@ -204,8 +204,9 @@ fn fill_cuts_a_long_name_off_inside_its_tile() {
         let name = render(&long).differing(&render(&unnamed));
         assert!(!name.is_empty(), "{canvas:?}: the name is not drawn");
         let tile = long.layout.thumbnail_rects[2];
-        // Clear of the status rings too, which end 3.5 border widths in.
-        let inset = 3.0 * long.layout.thumb_border_width;
+        // Clear of the status rings too, which end 3.5 border widths in. The
+        // clip's antialiased edge may reach one pixel further.
+        let inset = 3.5 * long.layout.thumb_border_width - 1.0;
         for &p in &name {
             assert!(
                 inside(&tile, inset, p),
