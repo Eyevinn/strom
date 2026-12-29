@@ -82,6 +82,17 @@ pub(crate) struct Caller {
 }
 
 pub(crate) fn caller(port: u16) -> Caller {
+    caller_with_audio(port, "avenc_aac", "aacparse", SOURCE_AAC_DELAY_NS)
+}
+
+/// [`caller`] with its audio encoded by `audio_encoder`, whose delay is
+/// `delay_ns`, and framed by `audio_parser`.
+pub(crate) fn caller_with_audio(
+    port: u16,
+    audio_encoder: &str,
+    audio_parser: &str,
+    delay_ns: i64,
+) -> Caller {
     let pipeline = gst::Pipeline::new();
     let mux = gst::ElementFactory::make("mpegtsmux")
         .property("alignment", 7i32)
@@ -126,8 +137,8 @@ pub(crate) fn caller(port: u16) -> Caller {
                 .build(),
         );
         let convert = gst::ElementFactory::make("audioconvert").build().unwrap();
-        let encoder = gst::ElementFactory::make("avenc_aac").build().unwrap();
-        let parse = gst::ElementFactory::make("aacparse").build().unwrap();
+        let encoder = gst::ElementFactory::make(audio_encoder).build().unwrap();
+        let parse = gst::ElementFactory::make(audio_parser).build().unwrap();
         pipeline
             .add_many([src.upcast_ref(), &convert, &encoder, &parse])
             .unwrap();
@@ -135,7 +146,7 @@ pub(crate) fn caller(port: u16) -> Caller {
         parse
             .static_pad("src")
             .unwrap()
-            .set_offset(-SOURCE_AAC_DELAY_NS);
+            .set_offset(-delay_ns);
         parse.link_pads(Some("src"), &mux, Some(mux_pad)).unwrap();
         src
     });

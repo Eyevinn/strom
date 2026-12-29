@@ -20,8 +20,8 @@
 use crate::audioenc_delay_test::aac_encoder_available;
 use crate::common;
 use crate::mpegtssrt_input_aac_to_tams_test::{
-    add_tams_output, assert_no_error, caller, median, queue, read_back, tee_after, Caller, FPS,
-    PIDS, RATE, REQUIRED, SECONDS, TOLERANCE_NS,
+    add_tams_output, assert_no_error, caller, caller_with_audio, median, queue, read_back,
+    tee_after, Caller, FPS, PIDS, RATE, REQUIRED, SECONDS, TOLERANCE_NS,
 };
 use crate::tams_output_offline_test::{runtime, start_gateway, x264_with_bframes};
 
@@ -136,9 +136,13 @@ struct Receiver {
 /// The SRT input in decode mode, its picture encoded again into both TAMS
 /// Outputs, `audio_enc_out_k` straight into the first and `audio_out_k`
 /// through the Audio Encoder into the second.
-fn receiver(port: u16, ctx: &BlockBuildContext, gateways: [&str; 2]) -> Receiver {
+fn receiver(port: u16, ctx: &BlockBuildContext, gateways: [&str; 2], codec: &str) -> Receiver {
     let pipeline = gst::Pipeline::new();
     let properties = HashMap::from([
+        (
+            "encoded_audio_codec".to_string(),
+            PropertyValue::String(codec.to_string()),
+        ),
         (
             "srt_uri".to_string(),
             PropertyValue::String(format!("srt://127.0.0.1:{port}?mode=listener")),
@@ -201,7 +205,8 @@ fn receiver(port: u16, ctx: &BlockBuildContext, gateways: [&str; 2]) -> Receiver
 }
 
 /// What is wired and flowing while the caller still sends.
-fn check_outputs(receiver: &Receiver) {
+/// `encodes` says whether the input encodes `audio_enc_out_k` itself.
+fn check_outputs(receiver: &Receiver, encodes: bool) {
     for (k, [as_arrived, decoded]) in receiver.outputs.iter().enumerate() {
         assert_eq!(caps_name(as_arrived).as_deref(), Some("audio/mpeg"));
         assert_eq!(caps_name(decoded).as_deref(), Some("audio/x-raw"));
@@ -218,9 +223,10 @@ fn check_outputs(receiver: &Receiver) {
             Some("srtsrc"),
             "{chain:?}"
         );
-        assert!(
-            !chain.iter().any(|f| f.contains("enc")),
-            "an encoder feeds the recording of the sound as it arrived: {chain:?}"
+        assert_eq!(
+            chain.iter().any(|f| f.contains("enc")),
+            encodes,
+            "what feeds the recording of audio_enc_out_k: {chain:?}"
         );
     }
     let count = |factory: &str| {
@@ -244,6 +250,23 @@ fn check_outputs(receiver: &Receiver) {
 #[test]
 #[serial_test::serial(srt)]
 fn encoded_audio_outputs_record_the_sound_as_it_arrived() {
+    record("as_arrived", false);
+}
+
+/// The same measurement with a source the input has to encode (#2033), which
+/// shows that it cancels its encoder's delay (#1701).
+#[test]
+#[serial_test::serial(srt)]
+fn an_ac3_source_is_recorded_as_aac_in_sync() {
+    common::init_static_plugins();
+    if !common::plugins_available(&["avenc_ac3", "ac3parse"]) {
+        return;
+    }
+    record("aac", true);
+}
+
+/// Record through TAMS Output, with an AC-3 caller if `ac3`, else an AAC one.
+fn record(codec: &str, ac3: bool) {
     common::init_static_plugins();
     let decode = ["decodebin", "audioresample"];
     if !common::plugins_available(REQUIRED)
@@ -261,20 +284,26 @@ fn encoded_audio_outputs_record_the_sound_as_it_arrived() {
 
         let ctx = common::block::context();
         let port = common::listener_port();
-        let receiver = receiver(port, &ctx, [&original_gateway, &encoded_gateway]);
+        let receiver = receiver(port, &ctx, [&original_gateway, &encoded_gateway], codec);
         {
             let _guard = runtime.enter();
             common::block::run_setups(&ctx);
         }
         running.0.push(receiver.pipeline.clone());
         receiver.pipeline.set_state(gst::State::Playing).unwrap();
-        let caller = caller(port);
+        let caller = if ac3 {
+            // libavcodec's AC-3 encoder puts 256 samples in front.
+            let delay_ns = 256 * 1_000_000_000 / RATE as i64;
+            caller_with_audio(port, "avenc_ac3", "ac3parse", delay_ns)
+        } else {
+            caller(port)
+        };
         running.0.push(caller.pipeline.clone());
         caller.pipeline.set_state(gst::State::Playing).unwrap();
 
         send(&receiver.pipeline, &caller, SECONDS);
         std::thread::sleep(Duration::from_millis(500));
-        check_outputs(&receiver);
+        check_outputs(&receiver, ac3);
 
         for drain in ctx.take_stop_drains() {
             drain();
@@ -961,6 +990,15 @@ fn without_encoded_audio_outputs_the_block_is_as_before() {
                 PropertyValue::Bool(false),
             );
             assert_eq!(shape(&properties), expected, "option false");
+            for codec in ["as_arrived", "aac"] {
+                // Without the encoded outputs the codec does nothing.
+                properties.insert(
+                    "encoded_audio_codec".to_string(),
+                    PropertyValue::String(codec.to_string()),
+                );
+                assert_eq!(shape(&properties), expected, "option false, {codec}");
+            }
+            properties.remove("encoded_audio_codec");
             // With decode off the option does nothing.
             if !decode {
                 properties.insert(
@@ -969,6 +1007,81 @@ fn without_encoded_audio_outputs_the_block_is_as_before() {
                 );
                 assert_eq!(shape(&properties), expected, "option on, decode off");
             }
+        }
+    }
+}
+
+/// With the encoded outputs and `as_arrived`, or no codec, the block is as it
+/// was before the codec property. Lists from `main` at f794543b.
+#[test]
+#[serial_test::serial(srt)]
+fn as_arrived_builds_the_encoded_outputs_as_before() {
+    common::init_static_plugins();
+    if !common::plugins_available(&["srtsrc", "decodebin", "identity"]) {
+        return;
+    }
+    for tracks in [1usize, 2] {
+        for by_pid in [false, true] {
+            let mut pads = vec!["video_out Video video_output:src".to_string()];
+            let mut elements = vec![
+                "tsin:srtsrc srtsrc".to_string(),
+                "tsin:decodebin decodebin".to_string(),
+                "tsin:video_output identity".to_string(),
+            ];
+            let mut links = Vec::new();
+            for k in 0..tracks {
+                pads.push(format!("audio_out_{k} Audio audio_output_{k}:src"));
+                let chain = [
+                    format!("tsin:audioconvert_out_{k} audioconvert"),
+                    format!("tsin:audioresample_out_{k} audioresample"),
+                    format!("tsin:audio_output_{k} queue"),
+                ];
+                if by_pid {
+                    elements.push(format!("tsin:audio_enc_output_{k} queue"));
+                } else {
+                    elements.extend([
+                        format!("tsin:audio_enc_tee_{k} tee"),
+                        format!("tsin:audio_enc_output_{k} queue"),
+                        format!("tsin:audio_decodebin_{k} decodebin"),
+                    ]);
+                    links.push(format!(
+                        "tsin:audio_enc_tee_{k}:src_0 tsin:audio_enc_output_{k}:sink"
+                    ));
+                    links.push(format!(
+                        "tsin:audio_enc_tee_{k}:src_1 tsin:audio_decodebin_{k}:sink"
+                    ));
+                }
+                elements.extend(chain);
+                links.push(format!(
+                    "tsin:audioconvert_out_{k}:src tsin:audioresample_out_{k}:sink"
+                ));
+                links.push(format!(
+                    "tsin:audioresample_out_{k}:src tsin:audio_output_{k}:sink"
+                ));
+            }
+            for k in 0..tracks {
+                pads.push(format!("audio_enc_out_{k} Audio audio_enc_output_{k}:src"));
+            }
+            links.push("tsin:srtsrc:src tsin:decodebin:sink".to_string());
+            let expected = [pads, elements, links];
+
+            let mut properties = HashMap::from([
+                (
+                    "encoded_audio_outputs".to_string(),
+                    PropertyValue::Bool(true),
+                ),
+                (
+                    "num_audio_tracks".to_string(),
+                    PropertyValue::UInt(tracks as u64),
+                ),
+                ("map_audio_by_pid".to_string(), PropertyValue::Bool(by_pid)),
+            ]);
+            assert_eq!(shape(&properties), expected, "codec absent, by_pid={by_pid}");
+            properties.insert(
+                "encoded_audio_codec".to_string(),
+                PropertyValue::String("as_arrived".to_string()),
+            );
+            assert_eq!(shape(&properties), expected, "as_arrived, by_pid={by_pid}");
         }
     }
 }

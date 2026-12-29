@@ -31,6 +31,7 @@
 //! With `ignore_pcr` and `arrival_retiming` (both default), tsdemux's output is
 //! retimed from when the SRT data arrives (see `gst::ts_arrival_clock`).
 
+mod aac_output;
 pub mod audio_by_pid;
 mod encoded_audio;
 
@@ -228,6 +229,13 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
             .unwrap_or(DEFAULT_MPEGTSSRT_MAP_AUDIO_BY_PID);
 
         let encoded_audio = encoded_audio::enabled(properties);
+        let always_aac = encoded_audio::always_aac(properties)?;
+        if always_aac {
+            // Fail the start, not the first caller that needs encoding.
+            super::audioenc::make_aac_encoder(&format!("{}:aac_probe", instance_id))?;
+        }
+        // Each stream then has its own decoder, in either audio order.
+        let per_stream_audio = map_audio_by_pid || always_aac;
 
         // Create srtsrc
         let src_id = format!("{}:srtsrc", instance_id);
@@ -410,7 +418,7 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
 
             // In PID order both outputs hang off the tees of their stream,
             // which decodes it once.
-            if encoded_audio && map_audio_by_pid {
+            if encoded_audio && per_stream_audio {
                 let track = encoded_audio::build_pid_track(instance_id, i)?;
                 pid_targets.push((format!("audio_out_{}", i), track.decoded));
                 encoded_targets.push(track.encoded);
@@ -459,9 +467,12 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
             }
             elements.push((element_id, identity));
         }
-        let pid_audio = map_audio_by_pid.then(|| {
-            let outputs = PidOrderedAudio::new(instance_id, pid_targets)
+        let pid_audio = per_stream_audio.then(|| {
+            let mut outputs = PidOrderedAudio::new(instance_id, pid_targets)
                 .with_encoded_targets(encoded_targets);
+            if always_aac {
+                outputs = outputs.with_aac_outputs(map_audio_by_pid);
+            }
             Arc::new(Mutex::new(outputs))
         });
 
@@ -1052,6 +1063,39 @@ fn mpegtssrt_input_definition() -> BlockDefinition {
                 persist: None,
                 visible_when: Some(PropertyCondition {
                     property: "decode".to_string(),
+                    one_of: vec![PropertyValue::Bool(true)],
+                }),
+            },
+            ExposedProperty {
+                name: encoded_audio::CODEC_PROPERTY.to_string(),
+                label: "Encoded Audio Codec".to_string(),
+                description: "What audio_enc_out_k carries. As arrived: the stream as it came in. AAC: always AAC-LC 48 kHz; a stream that already is one passes unchanged, any other is encoded from the decoded sound at 128 kbit/s.".to_string(),
+                property_type: PropertyType::Enum {
+                    values: vec![
+                        EnumValue {
+                            value: DEFAULT_MPEGTSSRT_ENCODED_AUDIO_CODEC.to_string(),
+                            label: Some("As arrived".to_string()),
+                            visible_when: None,
+                        },
+                        EnumValue {
+                            value: "aac".to_string(),
+                            label: Some("AAC-LC 48 kHz".to_string()),
+                            visible_when: None,
+                        },
+                    ],
+                },
+                default_value: Some(PropertyValue::String(
+                    DEFAULT_MPEGTSSRT_ENCODED_AUDIO_CODEC.to_string(),
+                )),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: encoded_audio::CODEC_PROPERTY.to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: Some(PropertyCondition {
+                    property: encoded_audio::PROPERTY.to_string(),
                     one_of: vec![PropertyValue::Bool(true)],
                 }),
             },
