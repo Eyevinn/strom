@@ -1,10 +1,12 @@
 //! What a player holds, said in one log line when it goes idle and when its
 //! output stops (#1939): decoded pictures per live lane, pictures held for
-//! transitions, batches waiting on the release thread, GL pipelines and open
-//! decoders. Idle is no video transition and no request for one held: a clip
-//! may still be playing, and the decoded window is kept.
+//! transitions, batches waiting on the release thread, GL pipelines, open
+//! decoders and what their pools gave the frame store uncopied. Idle is no
+//! video transition and no request for one held: a clip may still be playing,
+//! and the decoded window is kept.
 
 use super::*;
+use crate::blocks::builtin::mediaplayer::replay::decode::WorkerPool;
 use crate::blocks::builtin::mediaplayer::replay::video_gl::GlList;
 use std::sync::atomic::AtomicUsize;
 
@@ -26,6 +28,8 @@ pub(super) struct Holding {
     pub(super) gl: GlList,
     /// Decoders the decode workers have open.
     pub(super) worker_decoders: Arc<AtomicUsize>,
+    /// Each decode worker's decoder pool.
+    worker_pools: [WorkerPool; DECODE_WORKERS],
     /// Decoders the reads of transition pictures have open.
     pub(super) read_decoders: Arc<AtomicUsize>,
 }
@@ -35,6 +39,11 @@ impl Holding {
         let mut lanes = lock(&self.lanes);
         lanes.retain(|l| l.strong_count() > 0);
         lanes.push(Arc::downgrade(lane));
+    }
+
+    /// The pool count of decode worker `w`.
+    pub(super) fn worker_pool(&self, w: usize) -> WorkerPool {
+        self.worker_pools.get(w).cloned().unwrap_or_default()
     }
 
     fn live_lanes(&self) -> Vec<Arc<Lane>> {
@@ -106,10 +115,23 @@ impl ReplayPlayer {
             })
             .collect();
         let gl = self.holding.gl.lines();
+        let (mut pool_buffers, mut pool_bytes) = (0usize, 0u64);
+        let per_worker: Vec<String> = self
+            .holding
+            .worker_pools
+            .iter()
+            .enumerate()
+            .map(|(w, pool)| {
+                let (n, bytes) = pool.figures();
+                pool_buffers += n;
+                pool_bytes += bytes;
+                format!("{} {}/{}", w, n, bytes)
+            })
+            .collect();
         info!(
             "Replay {}: held ({}): lanes={} pictures={} picture_bytes={} per_lane=[{}] \
              transition_bytes={} release_waiting={} gl={} gl_list=[{}] worker_decoders={} \
-             read_decoders={}",
+             pool_buffers={} pool_bytes={} per_worker_pool=[{}] read_decoders={}",
             self.block_id,
             when,
             lanes.len(),
@@ -121,6 +143,9 @@ impl ReplayPlayer {
             gl.len(),
             gl.join("; "),
             self.holding.worker_decoders.load(Ordering::Relaxed),
+            pool_buffers,
+            pool_bytes,
+            per_worker.join(", "),
             self.holding.read_decoders.load(Ordering::Relaxed)
         );
     }

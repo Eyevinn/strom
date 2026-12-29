@@ -175,6 +175,9 @@ fn what_a_player_holds_does_not_grow_from_round_to_round() {
     let tl = timeline::get(flow_id, "g").unwrap();
 
     let mut first: Option<(u64, u64)> = None;
+    // CI decodes into system memory, which is always copied: these pin the
+    // fields, and count no CUDA pool.
+    let mut first_pool: Option<(u64, u64)> = None;
     for round in 1..=ROUNDS {
         let line = play_round(&tl, &sink);
         assert_eq!(field(&line, "transition_bytes"), 0, "{line}");
@@ -183,6 +186,10 @@ fn what_a_player_holds_does_not_grow_from_round_to_round() {
         assert_eq!(field(&line, "gl"), 0, "{line}");
         assert_eq!(field(&line, "read_decoders"), 0, "{line}");
         assert!(field(&line, "worker_decoders") <= DECODERS, "{line}");
+        let pool = (field(&line, "pool_buffers"), field(&line, "pool_bytes"));
+        let was = *first_pool.get_or_insert(pool);
+        assert!(pool.0 <= was.0 && pool.1 <= was.1, "round {round}: {line}");
+        assert!(line.contains(" per_worker_pool=[0 "), "{line}");
         assert!(line.contains(" per_lane=[current "), "{line}");
         assert!(line.contains(" gl_list=["), "{line}");
         let held = (field(&line, "pictures"), field(&line, "picture_bytes"));
