@@ -293,17 +293,6 @@ fn held_in_short(
         .then(|| ShortPick::Show(seg, (ft, b.clone())))
 }
 
-/// Why an export has nothing to show at `t`, in the short segment that starts
-/// at `segment`.
-fn no_picture_to_show(segment: i64, t: i64) -> String {
-    format!(
-        "the segment at TAI {} gave fewer frames than its timerange: \
-         there is no picture to show at TAI {}",
-        super::timeline::tai_string(segment),
-        super::timeline::tai_string(t)
-    )
-}
-
 /// The picture of an offline tick (see `ReplayPlayer::wait_frame`).
 struct OfflinePick {
     ft: i64,
@@ -2062,7 +2051,12 @@ impl ReplayPlayer {
                     });
                 }
                 Some(ShortPick::NoPicture(segment)) => {
-                    return Err(Some(no_picture_to_show(segment, t)));
+                    return Err(Some(format!(
+                        "the segment at TAI {} gave fewer frames than its timerange: \
+                         there is no picture to show at TAI {}",
+                        super::timeline::tai_string(segment),
+                        super::timeline::tai_string(t)
+                    )));
                 }
                 None => {}
             }
