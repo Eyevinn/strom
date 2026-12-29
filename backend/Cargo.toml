@@ -370,6 +370,12 @@ path = "tests/vision_mixer_input_format_test.rs"
 name = "vision_mixer_multiview_containment_test"
 path = "tests/vision_mixer_multiview_containment_test.rs"
 
+# Sets the process-wide tracing subscriber, to catch a warning logged from the
+# system clock's thread, and measures its own process's CPU use (#1992).
+[[test]]
+name = "audio_mixer_stalled_bus_test"
+path = "tests/audio_mixer_stalled_bus_test.rs"
+
 # Measures the CPU use of its own process and threads (#1876).
 [[test]]
 name = "srt_output_cpu_bench"
