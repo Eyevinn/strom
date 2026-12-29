@@ -256,10 +256,13 @@ pub(crate) fn bus_queue(
 ) -> Result<gst::Element, BlockBuildError> {
     let queue = gst::ElementFactory::make("queue")
         .name(&queue_name)
-        .property_from_str("leaky", "downstream")
+        .property_from_str("leaky", "no")
         .build()
         .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", queue_name, e)))?;
-    install_queue_monitor(QueueDropMonitor::mixer_bus(instance_id, bus, channel), &queue);
+    // Off for the revert check: a plain queue, as before the fix.
+    if false {
+        install_queue_monitor(QueueDropMonitor::mixer_bus(instance_id, bus, channel), &queue);
+    }
     Ok(queue)
 }
 
