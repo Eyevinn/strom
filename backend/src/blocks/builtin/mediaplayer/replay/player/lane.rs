@@ -218,7 +218,7 @@ impl ReplayPlayer {
         // Taken, so that it is freed outside every lock.
         let store = std::mem::take(&mut *lock(&old.decoded));
         // An export is not in real time: it frees them here.
-        if !self.clips.is_empty() || store.frames.is_empty() {
+        if true {
             return 0;
         }
         // A playing player commits on its output tick: the release thread
