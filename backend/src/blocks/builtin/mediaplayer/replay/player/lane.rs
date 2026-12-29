@@ -156,7 +156,7 @@ impl ReplayPlayer {
     /// the queue plays that clip (`item`), with whatever it has decoded by
     /// then; until then the current lane is shown.
     pub(super) fn settle_switch(&self, want: Option<i64>, item: u64) -> Settle {
-        let Some(p) = lock(&self.lanes).pending.clone() else {
+        let Some(p) = self.lanes().1 else {
             return Settle::None;
         };
         if p.item != 0 {
@@ -182,7 +182,7 @@ impl ReplayPlayer {
     /// of the old lane's pictures handed to the release thread.
     fn commit(&self, p: &Arc<Lane>) -> usize {
         let old = {
-            let mut lanes = lock(&self.lanes);
+            let mut lanes = lock_waits::lock(Waited::Lanes, &self.lanes);
             if !lanes.pending.as_ref().is_some_and(|q| Arc::ptr_eq(q, p)) {
                 return 0;
             }
@@ -216,7 +216,7 @@ impl ReplayPlayer {
             self.stats.set_pending_source(None);
         }
         // Taken, so that it is freed outside every lock.
-        let store = std::mem::take(&mut *lock(&old.decoded));
+        let store = std::mem::take(&mut *lock_waits::lock(Waited::Decoded, &old.decoded));
         // An export is not in real time: it frees them here.
         if !self.clips.is_empty() || store.frames.is_empty() {
             return 0;
@@ -233,7 +233,7 @@ impl ReplayPlayer {
     /// Give up the switch to lane `p`: the old source stays.
     fn abandon(&self, p: &Arc<Lane>, error: String) {
         {
-            let mut lanes = lock(&self.lanes);
+            let mut lanes = lock_waits::lock(Waited::Lanes, &self.lanes);
             if !lanes.pending.as_ref().is_some_and(|q| Arc::ptr_eq(q, p)) {
                 return;
             }
@@ -428,7 +428,7 @@ impl ReplayPlayer {
     /// Drop the pending lane `p` without showing it.
     fn drop_pending(&self, p: &Arc<Lane>, why: &str) {
         {
-            let mut lanes = lock(&self.lanes);
+            let mut lanes = lock_waits::lock(Waited::Lanes, &self.lanes);
             if !lanes.pending.as_ref().is_some_and(|q| Arc::ptr_eq(q, p)) {
                 return;
             }

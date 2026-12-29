@@ -38,6 +38,7 @@ use super::decode::{
     pick_decoder, preroll_tail, CodedFrame, DecodeError, DemuxedAudio, FrameMemory,
     PipelineThreads, SegmentDecoder, WorkerPool,
 };
+use super::lock_waits::{self, Waited};
 use super::source::{Segment, SourceIndex};
 use super::video_transition::ClipVideo;
 
@@ -584,12 +585,12 @@ impl ReplayPlayer {
 
     /// The lane shown.
     fn current(&self) -> Arc<Lane> {
-        Arc::clone(&lock(&self.lanes).current)
+        Arc::clone(&lock_waits::lock(Waited::Lanes, &self.lanes).current)
     }
 
     /// The lane shown, and the one being switched to.
     fn lanes(&self) -> (Arc<Lane>, Option<Arc<Lane>>) {
-        let l = lock(&self.lanes);
+        let l = lock_waits::lock(Waited::Lanes, &self.lanes);
         (Arc::clone(&l.current), l.pending.clone())
     }
 
@@ -843,7 +844,9 @@ impl ReplayPlayer {
                 .flatten()
                 .map(|f| f.buffer.size() as u64)
                 .sum::<u64>();
+            let asked = Instant::now();
             let mut store = lock(&lane.decoded);
+            let waited = asked.elapsed();
             if seg.duration_ns() > 0 {
                 store.bytes_per_s = picture_bytes as f64 * 1e9 / seg.duration_ns() as f64;
             }
@@ -860,8 +863,23 @@ impl ReplayPlayer {
                 None => store.tails.remove(&seg.start_ns),
             };
             store.layouts.insert(seg.start_ns, decoded.caps.clone());
+            let (before, added) = (store.frames.len(), frames.len());
             store.frames.extend(frames);
+            // A picture stored at the same time already is dropped here,
+            // under the lock.
+            let replaced = before + added - store.frames.len();
             lane.frame_ready.notify_all();
+            drop(store);
+            let (on, od) = self.stats.output_rate().unwrap_or((25, 1));
+            if waited > Duration::from_secs_f64(f64::from(od) / f64::from(on)) {
+                info!(
+                    "Replay {}: storing decoded pictures waited {} ms for the lock, \
+                     {} stored picture(s) replaced",
+                    self.block_id,
+                    waited.as_millis(),
+                    replaced
+                );
+            }
         }
         // The audio of the same segment, after the picture: audio that cannot
         // be decoded leaves the segment without sound, never without its
@@ -1153,7 +1171,9 @@ impl ReplayPlayer {
     }
 
     fn frame_holding(&self, t: i64, period_ns: i64) -> Option<(i64, gst::Buffer)> {
-        frame_holding(&lock(&self.current().decoded).frames, t, period_ns)
+        let lane = self.current();
+        let decoded = lock_waits::lock(Waited::Decoded, &lane.decoded);
+        frame_holding(&decoded.frames, t, period_ns)
     }
 
     /// In a hole of the recording at `t`: the hole and the last frame before
@@ -1161,7 +1181,7 @@ impl ReplayPlayer {
     fn held_frame(&self, t: i64) -> Option<((i64, i64), Option<TaiFrame>)> {
         let lane = self.current();
         let h = lane.store().hold().filter(|h| h.holds(t))?;
-        let decoded = lock(&lane.decoded);
+        let decoded = lock_waits::lock(Waited::Decoded, &lane.decoded);
         let frame = held_in(&decoded, &h.seg);
         Some((h.hole, frame))
     }
@@ -1332,6 +1352,7 @@ impl ReplayPlayer {
             if let Some(t) = want_group {
                 self.stats.wanted_tai.store(t, Ordering::Relaxed);
             }
+            times.steps.timeline = times.lap();
             // Switching source: the last picture holds until the new source
             // has the one for this time; from then on it is the source shown,
             // with its own grid and trim.
@@ -1348,12 +1369,14 @@ impl ReplayPlayer {
                 }
                 Settle::None => false,
             };
+            times.steps.switch = times.lap();
             // The group's time at this tick, in this source's own time.
             let offset = self.stats.offset_ns();
             let want = want_group.map(|t| t.saturating_sub(offset));
             let mut hit = want
                 .filter(|_| !switching)
                 .and_then(|t| self.frame_holding(t, period_ns).map(|(ft, b)| (ft, t, b)));
+            times.steps.pick = times.lap();
             // No frame holds the time: in a hole of the recording, the last
             // frame before it (also right after a seek into the hole).
             let mut gap = None;
@@ -1365,6 +1388,7 @@ impl ReplayPlayer {
             }
             self.stats.set_gap(gap);
             self.stats.note_tick(hit.is_some(), want);
+            times.steps.held = times.lap();
             let hit = match hit {
                 Some((ft, t, b)) => {
                     let new_picture = last.as_ref().is_none_or(|(lt, _)| *lt != ft);
@@ -1386,11 +1410,15 @@ impl ReplayPlayer {
                         }
                     }
                     last_hit = Some(f);
+                    times.steps.checks = times.lap();
+                    // Drops the picture shown before, on this thread.
                     last = Some((ft, b));
+                    times.steps.last_picture = times.lap();
                     let cur = self.current();
-                    last_caps = lock(&cur.decoded)
+                    last_caps = lock_waits::lock(Waited::Decoded, &cur.decoded)
                         .caps_at(ft)
                         .or_else(|| lock(&cur.caps).clone());
+                    times.steps.caps = times.lap();
                     self.stats.shown_frame.store(f, Ordering::Relaxed);
                     self.stats.shown_tai.store(ft, Ordering::Relaxed);
                     Some(t)
@@ -1414,7 +1442,7 @@ impl ReplayPlayer {
                     s.misses
                 );
             }
-            times.cursor = times.lap();
+            times.end_cursor();
             if let Some((aw, ao)) = audio_out.as_mut() {
                 // Heard: the group's audio switch is on, forward at exactly
                 // 1x, and this player shows its own source (not mid-switch).

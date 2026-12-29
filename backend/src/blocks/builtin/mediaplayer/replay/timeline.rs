@@ -52,6 +52,7 @@ pub(crate) use switch::tests as switch_tests;
 pub use switch::{OpenedSource, SourceControl, SourceMedia, Switch};
 
 use super::grid::FrameGrid;
+use super::lock_waits::{self, Waited};
 use super::video_transition::ClipFade;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -1512,7 +1513,8 @@ impl ReplayTimeline {
             return Some((t, speed));
         }
         let b = self.bounds()?;
-        Some(self.advance(&mut lock(&self.anchor), rt, &b))
+        let mut a = lock_waits::lock(Waited::Anchor, &self.anchor);
+        Some(self.advance(&mut a, rt, &b))
     }
 
     /// The cursor now, and the speed.

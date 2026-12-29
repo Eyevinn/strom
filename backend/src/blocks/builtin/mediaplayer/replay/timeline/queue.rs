@@ -17,6 +17,7 @@
 
 use super::super::audio::TrackMask;
 use super::super::grid::FrameGrid;
+use super::super::lock_waits::{self, Waited};
 use super::super::video_transition::ClipFade;
 use super::switch::{OpenedSource, Switch};
 use super::{
@@ -295,9 +296,9 @@ impl ReplayTimeline {
                 .map(|(t, s)| (t, 0, s, self.audio_track_mask()));
         }
         let b = self.bounds()?;
-        let mut a = lock(&self.anchor);
+        let mut a = lock_waits::lock(Waited::Anchor, &self.anchor);
         let (t, speed) = self.advance(&mut a, rt, &b);
-        let q = lock(&self.queue);
+        let q = lock_waits::lock(Waited::Queue, &self.queue);
         let (seq, region) = match &q.before {
             Some((prev, seq)) if rt < a.rt && rt >= prev.rt => (*seq, prev.region),
             _ => (q.current_seq(), a.region),
