@@ -6,6 +6,8 @@
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use strom::gst::volume_ramp::VolumeRampManager;
 
@@ -359,6 +361,203 @@ async fn unmute_during_long_mute_fade_cancels_pending_toggle() {
     assert!(
         !p.mute(),
         "stale scheduled mute=true must be cancelled by an intervening unmute"
+    );
+}
+
+/// A running `audiotestsrc ! volume ! fakesink` whose streaming thread can be
+/// held in front of `volume`, as a busy machine holds it.
+struct HeldPipe {
+    /// Before `pipe`, so that dropping it lets a held thread go before the
+    /// pipeline is stopped.
+    release: mpsc::Sender<()>,
+    pipe: TestPipe,
+    /// Set to hold the next buffer.
+    hold: Arc<AtomicBool>,
+    /// A buffer is being held.
+    held: mpsc::Receiver<()>,
+    /// The held buffer as it left `volume`: its GAP flag and largest sample.
+    out: mpsc::Receiver<(bool, f32)>,
+}
+
+impl HeldPipe {
+    fn new() -> Self {
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let src = gst::ElementFactory::make("audiotestsrc")
+            .property("is-live", true)
+            .property("samplesperbuffer", 480_i32)
+            .build()
+            .expect("audiotestsrc");
+        let caps = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("audio/x-raw")
+                    .field("format", "F32LE")
+                    .field("rate", 48_000_i32)
+                    .field("channels", 1_i32)
+                    .build(),
+            )
+            .build()
+            .expect("capsfilter");
+        let volume = gst::ElementFactory::make("volume").build().expect("volume");
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .expect("fakesink");
+        pipeline.add_many([&src, &caps, &volume, &sink]).unwrap();
+        gst::Element::link_many([&src, &caps, &volume, &sink]).unwrap();
+
+        let hold = Arc::new(AtomicBool::new(false));
+        let holding = Arc::new(AtomicBool::new(false));
+        let (held_tx, held) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let (out_tx, out) = mpsc::channel();
+
+        let armed = Arc::clone(&hold);
+        let marked = Arc::clone(&holding);
+        let release_rx = Mutex::new(release_rx);
+        volume
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                if armed.swap(false, Ordering::SeqCst) {
+                    marked.store(true, Ordering::SeqCst);
+                    let _ = held_tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10));
+                }
+                gst::PadProbeReturn::Ok
+            });
+        volume
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                let Some(gst::PadProbeData::Buffer(ref buffer)) = info.data else {
+                    return gst::PadProbeReturn::Ok;
+                };
+                if holding.swap(false, Ordering::SeqCst) {
+                    let map = buffer.map_readable().expect("map the held buffer");
+                    let peak = map
+                        .as_slice()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|bytes| f32::from_le_bytes(*bytes).abs())
+                        .fold(0.0, f32::max);
+                    let gap = buffer.flags().contains(gst::BufferFlags::GAP);
+                    let _ = out_tx.send((gap, peak));
+                }
+                gst::PadProbeReturn::Ok
+            });
+
+        pipeline.set_state(gst::State::Playing).unwrap();
+        poll_until(
+            || volume.query_position::<gst::ClockTime>().is_some(),
+            Duration::from_secs(3),
+            "pipeline never produced a stream-time position",
+        );
+
+        HeldPipe {
+            release,
+            pipe: TestPipe { pipeline, volume },
+            hold,
+            held,
+            out,
+        }
+    }
+
+    fn hold_next_buffer(&self) {
+        self.hold.store(true, Ordering::SeqCst);
+        self.held
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no buffer reached volume");
+    }
+}
+
+/// `mute=true` waits until the element has processed the fade-out, however late
+/// that is (#2015). Timed by the wall clock it silenced the whole of a late
+/// buffer of the fade, which is a step in the audio.
+#[tokio::test(flavor = "multi_thread")]
+async fn mute_waits_for_a_late_fade_out() {
+    let p = HeldPipe::new();
+    let mgr = VolumeRampManager::new();
+
+    p.hold_next_buffer();
+    assert!(mgr.apply_mute(&p.pipe.volume, "v", true, 30));
+    // Well past the 30 ms fade in wall-clock time, with none of it processed.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let muted_early = p.pipe.mute();
+    p.release.send(()).expect("release the buffer");
+
+    let (gap, peak) = p
+        .out
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the held buffer never left volume");
+    assert!(
+        !gap && peak > 0.3,
+        "the first buffer of the fade came out silent: GAP {gap}, peak {peak}"
+    );
+    assert!(!muted_early, "mute=true was set before the fade was processed");
+    poll_until(
+        || p.pipe.mute(),
+        Duration::from_secs(3),
+        "mute=true never landed after the fade was processed",
+    );
+}
+
+/// An element that processes nothing still ends up muted.
+#[tokio::test(flavor = "multi_thread")]
+async fn mute_lands_on_a_stalled_element() {
+    let p = HeldPipe::new();
+    let mgr = VolumeRampManager::new();
+
+    p.hold_next_buffer();
+    assert!(mgr.apply_mute(&p.pipe.volume, "v", true, 30));
+    poll_until(
+        || p.pipe.mute(),
+        Duration::from_secs(5),
+        "mute=true never landed on a stalled element",
+    );
+    p.release.send(()).expect("release the buffer");
+}
+
+/// A measurement, not a guard: the CPU time of the thread that mutes and runs
+/// the pending `mute=true` toggles. The streaming threads are not counted.
+#[cfg(target_os = "linux")]
+#[test]
+fn cpu_time_of_mute_is_reported() {
+    use std::io::Write;
+
+    const CYCLES: u64 = 50;
+
+    let p = TestPipe::new();
+    let mgr = VolumeRampManager::new();
+    // One thread, so that the spawned toggles run on the one measured.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    // The first field is the time this thread has run, in nanoseconds.
+    let on_cpu = || -> Option<u64> {
+        let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        stat.split_whitespace().next()?.parse().ok()
+    };
+    let before = on_cpu();
+    runtime.block_on(async {
+        for _ in 0..CYCLES {
+            assert!(mgr.apply_mute(&p.volume, "v", true, 30));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert!(mgr.apply_mute(&p.volume, "v", false, 30));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let used = before.zip(on_cpu()).map(|(a, b)| b.saturating_sub(a));
+    let _ = writeln!(
+        std::io::stderr(),
+        "mute CPU, {CYCLES} mute and unmute pairs: {:?} us each pair",
+        used.map(|ns| ns / CYCLES / 1000)
     );
 }
 

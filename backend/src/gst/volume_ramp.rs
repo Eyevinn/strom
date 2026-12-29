@@ -45,6 +45,14 @@ const LOG_DB_FLOOR: f64 = -60.0;
 /// 1.0 at which the `volume` element passes buffers through.
 const NEAR_UNITY: f64 = 1.0 - 1e-6;
 
+/// How long past its fade-out a pending `mute=true` waits for the element to
+/// process the end of the ramp. A working stream is never this far behind: the
+/// element has stalled, so nothing is playing that the mute could cut.
+const MUTE_WAIT_LIMIT: Duration = Duration::from_secs(1);
+
+/// Longest pause between two looks at the position of a late element.
+const MUTE_POLL_MAX: Duration = Duration::from_millis(100);
+
 /// Manages per-element volume control sources and pre-mute volume state.
 ///
 /// One instance per `PipelineManager`. Element IDs are unique within a flow,
@@ -98,6 +106,7 @@ impl VolumeRampManager {
         ramp_ms: u32,
     ) -> bool {
         self.apply_volume_ramp_inner(element, element_id, None, target, ramp_ms)
+            .is_some()
     }
 
     /// Same as `apply_volume_ramp` but forces the ramp to start from
@@ -115,8 +124,11 @@ impl VolumeRampManager {
         ramp_ms: u32,
     ) -> bool {
         self.apply_volume_ramp_inner(element, element_id, Some(start_value), target, ramp_ms)
+            .is_some()
     }
 
+    /// Returns the stream time at which the ramp ends, or `None` if no ramp
+    /// was laid out.
     fn apply_volume_ramp_inner(
         &self,
         element: &gst::Element,
@@ -124,13 +136,13 @@ impl VolumeRampManager {
         forced_start: Option<f64>,
         target: f64,
         ramp_ms: u32,
-    ) -> bool {
+    ) -> Option<gst::ClockTime> {
         let Some(now) = element.query_position::<gst::ClockTime>() else {
             debug!(
                 "volume_ramp[{}]: no stream-time position, falling back to direct set",
                 element_id
             );
-            return false;
+            return None;
         };
         let duration = gst::ClockTime::from_mseconds(ramp_ms as u64);
 
@@ -181,11 +193,11 @@ impl VolumeRampManager {
         // leaves the element's per-sample volumes unwritten.
         if !cs.set(gst::ClockTime::ZERO, start) {
             warn!("volume_ramp[{}]: failed to set keyframes", element_id);
-            return false;
+            return None;
         }
         if !lay_out_keyframes(cs, now, duration, start, target, ramp_ms) {
             warn!("volume_ramp[{}]: failed to set keyframes", element_id);
-            return false;
+            return None;
         }
 
         // Mirror the new target onto pre_mute when the element is currently
@@ -209,7 +221,7 @@ impl VolumeRampManager {
                 "linear"
             }
         );
-        true
+        Some(now + duration)
     }
 
     /// Toggle `mute` with anti-click protection. Ramps `volume` toward zero
@@ -217,6 +229,11 @@ impl VolumeRampManager {
     /// restores the pre-mute volume on unmute. `ramp_ms` controls both the
     /// pre-mute fade-out and the post-unmute fade-in — short values (≤50ms)
     /// behave like a click guard, longer values produce broadcast-style fades.
+    ///
+    /// `mute=true` follows the element's position and not the wall clock: the
+    /// element reads `mute` once per buffer, so setting it before the last
+    /// buffer of the fade has been processed silences that whole buffer, which
+    /// is a step in the audio (#2015).
     ///
     /// Falls back to a direct `set_property` if the pipeline doesn't have a
     /// running stream-time yet.
@@ -254,16 +271,18 @@ impl VolumeRampManager {
             }
 
             // Ramp to silence first.
-            if !self.apply_volume_ramp(element, element_id, 0.0, ramp_ms) {
+            let Some(end) =
+                self.apply_volume_ramp_inner(element, element_id, None, 0.0, ramp_ms)
+            else {
                 element.set_property("mute", true);
                 return true;
-            }
+            };
 
-            // Schedule the boolean toggle to land just after the ramp ends.
-            // Using tokio because the API path runs inside the tokio runtime.
-            // A small extra margin (5ms) ensures the volume control source
-            // has reached zero before mute kicks in — otherwise the hard
-            // zeroing of the volume array would still produce a click.
+            // Schedule the boolean toggle for when the element has processed
+            // the end of the ramp. Using tokio because the API path runs
+            // inside the tokio runtime. The first look is just after the ramp
+            // would end in real time; an element that is behind then is looked
+            // at again, with growing pauses.
             // The captured generation is checked on fire: if a newer
             // apply_mute call has bumped it, this scheduled toggle is stale
             // and must not run (e.g. unmute arrived mid-fade).
@@ -272,22 +291,37 @@ impl VolumeRampManager {
             let delay = Duration::from_millis(ramp_ms as u64 + 5);
             let mute_gen = self.mute_gen.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                let still_current =
-                    mute_gen.lock().unwrap().get(&element_id_owned).copied() == Some(current_gen);
-                if !still_current {
-                    debug!(
-                        "volume_ramp[{}]: scheduled mute=true superseded, skipping",
-                        element_id_owned
-                    );
-                    return;
-                }
-                if let Some(elem) = element_weak.upgrade() {
-                    elem.set_property("mute", true);
-                    debug!(
-                        "volume_ramp[{}]: mute=true applied after {}ms fade-out",
-                        element_id_owned, ramp_ms
-                    );
+                let deadline = tokio::time::Instant::now() + delay + MUTE_WAIT_LIMIT;
+                let mut pause = delay;
+                let mut next_pause = Duration::from_millis(5);
+                loop {
+                    tokio::time::sleep(pause).await;
+                    pause = next_pause;
+                    next_pause = (next_pause * 2).min(MUTE_POLL_MAX);
+                    let Some(elem) = element_weak.upgrade() else {
+                        return;
+                    };
+                    // The position moves once a buffer has been processed.
+                    let position = elem.query_position::<gst::ClockTime>();
+                    // Held while `mute` is set, so that an unmute cannot come
+                    // between the check and the write.
+                    let gens = mute_gen.lock().unwrap();
+                    if gens.get(&element_id_owned).copied() != Some(current_gen) {
+                        debug!(
+                            "volume_ramp[{}]: scheduled mute=true superseded, skipping",
+                            element_id_owned
+                        );
+                        return;
+                    }
+                    let faded = position.is_some_and(|position| position >= end);
+                    if faded || tokio::time::Instant::now() >= deadline {
+                        elem.set_property("mute", true);
+                        debug!(
+                            "volume_ramp[{}]: mute=true after {}ms fade-out (processed: {})",
+                            element_id_owned, ramp_ms, faded
+                        );
+                        return;
+                    }
                 }
             });
         } else {

@@ -34,6 +34,9 @@
 ## GStreamer Pad Offsets
 - `gst_pad_set_offset` on a pad that already carries data makes the pad send all its sticky events again before the next buffer: stream-start, caps and tags as well as the new segment. A video decoder downstream takes the repeated stream-start as a new stream, drains, and decodes gray until the next keyframe (#1325). Code that changes an offset mid-stream drops those repeats, as `ts_arrival_clock::ResentStickyFilter` does; `mpegtssrt_arrival_retiming_test` checks it for the SRT input.
 
+## Actions That Follow a Ramp
+- An action that must come after a volume ramp, such as setting `mute`, waits for the element's stream position to pass the end of the ramp, not for a wall-clock timer. The ramp is in stream time, and a busy machine processes buffers late: `volume` reads `mute` once per buffer, so an early toggle silenced the whole last buffer of a fade and stepped Main (#2015). Guarded by `mute_waits_for_a_late_fade_out` in `volume_ramp_test`.
+
 ## GStreamer Object References in Closures
 - **NEVER capture a strong reference (`clone()`) to a `gst::Pipeline`, `gst::Element`, or `gst::Bin` inside a signal handler closure** (e.g. `connect_pad_added`, `connect_element_added`, `connect("deep-element-added", ...)`). Elements own their signal handlers — capturing the pipeline or sibling elements creates a circular reference that prevents GStreamer from ever finalizing the pipeline. All OS resources (UDP sockets, threads, file descriptors) will leak on every pipeline restart.
 - Use `WeakRef` (`ObjectExt::downgrade()`) instead, and `upgrade()` inside the closure. If upgrade returns `None`, the pipeline is already torn down — just return early.
