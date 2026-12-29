@@ -25,6 +25,9 @@ pub(super) struct TickTimes {
     last: Instant,
     /// The group's time, the source switch and the frame.
     pub cursor: Duration,
+    /// A lane was committed on this tick (part of `cursor`), with this many
+    /// pictures handed to the release thread.
+    pub commit: Option<usize>,
     pub audio: Duration,
     pub picture: PictureTimes,
     /// New caps, if any, and the push.
@@ -38,6 +41,7 @@ impl TickTimes {
             started: now,
             last: now,
             cursor: Duration::ZERO,
+            commit: None,
             audio: Duration::ZERO,
             picture: PictureTimes::default(),
             push: Duration::ZERO,
@@ -64,12 +68,16 @@ impl TickTimes {
             return;
         }
         *logged = Some(Instant::now());
+        let commit = self.commit.map_or_else(String::new, |pictures| {
+            format!(" (commit, {pictures} pictures handed over)")
+        });
         info!(
-            "Replay {}: a slow output tick of {} ms: cursor {} ms, audio {} ms, read ahead {} ms, \
+            "Replay {}: a slow output tick of {} ms: cursor {} ms{}, audio {} ms, read ahead {} ms, \
              transitions {} ms, render {} ms, hand-over {} ms, push {} ms",
             block_id,
             total.as_millis(),
             self.cursor.as_millis(),
+            commit,
             self.audio.as_millis(),
             self.picture.read_ahead.as_millis(),
             self.picture.shaper.as_millis(),

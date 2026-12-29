@@ -558,7 +558,7 @@ impl ReplayPlayer {
             );
         }
         #[cfg(test)]
-        super::slow_release::apply(&self.block_id, &mut pictures.frames);
+        super::slow_release::apply(&self.block_id, pictures.frames.values_mut());
         let bytes: u64 = pictures.frames.values().map(|b| b.size() as u64).sum();
         self.transition_bytes.fetch_add(bytes, Ordering::Relaxed);
         pictures.account = Some(Arc::new(Account {
