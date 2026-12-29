@@ -53,6 +53,13 @@ const MUTE_WAIT_LIMIT: Duration = Duration::from_secs(1);
 /// Longest pause between two looks at the position of a late element.
 const MUTE_POLL_MAX: Duration = Duration::from_millis(100);
 
+/// How long after its gate opens a send stays silent before its ramp starts.
+/// The first buffers through a reopened gate can miss the ramp: one may
+/// already be inside `volume` while the keyframes are written, and the bus may
+/// cut off the head of a late one. Silence takes both, so the lead is longer
+/// than a buffer of the usual 21 ms.
+const GATE_LEAD: gst::ClockTime = gst::ClockTime::from_mseconds(50);
+
 /// Manages per-element volume control sources and pre-mute volume state.
 ///
 /// One instance per `PipelineManager`. Element IDs are unique within a flow,
@@ -73,6 +80,9 @@ pub struct VolumeRampManager {
     /// Per-send generation counter for the send gates: a gate write supersedes
     /// a close still waiting for its ramp to end.
     gate_gen: Arc<Mutex<HashMap<String, u64>>>,
+    /// Sends whose gate was opened: the stream time before which their ramps
+    /// do not start, `None` until the first ramp after the opening sets it.
+    gate_hold: Mutex<HashMap<String, Option<gst::ClockTime>>>,
 }
 
 impl VolumeRampManager {
@@ -82,6 +92,7 @@ impl VolumeRampManager {
             pre_mute: Mutex::new(HashMap::new()),
             mute_gen: Arc::new(Mutex::new(HashMap::new())),
             gate_gen: Arc::new(Mutex::new(HashMap::new())),
+            gate_hold: Mutex::new(HashMap::new()),
         }
     }
 
@@ -190,16 +201,19 @@ impl VolumeRampManager {
         // leave passthrough on its own streaming thread.
         let start = if start == 1.0 { NEAR_UNITY } else { start };
 
+        // A send whose gate has just opened ramps a little later.
+        let from = self.ramp_start(element_id, now);
+
         // Reset accumulated keyframes to keep memory bounded across drags.
         cs.unset_all();
-        // Hold `start` up to `now`. Buffers being processed are older than
+        // Hold `start` up to the ramp. Buffers being processed are older than
         // `now`, and for samples before the first keyframe the control binding
         // leaves the element's per-sample volumes unwritten.
         if !cs.set(gst::ClockTime::ZERO, start) {
             warn!("volume_ramp[{}]: failed to set keyframes", element_id);
             return None;
         }
-        if !lay_out_keyframes(cs, now, duration, start, target, ramp_ms) {
+        if !lay_out_keyframes(cs, from, duration, start, target, ramp_ms) {
             warn!("volume_ramp[{}]: failed to set keyframes", element_id);
             return None;
         }
@@ -225,7 +239,15 @@ impl VolumeRampManager {
                 "linear"
             }
         );
-        Some(now + duration)
+        Some(from + duration)
+    }
+
+    /// The stream time at which a ramp asked for at `now` starts.
+    fn ramp_start(&self, element_id: &str, now: gst::ClockTime) -> gst::ClockTime {
+        match self.gate_hold.lock().unwrap().get_mut(element_id) {
+            Some(hold) => now.max(*hold.get_or_insert(now + GATE_LEAD)),
+            None => now,
+        }
     }
 
     /// Toggle `mute` with anti-click protection. Ramps `volume` toward zero
@@ -352,12 +374,20 @@ impl VolumeRampManager {
     }
 
     /// Open or close the gate of a send branch now, and cancel any close still
-    /// waiting for a ramp.
+    /// waiting for a ramp. A gate that was closed makes the send's next ramp
+    /// wait [`GATE_LEAD`].
     pub fn set_send_gate(&self, gate: &gst::Element, send_id: &str, open: bool) {
         let mut gens = self.gate_gen.lock().unwrap();
         let g = gens.entry(send_id.to_string()).or_insert(0);
         *g = g.wrapping_add(1);
+        let was_closed = gate.property::<bool>("drop");
         gate.set_property("drop", !open);
+        if open && was_closed {
+            self.gate_hold
+                .lock()
+                .unwrap()
+                .insert(send_id.to_string(), None);
+        }
     }
 
     /// Close the gate of a send branch once the ramp to zero just laid out on
@@ -429,6 +459,7 @@ impl VolumeRampManager {
     pub fn clear(&self) {
         self.sources.lock().unwrap().clear();
         self.pre_mute.lock().unwrap().clear();
+        self.gate_hold.lock().unwrap().clear();
         for generations in [&self.mute_gen, &self.gate_gen] {
             for v in generations.lock().unwrap().values_mut() {
                 *v = v.wrapping_add(1);
