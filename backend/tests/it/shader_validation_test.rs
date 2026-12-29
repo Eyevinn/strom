@@ -16,6 +16,31 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
+/// The tests running in this process, for a failure line (#2080): the names of
+/// the threads that called `init_static_plugins` and have not ended.
+fn running_tests() -> String {
+    // The list is locked only while a thread joins or leaves it.
+    for _ in 0..100 {
+        if let Some(names) = common::abort_trace::running_names() {
+            return format!("tests running: {}", names.join(", "));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    "tests running: unknown, the list is locked".to_string()
+}
+
+/// The failure line of an error from the bus. A GL context that fails to
+/// activate has not been explained yet (#2080), so the line says which error it
+/// is and what ran beside it.
+fn failure_line(error: &gst::glib::Error, debug: &str) -> String {
+    format!(
+        "{error} ({debug}) [domain {}, code {}; {}]",
+        error.domain().as_str(),
+        error.code(),
+        running_tests()
+    )
+}
+
 /// Run a launch line until EOS. With `fragment`, the `glshader` element named
 /// `fx` is set up exactly like production (`make_glshader`): fragment property
 /// plus `attach_create_shader_handler`. The handler degrades a failed compile
@@ -37,7 +62,7 @@ fn run_gl_pipeline(launch: &str, fragment: Option<&str>) -> Result<(), String> {
 
     pipeline
         .set_state(gst::State::Playing)
-        .map_err(|e| format!("set_state: {}", e))?;
+        .map_err(|e| format!("set_state: {} [{}]", e, running_tests()))?;
 
     let bus = pipeline.bus().expect("pipeline has a bus");
     // 20 s budget: software GL context creation can be slow on loaded CI.
@@ -51,11 +76,11 @@ fn run_gl_pipeline(launch: &str, fragment: Option<&str>) -> Result<(), String> {
                 gst::MessageType::Warning,
             ],
         ) {
-            None => break Err("timeout waiting for EOS".to_string()),
+            None => break Err(format!("timeout waiting for EOS [{}]", running_tests())),
             Some(msg) => match msg.view() {
                 gst::MessageView::Eos(_) => break Ok(()),
                 gst::MessageView::Error(e) => {
-                    break Err(format!("{} ({})", e.error(), e.debug().unwrap_or_default()))
+                    break Err(failure_line(&e.error(), &e.debug().unwrap_or_default()))
                 }
                 gst::MessageView::Warning(w) => {
                     let text = w.error().to_string();
@@ -111,10 +136,36 @@ fn all_shader_fragments_compile() {
 
     assert!(
         failures.is_empty(),
-        "{} shader(s) failed to compile/run: {:?}",
+        "{} shader(s) failed to compile/run: {:?}\n{}",
         failures.len(),
-        failures.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
+        failures.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        failures
+            .iter()
+            .map(|(n, e)| format!("{n}: {e}"))
+            .collect::<Vec<_>>()
+            .join("\n")
     );
+}
+
+/// The failure line says which error it was and which tests were running. No GL
+/// context: the error is built here.
+#[test]
+fn gl_failure_line_names_the_error_and_the_running_tests() {
+    common::init_static_plugins();
+    let error = gst::glib::Error::new(
+        gst::ResourceError::NotFound,
+        "Failed to activate the GL Context",
+    );
+
+    let line = failure_line(&error, "debug text");
+
+    for part in [
+        "Failed to activate the GL Context (debug text)",
+        "domain gst-resource-error-quark, code 3;",
+        "shader_validation_test::gl_failure_line_names_the_error_and_the_running_tests",
+    ] {
+        assert!(line.contains(part), "no {part:?} in: {line}");
+    }
 }
 
 /// Runtime fragment swaps must actually change the rendered output.

@@ -40,7 +40,7 @@ use std::io::Write as _;
 use std::process::{Command, ExitStatus, Stdio};
 #[cfg(unix)]
 use std::sync::OnceLock;
-use std::sync::{Mutex, Once, TryLockError};
+use std::sync::{Mutex, MutexGuard, Once, TryLockError};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -124,15 +124,26 @@ pub(super) fn watch_this_thread() {
     });
 }
 
-/// Append the list of running threads to a report. Never waits for the list:
-/// the crashing thread may be the one holding it.
-pub(super) fn list_running(report: &mut String) {
-    let running = match RUNNING.try_lock() {
+/// [`RUNNING`], or `None` when it is locked: never waits.
+fn try_running() -> Option<MutexGuard<'static, Vec<(ThreadId, String)>>> {
+    match RUNNING.try_lock() {
         Ok(running) => Some(running),
         Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
         Err(TryLockError::WouldBlock) => None,
-    };
-    match running {
+    }
+}
+
+/// The names of the listed threads that are running, or `None` when the list is
+/// locked. For a test's own failure message (#2080).
+pub fn running_names() -> Option<Vec<String>> {
+    let running = try_running()?;
+    Some(running.iter().map(|(_, name)| name.clone()).collect())
+}
+
+/// Append the list of running threads to a report. Never waits for the list:
+/// the crashing thread may be the one holding it.
+pub(super) fn list_running(report: &mut String) {
+    match try_running() {
         Some(running) => {
             report.push_str("Threads of `init_static_plugins` callers still running:\n");
             for (_, name) in running.iter() {
