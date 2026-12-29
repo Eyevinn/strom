@@ -831,33 +831,24 @@ fn relink(identity: &gst::Element, target: &gst::Element, done: impl FnOnce() + 
 /// and from the streaming thread as a push ends. A second unlink and link
 /// fails with `WasLinked` (#1990, see docs/UPSTREAM_NOTES.md).
 fn relink_once<F: FnOnce()>(src: &gst::Pad, sink: &gst::Pad, done: &Mutex<Option<F>>) {
-    let done = {
-        // Held across unlink and link, so a second run returns, and lets data
-        // flow, only once the pad is linked again. No panic in a callback.
-        let mut pending = done
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(done) = pending.take() else {
-            return;
-        };
-        if let Some(peer) = src.peer() {
-            let _ = src.unlink(&peer);
-        }
-        if let Err(e) = src.link(sink) {
-            // Both ends, so that a `WasLinked` says which pad was taken and
-            // by what (#1990).
-            error!(
-                "WHEP: failed to relink video stream: {:?} ({} to {}; source linked to {}, target linked to {})",
-                e,
-                pad_label(src),
-                pad_label(sink),
-                src.peer().map_or_else(|| "nothing".to_string(), |p| pad_label(&p)),
-                sink.peer().map_or_else(|| "nothing".to_string(), |p| pad_label(&p)),
-            );
-        }
-        done
-    };
-    done();
+    if let Some(peer) = src.peer() {
+        let _ = src.unlink(&peer);
+    }
+    if let Err(e) = src.link(sink) {
+        // Both ends, so that a `WasLinked` says which pad was taken and
+        // by what (#1990).
+        error!(
+            "WHEP: failed to relink video stream: {:?} ({} to {}; source linked to {}, target linked to {})",
+            e,
+            pad_label(src),
+            pad_label(sink),
+            src.peer().map_or_else(|| "nothing".to_string(), |p| pad_label(&p)),
+            sink.peer().map_or_else(|| "nothing".to_string(), |p| pad_label(&p)),
+        );
+    }
+    if let Some(done) = done.lock().unwrap().take() {
+        done();
+    }
 }
 
 /// `element:pad`, for a log line.
