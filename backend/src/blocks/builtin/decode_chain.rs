@@ -528,6 +528,29 @@ mod tests {
         }
     }
 
+    /// The download linked in front of `deinterlace`, with GL memory: CI has
+    /// `gldownload` and no nvcodec elements. No GL context is needed while the
+    /// bin is in NULL (#1971).
+    #[test]
+    fn an_interlaced_gl_pad_is_downloaded_then_deinterlaced() {
+        if !require_elements(&["gldownload", "capsfilter", "deinterlace", "identity"]) {
+            return;
+        }
+        let (bin, src, identity) = setup(Some(
+            "video/x-raw(memory:GLMemory), format=NV12, interlace-mode=mixed",
+        ));
+
+        link_raw_video(&bin, &src, &identity, "test", "src_0").unwrap();
+
+        let mut chain = Vec::new();
+        let mut next = peer_element(&src);
+        while let Some(element) = next {
+            chain.push(element.factory().unwrap().name().to_string());
+            next = element.static_pad("src").and_then(|pad| peer_element(&pad));
+        }
+        assert_eq!(chain, ["gldownload", "capsfilter", "deinterlace", "identity"]);
+    }
+
     const DMABUF: &str = "video/x-raw(memory:DMABuf), format=DMA_DRM";
 
     /// A downstream sink pad that takes DMABuf, counting the CAPS queries that
