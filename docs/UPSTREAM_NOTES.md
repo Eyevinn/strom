@@ -99,6 +99,19 @@ workaround can go once we move past that version.
   1.28.10 result above agrees with it.
 - **Found in:** [#1338](https://github.com/Eyevinn/strom/issues/1338).
 
+### An IDLE pad probe's callback can run twice at once
+- **Seen on:** Strom's Linux and macOS CI (1.28.x).
+- **Symptom:** a probe that unlinks and relinks its pad and returns `Remove` logs `WasLinked`
+  from its own link, with the two pads already linked to each other.
+- **Repro:** none; it is a race.
+- **Hint:** guess, `gstpad.c` not traced: `gst_pad_add_probe` calls the callback on the calling
+  thread when the pad is idle, and the streaming thread calls it too as a push ends, before
+  either call has returned `Remove`.
+- **Tests:** `a_second_run_of_the_relink_probe_does_nothing` runs the body twice in turn; it
+  does not reproduce the race.
+- **Upstream:** not searched.
+- **Found in:** #1990.
+
 ### `volume`: a newly attached control binding can step or leave volumes unwritten
 - **Seen on:** read in the GStreamer 1.28.0 sources. Strom saw the step on a beta build
   (#1993); its GStreamer version was not recorded here.

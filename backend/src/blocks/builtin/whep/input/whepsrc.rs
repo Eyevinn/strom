@@ -397,10 +397,6 @@ fn make_session(
             error!("WHEP Input: could not activate ghost pad {}: {}", pad_name, e);
             return;
         }
-        if let Err(e) = wrapper.add_pad(&ghost) {
-            error!("WHEP Input: could not add ghost pad {}: {}", pad_name, e);
-            return;
-        }
         let src: &gst::Element = wrapper.upcast_ref();
         let pad: &gst::Pad = ghost.upcast_ref();
 
@@ -424,6 +420,13 @@ fn make_session(
             }
         } else {
             error!("WHEP (stable): liveadder no longer exists");
+        }
+
+        // Added to the bin only now, linked (#1990). `add_pad` emits
+        // `pad-added` on the bin, a flow element, and the flow gives an
+        // unlinked dynamic pad an auto-tee, which would take the stream.
+        if let Err(e) = wrapper.add_pad(&ghost) {
+            error!("WHEP Input: could not add ghost pad {}: {}", pad_name, e);
         }
     });
 

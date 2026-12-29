@@ -15,14 +15,20 @@
 //!
 //! The leak of failed attempts against a server that is down is measured in
 //! `tests/whep_input_failed_attempts_test.rs`, its own test binary.
+//!
+//! The tests of a WHEP Input inside a flow (#1990) are here too: they read
+//! what Strom logs on GStreamer's threads, which takes a process-wide
+//! subscriber.
 
 pub mod common;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
+use common::bounded::{run_async_within, stage};
+use common::whep_input_flow::WhepInputFlow;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -56,12 +62,60 @@ const RECOVERY_BOUND: Duration = Duration::from_secs(120);
 /// pipeline is observed while it has no session.
 const DOWN_TIME: Duration = Duration::from_secs(3);
 
+/// Warnings and errors Strom has logged in this process, from every thread.
+static STROM_LOG: Mutex<String> = Mutex::new(String::new());
+
+/// A `tracing` writer that appends to [`STROM_LOG`] and to stderr.
+struct StromLog;
+
+impl std::io::Write for StromLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        STROM_LOG
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_str(&String::from_utf8_lossy(buf));
+        std::io::stderr().write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Where [`STROM_LOG`] ends now.
+fn log_mark() -> usize {
+    STROM_LOG
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .len()
+}
+
+/// What Strom has logged since `mark`.
+fn log_since(mark: usize) -> String {
+    let log = STROM_LOG.lock().unwrap_or_else(PoisonError::into_inner);
+    log[mark..].to_string()
+}
+
+/// #1990: no line logged since `mark` reports a failed link or video relink.
+/// The tests run one at a time, so the lines are the calling test's.
+fn assert_no_link_errors(mark: usize, when: &str) {
+    let log = log_since(mark);
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("WasLinked") || l.contains("failed to relink"))
+        .collect();
+    assert!(lines.is_empty(), "{when}: {lines:#?}");
+}
+
 /// The process-wide set-up of this binary. Every test calls it, directly or
 /// through [`available`], before it builds any GStreamer object; the others wait
 /// in the `Once` until it is done (#1691).
 ///
 /// - The log capture swaps GStreamer's log functions, so it goes in while no
 ///   test has an element yet.
+/// - The `tracing` subscriber is global, since Strom logs from GStreamer's
+///   threads (#1990).
 /// - The GPU probe creates an EGL context, so it runs once, as at server
 ///   start-up, and not in several tests side by side (#1646).
 fn init_process() {
@@ -70,6 +124,14 @@ fn init_process() {
     common::init_static_plugins();
     ONCE.call_once(|| {
         capture_gstreamer_debug();
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(|| StromLog)
+                .finish(),
+        )
+        .expect("nothing else in this binary installs a subscriber");
         strom::gpu::detect_gpu_capabilities();
     });
 }
@@ -1046,6 +1108,102 @@ fn reconnects_after_the_server_restarts_twice(implementation: &str) {
     client.assert_alive("after two restarts");
     drop(client);
     drop(server);
+}
+
+/// #1990: the same restart, once, with the client built as a flow, so the
+/// flow's pad handler sees the new session's pads. No auto-tee may take one,
+/// before or after the rebuild.
+fn flow_reconnects_without_an_auto_tee(implementation: &'static str) {
+    if !available() || !common::plugins_available(&[implementation]) {
+        return;
+    }
+    run_async_within(Duration::from_secs(240), move || async move {
+        let endpoint = format!("whep-in-flow-reconnect-{}", implementation);
+        stage("first connection");
+        let server = start_server(&endpoint, None);
+        let port = server.port;
+        let mark = log_mark();
+        let flow = WhepInputFlow::start(&server.url(), implementation);
+        flow.wait_for_media((0, 0), (25, 25), Duration::from_secs(30))
+            .expect("media on the first connection");
+        assert_eq!(flow.auto_tees(), Vec::<String>::new());
+
+        stage("server restart");
+        drop(server);
+        std::thread::sleep(DOWN_TIME);
+        let server = start_server(&endpoint, Some(port));
+        // Well over what was still in flight when the server stopped.
+        flow.wait_for_media(flow.received(), (50, 50), RECOVERY_BOUND)
+            .expect("media after the server restarted");
+        assert_eq!(flow.auto_tees(), Vec::<String>::new());
+        drop(flow);
+        assert_no_link_errors(mark, implementation);
+        drop(server);
+    });
+}
+
+/// How many fresh flows each implementation connects (the repeat rule for
+/// WHEP tests in `CLAUDE.md`).
+const FIRST_CONNECTIONS: usize = 30;
+
+/// #1990: in a flow built as `start_flow` builds one, picture and sound arrive
+/// on the first connection, no auto-tee takes a pad from the block, and no
+/// link or relink fails. The tests in `it/whep_input_video_test.rs` install the
+/// block into a bare pipeline, which has no flow pad handler to race with.
+fn flow_first_connection_delivers_media(implementation: &'static str) {
+    if !available() || !common::plugins_available(&[implementation]) {
+        return;
+    }
+    run_async_within(Duration::from_secs(300), move || async move {
+        // The capture sees a line from a thread other than the test's.
+        let mark = log_mark();
+        std::thread::spawn(|| tracing::error!("log capture check"))
+            .join()
+            .expect("log from a thread");
+        assert!(
+            log_since(mark).contains("log capture check"),
+            "the log is not captured"
+        );
+
+        let server = start_server(&format!("whep-in-flow-{implementation}"), None);
+        for cycle in 1..=FIRST_CONNECTIONS {
+            stage(format!("first connection of fresh flow {cycle}"));
+            let when = format!("{implementation}, fresh flow {cycle}");
+            let mark = log_mark();
+            let flow = WhepInputFlow::start(&server.url(), implementation);
+            if let Err(report) = flow.wait_for_media((0, 0), (5, 5), Duration::from_secs(20)) {
+                panic!("{when}: {report}");
+            }
+            assert_eq!(flow.auto_tees(), Vec::<String>::new(), "{when}");
+            drop(flow);
+            assert_no_link_errors(mark, &when);
+        }
+        drop(server);
+    });
+}
+
+#[test]
+#[serial_test::serial(whep_reconnect)]
+fn whepsrc_in_a_flow_delivers_media_on_the_first_connection() {
+    flow_first_connection_delivers_media("whepsrc");
+}
+
+#[test]
+#[serial_test::serial(whep_reconnect)]
+fn whepclientsrc_in_a_flow_delivers_media_on_the_first_connection() {
+    flow_first_connection_delivers_media("whepclientsrc");
+}
+
+#[test]
+#[serial_test::serial(whep_reconnect)]
+fn whepsrc_in_a_flow_reconnects_without_an_auto_tee() {
+    flow_reconnects_without_an_auto_tee("whepsrc");
+}
+
+#[test]
+#[serial_test::serial(whep_reconnect)]
+fn whepclientsrc_in_a_flow_reconnects_without_an_auto_tee() {
+    flow_reconnects_without_an_auto_tee("whepclientsrc");
 }
 
 /// An endpoint on a port that was free a moment ago and has no listener now.
