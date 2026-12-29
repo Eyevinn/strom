@@ -47,8 +47,8 @@
 //! `STROM_BENCH_SETTLE` and `STROM_BENCH_WINDOW` (seconds, default 10 and 15).
 //!
 //! `whep_smoke` and `whep_smoke_encoded` are not ignored: one consumer, a small
-//! feed, a few seconds. They keep the bench from rotting and run in CI on
-//! Linux.
+//! feed, a few seconds. They keep the bench from rotting. On Linux, CI runs
+//! this target nightly and on demand, not on every change (#1969).
 
 pub mod common;
 
