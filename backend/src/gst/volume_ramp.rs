@@ -41,6 +41,10 @@ const LOG_KEYFRAME_COUNT: usize = 12;
 /// −60 dB ≈ 0.001 in amplitude — well below audible for a fade target.
 const LOG_DB_FLOOR: f64 = -60.0;
 
+/// Unity gain as far as anyone can hear (-0.00001 dB), but not equal to the
+/// 1.0 at which the `volume` element passes buffers through.
+const NEAR_UNITY: f64 = 1.0 - 1e-6;
+
 /// Manages per-element volume control sources and pre-mute volume state.
 ///
 /// One instance per `PipelineManager`. Element IDs are unique within a flow,
@@ -164,8 +168,21 @@ impl VolumeRampManager {
                 .unwrap_or_else(|| element.property::<f64>("volume"))
         });
 
+        // `volume` passes a buffer through untouched at 1.0, also with a binding
+        // just attached, so the first ramp away from 1.0 could be skipped up
+        // to the next buffer (#1993). A start just off 1.0 makes the element
+        // leave passthrough on its own streaming thread.
+        let start = if start == 1.0 { NEAR_UNITY } else { start };
+
         // Reset accumulated keyframes to keep memory bounded across drags.
         cs.unset_all();
+        // Hold `start` up to `now`. Buffers being processed are older than
+        // `now`, and for samples before the first keyframe the control binding
+        // leaves the element's per-sample volumes unwritten.
+        if !cs.set(gst::ClockTime::ZERO, start) {
+            warn!("volume_ramp[{}]: failed to set keyframes", element_id);
+            return false;
+        }
         if !lay_out_keyframes(cs, now, duration, start, target, ramp_ms) {
             warn!("volume_ramp[{}]: failed to set keyframes", element_id);
             return false;
