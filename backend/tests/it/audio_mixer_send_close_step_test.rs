@@ -362,17 +362,18 @@ fn tap(pad: &gst::Pad) -> (gst::PadProbeId, Arc<Record>) {
                     seen.push(end, into, into);
                 }
             }
-            let (mut step, mut at, mut peak, mut frames) = (0.0_f32, pts, 0.0_f32, 0u64);
-            for frame in map.as_slice().chunks_exact(format.width() * channels) {
+            let (mut step, mut at, mut peak) = (0.0_f32, pts, 0.0_f32);
+            let frame_size = format.width() * channels;
+            let frames = (map.len() / frame_size) as u64;
+            for (i, frame) in (0u64..).zip(map.as_slice().chunks_exact(frame_size)) {
                 let sample = format.sample(frame);
                 if let Some(last) = last.replace(sample) {
                     if (sample - last).abs() > step {
                         step = (sample - last).abs();
-                        at = pts + frames * 1_000_000_000 / 48_000;
+                        at = pts + i * 1_000_000_000 / 48_000;
                     }
                 }
                 peak = peak.max(sample.abs());
-                frames += 1;
             }
             seen.push(at, step, peak);
             if let Some(last) = last {
