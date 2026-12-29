@@ -22,17 +22,46 @@
 //! Both outputs end in a `queue`: a queue whose source pad nothing is linked
 //! to is not reported as a stall (see `gst::pipeline::health`), so either one
 //! may be left unconnected.
+//!
+//! With `encoded_audio_codec: "aac"` the tracks are built as in PID order in
+//! either order, since each stream then needs its own decoder and encoder (see
+//! [`super::aac_output`]).
 
 use super::{activate_decodebin_on_event, audio_convert_chain, prepare_idle_decodebin};
 use crate::blocks::BlockBuildError;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
-use strom_types::block::{ExternalPad, DEFAULT_MPEGTSSRT_ENCODED_AUDIO_OUTPUTS};
+use strom_types::block::{
+    ExternalPad, DEFAULT_MPEGTSSRT_ENCODED_AUDIO_CODEC, DEFAULT_MPEGTSSRT_ENCODED_AUDIO_OUTPUTS,
+};
 use strom_types::{element::ElementPadRef, MediaType, PropertyValue};
 use tracing::error;
 
 pub(super) const PROPERTY: &str = "encoded_audio_outputs";
+pub(super) const CODEC_PROPERTY: &str = "encoded_audio_codec";
+
+/// Whether `audio_enc_out_k` is always to be AAC-LC 48 kHz (see
+/// [`super::aac_output`]). False without the outputs.
+pub(super) fn always_aac(
+    properties: &HashMap<String, PropertyValue>,
+) -> Result<bool, BlockBuildError> {
+    if !enabled(properties) {
+        return Ok(false);
+    }
+    let value = match properties.get(CODEC_PROPERTY) {
+        Some(PropertyValue::String(s)) => s.as_str(),
+        _ => DEFAULT_MPEGTSSRT_ENCODED_AUDIO_CODEC,
+    };
+    match value {
+        "as_arrived" => Ok(false),
+        "aac" => Ok(true),
+        other => Err(BlockBuildError::InvalidConfiguration(format!(
+            "Invalid {}: {}",
+            CODEC_PROPERTY, other
+        ))),
+    }
+}
 
 /// Whether the block has `audio_enc_out_k`: asked for, and in decode mode.
 pub(super) fn enabled(properties: &HashMap<String, PropertyValue>) -> bool {
