@@ -611,11 +611,7 @@ impl ReplayPlayer {
 
     // --- decoding -----------------------------------------------------------
 
-    fn decode_worker(
-        self: Arc<Self>,
-        rx: Arc<Mutex<mpsc::Receiver<DecodeJob>>>,
-        pool: WorkerPool,
-    ) {
+    fn decode_worker(self: Arc<Self>, rx: Arc<Mutex<mpsc::Receiver<DecodeJob>>>, pool: WorkerPool) {
         // One long-lived decoder per worker, kept across segments.
         let anchor = self.appsrc.upgrade().map(|a| a.upcast::<gst::Element>());
         let mut decoder =
