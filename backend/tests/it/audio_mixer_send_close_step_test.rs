@@ -539,9 +539,11 @@ fn run_case(started: &Started, case: &Case, send: &SendUnderTest) {
         let from = cycle.closed.saturating_sub(BEFORE_WRITE);
         let to = next.map_or(NONE, |c| c.closed.saturating_sub(BEFORE_WRITE));
         let to = to.min(cycle.closed + AFTER_WRITE);
-        heard += u32::from(records[0].iter().any(|(at, _, peak)| {
-            (cycle.opened..next_open).contains(at) && *peak > AUDIBLE
-        }));
+        heard += u32::from(
+            records[0]
+                .iter()
+                .any(|(at, _, peak)| (cycle.opened..next_open).contains(at) && *peak > AUDIBLE),
+        );
         let dropped_at = dropped
             .iter()
             .copied()
