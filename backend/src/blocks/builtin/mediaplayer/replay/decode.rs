@@ -1556,6 +1556,8 @@ pub fn preroll_tail(tracks: &[Vec<CodedFrame>]) -> Vec<Vec<CodedFrame>> {
         .map(|frames| {
             frames[frames.len().saturating_sub(AUDIO_PREROLL)..]
                 .iter()
+                // TEMPORARY revert check: no preroll frames.
+                .take(0)
                 .map(|f| CodedFrame {
                     pts: f.pts,
                     duration: f.duration,
