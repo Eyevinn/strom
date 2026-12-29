@@ -37,22 +37,24 @@ fn push_rate_pin(
 /// Link a send branch's `volume` to its `queue`, through a gate that starts
 /// closed when the send does.
 ///
-/// For sends to a group or an aux bus. The solo (PFL and AFL) sends have no
-/// gate: with them gated, a Monitor consumer that waits starved the other
-/// buses of the channel (#1977, #1798).
+/// For sends to a group or an aux bus, and for a channel's PFL and AFL sends
+/// to the solo bus (#2023). The aux and group AFL taps into the solo bus have
+/// no gate: they keep the solo bus fed from the other buses. With those gated
+/// too, an aux output went silent while Monitor waited for its consumer. That
+/// the ungated taps are what prevents this is inferred, not isolated.
 ///
-/// Only a `force_live` mixer gets gates. A bus of a mixer that is not live
-/// waits for data on every pad, so a send with no buffers would stop it.
+/// Only a `force_live` mixer gets gates (`gated`). A bus of a mixer that is not
+/// live waits for data on every pad, so a send with no buffers would stop it.
 fn link_send(
     send_id: &str,
     queue_id: &str,
     open: bool,
-    force_live: bool,
+    gated: bool,
     elements: &mut Vec<(String, gst::Element)>,
     internal_links: &mut Vec<(ElementPadRef, ElementPadRef)>,
 ) -> Result<(), BlockBuildError> {
     let mut from = send_id.to_string();
-    if force_live {
+    if gated {
         let gate_id = send_gate_id(send_id);
         elements.push((gate_id.clone(), make_send_gate(&gate_id, open)?));
         internal_links.push((
@@ -758,6 +760,12 @@ impl BlockBuilder for MixerBuilder {
             ));
         }
 
+        // A channel's PFL and AFL sends are gated only where an aux or group AFL
+        // tap also feeds the solo bus (see `link_send`). Without one, the solo
+        // bus would have only gated inputs, which has not been tested against
+        // a Monitor consumer that waits.
+        let gate_channel_solo = force_live && num_aux_buses + num_groups > 0;
+
         // ========================================================================
         // Create per-channel processing
         // ========================================================================
@@ -1205,10 +1213,14 @@ impl BlockBuilder for MixerBuilder {
                 ElementPadRef::element(&pre_fader_tee_id),
                 ElementPadRef::pad(&pfl_volume_id, "sink"),
             ));
-            internal_links.push((
-                ElementPadRef::pad(&pfl_volume_id, "src"),
-                ElementPadRef::pad(&pfl_queue_id, "sink"),
-            ));
+            link_send(
+                &pfl_volume_id,
+                &pfl_queue_id,
+                pfl_enabled,
+                gate_channel_solo,
+                &mut elements,
+                &mut internal_links,
+            )?;
             internal_links.push((
                 ElementPadRef::pad(&pfl_queue_id, "src"),
                 ElementPadRef::element(&solo_mixer_id),
@@ -1219,10 +1231,14 @@ impl BlockBuilder for MixerBuilder {
                 ElementPadRef::element(&post_fader_tee_id),
                 ElementPadRef::pad(&afl_volume_id, "sink"),
             ));
-            internal_links.push((
-                ElementPadRef::pad(&afl_volume_id, "src"),
-                ElementPadRef::pad(&afl_queue_id, "sink"),
-            ));
+            link_send(
+                &afl_volume_id,
+                &afl_queue_id,
+                afl_enabled,
+                gate_channel_solo,
+                &mut elements,
+                &mut internal_links,
+            )?;
             internal_links.push((
                 ElementPadRef::pad(&afl_queue_id, "src"),
                 ElementPadRef::element(&solo_mixer_id),

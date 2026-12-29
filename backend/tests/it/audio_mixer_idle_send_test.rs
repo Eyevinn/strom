@@ -1,12 +1,15 @@
-//! The audio mixer passes no buffers into a group or aux send that is closed,
-//! and a send opened or closed on a running flow does so without a click
-//! (#1977).
+//! The audio mixer passes no buffers into a closed send to a group or an aux
+//! bus, or a closed PFL or AFL send of a channel, and a send opened or closed
+//! on a running flow does so without a click (#1977, #2023).
+//! An aux bus also stays fed while Monitor waits for a clock-synced consumer
+//! with those PFL and AFL sends closed.
 //!
 //! The mixer is built by the real `MixerBuilder` in a flow run by a real
 //! `PipelineManager`, so live writes take the volume ramp. The send queues and
 //! the buses are watched by their element ids.
 
 use crate::common;
+use crate::common::bounded::run_async_within;
 use crate::vision_mixer_input_format::{elem, link};
 
 use std::collections::HashMap;
@@ -40,7 +43,7 @@ const DEADLINE: Duration = Duration::from_secs(30);
 /// A send must be heard this soon after it is opened, in stream time.
 const HEARD_WITHIN: u64 = 100_000_000;
 
-/// How often the group and the aux send are opened again.
+/// How often each send is opened again.
 const REOPENS: usize = 8;
 
 /// -40 dBFS.
@@ -210,7 +213,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// The queue of every send of a 12 channel, 2 group, 2 aux mixer to a group
-/// or an aux bus. The solo sends are not gated.
+/// or an aux bus.
 fn send_queues() -> Vec<String> {
     let mut ids = Vec::new();
     for ch in 0..12 {
@@ -218,6 +221,17 @@ fn send_queues() -> Vec<String> {
             ids.push(format!("mix:to_grp{bus}_queue_{ch}"));
             ids.push(format!("mix:aux_queue_{ch}_{bus}"));
         }
+    }
+    ids
+}
+
+/// The queue of every channel's PFL and AFL send into the solo bus of the same
+/// mixer. The aux and group AFL taps are not gated.
+fn solo_queues() -> Vec<String> {
+    let mut ids = Vec::new();
+    for ch in 0..12 {
+        ids.push(format!("mix:pfl_queue_{ch}"));
+        ids.push(format!("mix:afl_queue_{ch}"));
     }
     ids
 }
@@ -254,13 +268,17 @@ async fn closed_sends_pass_no_buffers_and_unused_buses_meter_silence() {
     let events = EventBroadcaster::with_capacity(8192);
     let mut rx = events.subscribe();
     let mut started = Started::build(&flow, events);
+    // A solo queue is read at its src pad: what reaches the solo bus.
     let queues: Vec<_> = send_queues()
         .into_iter()
-        .map(|id| {
-            let buffers = count(&started.pad(&id, "sink"));
+        .map(|id| (id, "sink"))
+        .chain(solo_queues().into_iter().map(|id| (id, "src")))
+        .map(|(id, pad)| {
+            let buffers = count(&started.pad(&id, pad));
             (id, buffers)
         })
         .collect();
+    let solo = tap(&started.pad("mix:solo_to_mon", "sink"));
     let main = count(&started.pad("main", "sink"));
     started.manager.start().expect("start the flow");
     wait_until("Main to run", || main.load(Ordering::Relaxed) > 50);
@@ -300,7 +318,17 @@ async fn closed_sends_pass_no_buffers_and_unused_buses_meter_silence() {
     }
 
     let window = Duration::from_secs(2);
+    let from = started.running_time();
     assert_eq!(busy(&queues, window), Vec::<String>::new());
+
+    // The solo bus has no meter. It still produces, and what it produces is
+    // silence.
+    wait_for_stream_time(&solo, from + 1_100_000_000);
+    let idle = samples(&solo, "solo", from, from + 1_000_000_000);
+    assert!(
+        idle.iter().all(|(_, s)| s.abs() < 0.001),
+        "the solo bus is not silent"
+    );
 
     // Channel 1 to group 1: that send only.
     started.set_volume("mix:to_grp0_vol_0", 1.0);
@@ -481,20 +509,30 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
     let latency = started.min_latency("main");
     // A gate must not make the channel renegotiate: that stalls it, and the
     // bus then cuts off the start of the send, only on some runs.
-    let reconfigures: Vec<_> = ["mix:to_grp0_vol_0", "mix:aux_send_0_0"]
-        .into_iter()
-        .map(|send| (send, count_reconfigures(&started.pad(send, "sink"))))
-        .collect();
+    let reconfigures: Vec<_> = [
+        "mix:to_grp0_vol_0",
+        "mix:aux_send_0_0",
+        "mix:pfl_volume_0",
+        "mix:afl_volume_0",
+    ]
+    .into_iter()
+    .map(|send| (send, count_reconfigures(&started.pad(send, "sink"))))
+    .collect();
 
-    // The group and the aux bus again and again: a bus pad that has been closed
+    // Every send again and again: a bus pad that has been closed
     // resumes differently from one that never had data, and a ramp lost at the
     // gate does not show on every opening.
     let group_send = ("mix:to_grp0_vol_0", &group, "group");
     let aux_send = ("mix:aux_send_0_0", &aux, "aux");
-    let mut steps = vec![group_send, aux_send, ("mix:pfl_volume_0", &solo, "solo")];
-    for _ in 0..REOPENS {
-        steps.push(group_send);
-        steps.push(aux_send);
+    let sends = [
+        group_send,
+        aux_send,
+        ("mix:pfl_volume_0", &solo, "PFL"),
+        ("mix:afl_volume_0", &solo, "AFL"),
+    ];
+    let mut steps = Vec::new();
+    for _ in 0..=REOPENS {
+        steps.extend(sends);
     }
     for (round, (send, bus, what)) in steps.into_iter().enumerate() {
         let what = &format!("{what}, step {round}");
@@ -568,12 +606,187 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
     assert_eq!(started.min_latency("main"), latency, "Main's latency moved");
 }
 
-/// CPU time of the streaming threads of a 12 channel mixer with live tones and
-/// nothing assigned, in clock ticks over `MEASURE`. Only this pipeline's
-/// threads are counted, as other tests run beside this one.
+/// How often each run with a waiting Monitor is repeated, each time on a flow
+/// of its own.
+const MONITOR_WAIT_RUNS: usize = 30;
+
+/// How long the aux output is heard for after its first sound, or after PFL
+/// and AFL were turned off again.
+const MONITOR_WAIT_RUN: Duration = Duration::from_millis(4500);
+
+/// -30 dBFS: an aux window with no sample above this is quiet.
+const AUX_QUIET: f32 = 0.0316;
+
+/// One run with Monitor going to a clock-synced consumer under 2.5 s of flow
+/// latency, which holds the solo bus behind it, and channel 1 sending to the
+/// aux bus. With `soloed_first`, PFL and AFL of channel 1 are turned on and
+/// off again, so that their pads of the solo bus have had data and are gated.
+/// The error says how much of the aux output was quiet.
+///
+/// The flow and the waits are those of `mixer::tests`'
+/// `test_channel_keeps_feeding_aux_while_monitor_waits_for_its_consumer`,
+/// which runs with PFL on.
+async fn aux_while_monitor_waits(soloed_first: bool, label: String) -> Result<(), String> {
+    let mut flow = mixer_flow(
+        properties(&[
+            ("num_channels", PV::UInt(2)),
+            ("num_groups", PV::UInt(1)),
+            ("num_aux_buses", PV::UInt(1)),
+            ("ch1_aux1_level", PV::Float(1.0)),
+            ("ch2_to_main", PV::Bool(false)),
+            ("dsp_backend", PV::String("stromdsp".to_string())),
+        ]),
+        1,
+    );
+    // Channel 2 is fed silence: a timed-out channel 1 then leaves silence on
+    // the aux bus, not just a quieter mix.
+    flow.elements.push(elem(
+        "silence",
+        "audiotestsrc",
+        vec![("is-live", PV::Bool(true)), ("volume", PV::Float(0.0))],
+    ));
+    flow.elements.push(elem(
+        "silence_caps",
+        "capsfilter",
+        vec![(
+            "caps",
+            PV::String("audio/x-raw,rate=48000,channels=2".to_string()),
+        )],
+    ));
+    link(&mut flow, "silence:src", "silence_caps:sink");
+    link(&mut flow, "silence_caps:src", "mix:input_2");
+    flow.elements.push(elem(
+        "monitor",
+        "fakesink",
+        vec![("sync", PV::Bool(true)), ("async", PV::Bool(false))],
+    ));
+    link(&mut flow, "mix:monitor_out", "monitor:sink");
+
+    let mut started = Started::build(&flow, EventBroadcaster::with_capacity(16));
+    let aux = tap(&started.pad("mix:aux0_out_tee", "sink"));
+    let queues: Vec<_> = [
+        "mix:pfl_queue_0",
+        "mix:afl_queue_0",
+        "mix:pfl_queue_1",
+        "mix:afl_queue_1",
+    ]
+    .into_iter()
+    .map(|id| (id.to_string(), count(&started.pad(id, "sink"))))
+    .collect();
+    started
+        .manager
+        .pipeline()
+        .set_latency(gst::ClockTime::from_mseconds(2500));
+    started.manager.start().expect("start the flow");
+    wait_until("the aux bus to carry the tone", || {
+        aux.lock()
+            .unwrap()
+            .buffers
+            .iter()
+            .any(|(_, buffer)| buffer.iter().any(|s| s.abs() > AUX_QUIET))
+    });
+
+    if soloed_first {
+        let solo_sends = ["mix:pfl_volume_0", "mix:afl_volume_0"];
+        for send in solo_sends {
+            started.set_volume(send, 1.0);
+        }
+        wait_until("PFL and AFL to reach their queues", || {
+            queues[..2]
+                .iter()
+                .all(|(_, buffers)| buffers.load(Ordering::Relaxed) > 0)
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        for send in solo_sends {
+            started.set_volume(send, 0.0);
+        }
+    }
+    std::thread::sleep(MONITOR_WAIT_RUN - Duration::from_secs(1));
+    let through_the_gates = busy(&queues, Duration::from_secs(1));
+
+    let (quiet, windows) = {
+        let heard = aux.lock().unwrap();
+        assert_eq!(heard.unread, None, "aux: a format the test does not read");
+        let samples: Vec<f32> = heard
+            .buffers
+            .iter()
+            .flat_map(|(_, buffer)| buffer.iter().copied())
+            .skip_while(|s| s.abs() <= AUX_QUIET)
+            .collect();
+        let windows = samples.as_chunks::<2400>().0;
+        let quiet = windows
+            .iter()
+            .filter(|window| window.iter().all(|s| s.abs() <= AUX_QUIET))
+            .count();
+        (quiet, windows.len())
+    };
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "DIAG #2023 soloed_first={soloed_first} repetition={label}: \
+             {quiet} quiet of {windows} windows"
+        );
+    }
+    // 50 ms windows: an aux output that stops sending gives too few of them.
+    if windows < 40 {
+        return Err(format!("only {windows} windows of aux audio"));
+    }
+    // A blocked channel silences nearly every window; allow a few quiet ones
+    // for a scheduling stall on a busy machine.
+    if quiet * 5 >= windows {
+        return Err(format!(
+            "the aux bus was quiet in {quiet} of {windows} windows"
+        ));
+    }
+    // What the run is about: every PFL and AFL send is closed by now.
+    assert_eq!(through_the_gates, Vec::<String>::new());
+    Ok(())
+}
+
+/// Every repetition of [`aux_while_monitor_waits`] has to pass.
+fn assert_aux_stays_fed_while_monitor_waits(soloed_first: bool) {
+    gst::init().unwrap();
+    common::init_static_plugins();
+    if !common::plugins_available(ELEMENTS) {
+        return;
+    }
+    let mut failures = Vec::new();
+    for repetition in 1..=MONITOR_WAIT_RUNS {
+        let label = format!("{repetition}/{MONITOR_WAIT_RUNS}");
+        let run_label = label.clone();
+        let outcome = run_async_within(Duration::from_secs(60), move || {
+            aux_while_monitor_waits(soloed_first, run_label)
+        });
+        if let Err(failure) = outcome {
+            failures.push(format!("repetition {label}: {failure}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {MONITOR_WAIT_RUNS} repetitions failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn aux_stays_fed_while_monitor_waits_with_nothing_soloed() {
+    assert_aux_stays_fed_while_monitor_waits(false);
+}
+
+#[test]
+fn aux_stays_fed_while_monitor_waits_after_pfl_and_afl_were_turned_off() {
+    assert_aux_stays_fed_while_monitor_waits(true);
+}
+
+/// CPU time of the streaming threads of a 12 channel mixer with live tones,
+/// nothing assigned and nothing soloed, in clock ticks over `MEASURE`: all of
+/// them, and those of the channels' 24 PFL and AFL queues. Only this
+/// pipeline's threads are counted, as other tests run beside this one.
 #[cfg(target_os = "linux")]
-fn streaming_thread_ticks(buses: u64) -> u64 {
-    use std::collections::BTreeSet;
+fn streaming_thread_ticks(buses: u64) -> (u64, u64) {
+    use std::collections::BTreeMap;
     const MEASURE: Duration = Duration::from_secs(5);
 
     let built = strom::blocks::builtin::mixer::MixerBuilder
@@ -602,27 +815,35 @@ fn streaming_thread_ticks(buses: u64) -> u64 {
     }
 
     // A streaming thread posts Enter itself, so `thread-self` is that thread.
-    let threads = Arc::new(Mutex::new(BTreeSet::new()));
+    // Each is kept with the name of the element that owns it.
+    let threads = Arc::new(Mutex::new(BTreeMap::new()));
     let entered = Arc::clone(&threads);
     pipeline
         .bus()
         .expect("a pipeline has a bus")
         .set_sync_handler(move |_, message| {
             if let gst::MessageView::StreamStatus(status) = message.view() {
-                if status.get().0 == gst::StreamStatusType::Enter {
+                let (kind, owner) = status.get();
+                if kind == gst::StreamStatusType::Enter {
                     if let Ok(path) = std::fs::read_link("/proc/thread-self") {
-                        entered.lock().unwrap().insert(path);
+                        entered
+                            .lock()
+                            .unwrap()
+                            .insert(path, owner.name().to_string());
                     }
                 }
             }
             gst::BusSyncReply::Drop
         });
-    let ticks = || -> u64 {
+    let ticks = |owned_by: &[&str]| -> u64 {
         threads
             .lock()
             .unwrap()
             .iter()
-            .filter_map(|path| {
+            .filter(|(_, owner)| {
+                owned_by.is_empty() || owned_by.iter().any(|prefix| owner.starts_with(prefix))
+            })
+            .filter_map(|(path, _)| {
                 let stat = std::path::Path::new("/proc").join(path).join("stat");
                 let stat = std::fs::read_to_string(stat).ok()?;
                 // utime and stime are the 14th and 15th fields; the 2nd, the
@@ -639,16 +860,22 @@ fn streaming_thread_ticks(buses: u64) -> u64 {
         .set_state(gst::State::Playing)
         .expect("start the mixer");
     std::thread::sleep(Duration::from_secs(1));
-    let before = ticks();
+    const SOLO_QUEUES: &[&str] = &["mix:pfl_queue_", "mix:afl_queue_"];
+    let before = (ticks(&[]), ticks(SOLO_QUEUES));
     std::thread::sleep(MEASURE);
-    let used = ticks().saturating_sub(before);
+    let used = (
+        ticks(&[]).saturating_sub(before.0),
+        ticks(SOLO_QUEUES).saturating_sub(before.1),
+    );
     pipeline
         .set_state(gst::State::Null)
         .expect("stop the mixer");
     used
 }
 
-/// A measurement, not a guard: it prints what idle groups and aux buses cost.
+/// A measurement, not a guard: it prints what idle groups, aux buses and solo
+/// sends cost. The mixer with no groups or aux has no solo gates, so it is the
+/// control for what the machine of a run does.
 #[cfg(target_os = "linux")]
 #[test]
 fn cpu_time_of_idle_buses_is_reported() {
@@ -660,12 +887,14 @@ fn cpu_time_of_idle_buses_is_reported() {
         return;
     }
     for run in 1..=3 {
-        let without = streaming_thread_ticks(0);
-        let with = streaming_thread_ticks(2);
+        let (without, without_solo) = streaming_thread_ticks(0);
+        let (with, with_solo) = streaming_thread_ticks(2);
         let _ = writeln!(
             std::io::stderr(),
-            "mixer idle buses CPU, 12 channels, 5 s, run {run}: no groups or aux {without} \
-             ticks, 2 groups and 2 aux {with} ticks (1 tick = 10 ms)"
+            "mixer idle buses CPU, 12 channels, nothing soloed, 5 s, run {run}: \
+             no groups or aux {without} ticks ({without_solo} in the 24 PFL and AFL queue \
+             threads), 2 groups and 2 aux {with} ticks ({with_solo} in the 24 PFL and AFL \
+             queue threads) (1 tick = 10 ms)"
         );
         assert!(with > 0, "no CPU time was read from the streaming threads");
     }
