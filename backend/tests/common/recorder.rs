@@ -66,6 +66,14 @@ impl Recorder {
     pub fn run_setups(&self) {
         crate::common::block::run_setups(&self.ctx);
     }
+
+    /// Run the block's stop drains, as a flow stop does while the pipeline is
+    /// still PLAYING.
+    pub fn run_stop_drains(&self) {
+        for drain in self.ctx.take_stop_drains() {
+            drain();
+        }
+    }
 }
 
 /// Build a recorder named `instance_id` that writes to `<media_root>/recordings`
