@@ -855,43 +855,6 @@ fn draw_label_centered(
     let _ = cr.show_text(text);
 }
 
-/// Draw a tile's name on its picture, inside `strip`: centred on `cx` on a dark
-/// background as tall as the strip. A name wider than the strip starts at its
-/// left edge and is cut off at its right edge.
-fn draw_name_in_tile(
-    cr: &cairo::Context,
-    text: &str,
-    strip: &super::layout::Rect,
-    cx: f64,
-    baseline: f64,
-    pad_x: f64,
-) {
-    if text.is_empty() || strip.w <= 0.0 || strip.h <= 0.0 {
-        return;
-    }
-    let advance = match cr.text_extents(text) {
-        Ok(ext) => ext.x_advance(),
-        Err(_) => text_size(cr, text).0,
-    };
-    let (x, bg_w) = if advance + 2.0 * pad_x > strip.w {
-        (strip.x + pad_x, strip.w)
-    } else {
-        (cx - advance / 2.0, advance + 2.0 * pad_x)
-    };
-    if cr.save().is_err() {
-        return;
-    }
-    cr.rectangle(strip.x, strip.y, strip.w, strip.h);
-    cr.clip();
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.6);
-    cr.rectangle(x - pad_x, strip.y, bg_w, strip.h);
-    let _ = cr.fill();
-    cr.set_source_rgb(1.0, 1.0, 1.0);
-    cr.move_to(x, baseline);
-    let _ = cr.show_text(text);
-    let _ = cr.restore();
-}
-
 // ============================================================================
 // Overlay renderer (appsrc-based)
 // ============================================================================
@@ -1644,11 +1607,6 @@ fn draw_status_border(
     }
 }
 
-/// The name strip of a tile when its name is drawn on its picture.
-fn name_strip(layout: &OverlayLayout, tile: &super::layout::Rect) -> super::layout::Rect {
-    super::layout::tile_name_strip(tile, layout.label_font_size, layout.thumb_border_width)
-}
-
 /// Render overlay content to a cairo context (called only when state changes).
 ///
 /// Zone borders are NOT drawn here — they are compositor underlay pads
@@ -1688,8 +1646,7 @@ fn render_overlay(
     let via_pgm_pip = collect_pip_inputs(state, pgm_pip_idx);
     let via_pvw_pip = collect_pip_inputs(state, pvw_pip_idx);
 
-    // --- Thumbnail borders (drawn around the full slot, which includes the
-    // label area when there is one) ---
+    // --- Thumbnail borders (drawn around full slot including label area) ---
     // Status rings in weak→strong order: indirect-PVW (dark green), indirect-PGM
     // (dark red), direct-PVW (green), direct-PGM (red). PGM ends up innermost.
     let mut colors: Vec<(f64, f64, f64)> = Vec::with_capacity(4);
@@ -1741,8 +1698,7 @@ fn render_overlay(
 
     // --- VU meters ---
     if state.show_vu_meters() {
-        // Per-input meters: bottom-left of each thumbnail video rect, above
-        // the name when that is on the picture.
+        // Per-input meters: bottom-left of each thumbnail video rect.
         for i in 0..layout.num_inputs.min(layout.thumbnail_rects.len()) {
             let r = &layout.thumbnail_rects[i];
             let peak = state
@@ -1755,11 +1711,7 @@ fn render_overlay(
                 .get(i)
                 .map(|v| v.load(Ordering::Relaxed))
                 .unwrap_or(0);
-            let mut area = *r;
-            if layout.names_in_tiles {
-                area.h = name_strip(layout, r).y - r.y;
-            }
-            draw_vu_meter(cr, &area, peak, decay, layout.scale);
+            draw_vu_meter(cr, r, peak, decay, layout.scale);
         }
 
         // PVW meter — draw the PVW source's level across the full PVW rect.
@@ -1789,11 +1741,6 @@ fn render_overlay(
     for i in 0..layout.num_inputs.min(layout.label_positions.len()) {
         let pos = &layout.label_positions[i];
         let label = labels.get(i).map_or("", String::as_str);
-        if layout.names_in_tiles {
-            let strip = name_strip(layout, &layout.thumbnail_rects[i]);
-            draw_name_in_tile(cr, label, &strip, pos.x, pos.y, 2.0 * sc);
-            continue;
-        }
         draw_label_centered(
             cr,
             label,
@@ -1816,11 +1763,6 @@ fn render_overlay(
         .enumerate()
     {
         let label = format!("PiP {}", i + 1);
-        if layout.names_in_tiles {
-            let strip = name_strip(layout, &layout.pip_tile_rects[i]);
-            draw_name_in_tile(cr, &label, &strip, pos.x, pos.y, 2.0 * sc);
-            continue;
-        }
         draw_label_centered(
             cr,
             &label,

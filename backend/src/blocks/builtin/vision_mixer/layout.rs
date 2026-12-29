@@ -64,7 +64,6 @@ pub struct OverlayLayout {
     /// Thumbnail video rectangles for each input (video area only, used for compositor pads).
     pub thumbnail_rects: Vec<Rect>,
     /// Full thumbnail slot rectangles (video + label area, used for borders).
-    /// With [`Self::names_in_tiles`] they equal the video rectangles.
     pub thumbnail_slot_rects: Vec<Rect>,
     /// PiP tile video rectangles. Placed in the grid after the input thumbnails
     /// (slot index `num_inputs + pip_idx`).
@@ -72,10 +71,9 @@ pub struct OverlayLayout {
     /// Full PiP tile slot rectangles (video + label area, used for borders).
     pub pip_tile_slot_rects: Vec<Rect>,
 
-    /// Label text positions (below each thumbnail, or near the bottom of its
-    /// picture with [`Self::names_in_tiles`]).
+    /// Label text positions (below each thumbnail).
     pub label_positions: Vec<Point>,
-    /// Label text positions for each PiP tile, placed as the input labels.
+    /// Label text positions for each PiP tile (below the tile video area).
     pub pip_label_positions: Vec<Point>,
     /// PVW label position.
     pub pvw_label_pos: Point,
@@ -94,9 +92,6 @@ pub struct OverlayLayout {
     pub thumb_border_width: f64,
     /// Scale factor relative to 720p reference resolution (canvas_height / 720).
     pub scale: f64,
-    /// Names are drawn on the tiles' pictures ([`tile_name_strip`]), with no
-    /// label band below them.
-    pub names_in_tiles: bool,
 }
 
 /// How the thumbnail grid under PVW/PGM is sized (block property
@@ -116,14 +111,8 @@ const GAP_FRACTION: f64 = 0.005;
 /// Label font size as a fraction of the row height.
 const LABEL_FONT_FRACTION: f64 = 0.10;
 
-/// Height of the label band under a tile, or of the name strip on its picture,
-/// in label font sizes.
+/// Height of the label band under a tile, in label font sizes.
 const LABEL_AREA_FACTOR: f64 = 1.6;
-
-/// How far the name strip stays in from the edges of a tile, in thumbnail
-/// border widths. A tile has at most four status rings, each one width inside
-/// the previous one, so the innermost ring ends 3.5 widths in.
-const NAME_INSET_BORDER_WIDTHS: f64 = 3.5;
 
 /// Height fraction for the top PVW/PGM row.
 const TOP_ROW_HEIGHT_FRACTION: f64 = 0.48;
@@ -201,8 +190,8 @@ fn fit_to_aspect(box_w: f64, box_h: f64, source_aspect: f64) -> (f64, f64) {
     }
 }
 
-/// One cell of the thumbnail grid: the source-aspect video and, in the standard
-/// layout, the label band under it.
+/// One cell of the thumbnail grid: the label band under a tile and the
+/// source-aspect video above it.
 struct Cell {
     label_font_size: f64,
     label_area_h: f64,
@@ -210,20 +199,11 @@ struct Cell {
     video_h: f64,
 }
 
-/// Inside a column x row box, reserve a label band at the bottom unless the
-/// names go on the pictures, then pick the largest `source_aspect` rect that
-/// fits in what remains.
-fn size_cell(
-    column_box_w: f64,
-    row_box_h: f64,
-    source_aspect: f64,
-    mode: MultiviewLayout,
-) -> Cell {
+/// Inside a column x row box, reserve a label band at the bottom, then pick
+/// the largest `source_aspect` rect that fits in what remains.
+fn size_cell(column_box_w: f64, row_box_h: f64, source_aspect: f64) -> Cell {
     let label_font_size = (row_box_h * LABEL_FONT_FRACTION).max(1.0);
-    let label_area_h = match mode {
-        MultiviewLayout::Standard => label_font_size * LABEL_AREA_FACTOR,
-        MultiviewLayout::Fill => 0.0,
-    };
+    let label_area_h = label_font_size * LABEL_AREA_FACTOR;
     let video_box_h = (row_box_h - label_area_h).max(1.0);
     let (video_w, video_h) = fit_to_aspect(column_box_w, video_box_h, source_aspect);
     Cell {
@@ -246,15 +226,17 @@ fn row_box_height(area_h: f64, gap: f64, rows: usize, max_h: f64) -> f64 {
 }
 
 /// Row height limit in [`MultiviewLayout::Fill`]: the height at which a tile
-/// is as wide as its column, since a taller row would only oversize the name.
-/// Never below the standard limit, so tiles that the column width already holds
-/// back keep the standard layout's font size.
+/// (video plus label band) is as wide as its column, since a taller row would
+/// only oversize the label. Never below the standard limit, so tiles that the
+/// column width already holds back keep the standard layout's labels.
 fn fill_max_row_height(column_box_w: f64, source_aspect: f64, standard_max_h: f64) -> f64 {
-    (column_box_w / source_aspect).max(standard_max_h)
+    let full_width_h =
+        column_box_w / source_aspect / (1.0 - LABEL_FONT_FRACTION * LABEL_AREA_FACTOR);
+    full_width_h.max(standard_max_h)
 }
 
 /// Pick `(cols, rows)` for [`MultiviewLayout::Fill`]: the grid whose tiles are
-/// largest in the area that is really there, gaps included.
+/// largest in the area that is really there, gaps and label bands included.
 /// Equal tile sizes go to fewer empty cells, then fewer rows.
 fn pick_fill_grid(
     total_slots: usize,
@@ -275,7 +257,7 @@ fn pick_fill_grid(
         let column_box_w = column_box_width(area_w, gap, cols);
         let max_row_h = fill_max_row_height(column_box_w, source_aspect, standard_max_h);
         let row_box_h = row_box_height(area_h, gap, rows, max_row_h);
-        let cell = size_cell(column_box_w, row_box_h, source_aspect, MultiviewLayout::Fill);
+        let cell = size_cell(column_box_w, row_box_h, source_aspect);
         let area = cell.video_w * cell.video_h;
         let empty = cols * rows - total_slots;
         let better = match best {
@@ -365,9 +347,9 @@ pub fn compute_layout(
         ),
     };
 
-    // Column/row box that holds one cell incl. its label area, if it has one.
-    // The standard layout clamps the row to a default fraction so a tiny slot
-    // count doesn't blow up cells; fill only stops where the column width does.
+    // Column/row box that holds one cell incl. its label area. The standard
+    // layout clamps the row to a default fraction so a tiny slot count doesn't
+    // blow up cells; fill only stops where the column width does.
     let column_box_w = column_box_width(grid_area_w, gap, cols);
     let max_row_h = match mode {
         MultiviewLayout::Standard => standard_max_h,
@@ -379,20 +361,9 @@ pub fn compute_layout(
         label_area_h,
         video_w,
         video_h,
-    } = size_cell(column_box_w, row_box_h, source_aspect, mode);
+    } = size_cell(column_box_w, row_box_h, source_aspect);
     let slot_w = video_w; // tight slot around the aspect-correct video
     let slot_h = video_h + label_area_h;
-
-    let names_in_tiles = mode == MultiviewLayout::Fill;
-    let thumb_border_width = strom_types::vision_mixer::THUMBNAIL_BORDER_WIDTH * scale;
-    // Label baseline, measured from the top of the tile.
-    let label_dy = if names_in_tiles {
-        let tile = Rect::new(0.0, 0.0, video_w, video_h);
-        let strip = tile_name_strip(&tile, label_font_size, thumb_border_width);
-        strip.y + strip.h / 2.0 + label_font_size * 0.35
-    } else {
-        video_h + label_area_h / 2.0 + label_font_size * 0.35
-    };
 
     // Center the row group horizontally within the grid area when the
     // aspect snap left slack.
@@ -420,7 +391,7 @@ pub fn compute_layout(
         thumbnail_slot_rects.push(Rect::new(x, y, slot_w, slot_h));
         label_positions.push(Point {
             x: x + slot_w / 2.0,
-            y: y + label_dy,
+            y: y + video_h + label_area_h / 2.0 + label_font_size * 0.35,
         });
     }
 
@@ -430,7 +401,7 @@ pub fn compute_layout(
         pip_tile_slot_rects.push(Rect::new(x, y, slot_w, slot_h));
         pip_label_positions.push(Point {
             x: x + slot_w / 2.0,
-            y: y + label_dy,
+            y: y + video_h + label_area_h / 2.0 + label_font_size * 0.35,
         });
     }
 
@@ -463,22 +434,9 @@ pub fn compute_layout(
         header_font_size,
         pvw_border_width: strom_types::vision_mixer::PVW_BORDER_WIDTH * scale,
         pgm_border_width: strom_types::vision_mixer::PGM_BORDER_WIDTH * scale,
-        thumb_border_width,
+        thumb_border_width: strom_types::vision_mixer::THUMBNAIL_BORDER_WIDTH * scale,
         scale,
-        names_in_tiles,
     }
-}
-
-/// The strip on a tile's picture that holds its name when the layout has
-/// [`OverlayLayout::names_in_tiles`]: at the bottom, inside the status rings.
-/// Nothing of the name or its background is drawn outside it.
-pub fn tile_name_strip(tile: &Rect, label_font_size: f64, thumb_border_width: f64) -> Rect {
-    let inset = thumb_border_width * NAME_INSET_BORDER_WIDTHS;
-    let w = (tile.w - 2.0 * inset).max(0.0);
-    let h = (label_font_size * LABEL_AREA_FACTOR)
-        .min(tile.h - inset)
-        .max(0.0);
-    Rect::new(tile.x + inset, tile.y + tile.h - inset - h, w, h)
 }
 
 /// Compute compositor pad position for a thumbnail slot.
