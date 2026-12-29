@@ -13,6 +13,7 @@ use crate::mpegtssrt_input_aac_to_tams_test::assert_no_error;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -66,11 +67,14 @@ fn elements_missing() -> bool {
         || (source_aac_encoder().is_none() && !common::plugins_available(&[fallback]))
 }
 
-/// The bytes and count of the buffers at a pad, the caps it announced and its
-/// last stream-id.
+/// One buffer: its PTS and its bytes.
+type Frame = (Option<gst::ClockTime>, Vec<u8>);
+
+/// The buffers at a pad and their count, the caps it announced and its last
+/// stream-id.
 #[derive(Default)]
 struct Seen {
-    bytes: Mutex<Vec<u8>>,
+    frames: Mutex<Vec<Frame>>,
     buffers: AtomicUsize,
     caps: Mutex<Vec<gst::Caps>>,
     stream_id: Mutex<String>,
@@ -80,7 +84,23 @@ impl Seen {
     fn buffers(&self) -> usize {
         self.buffers.load(Ordering::Relaxed)
     }
+
+    fn frames(&self) -> Vec<Frame> {
+        self.frames.lock().unwrap().clone()
+    }
 }
+
+/// Points inside the input on the way of a stream to `audio_enc_out_k`, by the
+/// element whose sink pad is watched: what the demuxer gave the stream's tee,
+/// what `aacparse` made of it and what the encoded outputs were fed. For the
+/// message of a failed comparison.
+type Stages = Arc<Mutex<Vec<(String, Arc<Seen>)>>>;
+
+const STAGES: [&str; 3] = [
+    "tsin:audio_tee_",
+    "tsin:audio_aac_parsed_",
+    "tsin:audio_aac_tee_",
+];
 
 /// Keep what passes `pad`. In the test only.
 fn watch(pad: &gst::Pad) -> Arc<Seen> {
@@ -91,7 +111,8 @@ fn watch(pad: &gst::Pad) -> Arc<Seen> {
         move |_, info| {
             if let Some(buffer) = info.buffer() {
                 let map = buffer.map_readable().unwrap();
-                writer.bytes.lock().unwrap().extend_from_slice(&map);
+                let frame = (buffer.pts(), map.to_vec());
+                writer.frames.lock().unwrap().push(frame);
                 writer.buffers.fetch_add(1, Ordering::Relaxed);
             }
             match info.event().map(|e| e.view()) {
@@ -214,6 +235,7 @@ struct Input {
     encoded: Vec<Arc<Seen>>,
     /// Per track, `audio_out_k`.
     decoded: Vec<Arc<Seen>>,
+    stages: Stages,
 }
 
 impl Drop for Input {
@@ -265,12 +287,28 @@ impl Input {
             .filter(|_| connect_encoded)
             .map(|k| sink_after(&format!("tsin:audio_enc_output_{k}")))
             .collect();
+        // The stream elements are added with the demuxer's pads, and are
+        // watched before anything is linked to them.
+        let stages = Stages::default();
+        let found = stages.clone();
+        pipeline.connect_deep_element_added(move |_, _, element| {
+            let name = element.name();
+            if STAGES.iter().any(|prefix| name.starts_with(prefix)) {
+                if let Some(sink) = element.static_pad("sink") {
+                    found
+                        .lock()
+                        .unwrap()
+                        .push((name.to_string(), watch(&sink)));
+                }
+            }
+        });
         common::block::run_setups(&ctx);
         pipeline.set_state(gst::State::Playing).unwrap();
         Self {
             pipeline,
             encoded,
             decoded,
+            stages,
         }
     }
 
@@ -333,54 +371,109 @@ impl Input {
     }
 
     /// `audio_enc_out_k` gave out the frames of the caller's stream `k`,
-    /// byte for byte.
-    fn assert_passed_through(&self, sender: &Sender, k: usize, what: &str) {
+    /// byte for byte. If not, the error says at which point inside the input
+    /// the stream stopped being a copy.
+    fn passed_through(&self, sender: &Sender, k: usize, what: &str) -> Result<(), String> {
         // What came out is read before what was sent: the caller keeps sending,
         // and read the other way round `out` can hold frames `sent` does not.
-        let out = self.encoded[k].bytes.lock().unwrap().clone();
-        let sent = sender.sent[k].bytes.lock().unwrap().clone();
-        assert!(
-            !out.is_empty() && sent.windows(out.len()).any(|w| w == out),
-            "{what}: {} bytes out are not the frames sent: {}; {} encoder(s); srtsrc {:?}",
+        // The stages are read downstream first for the same reason.
+        let out_frames = self.encoded[k].frames();
+        let stages: Vec<(String, Vec<Frame>)> = {
+            let pid = format!("/{:08x}", 0x41 + k);
+            let mut stages: Vec<(String, Arc<Seen>)> = self.stages.lock().unwrap().clone();
+            stages.retain(|(_, seen)| seen.stream_id.lock().unwrap().contains(&pid));
+            stages.sort_by_key(|(name, _)| STAGES.iter().rposition(|p| name.starts_with(p)));
+            stages.reverse();
+            stages
+                .into_iter()
+                .map(|(name, seen)| (name, seen.frames()))
+                .collect()
+        };
+        let sent_frames = sender.sent[k].frames();
+        let bytes = |frames: &[Frame]| -> Vec<u8> {
+            frames.iter().flat_map(|(_, b)| b.iter().copied()).collect()
+        };
+        let out = bytes(&out_frames);
+        let sent = bytes(&sent_frames);
+        if !out.is_empty() && sent.windows(out.len()).any(|w| w == out) {
+            return Ok(());
+        }
+        let mut report = format!(
+            "{what}: {} bytes out are not the frames sent; {} encoder(s); srtsrc {:?}",
             out.len(),
-            divergence(&sent, &out),
             self.encoders(),
             self.pipeline
                 .by_name("tsin:srtsrc")
                 .map(|e| e.property::<gst::Structure>("stats"))
         );
+        report.push_str(&format!("\n  sent: {}", pts_jumps(&sent_frames)));
+        // Upstream first: the first stage that differs is where it happened.
+        for (name, frames) in stages.iter().rev() {
+            report.push_str(&format!(
+                "\n  into {name}: {}",
+                difference(&sent_frames, frames)
+            ));
+        }
+        report.push_str(&format!(
+            "\n  out: {}",
+            difference(&sent_frames, &out_frames)
+        ));
+        Err(report)
     }
 }
 
-/// Where `out` stops being a copy of `sent`, ADTS frame by frame: for the
-/// message of a failed comparison, to tell lost frames from foreign ones.
-fn divergence(sent: &[u8], out: &[u8]) -> String {
-    let mut rest = out;
-    let mut expected = None;
-    let mut n = 0;
-    loop {
-        if rest.len() < 7 {
-            return format!("{} bytes left after {n} frames", rest.len());
+/// The buffers of `frames` and where their PTS step by other than about one
+/// AAC frame at 48 kHz (21.3 ms). A dropped frame shows here however alike the
+/// frames are.
+fn pts_jumps(frames: &[Frame]) -> String {
+    let jumps: Vec<String> = frames
+        .windows(2)
+        .enumerate()
+        .filter_map(|(i, pair)| {
+            let step = pair[1].0?.nseconds() as i64 - pair[0].0?.nseconds() as i64;
+            (!(10_000_000..32_000_000).contains(&step))
+                .then(|| format!("{} ms before buffer {}", step / 1_000_000, i + 1))
+        })
+        .take(8)
+        .collect();
+    format!("{} buffers, PTS jumps {jumps:?}", frames.len())
+}
+
+/// Where `got` stops being consecutive frames of `sent`. Of several equal sent
+/// frames, the one that the most following frames agree with is meant.
+fn difference(sent: &[Frame], got: &[Frame]) -> String {
+    let agreeing = |i: usize, j: usize| {
+        got[i..]
+            .iter()
+            .zip(&sent[j..])
+            .take_while(|(a, b)| a.1 == b.1)
+            .count()
+    };
+    let mut notes = Vec::new();
+    let mut expected: Option<usize> = None;
+    for (i, (_, frame)) in got.iter().enumerate() {
+        if let Some(j) = expected.filter(|&j| sent.get(j).is_some_and(|s| &s.1 == frame)) {
+            expected = Some(j + 1);
+            continue;
         }
-        let len = (usize::from(rest[3] & 3) << 11)
-            | (usize::from(rest[4]) << 3)
-            | usize::from(rest[5] >> 5);
-        if len < 7 || len > rest.len() {
-            return format!("frame {n} says it is {len} bytes long");
+        let found = (0..sent.len())
+            .filter(|&j| &sent[j].1 == frame)
+            .max_by_key(|&j| (agreeing(i, j), std::cmp::Reverse(j)));
+        match found {
+            Some(j) => notes.push(format!(
+                "buffer {i} is sent frame {j}, expected {expected:?}"
+            )),
+            None => notes.push(format!(
+                "buffer {i} ({} bytes) is not a sent frame",
+                frame.len()
+            )),
         }
-        let frame = &rest[..len];
-        let at = match expected {
-            Some(at) if sent[at..].starts_with(frame) => at,
-            _ => match sent.windows(len).position(|w| w == frame) {
-                Some(at) if expected.is_none() => at,
-                Some(at) => return format!("frame {n} is at sent byte {at}, not {expected:?}"),
-                None => return format!("frame {n} is not in what was sent"),
-            },
-        };
-        expected = Some(at + len);
-        rest = &rest[len..];
-        n += 1;
+        expected = found.map(|j| j + 1);
+        if notes.len() >= 8 {
+            break;
+        }
     }
+    format!("{}; {notes:?}", pts_jumps(got))
 }
 
 #[test]
@@ -414,7 +507,9 @@ fn every_source_comes_out_as_aac_lc_48k() {
             input.assert_aac_lc_48k(&what);
             if source == Source::Aac(48_000) {
                 assert_eq!(input.encoders(), 0, "{what}: it was to pass through");
-                input.assert_passed_through(&sender, 0, &what);
+                if let Err(e) = input.passed_through(&sender, 0, &what) {
+                    panic!("{e}");
+                }
             } else {
                 assert_eq!(input.encoders(), 1, "{what}");
             }
@@ -430,6 +525,8 @@ fn each_output_carries_its_own_stream() {
     if elements_missing() {
         return;
     }
+    // A stream that did not pass through is reported after every case has run.
+    let mut failures = Vec::new();
     // Several rounds: a failure here has been intermittent.
     for round in 0..3 {
         for by_pid in [false, true] {
@@ -450,13 +547,18 @@ fn each_output_carries_its_own_stream() {
                         assert!(id.contains(&pid), "{what}, track {k}: stream-id {id}");
                     }
                     if source == Source::Aac(48_000) {
-                        input.assert_passed_through(&sender, k, &what);
+                        if let Err(e) = input.passed_through(&sender, k, &what) {
+                            // At once too: a later assertion may panic first.
+                            let _ = writeln!(std::io::stderr(), "{e}");
+                            failures.push(e);
+                        }
                     }
                 }
                 assert_eq!(input.encoders(), 1, "{what}");
             }
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
