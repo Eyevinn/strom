@@ -33,6 +33,7 @@ pub mod api_not_found_test;
 pub mod audio_mixer_idle_send_test;
 pub mod audio_mixer_output_containment_test;
 pub mod audio_mixer_returns_test;
+pub mod audio_mixer_send_close_step_test;
 pub mod audioenc_delay_test;
 pub mod audioprocessor_test;
 pub mod bare_link_pads_test;
