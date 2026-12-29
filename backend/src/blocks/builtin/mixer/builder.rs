@@ -37,21 +37,23 @@ fn push_rate_pin(
 /// Link a send branch's `volume` to its `queue`, through a gate that starts
 /// closed when the send does.
 ///
-/// For sends to a group or an aux bus, and for the solo (PFL and AFL) sends
-/// (#2023).
+/// For sends to a group or an aux bus, and for a channel's PFL and AFL sends
+/// to the solo bus (#2023). The aux and group AFL taps into the solo bus have
+/// no gate: they keep the solo bus fed from the other buses. With those gated
+/// too, an aux output went silent while Monitor waited for its consumer.
 ///
-/// Only a `force_live` mixer gets gates. A bus of a mixer that is not live
-/// waits for data on every pad, so a send with no buffers would stop it.
+/// Only a `force_live` mixer gets gates (`gated`). A bus of a mixer that is not
+/// live waits for data on every pad, so a send with no buffers would stop it.
 fn link_send(
     send_id: &str,
     queue_id: &str,
     open: bool,
-    force_live: bool,
+    gated: bool,
     elements: &mut Vec<(String, gst::Element)>,
     internal_links: &mut Vec<(ElementPadRef, ElementPadRef)>,
 ) -> Result<(), BlockBuildError> {
     let mut from = send_id.to_string();
-    if force_live {
+    if gated {
         let gate_id = send_gate_id(send_id);
         elements.push((gate_id.clone(), make_send_gate(&gate_id, open)?));
         internal_links.push((
@@ -618,14 +620,10 @@ impl BlockBuilder for MixerBuilder {
                 ElementPadRef::element(&aux_out_tee_id),
                 ElementPadRef::pad(&aux_afl_volume_id, "sink"),
             ));
-            link_send(
-                &aux_afl_volume_id,
-                &aux_afl_queue_id,
-                aux_afl_enabled,
-                force_live,
-                &mut elements,
-                &mut internal_links,
-            )?;
+            internal_links.push((
+                ElementPadRef::pad(&aux_afl_volume_id, "src"),
+                ElementPadRef::pad(&aux_afl_queue_id, "sink"),
+            ));
             internal_links.push((
                 ElementPadRef::pad(&aux_afl_queue_id, "src"),
                 ElementPadRef::element(&solo_mixer_id),
@@ -751,19 +749,21 @@ impl BlockBuilder for MixerBuilder {
                 ElementPadRef::element(&sg_out_tee_id),
                 ElementPadRef::pad(&sg_afl_volume_id, "sink"),
             ));
-            link_send(
-                &sg_afl_volume_id,
-                &sg_afl_queue_id,
-                sg_afl_enabled,
-                force_live,
-                &mut elements,
-                &mut internal_links,
-            )?;
+            internal_links.push((
+                ElementPadRef::pad(&sg_afl_volume_id, "src"),
+                ElementPadRef::pad(&sg_afl_queue_id, "sink"),
+            ));
             internal_links.push((
                 ElementPadRef::pad(&sg_afl_queue_id, "src"),
                 ElementPadRef::element(&solo_mixer_id),
             ));
         }
+
+        // A channel's PFL and AFL sends are gated only where an aux or group AFL
+        // tap also feeds the solo bus (see `link_send`). Without one, the solo
+        // bus would have only gated inputs, which has not been tested against
+        // a Monitor consumer that waits.
+        let gate_channel_solo = force_live && num_aux_buses + num_groups > 0;
 
         // ========================================================================
         // Create per-channel processing
@@ -1216,7 +1216,7 @@ impl BlockBuilder for MixerBuilder {
                 &pfl_volume_id,
                 &pfl_queue_id,
                 pfl_enabled,
-                force_live,
+                gate_channel_solo,
                 &mut elements,
                 &mut internal_links,
             )?;
@@ -1234,7 +1234,7 @@ impl BlockBuilder for MixerBuilder {
                 &afl_volume_id,
                 &afl_queue_id,
                 afl_enabled,
-                force_live,
+                gate_channel_solo,
                 &mut elements,
                 &mut internal_links,
             )?;

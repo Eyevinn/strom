@@ -1,6 +1,6 @@
-//! The audio mixer passes no buffers into a group, aux or solo send that is
-//! closed, and a send opened or closed on a running flow does so without a
-//! click (#1977, #2023).
+//! The audio mixer passes no buffers into a closed send to a group or an aux
+//! bus, or a closed PFL or AFL send of a channel, and a send opened or closed
+//! on a running flow does so without a click (#1977, #2023).
 //!
 //! The mixer is built by the real `MixerBuilder` in a flow run by a real
 //! `PipelineManager`, so live writes take the volume ramp. The send queues and
@@ -222,16 +222,13 @@ fn send_queues() -> Vec<String> {
     ids
 }
 
-/// The queue of every PFL and AFL send of the same mixer into the solo bus.
+/// The queue of every channel's PFL and AFL send into the solo bus of the same
+/// mixer. The aux and group AFL taps are not gated.
 fn solo_queues() -> Vec<String> {
     let mut ids = Vec::new();
     for ch in 0..12 {
         ids.push(format!("mix:pfl_queue_{ch}"));
         ids.push(format!("mix:afl_queue_{ch}"));
-    }
-    for bus in 0..2 {
-        ids.push(format!("mix:group{bus}_afl_queue"));
-        ids.push(format!("mix:aux{bus}_afl_queue"));
     }
     ids
 }
@@ -487,18 +484,13 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
         return;
     }
     // Group 1 is muted after the point it is heard at, so that routing the
-    // channel to it does not add to Main. Group 2 and aux 2 carry the channel
-    // all along, for their AFL taps to have something to hear; group 2 is low,
-    // as it does add to Main.
+    // channel to it does not add to Main.
     let flow = mixer_flow(
         properties(&[
             ("num_channels", PV::UInt(1)),
-            ("num_groups", PV::UInt(2)),
-            ("num_aux_buses", PV::UInt(2)),
+            ("num_groups", PV::UInt(1)),
+            ("num_aux_buses", PV::UInt(1)),
             ("group1_mute", PV::Bool(true)),
-            ("ch1_to_grp2", PV::Bool(true)),
-            ("group2_fader", PV::Float(0.1)),
-            ("ch1_aux2_level", PV::Float(1.0)),
             ("dsp_backend", PV::String("stromdsp".to_string())),
         ]),
         1,
@@ -519,8 +511,6 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
         "mix:aux_send_0_0",
         "mix:pfl_volume_0",
         "mix:afl_volume_0",
-        "mix:group1_afl_volume",
-        "mix:aux1_afl_volume",
     ]
     .into_iter()
     .map(|send| (send, count_reconfigures(&started.pad(send, "sink"))))
@@ -536,8 +526,6 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
         aux_send,
         ("mix:pfl_volume_0", &solo, "PFL"),
         ("mix:afl_volume_0", &solo, "AFL"),
-        ("mix:group1_afl_volume", &solo, "group AFL"),
-        ("mix:aux1_afl_volume", &solo, "aux AFL"),
     ];
     let mut steps = Vec::new();
     for _ in 0..=REOPENS {
