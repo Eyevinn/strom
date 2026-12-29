@@ -2354,6 +2354,59 @@ pub(crate) mod tests {
         );
     }
 
+    /// A source of a later clip that never gives a picture (its segments hold
+    /// nothing that decodes): the export fails with nothing written, naming
+    /// the clip. Nothing says earlier that no picture will come, so this is
+    /// the 10 s a source is given, not at once. It holds without the #2070 fix
+    /// too: it guards that the fix left this case failing.
+    #[test]
+    fn an_offline_clip_of_a_source_that_never_gives_a_picture_fails() {
+        let Some(root) = red_and_blue_sources(25, &[]) else {
+            skip_for_missing_elements("the AAC elements");
+            return;
+        };
+        // "b" keeps its index, but its segments are only zeros.
+        for i in 0..4 {
+            let segment = root.path().join("b").join(format!("seg_{}.ts", i));
+            std::fs::write(segment, vec![0u8; 188 * 64]).unwrap();
+        }
+        let clips = [(
+            CLIPS_PROPERTY,
+            st(r#"[{"in": "1800000001:0", "out": "1800000002:0"},
+                   {"in": "1800000002:0", "out": "1800000003:0", "source": "b"}]"#),
+        )];
+        let OfflineRig {
+            pipeline,
+            video_sink,
+            bus,
+            handler,
+            ..
+        } = offline_rig("b_never_decodes", Uuid::new_v4(), root.path(), "a", &clips);
+        let started = std::time::Instant::now();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let timeout = gst::ClockTime::from_seconds(30);
+        let message = bus.timed_pop_filtered(timeout, &[gst::MessageType::Error]);
+        let waited = started.elapsed();
+        let written = video_sink.try_pull_sample(gst::ClockTime::ZERO).is_some();
+        pipeline.set_state(gst::State::Null).unwrap();
+        bus.disconnect(handler);
+        let error = message
+            .as_ref()
+            .and_then(|m| match m.view() {
+                gst::MessageView::Error(e) => e.debug().map(|d| d.to_string()),
+                _ => None,
+            })
+            .expect("the export did not fail within 30 s");
+        assert!(
+            error.contains("clip 1: source: no picture from the source within 10 s"),
+            "{}",
+            error
+        );
+        assert!(!written, "pictures were written before the export failed");
+        let limit = super::player::SWITCH_TIMEOUT + std::time::Duration::from_secs(8);
+        assert!(waited < limit, "failed only after {:?}", waited);
+    }
+
     /// The audio's total length and whether its buffers follow each other
     /// with no gap and no overlap.
     fn audio_span(audio: &[(u64, u64, f64, u64)]) -> (u64, bool) {
