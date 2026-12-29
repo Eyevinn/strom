@@ -7,6 +7,7 @@
 //! for the angle it names, else the source shown), and the tick shows it
 //! from the tick the queue starts the clip on.
 
+use super::release::Counted;
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::timeline::SourceMedia;
 
@@ -137,8 +138,9 @@ pub(super) struct Lanes {
 pub(super) enum Settle {
     /// No switch.
     None,
-    /// The new source has the picture: it is shown from this tick on.
-    Committed,
+    /// The new source has the picture: it is shown from this tick on. With
+    /// the number of the old lane's pictures handed to the release thread.
+    Committed(usize),
     /// Waiting for the new source's picture: hold the last one.
     Waiting,
 }
@@ -159,8 +161,7 @@ impl ReplayPlayer {
         };
         if p.item != 0 {
             if p.item == item {
-                self.commit(&p);
-                return Settle::Committed;
+                return Settle::Committed(self.commit(&p));
             }
             if let Err(e) = usable(&p) {
                 self.abandon(&p, e);
@@ -168,10 +169,7 @@ impl ReplayPlayer {
             return Settle::None;
         }
         match switch_ready(&p, want) {
-            Ok(true) => {
-                self.commit(&p);
-                Settle::Committed
-            }
+            Ok(true) => Settle::Committed(self.commit(&p)),
             Ok(false) => Settle::Waiting,
             Err(e) => {
                 self.abandon(&p, e);
@@ -180,12 +178,13 @@ impl ReplayPlayer {
         }
     }
 
-    /// Show lane `p` from now on, and let the old one go.
-    fn commit(&self, p: &Arc<Lane>) {
+    /// Show lane `p` from now on, and let the old one go. Returns the number
+    /// of the old lane's pictures handed to the release thread.
+    fn commit(&self, p: &Arc<Lane>) -> usize {
         let old = {
             let mut lanes = lock(&self.lanes);
             if !lanes.pending.as_ref().is_some_and(|q| Arc::ptr_eq(q, p)) {
-                return;
+                return 0;
             }
             lanes.pending = None;
             std::mem::replace(&mut lanes.current, Arc::clone(p))
@@ -216,9 +215,19 @@ impl ReplayPlayer {
             // The source shown stays; only the stretch of it changed.
             self.stats.set_pending_source(None);
         }
-        // Freed outside every lock.
-        let doomed = std::mem::take(&mut *lock(&old.decoded));
-        drop(doomed);
+        // Taken, so that it is freed outside every lock.
+        let store = std::mem::take(&mut *lock(&old.decoded));
+        // An export is not in real time: it frees them here.
+        if !self.clips.is_empty() || store.frames.is_empty() {
+            return 0;
+        }
+        // A playing player commits on its output tick: the release thread
+        // frees them.
+        let pictures = store.frames.len();
+        let bytes = store.segments.values().map(|d| d.bytes).sum();
+        let counted = Counted::new(&self.transition_bytes, bytes);
+        self.hand_over(vec![Box::new((store, counted))]);
+        pictures
     }
 
     /// Give up the switch to lane `p`: the old source stays.
