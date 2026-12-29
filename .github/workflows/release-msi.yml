@@ -27,7 +27,7 @@ jobs:
     name: Build MSI Installer
     runs-on: windows-latest
     # Only run if release was successful (or manual trigger)
-    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && contains(fromJSON('["push","workflow_dispatch"]'), github.event.workflow_run.event) && github.event.workflow_run.head_repository.full_name == github.repository) }}
     timeout-minutes: 45
 
     steps:
@@ -36,12 +36,21 @@ jobs:
       - name: Determine version
         id: version
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-            VERSION="${{ inputs.version }}"
+          # Defence in depth: the ref name of a fork PR is attacker-controlled; accept only plain ref characters.
+          if [[ "$EVENT_NAME" != "workflow_dispatch" && ! "$HEAD_BRANCH" =~ ^[A-Za-z0-9._/+-]*$ ]]; then
+            echo "Refusing unexpected ref name" >&2; exit 1
+          fi
+          if [ "$EVENT_NAME" == "workflow_dispatch" ]; then
+            VERSION="$INPUT_VERSION"
           else
             # Get version from the triggering workflow's tag
-            VERSION=$(echo "${{ github.event.workflow_run.head_branch }}" | sed 's/^v//')
+            VERSION=$(echo "$HEAD_BRANCH" | sed 's/^v//')
             if [ -z "$VERSION" ] || [ "$VERSION" == "main" ]; then
               # Fallback: get latest tag
               VERSION=$(git describe --tags --abbrev=0 | sed 's/^v//')
