@@ -99,6 +99,22 @@ workaround can go once we move past that version.
   1.28.10 result above agrees with it.
 - **Found in:** [#1338](https://github.com/Eyevinn/strom/issues/1338).
 
+### `volume`: a newly attached control binding can step or leave volumes unwritten
+- **Seen on:** read in the GStreamer 1.28.0 sources. Strom saw the step on a beta build
+  (#1993); its GStreamer version was not recorded here.
+- **Symptom:** a step in the sound at the first ramp on a `volume` element. Later ramps make
+  none.
+- **Repro:** untested as `gst-launch`.
+- **Hint:** two things, both from reading. `volume_update_volume` (`gstvolume.c`) rules out
+  passthrough when a binding is attached, but only runs when volume or mute changes, so an
+  element at 1.0 stays in passthrough until a buffer syncs a different value.
+  `gst_direct_control_binding_get_value_array` returns TRUE and leaves entries unwritten for
+  samples before the first control point, and `volume_transform_ip` then uses what is in
+  `self->volumes`.
+- **Tests:** `the_first_change_after_a_start_makes_no_step` in `audio_mixer_returns_test`.
+- **Upstream:** not searched.
+- **Found in:** #1993. Worked around in `gst/volume_ramp.rs`.
+
 ## Clocks
 
 ### `GstSystemClock` with `clock-type=tai` reads monotonic time on macOS
@@ -122,10 +138,10 @@ workaround can go once we move past that version.
 
 ### `h264parse` states field coding as `coded-picture-structure`, never as `interlace-mode`
 - **Seen on:** GStreamer 1.28 (source read); 1.28.2 on Linux with Intel VA-API (reporter's measurement, not repeated by us).
-- **Symptom:** `h264parse` writes `coded-picture-structure=frame` or `field` and adds no `interlace-mode`. From `tsdemux`, an interlaced stream's caps therefore have no `interlace-mode`, and code that reads a missing field as progressive (the rule for raw caps) takes it for progressive. Linked directly to `x264enc`, the encoder's `interlace-mode` passes through, which hides this. `field` follows `frame_mbs_only_flag=0`, so progressive pictures in MBAFF or PAFF coding are marked `field` too (read from source). `h265parse` writes neither field (read from source, not measured).
+- **Symptom:** `h264parse` writes `coded-picture-structure=frame` or `field` and adds no `interlace-mode`. From `tsdemux`, an interlaced stream's caps therefore have no `interlace-mode`, and code that reads a missing field as progressive (the rule for raw caps) takes it for progressive. Linked directly to `x264enc`, the encoder's `interlace-mode` passes through, which hides this. `field` follows `frame_mbs_only_flag=0`, so progressive pictures in MBAFF or PAFF coding are marked `field` too (read from source). `h265parse` writes neither field, so HEVC caps cannot say whether the stream is progressive. A test pins this for progressive input from `x265enc` through MPEG-TS.
 - **Repro:** `gst-launch-1.0 -v videotestsrc num-buffers=30 ! video/x-raw,format=I420 ! interlace field-pattern=2:2 ! x264enc interlaced=true ! video/x-h264,stream-format=byte-stream ! mpegtsmux ! tsdemux ! h264parse ! fakesink`, then read the `h264parse` source caps. Untested as a command line.
 - **Hint:** `gst_h264_parse_update_src_caps` in `gsth264parse.c`.
-- **Tests:** `an_interlaced_stream_from_h264parse_is_not_forwarded` and `a_progressive_stream_from_h264parse_is_forwarded` in `decode_chain.rs`.
+- **Tests:** `an_interlaced_stream_from_h264parse_is_not_forwarded`, `a_progressive_stream_from_h264parse_is_forwarded` and `a_progressive_stream_from_h265parse_is_not_forwarded` in `decode_chain.rs`.
 - **Upstream:** not searched, not reported.
 - **Found in:** [#1971](https://github.com/Eyevinn/strom/issues/1971).
 

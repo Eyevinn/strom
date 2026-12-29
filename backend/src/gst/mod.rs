@@ -88,6 +88,17 @@ pub fn register_dsp_plugins() {
     });
 }
 
+/// Register the linked-in RTP plugin, once per process, for tests of this crate:
+/// they run in parallel, see [`register_dsp_plugins`]. The result is ignored,
+/// as a system copy of the plugin may already be loaded.
+#[cfg(test)]
+pub(crate) fn register_rtp_plugin() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = gstrsrtp::plugin_register_static();
+    });
+}
+
 /// Start GLib main loop in a background thread.
 /// This is required for GStreamer bus watch callbacks to be dispatched.
 pub fn start_glib_main_loop() {
