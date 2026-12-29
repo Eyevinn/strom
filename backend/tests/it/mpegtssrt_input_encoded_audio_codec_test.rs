@@ -295,10 +295,7 @@ impl Input {
             let name = element.name();
             if STAGES.iter().any(|prefix| name.starts_with(prefix)) {
                 if let Some(sink) = element.static_pad("sink") {
-                    found
-                        .lock()
-                        .unwrap()
-                        .push((name.to_string(), watch(&sink)));
+                    found.lock().unwrap().push((name.to_string(), watch(&sink)));
                 }
             }
         });
