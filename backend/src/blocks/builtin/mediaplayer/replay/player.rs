@@ -968,6 +968,8 @@ impl ReplayPlayer {
             }
             None => Vec::new(),
         };
+        // TEMPORARY revert check: decode every track without preroll.
+        let preroll: Vec<Vec<CodedFrame>> = preroll.iter().map(|_| Vec::new()).collect();
         let pieces = match super::decode::decode_audio(&preroll, &frames, timeout, &self.threads) {
             Ok(p) => p,
             Err(e) => {
