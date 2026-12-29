@@ -820,26 +820,44 @@ fn relink(identity: &gst::Element, target: &gst::Element, done: impl FnOnce() + 
     // A probe callback must be Sync; the Mutex makes the FnOnce so.
     let done = Mutex::new(Some(done));
     src.add_probe(gst::PadProbeType::IDLE, move |src, _| {
+        relink_once(src, &sink, &done);
+        gst::PadProbeReturn::Remove
+    });
+}
+
+/// The body of [`relink`]'s probe. Only the first call does anything.
+///
+/// The probe can run twice at once: from `add_probe` on the calling thread,
+/// and from the streaming thread as a push ends. A second unlink and link
+/// fails with `WasLinked` (#1990, see docs/UPSTREAM_NOTES.md).
+fn relink_once<F: FnOnce()>(src: &gst::Pad, sink: &gst::Pad, done: &Mutex<Option<F>>) {
+    let done = {
+        // Held across unlink and link, so a second run returns, and lets data
+        // flow, only once the pad is linked again. No panic in a callback.
+        let mut pending = done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(done) = pending.take() else {
+            return;
+        };
         if let Some(peer) = src.peer() {
             let _ = src.unlink(&peer);
         }
-        if let Err(e) = src.link(&sink) {
+        if let Err(e) = src.link(sink) {
             // Both ends, so that a `WasLinked` says which pad was taken and
             // by what (#1990).
             error!(
                 "WHEP: failed to relink video stream: {:?} ({} to {}; source linked to {}, target linked to {})",
                 e,
                 pad_label(src),
-                pad_label(&sink),
+                pad_label(sink),
                 src.peer().map_or_else(|| "nothing".to_string(), |p| pad_label(&p)),
                 sink.peer().map_or_else(|| "nothing".to_string(), |p| pad_label(&p)),
             );
         }
-        if let Some(done) = done.lock().unwrap().take() {
-            done();
-        }
-        gst::PadProbeReturn::Remove
-    });
+        done
+    };
+    done();
 }
 
 /// `element:pad`, for a log line.
@@ -911,6 +929,29 @@ pub(super) fn configure_keyframe_recovery(element: &gst::Element) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1990: GStreamer can run the relink probe's body twice.
+    #[test]
+    fn a_second_run_of_the_relink_probe_does_nothing() {
+        gst::init().unwrap();
+        let identity = gst::ElementFactory::make("identity").build().unwrap();
+        let target = gst::ElementFactory::make("fakesink").build().unwrap();
+        let src = identity.static_pad("src").unwrap();
+        let sink = target.static_pad("sink").unwrap();
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let done = Mutex::new(Some(|| {
+            runs.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        relink_once(&src, &sink, &done);
+        assert_eq!(src.peer().as_ref(), Some(&sink));
+
+        // Unlinked here, so that a second relink shows.
+        src.unlink(&sink).unwrap();
+        relink_once(&src, &sink, &done);
+        assert!(src.peer().is_none(), "a second run relinked the pad");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn video_tracks_default_to_none() {
