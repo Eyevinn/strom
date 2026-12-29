@@ -1587,8 +1587,7 @@ pub fn demux_audio(
     threads: &PipelineThreads,
     ids: Option<Arc<TrackIds>>,
 ) -> Result<DemuxedAudio, DecodeError> {
-    demux_object(bytes, container, None, timeout, threads, ids)
-        .map(|(_, audio)| audio)
+    demux_object(bytes, container, None, timeout, threads, ids).map(|(_, audio)| audio)
 }
 
 /// [`demux_bytes`] and [`demux_audio`] in one pipeline. Fails when the
@@ -1793,8 +1792,7 @@ fn demux_object(
                 Some(Demuxed {
                     caps: got.caps.ok_or("no access units demuxed")?,
                     units: got.frames.into_iter().map(|(_, b)| b).collect(),
-                    first_pts: Some(first_pts.load(Ordering::Relaxed))
-                        .filter(|p| *p != u64::MAX),
+                    first_pts: Some(first_pts.load(Ordering::Relaxed)).filter(|p| *p != u64::MAX),
                 })
             }
             None => None,

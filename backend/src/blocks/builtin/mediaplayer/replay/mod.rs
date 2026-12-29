@@ -2885,11 +2885,26 @@ pub(crate) mod tests {
             );
         }
         // It moves by at most 2*pi*440/48000*0.5 = 0.029 a sample.
-        let max_step = body
+        let (at, max_step) = body
             .windows(2)
             .map(|w| (w[1] - w[0]).abs())
-            .fold(0.0f32, f32::max);
-        assert!(max_step < 0.06, "click: a step of {}", max_step);
+            .enumerate()
+            .fold((0, 0.0f32), |m, x| if x.1 > m.1 { x } else { m });
+        // Where it is in the export. Each segment's sound starts with the
+        // first AAC frame at or after its join, at most 1024 samples later.
+        let at = 4800 + at;
+        let found = format!(
+            "a step of {} from sample {} to the next (segment joins at {}, {} and {}): {:?}",
+            max_step,
+            at,
+            48_000,
+            2 * 48_000,
+            3 * 48_000,
+            &left[at - 3..at + 5]
+        );
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "sine_joins: {found}");
+        assert!(max_step < 0.06, "click: {found}");
     }
 
     /// The block's own elements added to `pipeline` and linked as the
