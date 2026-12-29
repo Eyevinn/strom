@@ -466,7 +466,7 @@ mod tests {
     use std::io::Write;
     use std::str::FromStr;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     /// A bin with the block's output `identity`, and a source pad carrying
     /// `caps` as a sticky event, the way a `decodebin` pad does when added.
@@ -1018,5 +1018,160 @@ mod tests {
             let caps = gst::Caps::from_str(caps).unwrap();
             assert_eq!(forwarded(&decoder, &caps).0, expected, "{}", caps);
         }
+    }
+
+    #[test]
+    fn a_decoders_input_caps_say_whether_the_stream_is_interlaced() {
+        if !require_elements(&[
+            "videotestsrc",
+            "interlace",
+            "x264enc",
+            "mpegtsmux",
+            "tsdemux",
+            "h264parse",
+        ]) {
+            return;
+        }
+        let interlaced = parsed_h264_caps("interlace field-pattern=2:2 ! x264enc interlaced=true");
+        assert_eq!(
+            decoder_input_is_interlaced(&interlaced),
+            Some(true),
+            "{}",
+            interlaced
+        );
+        let progressive = parsed_h264_caps("x264enc");
+        assert_eq!(
+            decoder_input_is_interlaced(&progressive),
+            Some(false),
+            "{}",
+            progressive
+        );
+        let silent = gst::Caps::builder("video/x-h264")
+            .field("stream-format", "byte-stream")
+            .build();
+        assert_eq!(decoder_input_is_interlaced(&silent), None);
+    }
+
+    /// `deinterlace`'s mode, and whether its sink takes GL memory, at the
+    /// moment an explicit decoder gets the caps of what `source` encodes. The
+    /// chain is built as EFP/SRT Input builds it, and runs to EOS.
+    fn deinterlace_when_the_decoder_gets_its_caps(source: &str) -> (String, bool) {
+        let pipeline = gst::parse::launch(&format!(
+            "videotestsrc num-buffers=30 ! video/x-raw,format=I420,width=320,height=240 \
+             ! {} ! video/x-h264,stream-format=byte-stream ! mpegtsmux ! tsdemux \
+             ! h264parse name=parse",
+            source
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let decoder = gst::ElementFactory::make("avdec_h264").build().unwrap();
+        let identity = gst::ElementFactory::make("identity").build().unwrap();
+        let sink = gst::ElementFactory::make("fakesink").build().unwrap();
+        pipeline.add_many([&decoder, &identity, &sink]).unwrap();
+        pipeline.by_name("parse").unwrap().link(&decoder).unwrap();
+        identity.link(&sink).unwrap();
+
+        let decoder_src = decoder.static_pad("src").unwrap();
+        link_raw_video_through_deinterlace(
+            pipeline.upcast_ref::<gst::Bin>(),
+            &decoder_src,
+            &identity,
+            "test",
+            "src_0",
+        )
+        .unwrap();
+
+        // Added after the call, so it runs after the probe under test.
+        let seen = Arc::new(Mutex::new(None));
+        let record = seen.clone();
+        let deinterlace = pipeline.by_name("test:deinterlace_src_0").unwrap();
+        let deinterlace = deinterlace.downgrade();
+        let decoder_sink = decoder.static_pad("sink").unwrap();
+        decoder_sink.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+            let Some(gst::PadProbeData::Event(event)) = &info.data else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let gst::EventView::Caps(caps_event) = event.view() else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let structure = caps_event.caps().structure(0);
+            if !structure.is_some_and(|s| s.has_field("coded-picture-structure")) {
+                return gst::PadProbeReturn::Ok;
+            }
+            let deinterlace = deinterlace.upgrade().unwrap();
+            let mode = deinterlace.property_value("mode").serialize().unwrap();
+            let gl = gst::Caps::from_str("video/x-raw(memory:GLMemory)").unwrap();
+            let takes_gl = !deinterlace
+                .static_pad("sink")
+                .unwrap()
+                .query_caps(Some(&gl))
+                .is_empty();
+            *record.lock().unwrap() = Some((mode.to_string(), takes_gl));
+            gst::PadProbeReturn::Remove
+        });
+
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let message = pipeline.bus().unwrap().timed_pop_filtered(
+            gst::ClockTime::from_seconds(20),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert!(
+            matches!(
+                message.as_ref().map(|m| m.view()),
+                Some(gst::MessageView::Eos(_))
+            ),
+            "no EOS from {}: {:?}",
+            source,
+            message
+        );
+        let seen = seen.lock().unwrap().take();
+        seen.expect("the decoder got no H.264 caps")
+    }
+
+    /// GL memory stands in for CUDA, which CI has no elements for:
+    /// `mode=interlaced` refuses every GPU memory alike (#1971).
+    #[test]
+    fn an_interlaced_stream_sets_the_mode_before_the_decoder_picks_its_memory() {
+        if !require_elements(&[
+            "videotestsrc",
+            "interlace",
+            "x264enc",
+            "mpegtsmux",
+            "tsdemux",
+            "h264parse",
+            "avdec_h264",
+            "deinterlace",
+            "identity",
+            "fakesink",
+        ]) {
+            return;
+        }
+        let seen = deinterlace_when_the_decoder_gets_its_caps(
+            "interlace field-pattern=2:2 ! x264enc interlaced=true",
+        );
+        assert_eq!(seen, ("interlaced".to_string(), false));
+    }
+
+    /// The counterpart: progressive video stays on `mode=auto`, so a GPU
+    /// decoder keeps its frames in GPU memory (#952).
+    #[test]
+    fn a_progressive_stream_leaves_the_decoder_its_gpu_memory() {
+        if !require_elements(&[
+            "videotestsrc",
+            "x264enc",
+            "mpegtsmux",
+            "tsdemux",
+            "h264parse",
+            "avdec_h264",
+            "deinterlace",
+            "identity",
+            "fakesink",
+        ]) {
+            return;
+        }
+        let seen = deinterlace_when_the_decoder_gets_its_caps("x264enc");
+        assert_eq!(seen, ("auto".to_string(), true));
     }
 }
