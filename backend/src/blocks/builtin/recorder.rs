@@ -44,7 +44,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use strom_types::{
     block::{EnumValue, *},
@@ -331,15 +331,96 @@ fn end_stalled_track(input: &gst::Element, activity: &TrackActivity) {
     if activity.retired.swap(true, Ordering::SeqCst) {
         return;
     }
+    push_track_eos(input);
+}
+
+/// Send EOS into the track's chain, from its branch guard.
+fn push_track_eos(input: &gst::Element) {
     let Some(pad) = input.static_pad("src") else {
         return;
     };
     if !pad.push_event(gst::event::Eos::new()) {
         warn!(
-            "Recorder: {} refused the EOS that would end its track — the recording stays stalled",
+            "Recorder: {} refused the EOS that would end its track",
             pad.parent()
                 .map(|p| p.name().to_string())
                 .unwrap_or_default()
+        );
+    }
+}
+
+/// Refused video tracks that were not ended, for the stop drain to end.
+type HeldTracks = Arc<Mutex<Vec<gst::glib::WeakRef<gst::Element>>>>;
+
+/// Take a refused video track, which has been recorded, out of the recording.
+///
+/// It is ended only while another of the `connected` tracks is still in it.
+/// Ending the last one would end `splitmuxsink`, the block's only sink, and the
+/// pipeline would post EOS while the source still runs (#931). The last one is
+/// put in `held` instead, and [`finish_held_tracks`] ends it on the stop.
+fn end_refused_track(
+    input: &gst::Element,
+    activity: &TrackActivity,
+    connected: &OnceLock<Vec<Arc<TrackActivity>>>,
+    held: &HeldTracks,
+) {
+    // Retired first, so that two tracks refused at the same time cannot each
+    // count on the other.
+    if activity.retired.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let others_open = connected
+        .get()
+        .is_some_and(|all| all.iter().any(|t| !t.retired.load(Ordering::SeqCst)));
+    if others_open {
+        push_track_eos(input);
+    } else if let Ok(mut held) = held.lock() {
+        held.push(input.downgrade());
+    }
+}
+
+/// How long a stop waits for `splitmuxsink` to finish a held track's file.
+const HELD_TRACK_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The stop drain: end the tracks in `held` and wait until the file is
+/// finished. A stop sets the pipeline to NULL without EOS, and a muxer that
+/// gets no more data would leave out what it took in since it last wrote its
+/// index.
+fn finish_held_tracks(held: &HeldTracks, splitmuxsink: &gst::Element) {
+    let inputs: Vec<gst::Element> = match held.lock() {
+        Ok(held) => held.iter().filter_map(|i| i.upgrade()).collect(),
+        Err(_) => return,
+    };
+    if inputs.is_empty() {
+        return;
+    }
+    let Some(bin) = splitmuxsink.downcast_ref::<gst::Bin>() else {
+        return;
+    };
+    // EOS at splitmuxsink's own file sink: the muxer has written everything.
+    let (tx, rx) = mpsc::sync_channel::<()>(1);
+    for sink in bin.iterate_sinks().into_iter().flatten() {
+        let Some(pad) = sink.static_pad("sink") else {
+            continue;
+        };
+        let tx = tx.clone();
+        pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_pad, info| {
+            if let Some(gst::PadProbeData::Event(event)) = info.data.as_ref() {
+                if event.type_() == gst::EventType::Eos {
+                    let _ = tx.try_send(());
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+    drop(tx);
+    for input in &inputs {
+        push_track_eos(input);
+    }
+    if rx.recv_timeout(HELD_TRACK_DRAIN_TIMEOUT).is_err() {
+        warn!(
+            "Recorder: the file was not finished within {:?}; it may end short",
+            HELD_TRACK_DRAIN_TIMEOUT
         );
     }
 }
@@ -882,6 +963,20 @@ impl BlockBuilder for RecorderBuilder {
         let mut video_activities: Vec<Arc<TrackActivity>> = Vec::new();
         let mut audio_activities: Vec<Arc<TrackActivity>> = Vec::new();
 
+        // The tracks holding a muxer pad, filled in by the hook that requests
+        // them, and the refused ones left for the stop to end.
+        let connected_tracks: Arc<OnceLock<Vec<Arc<TrackActivity>>>> = Arc::default();
+        let held_tracks: HeldTracks = Arc::default();
+        {
+            let held_tracks = Arc::clone(&held_tracks);
+            let splitmuxsink_weak = splitmuxsink.downgrade();
+            ctx.register_stop_drain(Box::new(move || {
+                if let Some(splitmuxsink) = splitmuxsink_weak.upgrade() {
+                    finish_held_tracks(&held_tracks, &splitmuxsink);
+                }
+            }));
+        }
+
         // --- Create video input chains ---
         for vi in 0..num_video_tracks {
             let video_input_id = format!("{}:video_input_{}", instance_id, vi);
@@ -916,11 +1011,13 @@ impl BlockBuilder for RecorderBuilder {
             // codec change with a message when its caps arrive (#931).
             accept_any_caps(&sink_pad_for_drops);
             let refused_activity = Arc::clone(&activity);
+            let connected = Arc::clone(&connected_tracks);
+            let held = Arc::clone(&held_tracks);
             refuse_video_codec_change(
                 &video_input,
                 BLOCK_NAME,
                 &format!("video track {}", vi),
-                move |input| end_stalled_track(input, &refused_activity),
+                move |input| end_refused_track(input, &refused_activity, &connected, &held),
             );
             let probe_activity = Arc::clone(&activity);
             video_activities.push(activity);
@@ -1466,6 +1563,11 @@ impl BlockBuilder for RecorderBuilder {
                         ),
                     }
                 }
+
+                // Set once: the setup hook runs once, before the pipeline
+                // leaves NULL.
+                let _ = connected_tracks
+                    .set(watched.iter().map(|t| Arc::clone(&t.activity)).collect());
 
                 // Every pad requested above is one the muxer will wait for. Watch
                 // exactly those.

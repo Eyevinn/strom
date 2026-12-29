@@ -34,8 +34,9 @@ use super::backoff::{worth_warning, Backoff};
 use super::cache::Hold;
 use super::cache::{by_urgency, within_budget, Fetcher, SegmentStore};
 use super::decode::{
-    caps_frame_rate, choose_memory, decode_timeout, demux_bytes, map_to_grid, origin_pts,
-    pick_decoder, DecodeError, FrameMemory, PipelineThreads, SegmentDecoder, AUDIO_PREROLL,
+    caps_frame_rate, choose_memory, decode_timeout, demux_av, demux_bytes, map_to_grid, origin_pts,
+    pick_decoder, preroll_tail, CodedFrame, DecodeError, DemuxedAudio, FrameMemory,
+    PipelineThreads, SegmentDecoder,
 };
 use super::source::{Segment, SourceIndex};
 use super::video_transition::ClipVideo;
@@ -108,6 +109,9 @@ pub const MAX_DECODE_AHEAD_S: u64 = 30;
 /// Offline: longest wait for the media, and then for one frame, before the
 /// export fails (a fetch or decode that never succeeds).
 const OFFLINE_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+/// Offline: longest wait for the bytes of a segment that only the edge fade of
+/// a tick's audio depends on (see `wait_audio`).
+const OFFLINE_FADE_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One decoded segment: the TAI of its first and last frame, and the bytes
 /// they hold.
@@ -127,6 +131,10 @@ struct FrameStore {
     /// The segments whose audio decode has finished (with audio or without),
     /// so an offline export knows its audio is complete (`wait_audio`).
     audio_done: HashSet<i64>,
+    /// The last coded AAC frames of each decoded segment's tracks, by segment
+    /// start: the preroll of the segment after it. Kept and evicted with the
+    /// frames (their bytes count in the segment's).
+    tails: HashMap<i64, Vec<Vec<CodedFrame>>>,
     /// The layout each decoded segment came out in, by segment start.
     layouts: HashMap<i64, gst::Caps>,
     /// Decoded bytes per second of media, from the latest decode: the size
@@ -152,6 +160,7 @@ impl FrameStore {
         self.segments.retain(|k, _| keep.contains(k));
         self.layouts.retain(|k, _| keep.contains(k));
         self.audio_done.retain(|k| keep.contains(k));
+        self.tails.retain(|k, _| keep.contains(k));
         self.audio.evict_except(keep);
         let kept: Vec<(i64, i64)> = self.segments.values().map(|d| (d.first, d.last)).collect();
         let mut doomed = Vec::new();
@@ -691,11 +700,14 @@ impl ReplayPlayer {
         let started = Instant::now();
         let audio_bytes = self.audio_appsrc.get().map(|_| Arc::clone(&bytes));
         let has_audio_output = audio_bytes.is_some();
-        let result = decoder.decode(
-            bytes,
-            container.as_deref(),
-            decode_timeout(seg.duration_ns()),
-        );
+        // The audio is demuxed in the same pass as the video, when the block
+        // has an audio output.
+        let timeout = decode_timeout(seg.duration_ns());
+        let (result, demuxed_audio) = if has_audio_output {
+            decoder.decode_with_audio(bytes, container.as_deref(), timeout, audio_ids.clone())
+        } else {
+            (decoder.decode(bytes, container.as_deref(), timeout), None)
+        };
         let ms = started.elapsed().as_millis() as u64;
         let decoded = match result {
             Ok(d) => d,
@@ -813,11 +825,22 @@ impl ReplayPlayer {
             frames
         };
         // The picture first: it is stored and announced before any audio is
-        // decoded, so audio that is slow or hangs (each of its steps may take
-        // up to the decode timeout) delays no picture.
+        // decoded, so audio that is slow or hangs in its decode (up to the
+        // decode timeout) delays no picture. Its demux is in the video's
+        // pass: if that pass hangs on audio, the picture waits for its
+        // timeout and is then demuxed alone.
         let mut picture_bytes = 0u64;
         if let (Some(lo), Some(hi)) = (frames.first().map(|f| f.0), frames.last().map(|f| f.0)) {
             picture_bytes = frames.iter().map(|(_, b)| b.size() as u64).sum::<u64>();
+            // Stored with the picture, before this segment's audio is
+            // decoded: the next one may be on the other worker already.
+            let tail = demuxed_audio.as_ref().map(|a| preroll_tail(&a.tracks));
+            let tail_bytes = tail
+                .iter()
+                .flatten()
+                .flatten()
+                .map(|f| f.buffer.size() as u64)
+                .sum::<u64>();
             let mut store = lock(&lane.decoded);
             if seg.duration_ns() > 0 {
                 store.bytes_per_s = picture_bytes as f64 * 1e9 / seg.duration_ns() as f64;
@@ -827,9 +850,13 @@ impl ReplayPlayer {
                 DecodedSegment {
                     first: lo,
                     last: hi,
-                    bytes: picture_bytes,
+                    bytes: picture_bytes + tail_bytes,
                 },
             );
+            match tail {
+                Some(t) => store.tails.insert(seg.start_ns, t),
+                None => store.tails.remove(&seg.start_ns),
+            };
             store.layouts.insert(seg.start_ns, decoded.caps.clone());
             store.frames.extend(frames);
             lane.frame_ready.notify_all();
@@ -847,7 +874,8 @@ impl ReplayPlayer {
                     container.as_deref(),
                     audio_ids.as_ref(),
                     o,
-                    preroll_bytes(lane, seg),
+                    demuxed_audio,
+                    preroll_of(lane, seg),
                 );
                 if !clips.is_empty() {
                     let mut store = lock(&lane.decoded);
@@ -890,8 +918,9 @@ impl ReplayPlayer {
     /// The audio of `seg` as one clip per track on the timeline, decoded from
     /// the same bytes as its picture; none when the segment has no audio or it
     /// did not decode (the reason is logged at debug level). `origin` is the
-    /// PTS the segment's picture times start from, `previous` the bytes of
-    /// the segment before it (see [`preroll_bytes`]).
+    /// PTS the segment's picture times start from, `demuxed` its audio when
+    /// it came with the picture (else it is demuxed from `bytes` here),
+    /// `previous` what the preroll comes from (see [`preroll_of`]).
     #[allow(clippy::too_many_arguments)]
     fn decode_audio_clips(
         &self,
@@ -901,7 +930,8 @@ impl ReplayPlayer {
         container: Option<&str>,
         ids: Option<&Arc<super::track_ids::TrackIds>>,
         origin: u64,
-        previous: Option<Arc<Vec<u8>>>,
+        demuxed: Option<DemuxedAudio>,
+        previous: Option<Preroll>,
     ) -> Vec<AudioClip> {
         let timeout = decode_timeout(seg.duration_ns());
         let fail = |e: DecodeError| {
@@ -910,13 +940,11 @@ impl ReplayPlayer {
                 self.block_id, seg.object_id, e
             );
         };
-        let demuxed = match super::decode::demux_audio(
-            bytes,
-            container,
-            timeout,
-            &self.threads,
-            ids.cloned(),
-        ) {
+        let demuxed = demuxed.map_or_else(
+            || super::decode::demux_audio(bytes, container, timeout, &self.threads, ids.cloned()),
+            Ok,
+        );
+        let demuxed = match demuxed {
             Ok(d) if !d.tracks.is_empty() => d,
             Ok(_) => return Vec::new(),
             Err(e) => {
@@ -948,17 +976,15 @@ impl ReplayPlayer {
         }
         let frames = demuxed.tracks;
         // The end of the segment before it: the decoder's overlap.
-        let preroll = previous
-            .and_then(|b| {
-                super::decode::demux_audio(b, container, timeout, &self.threads, ids.cloned()).ok()
-            })
-            .map(|d| {
-                d.tracks
-                    .iter()
-                    .map(|f| f[f.len().saturating_sub(AUDIO_PREROLL)..].to_vec())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let preroll = match previous {
+            Some(Preroll::Tail(tail)) => tail,
+            Some(Preroll::Object(b)) => {
+                super::decode::demux_audio(b, container, timeout, &self.threads, ids.cloned())
+                    .map(|d| preroll_tail(&d.tracks))
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
         let pieces = match super::decode::decode_audio(&preroll, &frames, timeout, &self.threads) {
             Ok(p) => p,
             Err(e) => {
@@ -1732,7 +1758,7 @@ impl ReplayPlayer {
                     // Silence is delivered too, so the audio stays in step
                     // with the pictures across a clip that is not heard.
                     if heard {
-                        self.wait_audio(ft, t);
+                        self.wait_audio(ft, t, duration);
                     }
                     let chunk = {
                         let cur = self.current();
@@ -1913,8 +1939,16 @@ impl ReplayPlayer {
     /// (the picture is stored first), so the audio cut for this tick is not
     /// silence only because it is late. Gives up after
     /// [`OFFLINE_FRAME_TIMEOUT`]: the audio then goes out silent.
-    fn wait_audio(&self, ft: i64, t: i64) {
-        let deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
+    ///
+    /// Also waits for a segment that starts before the tick of `period_ns` and
+    /// the fade after it end. The audio of the segment before runs a little
+    /// past that start (its last AAC frame), and without the next one it looks
+    /// like the end of the sound there, so it is faded out: a click. A segment
+    /// that failed to decode is not waited for, nor one whose bytes are still
+    /// missing after [`OFFLINE_FADE_FETCH_TIMEOUT`].
+    fn wait_audio(&self, ft: i64, t: i64, period_ns: i64) {
+        let started = Instant::now();
+        let deadline = started + OFFLINE_FRAME_TIMEOUT;
         let lane = self.current();
         let at_t: Vec<i64> = lane
             .store()
@@ -1922,12 +1956,30 @@ impl ReplayPlayer {
             .iter()
             .map(|s| s.start_ns)
             .collect();
+        let reach = t.saturating_add(period_ns + audio::ns_of(audio::FADE as i64));
+        let ahead: Vec<i64> = lane
+            .store()
+            .segments_in(t, reach)
+            .iter()
+            .map(|s| s.start_ns)
+            .filter(|k| *k > t)
+            .collect();
         let mut store = lock(&lane.decoded);
         loop {
-            let pending = store.segments.iter().any(|(k, d)| {
+            let mut pending = store.segments.iter().any(|(k, d)| {
                 ((d.first <= ft && ft <= d.last) || at_t.contains(k))
                     && !store.audio_done.contains(k)
             });
+            if !pending {
+                // Locked after `decoded`, as in `schedule`.
+                let failed = lock(&lane.failed);
+                let fetch_waited = started.elapsed() >= OFFLINE_FADE_FETCH_TIMEOUT;
+                pending = ahead.iter().any(|k| {
+                    !store.audio_done.contains(k)
+                        && failed.attempts(k) == 0
+                        && (!fetch_waited || lane.store().bytes(*k).is_some())
+                });
+            }
             if !pending || !self.alive() {
                 return;
             }
@@ -2145,17 +2197,31 @@ fn pick_decodes(
     out
 }
 
-/// The bytes of the segment before `seg` in `lane`, when they are at hand and
-/// it ends where `seg` starts.
-fn preroll_bytes(lane: &Lane, seg: &Segment) -> Option<Arc<Vec<u8>>> {
+/// What the preroll of a segment's audio comes from.
+#[derive(Clone)]
+enum Preroll {
+    /// The last coded frames of the segment before it (see `preroll_tail`).
+    Tail(Vec<Vec<CodedFrame>>),
+    /// That segment's bytes, still to be demuxed.
+    Object(Arc<Vec<u8>>),
+}
+
+/// The preroll of `seg` from the segment before it in `lane`, when that one
+/// ends where `seg` starts and is at hand: the frames kept from its decode,
+/// else its bytes.
+fn preroll_of(lane: &Lane, seg: &Segment) -> Option<Preroll> {
     const SLACK: i64 = 100_000_000;
     let store = lane.store();
     let previous = store
         .segments_in(seg.start_ns - SLACK, seg.start_ns)
         .into_iter()
         .filter(|s| s.start_ns < seg.start_ns && (s.end_ns - seg.start_ns).abs() <= SLACK)
-        .max_by_key(|s| s.start_ns);
-    previous.and_then(|p| store.bytes(p.start_ns))
+        .max_by_key(|s| s.start_ns)?;
+    let tail = lock(&lane.decoded).tails.get(&previous.start_ns).cloned();
+    match tail {
+        Some(t) => Some(Preroll::Tail(t)),
+        None => store.bytes(previous.start_ns).map(Preroll::Object),
+    }
 }
 
 /// The TAI (group time) a clip starts at, from its in point as an export

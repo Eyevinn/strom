@@ -195,7 +195,14 @@ and encoded in software by Chromium. NVDEC and NVENC go unused.
 
 ### "Missing X server or $DISPLAY"
 
-The Xvfb server may not have started. Check container logs:
+The Xvfb server may not have started. The `strom-full` image then logs this line at container start
+and starts Strom anyway, without HTML rendering:
+
+```
+ERROR: Xvfb did not start (<reason>) - HTML rendering (cefsrc, HTML Input) will not work
+```
+
+Check container logs, where Xvfb's own output comes before that line:
 
 ```bash
 docker logs <container_id>

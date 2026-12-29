@@ -520,6 +520,24 @@ workaround can go once we move past that version.
 - **Upstream:** not searched. Not reported.
 - **Found in:** [#1279](https://github.com/Eyevinn/strom/issues/1279).
 
+### `Xvfb` crashes at start on an NVIDIA GPU server when libglvnd picks NVIDIA's EGL
+- **Seen on:** the `strom-full` image (Ubuntu 26.04), NVIDIA L4, driver 580.196.11. Xvfb, Mesa
+  and `libnvidia-egl-gbm` versions not recorded.
+- **Symptom:** measured: `Xvfb :99 -screen 0 1920x1080x24` crashes at container start, with
+  `libnvidia-egl-gbm.so.1` frames under Mesa's `swrast_dri.so` in the backtrace, and `cefsrc`
+  cannot start. Without a GPU the same image runs Xvfb.
+- **Repro:** start the image with `--gpus all` on such a server and look for `Xvfb` in `ps`. Not
+  reproduced outside that server.
+- **Hint:** guess, read from the backtrace: the image has an NVIDIA EGL vendor file for
+  libglvnd (`10_nvidia.json`), so once the driver is mounted, the EGL that Xvfb's software GLX
+  loads is NVIDIA's, which crashes in its GBM platform library. Not confirmed, and it is not
+  known which of Mesa, libglvnd and the driver is at fault. The workaround, Mesa's vendor file
+  in `__EGL_VENDOR_LIBRARY_FILENAMES` for Xvfb only, is not yet verified on a GPU.
+- **Tests:** `xvfb_start_test` checks how Xvfb is started, with stand-ins; it cannot reproduce
+  the crash.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#2059](https://github.com/Eyevinn/strom/issues/2059).
+
 ## HTTP
 
 ### libsoup HTTP/2: a paused download reads the whole file into memory
@@ -1217,9 +1235,9 @@ workaround can go once we move past that version.
   Also measured: audio buffers 1 and 2 carry no clipping meta on either platform; the video buffers logged in the mp4 and mkv cases carry none; on macOS, audio buffer 0 into `matroskamux` carries the same two numbers, and that case passed.
 - **Repro:** untested. Sketch: `audiotestsrc is-live=true ! audioconvert ! audioresample ! avenc_aac ! aacparse ! isofmp4mux` with a video pad, on macOS.
 - **Hint:** guess, from reading `add_elst_info`. The function takes the buffer's `AudioClippingMeta` and, when the meta has an `end` value, computes `duration = buffer.end_pts - end` on `ClockTime`, which panics when `end` is larger than `end_pts`. For a clip in samples that is a duration to remove, not a position, so it looks like a mix-up of a trim length and a timestamp; it would underflow on any buffer whose end PTS is smaller than the clip, such as the first ones of a live stream. The measured `end` on macOS is far larger than any trim of one AAC frame, so the meta itself may be wrong too. A further guess: written as little-endian bytes, the two numbers are `DE 02 00 4C 61 76 63 36`, which looks like the start of an FFmpeg AAC fill element carrying "Lavc6", so the meta may hold payload bytes rather than a real trim. Which element attaches the meta is not established. Why only macOS is not known. No Strom-side input fix is known.
-- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the three Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`. `backend/tests/it/vision_mixer_bframe_join_srt_test.rs`, all four cases (skipped on macOS CI; job 157210314302 shows the same panic and no file recorded). `live_recorder_test::file_start_time::mp4_first_file_starts_at_the_earliest_track` is not skipped, and failed on macOS with this panic in job 160364382907.
+- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the four Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`. `backend/tests/it/vision_mixer_bframe_join_srt_test.rs`, all four cases (skipped on macOS CI; job 157210314302 shows the same panic and no file recorded). `live_recorder_test::file_start_time::mp4_first_file_starts_at_the_earliest_track` is not skipped, and failed on macOS with this panic in job 160364382907.
 - **Upstream:** not searched, not reported.
-- **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases described under **Tests** as skipped on macOS run on Linux. `mp4_first_file_starts_at_the_earliest_track` and, where they run, the three Live Recorder cases of `recorder_codec_change_test` log the muxer's input (lines starting `#1571`).
+- **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases described under **Tests** as skipped on macOS run on Linux. `mp4_first_file_starts_at_the_earliest_track` and, where they run, the four Live Recorder cases of `recorder_codec_change_test` log the muxer's input (lines starting `#1571`).
 
 ### `isofmp4mux` (gst-plugin-isobmff): releasing a request pad mid-stream stops all output
 - **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin); one beta run of the Live Recorder, GStreamer version not read.
