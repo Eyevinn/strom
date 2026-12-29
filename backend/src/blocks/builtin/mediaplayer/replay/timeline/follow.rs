@@ -169,6 +169,7 @@ impl ReplayTimeline {
         let tai = tai.saturating_add(offset_ns);
         // The motion this group had is replaced; so is its clip queue.
         lock(&self.queue).clear();
+        self.drop_unshown_clips();
         *lock(&self.follow) = Some(FollowLink {
             leader: Arc::downgrade(&leader),
             group: group.to_string(),

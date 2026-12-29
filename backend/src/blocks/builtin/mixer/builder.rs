@@ -1,3 +1,4 @@
+use crate::blocks::builtin::srt_sink::bus_queue;
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use crate::events::EventBroadcaster;
 use gstreamer as gst;
@@ -9,10 +10,11 @@ use tracing::{debug, info, warn};
 use super::elements::*;
 use super::metering::connect_mixer_meter_handler;
 use super::properties::*;
+use super::returns::{build_returns, parse_returns, return_pads, ReturnSettings};
 use super::{METER_INTERVAL_NS, MIN_KNEE_LINEAR};
 use strom_types::mixer::{
     DEFAULT_DSP_BACKEND, DEFAULT_INTERNAL_BUS_LATENCY_MS, DEFAULT_LATENCY_MS,
-    DEFAULT_MIN_UPSTREAM_LATENCY_MS, DSP_BACKENDS,
+    DEFAULT_LIMITER_THRESHOLD, DEFAULT_MIN_UPSTREAM_LATENCY_MS, DSP_BACKENDS,
 };
 
 /// Follow a bus mixer with its rate pin at `rate`. Returns the pin's id: the
@@ -30,6 +32,40 @@ fn push_rate_pin(
         ElementPadRef::pad(&pin_id, "sink"),
     ));
     Ok(pin_id)
+}
+
+/// Link a send branch's `volume` to its `queue`, through a gate that starts
+/// closed when the send does.
+///
+/// For sends to a group or an aux bus. The solo (PFL and AFL) sends have no
+/// gate: with them gated, a Monitor consumer that waits starved the other
+/// buses of the channel (#1977, #1798).
+///
+/// Only a `force_live` mixer gets gates. A bus of a mixer that is not live
+/// waits for data on every pad, so a send with no buffers would stop it.
+fn link_send(
+    send_id: &str,
+    queue_id: &str,
+    open: bool,
+    force_live: bool,
+    elements: &mut Vec<(String, gst::Element)>,
+    internal_links: &mut Vec<(ElementPadRef, ElementPadRef)>,
+) -> Result<(), BlockBuildError> {
+    let mut from = send_id.to_string();
+    if force_live {
+        let gate_id = send_gate_id(send_id);
+        elements.push((gate_id.clone(), make_send_gate(&gate_id, open)?));
+        internal_links.push((
+            ElementPadRef::pad(send_id, "src"),
+            ElementPadRef::pad(&gate_id, "sink"),
+        ));
+        from = gate_id;
+    }
+    internal_links.push((
+        ElementPadRef::pad(&from, "src"),
+        ElementPadRef::pad(queue_id, "sink"),
+    ));
+    Ok(())
 }
 
 /// Mixer block builder.
@@ -97,6 +133,8 @@ impl BlockBuilder for MixerBuilder {
                 internal_pad_name: "src_%u".to_string(),
             });
         }
+
+        outputs.extend(return_pads(&parse_returns(properties, num_channels)));
 
         Some(ExternalPads { inputs, outputs })
     }
@@ -249,8 +287,15 @@ impl BlockBuilder for MixerBuilder {
         let main_eq = make_eq_element(&main_eq_id, main_eq_enabled, &main_eq_bands, dsp_backend)?;
         elements.push((main_eq_id.clone(), main_eq));
 
-        let main_limiter_enabled = get_bool_prop(properties, "main_limiter_enabled", false);
-        let main_limiter_threshold = get_float_prop(properties, "main_limiter_threshold", -3.0);
+        // The limiter is the last stage of the main bus, after the master
+        // fader (see the link order below), so a fader above unity cannot push
+        // program audio past its ceiling. On by default (#1023).
+        let main_limiter_enabled = get_bool_prop(properties, "main_limiter_enabled", true);
+        let main_limiter_threshold = get_float_prop(
+            properties,
+            "main_limiter_threshold",
+            DEFAULT_LIMITER_THRESHOLD as f64,
+        );
         let main_limiter_id = format!("{}:main_limiter", instance_id);
         let main_limiter = make_limiter_element(
             &main_limiter_id,
@@ -301,7 +346,7 @@ impl BlockBuilder for MixerBuilder {
             .map_err(|e| BlockBuildError::ElementCreation(format!("main_out_tee: {}", e)))?;
         elements.push((main_out_tee_id.clone(), main_out_tee));
 
-        // Link: mixer → main_comp → main_eq → main_limiter → main_volume → main_level → main_out_tee
+        // Link: mixer → main_comp → main_eq → main_volume → main_limiter → main_level → main_out_tee
         internal_links.push((
             ElementPadRef::pad(&mixer_out_id, "src"),
             ElementPadRef::pad(&main_comp_id, "sink"),
@@ -312,14 +357,14 @@ impl BlockBuilder for MixerBuilder {
         ));
         internal_links.push((
             ElementPadRef::pad(&main_eq_id, "src"),
-            ElementPadRef::pad(&main_limiter_id, "sink"),
-        ));
-        internal_links.push((
-            ElementPadRef::pad(&main_limiter_id, "src"),
             ElementPadRef::pad(&main_volume_id, "sink"),
         ));
         internal_links.push((
             ElementPadRef::pad(&main_volume_id, "src"),
+            ElementPadRef::pad(&main_limiter_id, "sink"),
+        ));
+        internal_links.push((
+            ElementPadRef::pad(&main_limiter_id, "src"),
             ElementPadRef::pad(&main_level_id, "sink"),
         ));
         internal_links.push((
@@ -1057,17 +1102,14 @@ impl BlockBuilder for MixerBuilder {
                 elements.push((aux_send_id.clone(), aux_send));
 
                 let aux_queue_id = format!("{}:aux_queue_{}_{}", instance_id, ch, aux);
-                let aux_queue = gst::ElementFactory::make("queue")
-                    .name(&aux_queue_id)
-                    .build()
-                    .map_err(|e| {
-                        BlockBuildError::ElementCreation(format!(
-                            "aux_queue ch{} aux{}: {}",
-                            ch_num,
-                            aux + 1,
-                            e
-                        ))
-                    })?;
+                // Leaky: a stalled aux consumer must not hold the channel's
+                // thread, and with it Main (#1992).
+                let aux_queue = bus_queue(
+                    instance_id,
+                    &format!("aux_out_{}", aux + 1),
+                    ch_num,
+                    aux_queue_id.clone(),
+                )?;
                 elements.push((aux_queue_id.clone(), aux_queue));
 
                 // Source tee depends on pre/post setting
@@ -1083,10 +1125,14 @@ impl BlockBuilder for MixerBuilder {
                     ElementPadRef::element(source_tee_id), // Request pad from tee
                     ElementPadRef::pad(&aux_send_id, "sink"),
                 ));
-                internal_links.push((
-                    ElementPadRef::pad(&aux_send_id, "src"),
-                    ElementPadRef::pad(&aux_queue_id, "sink"),
-                ));
+                link_send(
+                    &aux_send_id,
+                    &aux_queue_id,
+                    aux_send_level > 0.0,
+                    force_live,
+                    &mut elements,
+                    &mut internal_links,
+                )?;
                 internal_links.push((
                     ElementPadRef::pad(&aux_queue_id, "src"),
                     ElementPadRef::element(&aux_mixer_id), // Request pad from aux_mixer
@@ -1262,10 +1308,14 @@ impl BlockBuilder for MixerBuilder {
                     ElementPadRef::element(&routing_tee_id),
                     ElementPadRef::pad(&to_grp_vol_id, "sink"),
                 ));
-                internal_links.push((
-                    ElementPadRef::pad(&to_grp_vol_id, "src"),
-                    ElementPadRef::pad(&to_grp_queue_id, "sink"),
-                ));
+                link_send(
+                    &to_grp_vol_id,
+                    &to_grp_queue_id,
+                    to_grp_enabled,
+                    force_live,
+                    &mut elements,
+                    &mut internal_links,
+                )?;
                 internal_links.push((
                     ElementPadRef::pad(&to_grp_queue_id, "src"),
                     ElementPadRef::element(&sg_mixer_id),
@@ -1281,6 +1331,23 @@ impl BlockBuilder for MixerBuilder {
                 ch_num, gain_db, pan, fader, mute, pfl_enabled, afl_enabled, to_main_enabled
             );
         }
+
+        build_returns(
+            &ReturnSettings {
+                instance_id,
+                num_channels,
+                num_groups,
+                force_live,
+                latency_ms,
+                min_upstream_latency_ms,
+                sample_rate,
+                dsp_backend,
+            },
+            properties,
+            &parse_returns(properties, num_channels),
+            &mut elements,
+            &mut internal_links,
+        )?;
 
         info!("Mixer block created with {} channels", num_channels);
 

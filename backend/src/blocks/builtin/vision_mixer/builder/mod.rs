@@ -10,7 +10,9 @@ use super::elements::CompositorBackend;
 use super::layout;
 use super::overlay::{self, OverlayRenderer, VisionMixerOverlayState};
 use super::properties;
-use crate::blocks::builtin::branch_guard::branch_guard_input_reporting;
+use crate::blocks::builtin::branch_guard::{
+    branch_guard_input_reporting_part, branch_guard_multiviewer,
+};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use gstreamer as gst;
 use gstreamer_app as gst_app;
@@ -170,6 +172,7 @@ impl BlockBuilder for VisionMixerBuilder {
         let enable_fx = properties::parse_bool(props, "enable_fx", vision_mixer::DEFAULT_ENABLE_FX);
         let swap_pvw_pgm =
             properties::parse_bool(props, "swap_pvw_pgm", vision_mixer::DEFAULT_SWAP_PVW_PGM);
+        let multiview_layout = properties::parse_multiview_layout(props);
         let enable_stinger =
             properties::parse_bool(props, strom_types::stinger::ENABLE_STINGER_PROPERTY, false);
 
@@ -216,6 +219,7 @@ impl BlockBuilder for VisionMixerBuilder {
             show_vu_meters,
             enable_fx,
             swap_pvw_pgm,
+            multiview_layout,
             enable_stinger,
         };
 
@@ -259,6 +263,8 @@ pub(super) struct PipelineParams<'a> {
     pub(super) enable_fx: bool,
     /// Mirror the multiview layout (PGM left, PVW right).
     pub(super) swap_pvw_pgm: bool,
+    /// How the multiview's thumbnail tiles are sized.
+    pub(super) multiview_layout: layout::MultiviewLayout,
     /// Build the stinger input: a graphic pad, and on the GPU a matte pad.
     pub(super) enable_stinger: bool,
 }
@@ -286,12 +292,36 @@ impl<'a> PipelineParams<'a> {
         links: &mut Vec<(ElementPadRef, ElementPadRef)>,
     ) -> Result<(), BlockBuildError> {
         let guard_id = self.id(guard_name);
-        let guard = branch_guard_input_reporting(&guard_id)?;
+        let guard = branch_guard_input_reporting_part(&guard_id, "input")?;
         links.push((
             ElementPadRef::pad(&guard_id, "src"),
             ElementPadRef::pad(queue_id, "sink"),
         ));
         elems.push((guard_id, guard));
+        Ok(())
+    }
+
+    /// Link `from` to `to` through a multiview guard named `guard_name`, so
+    /// the multiview's pad that `to` leads to is a contained branch: a failure
+    /// in the multiview stops at the guard and does not travel back to the tee
+    /// (the program, the other inputs and their recordings), and an error
+    /// from an element behind the guard is reported as a contained warning
+    /// (#1431). Every link that enters the multiview goes through this, from
+    /// every element upstream of the multiview compositor: if one does not,
+    /// `contain_branch_of` finds a way in from outside and the error stays an
+    /// error.
+    pub(super) fn link_to_multiview(
+        &self,
+        guard_name: &str,
+        from: ElementPadRef,
+        to: ElementPadRef,
+        elems: &mut Vec<(String, gst::Element)>,
+        links: &mut Vec<(ElementPadRef, ElementPadRef)>,
+    ) -> Result<(), BlockBuildError> {
+        let guard_id = self.id(guard_name);
+        elems.push((guard_id.clone(), branch_guard_multiviewer(&guard_id)?));
+        links.push((from, ElementPadRef::pad(&guard_id, "sink")));
+        links.push((ElementPadRef::pad(&guard_id, "src"), to));
         Ok(())
     }
 

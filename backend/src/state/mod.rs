@@ -15,6 +15,7 @@ use crate::sharing::ChannelRegistry;
 use crate::storage::{JsonFileStorage, Storage};
 use crate::system_monitor::{SystemMonitor, ThreadCpuSampler};
 use crate::thread_registry::ThreadRegistry;
+use crate::turn_credentials::TurnAuth;
 use crate::whep_registry::WhepRegistry;
 use crate::whip_registry::WhipRegistry;
 use crate::whip_session_manager::WhipSessionManager;
@@ -53,7 +54,10 @@ pub(crate) mod stinger;
 #[doc(hidden)]
 pub use crate::gst::pipeline::effects::stinger::fail_stinger_programming_for_tests;
 #[doc(hidden)]
-pub use stinger::{hold_takes_for_tests, takes_held_for_tests};
+pub use stinger::{
+    hold_page_triggers_for_tests, hold_takes_for_tests, page_triggers_held_for_tests,
+    stinger_take_timing_for_tests, takes_held_for_tests,
+};
 
 /// Shared application state.
 #[derive(Clone)]
@@ -113,6 +117,8 @@ struct AppStateInner {
     ice_servers: Vec<String>,
     /// ICE transport policy for WebRTC connections ("all" or "relay")
     ice_transport_policy: String,
+    /// Mints TURN credentials. `None` until main configures a secret.
+    turn_auth: parking_lot::RwLock<Option<TurnAuth>>,
     /// Flows pending save (debounced to avoid excessive disk writes)
     pending_saves: RwLock<HashSet<FlowId>>,
     /// Handle for reloading the tracing EnvFilter at runtime
@@ -145,6 +151,8 @@ struct AppStateInner {
     relays: parking_lot::RwLock<crate::relay::Relays>,
     /// Whether locally bound ports are reachable from outside.
     reachability: parking_lot::Mutex<crate::capabilities::ReachabilitySettings>,
+    /// Whether the fault injection route is on. Off until main switches it on.
+    fault_injection: std::sync::atomic::AtomicBool,
 }
 
 /// Pick the ramp_ms that should apply to a single property in a batched
@@ -192,15 +200,16 @@ impl AppState {
                 thread_cpu_sampler: parking_lot::Mutex::new(ThreadCpuSampler::new()),
                 process_thread_sampler: parking_lot::Mutex::new(ProcessThreadSampler::new()),
                 channel_registry: ChannelRegistry::new(),
-                discovery: DiscoveryService::new(events, sap_multicast_addresses.clone()),
+                discovery: DiscoveryService::new(events.clone(), sap_multicast_addresses.clone()),
                 ptp_monitor: PtpMonitor::new(),
                 media_path: media_path.into(),
                 media_downloads: Arc::new(crate::media_download::MediaDownloads::new()),
                 whep_registry: WhepRegistry::new(),
                 whip_registry: WhipRegistry::new(),
-                whip_session_manager: Arc::new(WhipSessionManager::new()),
+                whip_session_manager: Arc::new(WhipSessionManager::with_events(events)),
                 ice_servers,
                 ice_transport_policy,
+                turn_auth: parking_lot::RwLock::new(None),
                 pending_saves: RwLock::new(HashSet::new()),
                 log_reload_handle: parking_lot::Mutex::new(None),
                 default_log_filter: parking_lot::Mutex::new("info".to_string()),
@@ -215,6 +224,7 @@ impl AppState {
                 port_probe: parking_lot::Mutex::new(true),
                 relays: parking_lot::RwLock::new(Default::default()),
                 reachability: parking_lot::Mutex::new(Default::default()),
+                fault_injection: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -373,10 +383,48 @@ impl AppState {
         &self.inner.ice_transport_policy
     }
 
+    /// Set what mints TURN credentials. Called once from main after the
+    /// configuration is loaded.
+    pub fn set_turn_auth(&self, turn_auth: Option<TurnAuth>) {
+        *self.inner.turn_auth.write() = turn_auth;
+    }
+
+    /// What mints TURN credentials, if a secret is configured.
+    pub fn turn_auth(&self) -> Option<TurnAuth> {
+        self.inner.turn_auth.read().clone()
+    }
+
+    /// The ICE servers to build a flow with: the configured list, with fresh
+    /// server credentials on TURN URLs that have none, if a secret is set.
+    pub fn pipeline_ice_servers(&self) -> Vec<String> {
+        match self.turn_auth() {
+            Some(auth) => {
+                auth.pipeline_ice_servers(self.ice_servers(), std::time::SystemTime::now())
+            }
+            None => self.inner.ice_servers.clone(),
+        }
+    }
+
     /// Set whether locally bound ports are reachable from outside. Called
     /// once from main after the configuration is loaded.
     pub fn set_reachability(&self, settings: crate::capabilities::ReachabilitySettings) {
         *self.inner.reachability.lock() = settings;
+    }
+
+    /// Switch the fault injection route (`POST /api/flows/{id}/debug/fault`)
+    /// on or off. Called once from main after the configuration is loaded.
+    /// Testing only.
+    pub fn set_fault_injection(&self, enabled: bool) {
+        self.inner
+            .fault_injection
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the fault injection route is on.
+    pub fn fault_injection_enabled(&self) -> bool {
+        self.inner
+            .fault_injection
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// What this Strom can do on the network it runs on.
@@ -749,9 +797,11 @@ impl AppState {
                     }
                     flow.properties.ntp_info = pipeline.get_ntp_info();
                     flow.properties.thread_priority_status = pipeline.get_thread_priority_status();
+                    flow.block_health = pipeline.get_block_health();
                 } else {
                     // Clear runtime-only status when no pipeline is running
                     flow.set_gst_state(None);
+                    flow.block_health.clear();
                     flow.properties.thread_priority_status = None;
                     flow.properties.clock_sync_status = None;
                     flow.properties.ptp_info = None;
@@ -783,9 +833,11 @@ impl AppState {
                 }
                 flow.properties.ntp_info = pipeline.get_ntp_info();
                 flow.properties.thread_priority_status = pipeline.get_thread_priority_status();
+                flow.block_health = pipeline.get_block_health();
             } else {
                 // Clear runtime-only status when no pipeline is running
                 flow.set_gst_state(None);
+                flow.block_health.clear();
                 flow.properties.thread_priority_status = None;
                 flow.properties.clock_sync_status = None;
                 flow.properties.ptp_info = None;
@@ -1149,7 +1201,7 @@ impl AppState {
             &flow,
             self.inner.events.clone(),
             &self.inner.block_registry,
-            self.inner.ice_servers.clone(),
+            self.pipeline_ice_servers(),
             self.inner.ice_transport_policy.clone(),
             Some(self.inner.whip_registry.clone()),
             self.inner.media_path.clone(),
@@ -1169,6 +1221,7 @@ impl AppState {
 
         // Set thread registry for CPU monitoring
         manager.set_thread_registry(self.inner.thread_registry.clone());
+        manager.set_whip_session_manager(self.inner.whip_session_manager.clone());
 
         // Allocate CPU core for SingleCore affinity
         if matches!(
@@ -1353,6 +1406,7 @@ impl AppState {
                     for (endpoint_id, mut config) in configs {
                         config.pipeline_weak = manager.pipeline_weak();
                         config.endpoint_id = endpoint_id.clone();
+                        config.flow_id = *id;
                         info!(
                             "Registering WHIP endpoint config '{}' with session manager",
                             endpoint_id
@@ -2769,17 +2823,25 @@ impl AppState {
     }
 
     /// Trigger a transition on a compositor/mixer block.
+    ///
+    /// `from_input`/`to_input` are honoured only for a block with no live
+    /// PGM/PVW state; see [`TriggerTransitionRequest`].
+    ///
+    /// Returns `(actual_kind, old_pgm, new_pgm)` — the latter two are the
+    /// sources the take actually ran between, `None` when that bus is a PiP.
+    ///
+    /// [`TriggerTransitionRequest`]: strom_types::api::TriggerTransitionRequest
     pub async fn trigger_transition(
         &self,
         flow_id: &FlowId,
         block_instance_id: &str,
-        from_input: usize,
-        to_input: usize,
+        from_input: Option<usize>,
+        to_input: Option<usize>,
         transition_type: &str,
         duration_ms: u64,
-    ) -> Result<String, PipelineError> {
+    ) -> Result<(String, Option<usize>, Option<usize>), PipelineError> {
         debug!(
-            "Triggering {} transition on block {} in flow {} ({} -> {}, {}ms)",
+            "Triggering {} transition on block {} in flow {} ({:?} -> {:?}, {}ms)",
             transition_type, block_instance_id, flow_id, from_input, to_input, duration_ms
         );
 
@@ -2822,7 +2884,7 @@ impl AppState {
         )
         .await;
 
-        Ok(actual_kind)
+        Ok((actual_kind, old_pgm, new_pgm))
     }
 
     /// What every take does once the mixer has been told: persist which
@@ -2832,8 +2894,8 @@ impl AppState {
         &self,
         flow_id: &FlowId,
         block_instance_id: &str,
-        from_input: usize,
-        to_input: usize,
+        from_input: Option<usize>,
+        to_input: Option<usize>,
         transition_type: &str,
         duration_ms: u64,
         ftb_cancelled: bool,
@@ -2931,7 +2993,17 @@ impl AppState {
             }
         }
 
-        // Broadcast transition event
+        // Report the pair the take ran between. A PiP bus has no input index,
+        // and then the request's pair is reported if it sent both, else the
+        // bus's with 0 for the PiP. Filling one field from each would name a
+        // pair that is neither.
+        let (from_input, to_input) = match (old_pgm, new_pgm) {
+            (Some(from), Some(to)) => (from, to),
+            _ => match (from_input, to_input) {
+                (Some(from), Some(to)) => (from, to),
+                _ => (old_pgm.unwrap_or(0), new_pgm.unwrap_or(0)),
+            },
+        };
         self.inner
             .events
             .broadcast(StromEvent::TransitionTriggered {

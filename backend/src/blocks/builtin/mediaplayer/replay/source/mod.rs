@@ -270,7 +270,10 @@ pub fn parse_source(source: &str, media_path: &str) -> Result<SourceSpec, String
     let s = source.trim();
     if let Some(rest) = s.strip_prefix("tams+") {
         if !(rest.starts_with("http://") || rest.starts_with("https://")) {
-            return Err(format!("unsupported TAMS URI scheme in '{}'", s));
+            return Err(format!(
+                "unsupported TAMS URI scheme in '{}'",
+                crate::client_auth::redact_url(s)
+            ));
         }
         let rest = rest.trim_end_matches('/');
         let (gateway, flow_id) = rest
@@ -289,13 +292,13 @@ pub fn parse_source(source: &str, media_path: &str) -> Result<SourceSpec, String
         if !path.starts_with('/') {
             return Err(format!(
                 "unsupported file URI '{}': expected file:///<path> on this host",
-                s
+                crate::client_auth::redact_url(s)
             ));
         }
         if path.contains('%') {
             return Err(format!(
                 "unsupported file URI '{}': percent-escapes are not decoded, give the path as is",
-                s
+                crate::client_auth::redact_url(s)
             ));
         }
         return Ok(SourceSpec::Local(PathBuf::from(path)));
@@ -303,7 +306,7 @@ pub fn parse_source(source: &str, media_path: &str) -> Result<SourceSpec, String
     if has_uri_scheme(s) {
         return Err(format!(
             "unsupported source '{}': expected tams+https://<gateway>/flows/<flow_id>",
-            s
+            crate::client_auth::redact_url(s)
         ));
     }
     let p = PathBuf::from(s);
@@ -383,6 +386,18 @@ mod tests {
         ] {
             let err = parse_source(uri, "/m").unwrap_err();
             assert!(err.starts_with("unsupported source"), "{uri}: {err}");
+        }
+    }
+
+    /// A refusal never echoes a password or a query (a token) of the source.
+    #[test]
+    fn a_refusal_does_not_show_credentials() {
+        for uri in [
+            "https://user:pw@gw.example.com/flows/x?api_key=SECRET",
+            "tams+ftp://user:pw@gw.example.com/flows/x?api_key=SECRET",
+        ] {
+            let err = parse_source(uri, "/m").unwrap_err();
+            assert!(!err.contains("pw@") && !err.contains("SECRET"), "{err}");
         }
     }
 

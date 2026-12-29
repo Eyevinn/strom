@@ -524,50 +524,119 @@ async fn ports_return_to_the_reservation_when_a_flow_goes_and_to_the_pool_when_i
     assert!(pool["entries"].as_array().unwrap().is_empty());
 }
 
+/// Bind a port on TCP and UDP together (the probe tries both) and return the
+/// sockets, so the number stays taken until they are dropped.
+fn hold_port() -> (std::net::TcpListener, Option<std::net::UdpSocket>) {
+    use std::net::{TcpListener, UdpSocket};
+
+    let tcp = TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    let udp = UdpSocket::bind(("0.0.0.0", port)).ok();
+    (tcp, udp)
+}
+
 /// The probe against a real socket rather than a stubbed answer: the point of
 /// it is that something *outside* Strom holding a number keeps that number out
 /// of a reservation, and only a real bind proves that path works.
+///
+/// The pool is `{held, a, b}`, with the numbers chosen by the test (the pool
+/// accepts any set of ports, gaps included), so no number in it is assumed free
+/// by luck of the neighbours, and no `u16` arithmetic can overflow.
+///
+/// The order matters. `take_free` probes candidates in `order_candidates`
+/// order and stops once it has enough, so a request for 2 out of 3 ports only
+/// probes `held` if it is among the first two candidates. With no run of two
+/// consecutive ports the candidates are ascending, and a run is taken first.
+/// So the test needs `held < a < b`, and either no `a, b` run (`b > a + 1`) or
+/// a run that includes `held` (`a == held + 1`). Then `held` is always probed
+/// (found blocked), and the reservation can only be `{a, b}`. Ports that do
+/// not fit are dropped and chosen again.
+///
+/// `a` and `b` are released just before the pool is built, and something else
+/// can still take one in that gap. A 409 is then retried with fresh ports, a
+/// bounded number of times, and the blocked ports are printed if it never
+/// succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_port_held_by_another_process_is_skipped_and_marked_blocked() {
-    use std::net::{TcpListener, UdpSocket};
+    const ATTEMPTS: usize = 10;
 
     gstreamer::init().unwrap();
-    let dir = TempDir::new().unwrap();
-    let state = new_state(&dir);
 
-    // Take a port the OS says is free, and hold it for the length of the test.
-    // Asking for an ephemeral one rather than naming a number keeps this from
-    // failing on whatever else happens to be listening on the build machine.
-    let held = TcpListener::bind("0.0.0.0:0").unwrap();
-    let blocked = held.local_addr().unwrap().port();
-    let _also_udp = UdpSocket::bind(("0.0.0.0", blocked)).ok();
+    let mut last_failure = String::new();
+    for attempt in 1..=ATTEMPTS {
+        // Three distinct ports the OS says are free, all held at once so they
+        // differ. The lowest is `held` and stays held for the whole attempt.
+        let mut three = (0..3)
+            .map(|_| {
+                let (tcp, udp) = hold_port();
+                (tcp.local_addr().unwrap().port(), tcp, udp)
+            })
+            .collect::<Vec<_>>();
+        three.sort_by_key(|(port, _, _)| *port);
+        let blocked = three[0].0;
+        let (a, b) = (three[1].0, three[2].0);
+        if !(b > a + 1 || a == blocked + 1) {
+            // `a, b` would be a run ahead of `held`: the probe would never
+            // reach `held`. Choose again.
+            last_failure = format!("attempt {attempt}: ports {{{blocked}, {a}, {b}}} unusable");
+            continue;
+        }
+        let _held = three.remove(0);
+        drop(three);
 
-    // A pool of exactly that port and the two after it.
-    let app = app_with_pool_probing(&state, blocked..=blocked + 2, &dir, true).await;
+        // A fresh state per attempt: a failed attempt must leave nothing behind.
+        let dir = TempDir::new().unwrap();
+        let state = new_state(&dir);
+        let app = app_with_pool_probing(&state, [blocked, a, b], &dir, true).await;
 
-    let (status, a) = call(
-        &app,
-        Method::POST,
-        "/api/ports/reservations",
-        Some(json!({"owner_id": "prod-a", "count": 2})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{a}");
-    assert_eq!(
-        ports_of(&a),
-        vec![blocked + 1, blocked + 2],
-        "the held port must not be handed out"
-    );
+        let (status, res) = call(
+            &app,
+            Method::POST,
+            "/api/ports/reservations",
+            Some(json!({"owner_id": "prod-a", "count": 2})),
+        )
+        .await;
 
-    let (_, pool) = call(&app, Method::GET, "/api/ports", None).await;
-    let entry = pool["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["port"] == json!(blocked))
-        .unwrap_or_else(|| panic!("{blocked} missing from the pool view: {pool}"));
-    assert_eq!(entry["state"], json!("blocked"));
-    assert_eq!(pool["free"], json!(0), "two reserved, one blocked");
+        if status == StatusCode::CONFLICT {
+            // The 409 body has only the error text; the pool view says which
+            // numbers the probe marked blocked.
+            let (_, pool) = call(&app, Method::GET, "/api/ports", None).await;
+            let blocked_ports: Vec<u64> = pool["entries"]
+                .as_array()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|e| e["state"] == json!("blocked"))
+                        .filter_map(|e| e["port"].as_u64())
+                        .collect()
+                })
+                .unwrap_or_default();
+            last_failure = format!(
+                "attempt {attempt}: 409 {res}; pool {{held {blocked}, a {a}, b {b}}}, \
+                 blocked by the probe: {blocked_ports:?}"
+            );
+            eprintln!("{last_failure}; retrying with new ports");
+            continue;
+        }
 
-    drop(held);
+        assert_eq!(status, StatusCode::CREATED, "{res}");
+        assert_eq!(
+            ports_of(&res).into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([a, b]),
+            "the held port must not be handed out"
+        );
+
+        let (_, pool) = call(&app, Method::GET, "/api/ports", None).await;
+        let entry = pool["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["port"] == json!(blocked))
+            .unwrap_or_else(|| panic!("{blocked} missing from the pool view: {pool}"));
+        assert_eq!(entry["state"], json!("blocked"));
+        assert_eq!(pool["free"], json!(0), "two reserved, one blocked");
+        return;
+    }
+
+    panic!("no reservation after {ATTEMPTS} attempts; last: {last_failure}");
 }

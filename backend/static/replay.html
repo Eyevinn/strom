@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- Strom replay page, version 9 (replay API v2) -->
+<!-- Strom replay page, version 11 (replay API v2) -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -314,6 +314,7 @@
 </div></div>
 <div id="toast"></div>
 
+<script src="/static/webrtc.js"></script>
 <script src="/static/whep.js"></script>
 <script>
 'use strict';
@@ -1114,6 +1115,7 @@ async function loadFlow() {
     ctx.numInputs = +(prop(vm, 'num_inputs') ?? 4);
     ctx.numPips = +(prop(vm, 'num_pips') ?? 0);
     ctx.swap = !!prop(vm, 'swap_pvw_pgm');
+    ctx.mvFill = prop(vm, 'multiview_layout') === 'fill';
     ctx.inputPlayer = []; ctx.labels = [];
     for (let i = 0; i < ctx.numInputs; i++) {
       const l = flow.links.find(l => l.to === `${vm.id}:video_in_${i}`);
@@ -1249,7 +1251,7 @@ $('angles').addEventListener('click', e => {
   const p = e.target.closest('[data-p]');
   if (p) showPlayer(+p.dataset.p);
 });
-let mixerKey = '';
+let mixerKey = '', mvGridKey = '';
 async function refreshMixer() {
   if (!ctx.vm) return;
   try {
@@ -1257,14 +1259,19 @@ async function refreshMixer() {
     mixer = st;
     const k = `${st.program_input}|${st.preview_input}|${st.program_pip}|${st.preview_pip}`;
     if (k !== mixerKey) { mixerKey = k; renderAngles(); }
+    // The click areas of a fill multiview need the grid, which can arrive after
+    // the video's own events. Redraw them when it (or the layout mode) changes.
+    const gk = `${ctx.mvFill}|${JSON.stringify(st.multiview_grid ?? null)}`;
+    if (gk !== mvGridKey) { mvGridKey = gk; layoutHits(); }
   } catch (_) {}
 }
 setInterval(refreshMixer, 500);
 
 // Click areas over the multiview thumbnails. Mirrors the vision mixer's
-// multiview layout (vision_mixer/layout.rs compute_layout); the mixer does
-// not publish its layout yet.
-function mvThumbRects(cw, ch, nIn, nPip, aspect) {
+// multiview layout (vision_mixer/layout.rs compute_layout); the mixer
+// publishes its grid, not the tile rectangles. `fillGrid` is that grid when the
+// mixer's multiview_layout is fill, and null for the standard layout.
+function mvThumbRects(cw, ch, nIn, nPip, aspect, fillGrid) {
   const fit = (bw, bh) => { if (bw <= 0 || bh <= 0) return [Math.max(bw, 1), Math.max(bh, 1)]; const w = bh * aspect; return w <= bw ? [Math.max(Math.floor(w), 1), Math.max(Math.floor(bh), 1)] : [Math.max(Math.floor(bw), 1), Math.max(Math.floor(bw / aspect), 1)]; };
   const gap = Math.round(cw * 0.005);
   const topH = Math.round(ch * 0.48);
@@ -1278,9 +1285,11 @@ function mvThumbRects(cw, ch, nIn, nPip, aspect) {
     const cost = Math.abs(Math.log((cwid / chei) / aspect)) + (cols * rows - total) / total;
     if (!best || cost < best[2] - 1e-9 || (cost < best[2] + 1e-9 && rows < best[1])) best = [cols, rows, cost];
   }
-  const [cols, rows] = best || [Math.max(total, 1), 1];
+  const [cols, rows] = fillGrid ? [fillGrid.columns, fillGrid.rows] : best || [Math.max(total, 1), 1];
   const colW = Math.max((gw - gap * (cols - 1)) / cols, 1);
-  const rowH = Math.max(Math.min(Math.max(gh - gap * (rows - 1), 0) / rows, Math.round(ch * 0.235)), 1);
+  const stdH = Math.round(ch * 0.235);
+  const maxH = fillGrid ? Math.max(colW / aspect / (1 - 0.10 * 1.6), stdH) : stdH;
+  const rowH = Math.max(Math.min(Math.max(gh - gap * (rows - 1), 0) / rows, maxH), 1);
   const lab = Math.max(rowH * 0.10, 1) * 1.6;
   const [vw, vh] = fit(colW, Math.max(rowH - lab, 1));
   const slotH = vh + lab;
@@ -1289,11 +1298,13 @@ function mvThumbRects(cw, ch, nIn, nPip, aspect) {
 }
 function layoutHits() {
   const v = $('mvVid'), box = $('mvHits');
-  if (!ctx.vm || !v.videoWidth) { box.innerHTML = ''; return; }
+  // A fill multiview without its grid gets no click areas: the standard ones
+  // would cut the wrong input to air.
+  if (!ctx.vm || !v.videoWidth || (ctx.mvFill && !mixer.multiview_grid)) { box.innerHTML = ''; return; }
   const cw = v.videoWidth, ch = v.videoHeight;
   const W = v.clientWidth, H = v.clientHeight;
   const s = Math.min(W / cw, H / ch), ox = (W - cw * s) / 2, oy = (H - ch * s) / 2;
-  const rects = mvThumbRects(cw, ch, ctx.numInputs, ctx.numPips, cw / ch);
+  const rects = mvThumbRects(cw, ch, ctx.numInputs, ctx.numPips, cw / ch, ctx.mvFill ? mixer.multiview_grid : null);
   box.innerHTML = rects.map((r, i) => `<div class="hit" data-a="${i}" title="${esc(ctx.labels[i])}: cut to program" style="left:${ox + r.x * s}px;top:${oy + r.y * s}px;width:${r.w * s}px;height:${r.h * s}px"></div>`).join('');
 }
 $('mvVid').addEventListener('resize', layoutHits);

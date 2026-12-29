@@ -25,10 +25,14 @@
 //! order. With `map_audio_by_pid`, `audio_out_k` carries the k-th audio stream
 //! in PID order instead (see [`audio_by_pid`]).
 //!
+//! In decode mode, `encoded_audio_outputs` adds `audio_enc_out_k`, the stream
+//! `audio_out_k` carries as it arrived (see [`encoded_audio`]).
+//!
 //! With `ignore_pcr` and `arrival_retiming` (both default), tsdemux's output is
 //! retimed from when the SRT data arrives (see `gst::ts_arrival_clock`).
 
 pub mod audio_by_pid;
+mod encoded_audio;
 
 use self::audio_by_pid::PidOrderedAudio;
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
@@ -106,6 +110,10 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
                 internal_element_id: format!("audio_output_{}", i),
                 internal_pad_name: "src".to_string(),
             });
+        }
+
+        if encoded_audio::enabled(properties) {
+            outputs.extend((0..num_audio_tracks).map(encoded_audio::external_pad));
         }
 
         Some(ExternalPads {
@@ -218,6 +226,8 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
                 _ => None,
             })
             .unwrap_or(DEFAULT_MPEGTSSRT_MAP_AUDIO_BY_PID);
+
+        let encoded_audio = encoded_audio::enabled(properties);
 
         // Create srtsrc
         let src_id = format!("{}:srtsrc", instance_id);
@@ -335,6 +345,9 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
                 None
             });
 
+            if encoded_audio {
+                encoded_audio::stop_at_encoded_audio(&element);
+            }
             prepare_idle_decodebin(&element);
             activate_decodebin_on_first_data(&srtsrc, &element, instance_id);
 
@@ -376,6 +389,13 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
                     BlockBuildError::ElementCreation(format!("video identity {}: {}", i, e))
                 })?;
 
+            // With several video outputs, which one a decoder will feed is not
+            // known until its pad is added, and it keeps the memory it picks
+            // before that. So only the single output is forwarded.
+            if decode && num_video_tracks == 1 {
+                super::decode_chain::forward_video_caps_queries(&demux_element, &identity);
+            }
+
             video_slots.push(&identity);
             elements.push((element_id, identity));
         }
@@ -383,9 +403,30 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
         // Create audio output identity elements
         let mut audio_slots = OutputSlots::default();
         let mut pid_targets = Vec::new();
+        let mut encoded_targets = Vec::new();
         let mut internal_links = Vec::new();
         for i in 0..num_audio_tracks {
             let element_id = format!("{}:audio_output_{}", instance_id, i);
+
+            // In PID order both outputs hang off the tees of their stream,
+            // which decodes it once.
+            if encoded_audio && map_audio_by_pid {
+                let track = encoded_audio::build_pid_track(instance_id, i)?;
+                pid_targets.push((format!("audio_out_{}", i), track.decoded));
+                encoded_targets.push(track.encoded);
+                elements.extend(track.elements);
+                internal_links.extend(track.internal_links);
+                continue;
+            }
+            // In arrival order both outputs of a track hang off one tee, which
+            // takes the demuxer's audio pad as an output does in passthrough.
+            if encoded_audio {
+                let track = encoded_audio::build_track(instance_id, i)?;
+                audio_slots.push(&track.tee);
+                elements.extend(track.elements);
+                internal_links.extend(track.internal_links);
+                continue;
+            }
 
             let identity = gst::ElementFactory::make("identity")
                 .name(&element_id)
@@ -418,8 +459,11 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
             }
             elements.push((element_id, identity));
         }
-        let pid_audio = map_audio_by_pid
-            .then(|| Arc::new(Mutex::new(PidOrderedAudio::new(instance_id, pid_targets))));
+        let pid_audio = map_audio_by_pid.then(|| {
+            let outputs = PidOrderedAudio::new(instance_id, pid_targets)
+                .with_encoded_targets(encoded_targets);
+            Arc::new(Mutex::new(outputs))
+        });
 
         // Setup dynamic pad linking
         // Both decodebin and tsdemux emit pad-added signals for their output pads.
@@ -482,8 +526,10 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
             let (slots, first_link, media) = match (is_video, is_audio, decode) {
                 (true, _, true) => (&video_slots, link_decoded_video as FirstLink, "video"),
                 (true, _, false) => (&video_slots, link_passthrough as FirstLink, "video"),
-                (_, true, true) => (&audio_slots, link_decoded_audio as FirstLink, "audio"),
-                (_, true, false) => (&audio_slots, link_passthrough as FirstLink, "audio"),
+                (_, true, true) if !encoded_audio => {
+                    (&audio_slots, link_decoded_audio as FirstLink, "audio")
+                }
+                (_, true, _) => (&audio_slots, link_passthrough as FirstLink, "audio"),
                 _ => {
                     debug!(
                         "MPEGTSSRT Input {}: Ignoring pad {} with caps {}",
@@ -792,12 +838,26 @@ fn activate_decodebin_on_first_data(
         return;
     };
 
+    activate_decodebin_on_event(&src_pad, decodebin, instance_id, true);
+}
+
+/// Unlock `decodebin` at the first downstream event on `pad`, or at the second
+/// stream-start if `skip_first_stream_start` and the first event is one.
+fn activate_decodebin_on_event(
+    pad: &gst::Pad,
+    decodebin: &gst::Element,
+    instance_id: &str,
+    skip_first_stream_start: bool,
+) {
     let decodebin_weak = decodebin.downgrade();
     let instance_id = instance_id.to_string();
     let startup_stream_start_seen = AtomicBool::new(false);
-    src_pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_pad, info| {
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_pad, info| {
         let is_stream_start = matches!(info.data, Some(gst::PadProbeData::Event(ref e)) if e.type_() == gst::EventType::StreamStart);
-        if is_stream_start && !startup_stream_start_seen.swap(true, Ordering::SeqCst) {
+        if skip_first_stream_start
+            && is_stream_start
+            && !startup_stream_start_seen.swap(true, Ordering::SeqCst)
+        {
             return gst::PadProbeReturn::Ok;
         }
 
@@ -974,7 +1034,28 @@ fn mpegtssrt_input_definition() -> BlockDefinition {
                 live: false,
                 persist: None,
                 visible_when: None,
-            },            ExposedProperty {
+            },
+            ExposedProperty {
+                name: encoded_audio::PROPERTY.to_string(),
+                label: "Encoded Audio Outputs".to_string(),
+                description: "Also give out each audio track as it arrived, on audio_enc_out_k beside the decoded audio_out_k, so a consumer that takes encoded sound need not encode it again. Ignored with Decode off, where audio_out_k is already encoded.".to_string(),
+                property_type: PropertyType::Bool,
+                default_value: Some(PropertyValue::Bool(
+                    DEFAULT_MPEGTSSRT_ENCODED_AUDIO_OUTPUTS,
+                )),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: encoded_audio::PROPERTY.to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: Some(PropertyCondition {
+                    property: "decode".to_string(),
+                    one_of: vec![PropertyValue::Bool(true)],
+                }),
+            },
+            ExposedProperty {
                 name: "map_audio_by_pid".to_string(),
                 label: "Map Audio by PID".to_string(),
                 description: "Feed audio_out_k from the k-th audio stream in ascending PID order, in both modes and across reconnects. An output with no stream of its own carries the first audio stream. Off (default): the first audio streams to arrive take the outputs in order.".to_string(),

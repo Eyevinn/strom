@@ -2,6 +2,7 @@
 //! finds: each is detected as its own variant, and the marks a classic take
 //! cuts on land where the artwork puts them.
 
+use crate::common::bounded::{run_within, STINGER_TIMEOUT};
 use strom::stinger::{analysis, examples};
 use strom_types::stinger::StingerLayout;
 
@@ -118,9 +119,13 @@ fn analysis_is_cached_until_the_file_changes() {
 #[test]
 #[serial_test::serial(stinger)]
 fn a_missing_clip_is_an_error_not_a_hang() {
-    gstreamer::init().unwrap();
-    let err = analysis::analyze("file:///nonexistent/strom-stinger.mkv").unwrap_err();
-    assert!(!err.is_empty());
+    run_within(STINGER_TIMEOUT, |progress| {
+        progress.at("gst::init");
+        gstreamer::init().unwrap();
+        progress.at("analysis::analyze");
+        let err = analysis::analyze("file:///nonexistent/strom-stinger.mkv").unwrap_err();
+        assert!(!err.is_empty());
+    });
 }
 
 /// Writes the examples to `STROM_STINGER_EXAMPLES_DIR` for a look by eye.

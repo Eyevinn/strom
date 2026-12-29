@@ -54,17 +54,24 @@ fn run_glib_main_loop() {
 /// A 10 s HLS stream in `dir`, audio and video muxed into each MPEG-TS
 /// segment - the kind of variant the stall was seen with.
 fn write_muxed_hls(dir: &Path) {
-    let writer = gst::parse::launch(&format!(
+    let writer = gst::parse::launch(
         "videotestsrc num-buffers=250 ! video/x-raw,width=160,height=90,framerate=25/1 \
          ! x264enc tune=zerolatency key-int-max=25 ! h264parse ! hls.video \
          audiotestsrc num-buffers=470 ! audio/x-raw,rate=48000 ! avenc_aac ! aacparse \
          ! hls.audio \
-         hlssink2 name=hls target-duration=2 playlist-length=0 \
-         location={} playlist-location={}",
-        dir.join("seg%05d.ts").display(),
-        dir.join("index.m3u8").display(),
-    ))
+         hlssink2 name=hls target-duration=2 playlist-length=0",
+    )
     .expect("the HLS writer pipeline builds");
+    // Set as properties: a Windows path does not survive the launch-string
+    // parser.
+    let sink = writer
+        .downcast_ref::<gst::Bin>()
+        .unwrap()
+        .by_name("hls")
+        .unwrap();
+    let playlist = dir.join("index.m3u8");
+    sink.set_property("location", dir.join("seg%05d.ts").to_str().unwrap());
+    sink.set_property("playlist-location", playlist.to_str().unwrap());
     writer.set_state(gst::State::Playing).unwrap();
     let msg = writer
         .bus()
@@ -76,6 +83,7 @@ fn write_muxed_hls(dir: &Path) {
         .expect("writing the HLS stream finishes");
     assert!(matches!(msg.view(), gst::MessageView::Eos(_)), "{:?}", msg);
     writer.set_state(gst::State::Null).unwrap();
+    assert!(playlist.is_file(), "no playlist at {}", playlist.display());
 }
 
 /// Serve the files in `dir` over HTTP on a local port, one connection at a
@@ -179,9 +187,6 @@ fn has_sample(internal: &gst::Pipeline, name: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn muxed_hls_plays_audio_and_video_in_passthrough() {
-    if common::skip_known_ci_failure(&["windows"], "fails on the Windows runner") {
-        return;
-    }
     if !common::plugins_available(REQUIRED) {
         return;
     }

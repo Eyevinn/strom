@@ -2863,7 +2863,7 @@
           "flows"
         ],
         "summary": "Trigger a scene transition on a compositor block.",
-        "description": "Animates the transition between two inputs on a compositor/mixer block.\nSupported transition types:\n- `cut`: Instant switch (no animation)\n- `fade`: Cross-fade via alpha blending\n- `slide_left`: New input slides in from the right\n- `slide_right`: New input slides in from the left\n- `slide_up`: New input slides in from the bottom\n- `slide_down`: New input slides in from the top",
+        "description": "Animates the transition between two inputs on a compositor/mixer block.\n\nA vision mixer takes between its own authoritative PGM/PVW bus state and\nignores `from_input`/`to_input`. A block with no live state requires them.\n\nSupported transition types:\n- `cut`: Instant switch (no animation)\n- `fade`: Cross-fade via alpha blending\n- `slide_left`: New input slides in from the right\n- `slide_right`: New input slides in from the left\n- `slide_up`: New input slides in from the bottom\n- `slide_down`: New input slides in from the top",
         "operationId": "trigger_transition",
         "parameters": [
           {
@@ -3680,6 +3680,55 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/flows/{id}/debug/fault": {
+      "post": {
+        "tags": [
+          "debug"
+        ],
+        "summary": "Make an element of a running flow fail (testing only).",
+        "description": "Refused with 404 unless fault injection is switched on at startup, so a\ndefault instance answers as if the route did not exist.",
+        "operationId": "inject_fault",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Flow ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InjectFaultRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Fault injected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InjectFaultResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid flow ID"
+          },
+          "404": {
+            "description": "Fault injection is not enabled, or the flow is not running, or it has no such element"
           }
         }
       }
@@ -5032,7 +5081,7 @@
             }
           },
           "400": {
-            "description": "Invalid URL, path or file name",
+            "description": "Invalid URL, path, file name or request header",
             "content": {
               "application/json": {
                 "schema": {
@@ -5082,7 +5131,7 @@
             }
           },
           "422": {
-            "description": "The request failed validation (URL or file name too long)",
+            "description": "The request failed validation (URL or file name too long, or more than 8 headers)",
             "content": {
               "application/json": {
                 "schema": {
@@ -5123,7 +5172,7 @@
         "operationId": "list_downloads",
         "responses": {
           "200": {
-            "description": "Downloads, oldest first",
+            "description": "Downloads, oldest first, and the largest file a download may write",
             "content": {
               "application/json": {
                 "schema": {
@@ -6710,6 +6759,9 @@
           "404": {
             "description": "WHIP endpoint not found"
           },
+          "422": {
+            "description": "The offer has video but no supported video codec; the body names the supported codecs"
+          },
           "502": {
             "description": "Proxy error forwarding to internal WHIP server"
           },
@@ -7201,6 +7253,98 @@
           }
         }
       },
+      "BlockHealth": {
+        "type": "object",
+        "description": "Runtime health of one block in a running flow.",
+        "required": [
+          "block_id",
+          "status"
+        ],
+        "properties": {
+          "block_id": {
+            "type": "string",
+            "description": "Block instance ID this health report belongs to."
+          },
+          "causes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BlockHealthCause"
+            },
+            "description": "What failed, for a client that acts on the failure instead of showing\n`detail`. Empty when the block is healthy, and when the scan that\nfound the failure has no structured cause to give."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable detail naming the element and pad whose task stopped,\nthe WHIP slot that stalled, or the link that never formed (only its\nsource where Strom inserted a tee). `None` when the block is healthy."
+          },
+          "status": {
+            "$ref": "#/components/schemas/BlockHealthStatus",
+            "description": "Whether the block's element chain is running or has stopped."
+          }
+        }
+      },
+      "BlockHealthCause": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "One medium of a WHIP Input slot has stopped producing usable media.\n\nSent only for a session that has carried audio. Video the publisher\nstopped sending is not reported, since a camera turned off looks like\nthat. Audio that stops arriving is, even while video still arrives. It\ngoes away when the medium produces again or the session ends.",
+            "required": [
+              "slot",
+              "medium",
+              "fault",
+              "kind"
+            ],
+            "properties": {
+              "fault": {
+                "$ref": "#/components/schemas/WhipStallFault",
+                "description": "Whether the publisher or the flow is the suspect."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "whip_medium"
+                ]
+              },
+              "medium": {
+                "$ref": "#/components/schemas/WhipStallMedium",
+                "description": "The medium that stalled."
+              },
+              "slot": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Slot index within the WHIP Input block, counted from 0.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A `kind` this build does not know, from a newer server. Never sent.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "unknown"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "One structured reason a block reported failed.\n\nA block can carry several at once. Clients should ignore a `kind` they do\nnot know; this type reads one as [`BlockHealthCause::Unknown`]. An older\nclient cannot read a known `kind` that lacks a field or carries a value it\ndoes not know, so those changes ship as a new `kind` instead.\n\nKinds: `whip_medium`, from a WHIP Input block."
+      },
+      "BlockHealthStatus": {
+        "type": "string",
+        "description": "Health of a single block's element chain while the flow is running.\n\nPausing a pad task is not a state change: the pipeline and every element in\nit stay `PLAYING` while that branch stops passing data, so the failure does\nnot show up in the flow's `gst_state`.",
+        "enum": [
+          "ok",
+          "failed"
+        ]
+      },
       "BlockInstance": {
         "type": "object",
         "description": "Block instance in a flow",
@@ -7563,6 +7707,26 @@
             "format": "int32",
             "description": "Payload type number",
             "minimum": 0
+          }
+        }
+      },
+      "ContainedFailure": {
+        "type": "object",
+        "description": "A part of a flow that failed and was contained: it is cut off so the rest of\nthe flow keeps running, and it stays off until the flow restarts. Sent in\n[`StromEvent::PipelineWarning`]; a warning without it is an ordinary one.",
+        "required": [
+          "block_id"
+        ],
+        "properties": {
+          "block_id": {
+            "type": "string",
+            "description": "The block that failed: the block instance id, as in `source` up to its first colon."
+          },
+          "part": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The part of the block that failed, for example `multiviewer` inside a vision mixer.\nAbsent when the whole block (or its input) is the part."
           }
         }
       },
@@ -8497,6 +8661,13 @@
           }
         }
       },
+      "FaultMode": {
+        "type": "string",
+        "description": "How an injected fault makes an element fail.",
+        "enum": [
+          "error"
+        ]
+      },
       "Flow": {
         "type": "object",
         "description": "A complete GStreamer pipeline definition.\n\nA flow represents a named, configured GStreamer pipeline that can be\nstarted, stopped, and persisted.",
@@ -8505,6 +8676,13 @@
           "name"
         ],
         "properties": {
+          "block_health": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BlockHealth"
+            },
+            "description": "Per-block runtime health. Populated only while a pipeline is running;\nempty otherwise. An entry with a failed status means that block has\nstopped passing data even though `gst_state` is still `Playing`."
+          },
           "blocks": {
             "type": "array",
             "items": {
@@ -9230,6 +9408,49 @@
           }
         }
       },
+      "InjectFaultRequest": {
+        "type": "object",
+        "description": "Request to make a named element of a running flow fail. Testing only.",
+        "required": [
+          "element_id",
+          "mode"
+        ],
+        "properties": {
+          "element_id": {
+            "type": "string",
+            "description": "Element to fail: a standalone element id, or `block_id:element` for an\nelement inside a block"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Text of the error (default \"injected fault\")"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/FaultMode",
+            "description": "How to fail it"
+          }
+        }
+      },
+      "InjectFaultResponse": {
+        "type": "object",
+        "description": "Response after a fault was injected.",
+        "required": [
+          "element_id",
+          "mode"
+        ],
+        "properties": {
+          "element_id": {
+            "type": "string",
+            "description": "Element the fault was injected into"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/FaultMode",
+            "description": "How it was failed"
+          }
+        }
+      },
       "InputResolution": {
         "type": "object",
         "description": "Negotiated resolution of a video input, read from the compositor sink pad\ncaps. Inputs can have arbitrary resolutions and aspect ratios — nothing\nnormalizes them before the mixer.",
@@ -9452,6 +9673,24 @@
           }
         }
       },
+      "MediaDownloadHeader": {
+        "type": "object",
+        "description": "One HTTP request header to send with a download, for example\n`Authorization`. Lives as long as the request: it is not stored in the job.",
+        "required": [
+          "name",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Header name. `Host`, `Content-Length`, `Transfer-Encoding` and\n`Connection` are refused."
+          },
+          "value": {
+            "type": "string",
+            "description": "Header value. Never logged or returned by the API."
+          }
+        }
+      },
       "MediaDownloadJob": {
         "type": "object",
         "description": "One URL download into the media library.\n\nCarried by `POST /api/media/download`, `GET /api/media/downloads` and the\n`MediaDownloadProgress` WebSocket event.",
@@ -9520,6 +9759,12 @@
           "downloads"
         ],
         "properties": {
+          "download_max_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Largest file a download may write, in bytes: the effective\n`STROM_MEDIA_DOWNLOAD_MAX_BYTES`. A download above it fails with 413.",
+            "minimum": 0
+          },
           "downloads": {
             "type": "array",
             "items": {
@@ -9542,6 +9787,13 @@
               "null"
             ],
             "description": "File name to save as. When absent, the name comes from the response's\n`Content-Disposition` header, then from the URL's last path segment.\nAt most 200 bytes."
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MediaDownloadHeader"
+            },
+            "description": "Headers to send with the request, for a server that gates the file\nbehind a credential. At most 8. They go to the URL and to a redirect\nonly when it has the same scheme, host and port; a redirect elsewhere\nis followed without them."
           },
           "overwrite": {
             "type": "boolean",
@@ -9637,6 +9889,38 @@
           "Audio",
           "Video"
         ]
+      },
+      "MultiviewGrid": {
+        "type": "object",
+        "description": "The thumbnail grid under PVW and PGM in a vision mixer's multiview. Tiles\nare placed row by row, left to right: the inputs first, then the PiPs.",
+        "required": [
+          "rows",
+          "columns",
+          "inputs",
+          "pips"
+        ],
+        "properties": {
+          "columns": {
+            "type": "integer",
+            "description": "Number of tile columns. The last row may be only partly filled.",
+            "minimum": 0
+          },
+          "inputs": {
+            "type": "integer",
+            "description": "Number of input tiles.",
+            "minimum": 0
+          },
+          "pips": {
+            "type": "integer",
+            "description": "Number of PiP tiles.",
+            "minimum": 0
+          },
+          "rows": {
+            "type": "integer",
+            "description": "Number of tile rows.",
+            "minimum": 0
+          }
+        }
       },
       "NdiDiscoveryStatus": {
         "type": "object",
@@ -11156,6 +11440,13 @@
               "$ref": "#/components/schemas/ReplaySpan"
             }
           },
+          "held_frames": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReplayHeldFrames"
+            },
+            "description": "Offline export: the segments that gave fewer frames than their\ntimerange, where a picture was held (at most 64)."
+          },
           "in_gap": {
             "oneOf": [
               {
@@ -11446,6 +11737,18 @@
               "cmd"
             ],
             "properties": {
+              "audio_tracks": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The audio tracks that are heard while this clip is held, as on\nthe `audio` command, used instead of that command's choice.\nAbsent means the group's choice; `[]` means silence. An index of\n8 or more is refused (`out_of_range`)."
+              },
               "block": {
                 "type": [
                   "string",
@@ -11469,6 +11772,22 @@
                   }
                 ]
               },
+              "fade_in_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "Fade the audio in over this long from `in`, 0 .. 2000 ms of\noutput time."
+              },
+              "fade_out_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "Fade the audio out, ending at `out`, 0 .. 2000 ms of output time.\nUsed only when no clip is queued behind this one."
+              },
               "in": {
                 "$ref": "#/components/schemas/ReplayTarget"
               },
@@ -11482,6 +11801,28 @@
                   "null"
                 ],
                 "description": "A source URI for angle `block` to switch to."
+              },
+              "video_fade_in": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ReplayVideoFade",
+                    "description": "Fade the picture in from a colour, from `in`. A cued clip that\nwaits shows its first picture; the fade starts on play."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "video_fade_out": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ReplayVideoFade",
+                    "description": "Fade the picture out to a colour, ending at `out`; the colour is\nheld while the clip is held at its out. Used only when no clip is\nqueued behind this one, and not with `end_action: loop`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             }
           },
@@ -11521,6 +11862,18 @@
               "cmd"
             ],
             "properties": {
+              "audio_tracks": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The audio tracks that are heard from the start of this clip, as\non the `audio` command, used instead of that command's choice.\nAbsent means the group's choice; `[]` means silence. An index of\n8 or more is refused (`out_of_range`)."
+              },
               "block": {
                 "type": [
                   "string",
@@ -11543,6 +11896,14 @@
                     "type": "null"
                   }
                 ]
+              },
+              "fade_out_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "Fade the audio out, ending at `out`, 0 .. 2000 ms of output time.\nUsed only when no clip is queued behind this one."
               },
               "in": {
                 "$ref": "#/components/schemas/ReplayTarget"
@@ -11572,6 +11933,39 @@
                 ],
                 "format": "double",
                 "description": "Forward, 0 .. 8 (not 0); default 1."
+              },
+              "transition": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ReplayTransition",
+                    "description": "The audio transition into this clip from the one before it."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "video_fade_out": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ReplayVideoFade",
+                    "description": "Fade the picture out to a colour, ending at `out`; the colour is\nheld while the clip is held at its out. Used only when no clip is\nqueued behind this one, and not with `end_action: loop`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "video_transition": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ReplayVideoTransition",
+                    "description": "The video transition into this clip from the one before it."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             }
           },
@@ -12268,6 +12662,24 @@
           }
         }
       },
+      "ReplayHeldFrames": {
+        "type": "object",
+        "description": "Output frames an export held for one short segment: the group time of the\nfirst of them, and their number.",
+        "required": [
+          "at",
+          "frames"
+        ],
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/ReplayInstant"
+          },
+          "frames": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "ReplayIndex": {
         "type": "object",
         "description": "The replay groups of the server (or of a flow).",
@@ -12859,6 +13271,147 @@
           "unknown",
           "tai",
           "unanchored"
+        ]
+      },
+      "ReplayTransition": {
+        "type": "object",
+        "description": "The audio transition into a clip from the one before it. Durations and\noffsets are in output (playback) time, whatever the clips' speeds.",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "alignment": {
+            "$ref": "#/components/schemas/ReplayTransitionAlignment"
+          },
+          "curve": {
+            "$ref": "#/components/schemas/ReplayTransitionCurve"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "0 .. 2000 ms; 0 (the default) is a cut."
+          },
+          "offset_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "-2000 .. 2000 ms: moves the transition earlier (negative) or later."
+          },
+          "type": {
+            "$ref": "#/components/schemas/ReplayTransitionType"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReplayTransitionAlignment": {
+        "type": "string",
+        "description": "Where a transition sits relative to the clip boundary (the moment the\npicture changes).",
+        "enum": [
+          "centred",
+          "start",
+          "end"
+        ]
+      },
+      "ReplayTransitionCurve": {
+        "type": "string",
+        "description": "The gain curve of a `mix`; the other types fade linearly.",
+        "enum": [
+          "equal_power",
+          "linear"
+        ]
+      },
+      "ReplayTransitionType": {
+        "type": "string",
+        "description": "How the audio goes from one clip to the next.",
+        "enum": [
+          "cut",
+          "mix",
+          "fade_in",
+          "fade_out",
+          "v_fade"
+        ]
+      },
+      "ReplayVideoFade": {
+        "type": "object",
+        "description": "A video fade from or to a colour, at the start or the end of a clip list.",
+        "required": [
+          "duration_ms"
+        ],
+        "properties": {
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`#RRGGBB`; default black."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "0 .. 2000 ms of output time, rounded to whole output frames."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReplayVideoTransition": {
+        "type": "object",
+        "description": "The video transition into a clip from the one before it. The duration is\nin output (playback) time, whatever the clips' speeds.",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "alignment": {
+            "$ref": "#/components/schemas/ReplayTransitionAlignment"
+          },
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`#RRGGBB` for `fade_in`, `fade_out` and `v_fade`; default black."
+          },
+          "curve": {
+            "$ref": "#/components/schemas/ReplayVideoTransitionCurve"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/ReplayWipeDirection",
+            "description": "For `wipe`."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "0 .. 2000 ms, rounded to whole output frames; 0 (the default) is a cut."
+          },
+          "type": {
+            "$ref": "#/components/schemas/ReplayVideoTransitionType"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReplayVideoTransitionCurve": {
+        "type": "string",
+        "description": "How a video transition changes over its frames.",
+        "enum": [
+          "linear"
+        ]
+      },
+      "ReplayVideoTransitionType": {
+        "type": "string",
+        "description": "How the picture goes from one clip to the next.",
+        "enum": [
+          "cut",
+          "mix",
+          "wipe",
+          "fade_in",
+          "fade_out",
+          "v_fade"
+        ]
+      },
+      "ReplayWipeDirection": {
+        "type": "string",
+        "description": "The way the edge of a wipe moves.",
+        "enum": [
+          "left_to_right",
+          "right_to_left"
         ]
       },
       "ReplayWsError": {
@@ -14040,7 +14593,7 @@
           },
           "file": {
             "type": "string",
-            "description": "Playlist entry (path or URI)."
+            "description": "Playlist entry (path or URI). A stinger page's entry is its URL as\nconfigured, but a take reports it with possibly secret parts masked,\nso the two can differ, and the masked one is refused as a take's `file`."
           },
           "index": {
             "type": "integer",
@@ -14272,6 +14825,14 @@
           "mask_only"
         ]
       },
+      "StingerSourceKind": {
+        "type": "string",
+        "description": "What feeds a vision mixer's stinger input.",
+        "enum": [
+          "clips",
+          "page"
+        ]
+      },
       "StingerState": {
         "type": "object",
         "description": "Stinger state of one vision mixer.",
@@ -14346,7 +14907,18 @@
               "string",
               "null"
             ],
-            "description": "The Media Player wired to the stinger input."
+            "description": "The block wired to the stinger input."
+          },
+          "source_kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StingerSourceKind",
+                "description": "What kind of block that is."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -14859,6 +15431,17 @@
                   "warning"
                 ],
                 "properties": {
+                  "contained": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/ContainedFailure",
+                        "description": "Present when the warning reports a contained failure: a part of the flow failed, was cut off so the rest keeps running, and stays off until the flow restarts. Absent for an ordinary warning."
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "flow_id": {
                     "type": "string",
                     "format": "uuid"
@@ -15661,6 +16244,59 @@
           },
           {
             "type": "object",
+            "description": "A block stopped passing data, or resumed: a pad task in its element\nchain stopped, a WHIP Input slot stopped producing usable media, or a\nlink from the block never formed.\n\nEmitted on a change of status, and on a change of `causes` while the\nblock stays failed; not on every health poll.",
+            "required": [
+              "data",
+              "type"
+            ],
+            "properties": {
+              "data": {
+                "type": "object",
+                "description": "A block stopped passing data, or resumed: a pad task in its element\nchain stopped, a WHIP Input slot stopped producing usable media, or a\nlink from the block never formed.\n\nEmitted on a change of status, and on a change of `causes` while the\nblock stays failed; not on every health poll.",
+                "required": [
+                  "flow_id",
+                  "block_id",
+                  "status"
+                ],
+                "properties": {
+                  "block_id": {
+                    "type": "string",
+                    "description": "Block instance ID, or element ID for a standalone element"
+                  },
+                  "causes": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/BlockHealthCause"
+                    },
+                    "description": "Structured reasons for the failure; empty when the block recovered\nor the failure has none. See `BlockHealth::causes`."
+                  },
+                  "detail": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Element and pad whose task stopped, the WHIP slot that stalled, or\nthe link that never formed (only its source where Strom inserted a\ntee); None when the block recovered"
+                  },
+                  "flow_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "status": {
+                    "$ref": "#/components/schemas/BlockHealthStatus",
+                    "description": "Whether the block is passing data or has stopped"
+                  }
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "BlockHealthChanged"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Quality of Service statistics (aggregated buffer drop info)",
             "required": [
               "data",
@@ -15986,10 +16622,12 @@
                   },
                   "from_input": {
                     "type": "integer",
+                    "description": "Input the take left (0-based). On a vision mixer this is what was\non PGM, not the index in the request. A PiP has no input index, so\nwhen PGM held or received one, both fields carry the request's\nindices if it sent both, and otherwise the bus's inputs with `0`\nfor the PiP. `VisionMixerStateChanged` names PiPs.",
                     "minimum": 0
                   },
                   "to_input": {
                     "type": "integer",
+                    "description": "Input the take landed on (0-based). Same PiP rule as `from_input`.",
                     "minimum": 0
                   },
                   "transition_type": {
@@ -16095,6 +16733,24 @@
                   "flow_id": {
                     "type": "string",
                     "format": "uuid"
+                  },
+                  "start_running_time_ns": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "int64",
+                    "description": "Running time, in nanoseconds, of the file's t=0: a sample at file time\n`t` carries running time `start_running_time_ns + t`. Reported by the\nLive Recorder for MP4 and MKV files; `None` for MPEG-TS and from the\nRecorder block. An MKV file's t=0 is the earliest block in its first\ncluster. That can be before the time of the cluster its first keyframe\nstarts, when audio from before the keyframe is written into that\ncluster.",
+                    "minimum": 0
+                  },
+                  "start_utc_us": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "int64",
+                    "description": "`start_running_time_ns` on the wall clock, in microseconds since the\nUnix epoch (UTC). Two recorders in one flow run map running time to\nUTC through the same anchor, so a sample at file time `t1` in one and\n`t2` in the other were captured together iff\n`start_utc_us_1 + t1 == start_utc_us_2 + t2`. The absolute value is as\ngood as the host's clock. `None` when `start_running_time_ns` is.",
+                    "minimum": 0
                   }
                 }
               },
@@ -16221,6 +16877,68 @@
                 "type": "string",
                 "enum": [
                   "TamsError"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "TAMS Output block in offline mode finished its write, complete or failed",
+            "required": [
+              "data",
+              "type"
+            ],
+            "properties": {
+              "data": {
+                "type": "object",
+                "description": "TAMS Output block in offline mode finished its write, complete or failed",
+                "required": [
+                  "flow_id",
+                  "block_id",
+                  "tams_source_id",
+                  "tams_flow_id",
+                  "result"
+                ],
+                "properties": {
+                  "block_id": {
+                    "type": "string"
+                  },
+                  "flow_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Why the write failed"
+                  },
+                  "result": {
+                    "$ref": "#/components/schemas/TamsWriteResult",
+                    "description": "Whether the whole write is in the store"
+                  },
+                  "tams_flow_id": {
+                    "type": "string",
+                    "description": "TAMS flow id of the block: its multi flow, or its only essence flow"
+                  },
+                  "tams_source_id": {
+                    "type": "string",
+                    "description": "TAMS source id of what the block wrote"
+                  },
+                  "timerange": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "TAMS timerange covering the registered segments; absent when none was registered"
+                  }
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "TamsWriteFinished"
                 ]
               }
             }
@@ -16985,6 +17703,111 @@
                 ]
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "A WHIP Input session was registered and claimed its slot.",
+            "required": [
+              "data",
+              "type"
+            ],
+            "properties": {
+              "data": {
+                "type": "object",
+                "description": "A WHIP Input session was registered and claimed its slot.",
+                "required": [
+                  "flow_id",
+                  "block_id",
+                  "endpoint_id",
+                  "session_id",
+                  "slot"
+                ],
+                "properties": {
+                  "flow_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "block_id": {
+                    "type": "string",
+                    "description": "Block instance ID of the WHIP Input"
+                  },
+                  "endpoint_id": {
+                    "type": "string",
+                    "description": "Configured WHIP endpoint ID"
+                  },
+                  "session_id": {
+                    "type": "string",
+                    "description": "WHIP resource ID of the session, as in its `Location` URL"
+                  },
+                  "slot": {
+                    "type": "integer",
+                    "description": "Slot the session occupies (0-based)",
+                    "minimum": 0
+                  }
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "WhipSessionStarted"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A WHIP Input session was released. Sent once per session, whichever way\nit was torn down. A server shutdown releases none and sends nothing.",
+            "required": [
+              "data",
+              "type"
+            ],
+            "properties": {
+              "data": {
+                "type": "object",
+                "description": "A WHIP Input session was released. Sent once per session, whichever way\nit was torn down. A server shutdown releases none and sends nothing.",
+                "required": [
+                  "flow_id",
+                  "block_id",
+                  "endpoint_id",
+                  "session_id",
+                  "slot",
+                  "reason"
+                ],
+                "properties": {
+                  "flow_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "block_id": {
+                    "type": "string",
+                    "description": "Block instance ID of the WHIP Input"
+                  },
+                  "endpoint_id": {
+                    "type": "string",
+                    "description": "Configured WHIP endpoint ID"
+                  },
+                  "session_id": {
+                    "type": "string",
+                    "description": "WHIP resource ID of the session, as in its `Location` URL"
+                  },
+                  "slot": {
+                    "type": "integer",
+                    "description": "Slot the session occupied (0-based)",
+                    "minimum": 0
+                  },
+                  "reason": {
+                    "$ref": "#/components/schemas/WhipSessionEndReason",
+                    "description": "Why the session ended"
+                  }
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "WhipSessionEnded"
+                ]
+              }
+            }
           }
         ],
         "description": "Event types that can be broadcast to all connected clients.",
@@ -17182,6 +18005,14 @@
           }
         }
       },
+      "TamsWriteResult": {
+        "type": "string",
+        "description": "How the write reported by [`StromEvent::TamsWriteFinished`] ended.",
+        "enum": [
+          "complete",
+          "failed"
+        ]
+      },
       "ThreadCpuStats": {
         "type": "object",
         "description": "CPU statistics for a single GStreamer streaming thread.",
@@ -17369,7 +18200,7 @@
       },
       "TriggerTransitionRequest": {
         "type": "object",
-        "description": "Request to trigger a transition on a compositor block.",
+        "description": "Request to trigger a transition on a compositor block.\n\nA vision mixer holds authoritative PGM/PVW bus state and takes between\nthose two sources, so `from_input` and `to_input` are accepted and\nignored. A plain compositor holds no such state, and there the two\nindices are the only thing naming which pads to animate.",
         "properties": {
           "duration_ms": {
             "type": "integer",
@@ -17382,7 +18213,7 @@
               "integer",
               "null"
             ],
-            "description": "Index of the currently active input (0-based). Required, except for a\n\"stinger\", which always takes the vision mixer's PGM to its PVW.",
+            "description": "Index of the currently active input (0-based).\n\nIgnored by a vision mixer: an index the client computed can already\nbe stale when the request arrives, so honoring it would make every\ntake a lost-update race. Required when the block has no live\nPGM/PVW state. A \"stinger\" never reads it.",
             "minimum": 0
           },
           "stinger_clip": {
@@ -17398,7 +18229,7 @@
               "integer",
               "null"
             ],
-            "description": "Index of the input to transition to (0-based). Required, except for a\n\"stinger\".",
+            "description": "Index of the input to transition to (0-based).\n\nSame rule as `from_input`.",
             "minimum": 0
           },
           "transition_type": {
@@ -18021,6 +18852,17 @@
             "$ref": "#/components/schemas/VideoEffect",
             "description": "Current master (PGM) video effect."
           },
+          "multiview_grid": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MultiviewGrid",
+                "description": "Thumbnail grid of the multiview, fixed when the pipeline is built."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "overlay_alpha": {
             "type": "number",
             "format": "double",
@@ -18240,6 +19082,34 @@
           }
         }
       },
+      "WhipSessionEndReason": {
+        "type": "string",
+        "description": "Why a WHIP Input session ended; see [`StromEvent::WhipSessionEnded`].",
+        "enum": [
+          "client_delete",
+          "ice_failed",
+          "idle_reaped",
+          "displaced",
+          "flow_stopped",
+          "error"
+        ]
+      },
+      "WhipStallFault": {
+        "type": "string",
+        "description": "Which side of a WHIP Input slot a stall points at.",
+        "enum": [
+          "publisher_stopped",
+          "flow_stalled"
+        ]
+      },
+      "WhipStallMedium": {
+        "type": "string",
+        "description": "A medium of a WHIP Input slot.",
+        "enum": [
+          "audio",
+          "video"
+        ]
+      },
       "Zone": {
         "type": "object",
         "description": "A sub-region of a PiP that hosts one or more overlay sources.\n\nSources inside a zone auto-tile within its `rect` (using\n[`compute_pip_overlay_rects`]) so the zone behaves like a \"mini-PiP\"\nnested inside the parent PiP region. The `capacity` puts a cap on how\nmany sources can occupy the zone; pushing a new source into a full zone\nis expected to evict the oldest (client-side FIFO). The `/pip` endpoint\nrejects a zone whose `sources` outgrow its `capacity` rather than\ntruncating it, so stored state always matches what renders.",
@@ -18369,6 +19239,10 @@
     {
       "name": "probes",
       "description": "Buffer age probe endpoints"
+    },
+    {
+      "name": "debug",
+      "description": "Testing aids, off unless switched on at startup"
     },
     {
       "name": "websocket",

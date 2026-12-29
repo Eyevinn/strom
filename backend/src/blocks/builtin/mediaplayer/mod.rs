@@ -14,11 +14,16 @@
 //! - **timeline**: an indexed source on a timeline shared by its group
 //!   (`replay`), a separate engine.
 
+mod backpressure;
 mod bridge;
 mod builder;
 mod definition;
+mod pcr;
 pub mod replay;
+mod source_clock;
 mod state;
+#[cfg(test)]
+mod switch_report;
 mod timing;
 
 #[doc(hidden)]
@@ -225,6 +230,7 @@ mod tests {
     /// Helper to create a MediaPlayerState for testing (no GStreamer elements).
     fn test_state(flow_id: Uuid, block_id: &str, playlist: Vec<String>) -> MediaPlayerState {
         MediaPlayerState {
+            backpressure: Default::default(),
             instance_id: Uuid::new_v4(),
             source_element: gst::glib::WeakRef::new(),
             internal_pipeline: RwLock::new(None),
@@ -234,8 +240,10 @@ mod tests {
                 files: playlist,
                 current_index: 0,
             }),
-            is_paused: AtomicBool::new(false),
+            is_paused: Arc::new(AtomicBool::new(false)),
+            ended: AtomicBool::new(false),
             loop_playlist: AtomicBool::new(true),
+            eos_at_end: false,
             block_id: block_id.to_string(),
             flow_id,
             control: std::sync::Mutex::new(()),
@@ -427,6 +435,29 @@ mod tests {
 
         state.is_paused.store(true, Ordering::SeqCst);
         assert_eq!(state.state(), PlayerState::Paused);
+    }
+
+    /// The end of a playlist that does not loop reads as stopped until the
+    /// playlist is replaced (#1348). A `next` refused on the last file does
+    /// not: that file still plays.
+    #[test]
+    fn test_ended_playlist_reads_stopped() {
+        use strom_types::mediaplayer::PlayerState;
+
+        gst::init().unwrap();
+        let state = test_state(Uuid::new_v4(), "t", vec!["a.mp4".into()]);
+        state.loop_playlist.store(false, Ordering::SeqCst);
+        *state.internal_pipeline.write().unwrap() = Some(gst::Pipeline::new());
+
+        assert!(state.next().is_err());
+        assert_eq!(state.state(), PlayerState::Playing);
+
+        let generation = state.eos_generation().unwrap();
+        assert!(state.advance_after_eos(generation).is_err());
+        assert_eq!(state.state(), PlayerState::Stopped);
+
+        state.set_playlist(vec!["b.mp4".into()]);
+        assert_eq!(state.state(), PlayerState::Playing);
     }
 }
 

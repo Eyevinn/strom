@@ -89,42 +89,30 @@ fn whep_output_starts_and_follows_a_size_change_vp9() {
 /// av1parse refines its caps the same way as vp9parse.
 #[test]
 fn whep_output_starts_and_follows_a_size_change_av1() {
-    // Open on Linux (#1252): the 360p to 1080p switch ends in an error from
-    // whepserversink. The cause is not located. webrtcsink's renegotiation check
-    // (it lets only size, frame rate and colorimetry change for AV1) would reject
-    // a level or tier change, but the block strips both before the sink
-    // (`whep/output/caps_change.rs`) and that check logs a different message; no
-    // source of this message was found in gst-plugins-rs main. Seen with SVT-AV1
-    // 2.3 and GStreamer 1.28 in the ubuntu:26.04 CI image; passes on Windows.
-    if common::skip_known_ci_failure(
-        &["linux"],
-        "whepserversink posts \"There is no codec present that can handle the stream's type\" \
-         on the 360p to 1080p switch with SVT-AV1 2.3 on the Linux runner; the cause is not \
-         found yet (#1252)",
-    ) {
-        return;
-    }
-    // #1328 adds the SVT-AV1 version lookup (`svtav1_version.rs`); this skip comes out
-    // once a macOS run shows the lookup returns 4.x and the test passes repeatedly.
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "SVT-AV1 4.2 (Homebrew) deadlocks with hierarchical-levels=2 under the load of the \
-         parallel test run on the 3-vCPU macOS runner: \"bug, no frame in undisplayed queue\", \
-         then svt_av1_enc_send_picture or svt_av1_enc_deinit waits forever. Main run \
-         42829059439 hung the job; in diag runs 42839687702, 42845199548 and 42849724251 it \
-         hung in 11 of 95 loaded runs with hierarchical-levels=2, 0 of 30 with 1; alone it \
-         passed 80 of 80 (42837468782) (#1252)",
-    ) {
-        return;
-    }
+    // #1252: on Linux this failed with "There is no codec present that can handle
+    // the stream's type" on the first AV1 caps. webrtcsink builds its codec table
+    // when its elements are registered, and Strom registered the RTP plugin (the
+    // only `rtpav1pay`) after it, so the table had no AV1 payloader. The test now
+    // guards `register_static_plugins()` order; do not skip it on Linux.
     // The Video Encoder's software AV1 encoders, either will do.
     if common::missing_elements(&["svtav1enc", "av1enc"]).len() == 2
         && !common::require_or_skip(&["svtav1enc or av1enc"])
     {
         return;
     }
-    size_change("av1", "auto", None, "av1parse", false);
+    // SVT-AV1 4.2 deadlocked here on macOS with `hierarchical-levels=2`, now
+    // and then and only under load (#1785), so the switch runs more than once,
+    // each time on a fresh pipeline.
+    for cycle in 1..=AV1_CYCLES {
+        size_change("av1", "auto", None, "av1parse", false);
+        common::skip_notice(&format!(
+            "AV1 size change: cycle {cycle} of {AV1_CYCLES} passed"
+        ));
+    }
 }
+
+/// How many times the AV1 size change runs.
+const AV1_CYCLES: u32 = 3;
 
 /// Encode 640x360p25 then 1080p50 with the Video Encoder for `codec` on
 /// `preference` into WHEP Output, and check that the flow starts and follows
@@ -202,6 +190,17 @@ fn size_change_in(
     eprintln!("{codec} ({preference}): Video Encoder picked {picked}");
     if let Some(encoder) = encoder {
         assert_eq!(picked, encoder, "{preference} {codec} encoder");
+    }
+    // Past libtest's capture, so the CI log of a passing run shows it. The
+    // Video Encoder picks `hierarchical-levels=1` only when its SVT-AV1
+    // version lookup returned 4.0 or later (`svtav1_live_parameters`).
+    if codec == "av1" {
+        let parameters = (picked == "svtav1enc")
+            .then(|| enc_els["enc:encoder"].property::<Option<String>>("parameters-string"))
+            .flatten();
+        common::skip_notice(&format!(
+            "AV1 size change: encoder={picked} parameters-string={parameters:?}"
+        ));
     }
 
     let appsrc = gst_app::AppSrc::builder()
@@ -311,6 +310,17 @@ fn size_change_in(
             &[gst::MessageType::Error],
         ) {
             if let gst::MessageView::Error(err) = msg.view() {
+                // #1252 diagnostics: where the error comes from, in full.
+                let path = msg
+                    .src()
+                    .map(|s| s.path_string().to_string())
+                    .unwrap_or_default();
+                eprintln!(
+                    "error message from {path}\n  error: {:?}\n  debug: {:?}\n  details: {:?}",
+                    err.error(),
+                    err.debug(),
+                    err.details()
+                );
                 errors.push(format!(
                     "{}: {}",
                     msg.src().map(|s| s.name().to_string()).unwrap_or_default(),
@@ -325,6 +335,7 @@ fn size_change_in(
         .and_then(|p| p.current_caps())
         .map(|c| c.to_string())
         .unwrap_or_default();
+    eprintln!("{codec}: whepserversink video_0 caps at the end: {sink_caps}");
     stop_within(&pipeline, Duration::from_secs(30), &sink_caps);
     pusher.join().unwrap();
 

@@ -51,6 +51,10 @@ pub struct OverlayLayout {
     pub num_inputs: usize,
     /// Number of PiP tiles rendered virtually in the grid.
     pub num_pips: usize,
+    /// Columns of the thumbnail grid (inputs, then PiP tiles, row by row).
+    pub cols: usize,
+    /// Rows of the thumbnail grid.
+    pub rows: usize,
 
     /// PVW large display area (top-left).
     pub pvw_rect: Rect,
@@ -90,8 +94,25 @@ pub struct OverlayLayout {
     pub scale: f64,
 }
 
+/// How the thumbnail grid under PVW/PGM is sized (block property
+/// `multiview_layout`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MultiviewLayout {
+    /// Tile rows are at most [`DEFAULT_THUMB_ROW_HEIGHT_FRACTION`] of the canvas.
+    #[default]
+    Standard,
+    /// Tiles grow to fill the area below PVW and PGM.
+    Fill,
+}
+
 /// Spacing between panels as a fraction of canvas dimension.
 const GAP_FRACTION: f64 = 0.005;
+
+/// Label font size as a fraction of the row height.
+const LABEL_FONT_FRACTION: f64 = 0.10;
+
+/// Height of the label band under a tile, in label font sizes.
+const LABEL_AREA_FACTOR: f64 = 1.6;
 
 /// Height fraction for the top PVW/PGM row.
 const TOP_ROW_HEIGHT_FRACTION: f64 = 0.48;
@@ -169,6 +190,90 @@ fn fit_to_aspect(box_w: f64, box_h: f64, source_aspect: f64) -> (f64, f64) {
     }
 }
 
+/// One cell of the thumbnail grid: the label band under a tile and the
+/// source-aspect video above it.
+struct Cell {
+    label_font_size: f64,
+    label_area_h: f64,
+    video_w: f64,
+    video_h: f64,
+}
+
+/// Inside a column x row box, reserve a label band at the bottom, then pick
+/// the largest `source_aspect` rect that fits in what remains.
+fn size_cell(column_box_w: f64, row_box_h: f64, source_aspect: f64) -> Cell {
+    let label_font_size = (row_box_h * LABEL_FONT_FRACTION).max(1.0);
+    let label_area_h = label_font_size * LABEL_AREA_FACTOR;
+    let video_box_h = (row_box_h - label_area_h).max(1.0);
+    let (video_w, video_h) = fit_to_aspect(column_box_w, video_box_h, source_aspect);
+    Cell {
+        label_font_size,
+        label_area_h,
+        video_w,
+        video_h,
+    }
+}
+
+/// Width of one column box when `cols` columns share `area_w`.
+fn column_box_width(area_w: f64, gap: f64, cols: usize) -> f64 {
+    ((area_w - gap * (cols as f64 - 1.0)) / cols as f64).max(1.0)
+}
+
+/// Height of one row box when `rows` rows share `area_h`, at most `max_h`.
+fn row_box_height(area_h: f64, gap: f64, rows: usize, max_h: f64) -> f64 {
+    let available_h = (area_h - gap * (rows as f64 - 1.0)).max(0.0);
+    (available_h / rows as f64).min(max_h).max(1.0)
+}
+
+/// Row height limit in [`MultiviewLayout::Fill`]: the height at which a tile
+/// (video plus label band) is as wide as its column, since a taller row would
+/// only oversize the label. Never below the standard limit, so tiles that the
+/// column width already holds back keep the standard layout's labels.
+fn fill_max_row_height(column_box_w: f64, source_aspect: f64, standard_max_h: f64) -> f64 {
+    let full_width_h =
+        column_box_w / source_aspect / (1.0 - LABEL_FONT_FRACTION * LABEL_AREA_FACTOR);
+    full_width_h.max(standard_max_h)
+}
+
+/// Pick `(cols, rows)` for [`MultiviewLayout::Fill`]: the grid whose tiles are
+/// largest in the area that is really there, gaps and label bands included.
+/// Equal tile sizes go to fewer empty cells, then fewer rows.
+fn pick_fill_grid(
+    total_slots: usize,
+    area_w: f64,
+    area_h: f64,
+    gap: f64,
+    source_aspect: f64,
+    standard_max_h: f64,
+) -> (usize, usize) {
+    if total_slots == 0 {
+        return (1, 1);
+    }
+
+    // (tile area, empty cells, rows, cols)
+    let mut best: Option<(f64, usize, usize, usize)> = None;
+    for cols in 1..=total_slots {
+        let rows = total_slots.div_ceil(cols);
+        let column_box_w = column_box_width(area_w, gap, cols);
+        let max_row_h = fill_max_row_height(column_box_w, source_aspect, standard_max_h);
+        let row_box_h = row_box_height(area_h, gap, rows, max_row_h);
+        let cell = size_cell(column_box_w, row_box_h, source_aspect);
+        let area = cell.video_w * cell.video_h;
+        let empty = cols * rows - total_slots;
+        let better = match best {
+            None => true,
+            Some((best_area, best_empty, best_rows, _)) => {
+                area > best_area || (area == best_area && (empty, rows) < (best_empty, best_rows))
+            }
+        };
+        if better {
+            best = Some((area, empty, rows, cols));
+        }
+    }
+    best.map(|(_, _, rows, cols)| (cols, rows))
+        .unwrap_or((total_slots, 1))
+}
+
 /// Compute the multiview layout for a given canvas size, slot counts, and
 /// source aspect. `source_aspect` is normally `pgm_w / pgm_h` (e.g. 16/9);
 /// every rect (PGM/PVW big, input thumbnails, PiP tiles) is sized to match
@@ -176,7 +281,9 @@ fn fit_to_aspect(box_w: f64, box_h: f64, source_aspect: f64) -> (f64, f64) {
 /// letterbox bands.
 ///
 /// PiP tiles share the thumbnail grid: slot indices `num_inputs..num_inputs +
-/// num_pips`. Grid dimensions come from [`pick_grid`].
+/// num_pips`. Grid dimensions come from [`pick_grid`], or from
+/// [`pick_fill_grid`] for [`MultiviewLayout::Fill`]. PVW and PGM are the same
+/// in both.
 pub fn compute_layout(
     canvas_width: u32,
     canvas_height: u32,
@@ -184,6 +291,7 @@ pub fn compute_layout(
     num_pips: usize,
     source_aspect: f64,
     swap_pvw_pgm: bool,
+    mode: MultiviewLayout,
 ) -> OverlayLayout {
     let cw = canvas_width as f64;
     let ch = canvas_height as f64;
@@ -224,21 +332,36 @@ pub fn compute_layout(
     let grid_area_w = (cw - gap * 2.0).max(0.0);
     let grid_area_h = (ch - thumb_y_start - gap).max(0.0);
     let total_slots = num_inputs + num_pips;
-    let (cols, rows) = pick_grid(total_slots, grid_area_w, grid_area_h, source_aspect);
+    let standard_max_h = (ch * DEFAULT_THUMB_ROW_HEIGHT_FRACTION).round();
+    let (cols, rows) = match mode {
+        MultiviewLayout::Standard => {
+            pick_grid(total_slots, grid_area_w, grid_area_h, source_aspect)
+        }
+        MultiviewLayout::Fill => pick_fill_grid(
+            total_slots,
+            grid_area_w,
+            grid_area_h,
+            gap,
+            source_aspect,
+            standard_max_h,
+        ),
+    };
 
-    // Column/row box that holds one cell incl. its label area. Clamped by
-    // a default fraction so a tiny slot count doesn't blow up cells.
-    let column_box_w = ((grid_area_w - gap * (cols as f64 - 1.0)) / cols as f64).max(1.0);
-    let available_h = (grid_area_h - gap * (rows as f64 - 1.0)).max(0.0);
-    let default_thumb_h = (ch * DEFAULT_THUMB_ROW_HEIGHT_FRACTION).round();
-    let row_box_h = (available_h / rows as f64).min(default_thumb_h).max(1.0);
-
-    // Inside the column×row box, reserve a label band at the bottom, then
-    // pick the largest source_aspect rect that fits in what remains.
-    let label_font_size = (row_box_h * 0.10).max(1.0);
-    let label_area_h = label_font_size * 1.6;
-    let video_box_h = (row_box_h - label_area_h).max(1.0);
-    let (video_w, video_h) = fit_to_aspect(column_box_w, video_box_h, source_aspect);
+    // Column/row box that holds one cell incl. its label area. The standard
+    // layout clamps the row to a default fraction so a tiny slot count doesn't
+    // blow up cells; fill only stops where the column width does.
+    let column_box_w = column_box_width(grid_area_w, gap, cols);
+    let max_row_h = match mode {
+        MultiviewLayout::Standard => standard_max_h,
+        MultiviewLayout::Fill => fill_max_row_height(column_box_w, source_aspect, standard_max_h),
+    };
+    let row_box_h = row_box_height(grid_area_h, gap, rows, max_row_h);
+    let Cell {
+        label_font_size,
+        label_area_h,
+        video_w,
+        video_h,
+    } = size_cell(column_box_w, row_box_h, source_aspect);
     let slot_w = video_w; // tight slot around the aspect-correct video
     let slot_h = video_h + label_area_h;
 
@@ -289,6 +412,8 @@ pub fn compute_layout(
         canvas_height: ch,
         num_inputs,
         num_pips,
+        cols,
+        rows,
         pvw_rect,
         pgm_rect,
         thumbnail_rects,

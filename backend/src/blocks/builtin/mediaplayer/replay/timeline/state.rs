@@ -10,8 +10,9 @@ use strom_types::replay::{
     ReplayAngleDiagnostics, ReplayAngleInfo, ReplayAngleState, ReplayAudioLevel, ReplayAudioTracks,
     ReplayCause, ReplayCommandResult, ReplayCue, ReplayDecodeRecord, ReplayDiagnostics,
     ReplayEventKind, ReplayExtent, ReplayFrame, ReplayGrid, ReplayGridRate, ReplayGroupInfo,
-    ReplayInstant, ReplayLiveMargin, ReplayMotion, ReplayOnAir, ReplayPosition, ReplayQueueState,
-    ReplayRampState, ReplayRange, ReplayReady, ReplaySpan, ReplayState, ReplayTimeDomain,
+    ReplayHeldFrames, ReplayInstant, ReplayLiveMargin, ReplayMotion, ReplayOnAir, ReplayPosition,
+    ReplayQueueState, ReplayRampState, ReplayRange, ReplayReady, ReplaySpan, ReplayState,
+    ReplayTimeDomain,
 };
 use strom_types::tai::{format_utc_ms, tai_to_utc_ns};
 use strom_types::FlowId;
@@ -285,6 +286,14 @@ impl ReplayTimeline {
             in_sync: p.in_sync.load(Ordering::Relaxed),
             in_gap: p.group_gap().map(|(s, e)| v.span(s, e)),
             gaps: view.gaps.iter().map(|&(s, e)| v.span(s, e)).collect(),
+            held_frames: p
+                .held_frames()
+                .iter()
+                .map(|h| ReplayHeldFrames {
+                    at: v.instant(h.at),
+                    frames: h.frames,
+                })
+                .collect(),
         }
     }
 

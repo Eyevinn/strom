@@ -1,8 +1,9 @@
-use super::{PipelineError, PipelineManager, ProcessedLinks};
+use super::{GuardedLinks, PipelineError, PipelineManager, ProcessedLinks};
+use crate::redact;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use strom_types::element::ElementPadRef;
-use strom_types::Link;
+use strom_types::{BlockInstance, Link};
 use tracing::{debug, error, info, warn};
 
 /// Adapt an element-level link that GStreamer refused, or report the refusal.
@@ -34,7 +35,90 @@ fn adapt_element_link(
     }
 }
 
+/// Block definition id of the vision mixer.
+const VISION_MIXER_BLOCK_ID: &str = "builtin.vision_mixer";
+
+/// Block definition id of the audio mixer.
+const AUDIO_MIXER_BLOCK_ID: &str = crate::blocks::builtin::mixer::MIXER_BLOCK_ID;
+
+/// Whether `id` is a block whose every output is guarded: a mixing block
+/// (#1429 for the vision mixer, #933 for the audio mixer).
+fn is_mixing_block(id: &str) -> bool {
+    id == VISION_MIXER_BLOCK_ID || id == AUDIO_MIXER_BLOCK_ID
+}
+
+/// The resolved `element:pad` specs of a mixing block's output pads (the vision
+/// mixer's and the audio mixer's), as they appear as the `from` side of an
+/// expanded link. Empty for any other block.
+fn mixer_output_specs(block: &BlockInstance) -> Vec<String> {
+    if !is_mixing_block(&block.block_definition_id) {
+        return Vec::new();
+    }
+    let outputs = match &block.computed_external_pads {
+        Some(pads) => pads.outputs.clone(),
+        None => match crate::blocks::builtin::builtin_definition(&block.block_definition_id) {
+            Some(definition) => definition.external_pads.outputs.clone(),
+            None => return Vec::new(),
+        },
+    };
+    outputs
+        .iter()
+        .map(|pad| {
+            format!(
+                "{}:{}:{}",
+                block.id, pad.internal_element_id, pad.internal_pad_name
+            )
+        })
+        .collect()
+}
+
+/// Whether `name` is one a pad template such as `src_%u` would produce.
+pub(super) fn name_fits_template(name: &str, template: &str) -> bool {
+    let Some((prefix, conversion)) = template.split_once('%') else {
+        return name == template;
+    };
+    let Some(rest) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    match conversion {
+        "u" | "d" => !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()),
+        _ => !rest.is_empty(),
+    }
+}
+
 impl PipelineManager {
+    /// `links` without the exact repeats of a link into one named pad. Such
+    /// a repeat can never form, but it puts an auto-tee on the source, and on
+    /// a late pad its refusal is reported once the stream leaves.
+    ///
+    /// A repeat stays where each copy gets a request pad of its own: no sink
+    /// pad named, a `%u` template, or an element whose pad name is not used.
+    pub(super) fn drop_repeated_links(&self, links: &[Link]) -> Vec<Link> {
+        let names_one_pad = |link: &Link| {
+            let (_, to) = link.to_pad_refs();
+            let factory = self.elements.get(&to.element_id).and_then(|e| e.factory());
+            let ignores_name = factory
+                .is_some_and(|f| matches!(f.name().as_str(), "mpegtsmux" | "glvideomixerelement"));
+            to.pad_name.is_some_and(|pad| !pad.contains('%')) && !ignores_name
+        };
+        let mut seen = std::collections::HashSet::new();
+        links
+            .iter()
+            .filter(|l| {
+                let keep = seen.insert((l.from.as_str(), l.to.as_str())) || !names_one_pad(l);
+                if !keep {
+                    info!(
+                        "Dropping repeated link: {} -> {}",
+                        redact::text(&l.from),
+                        redact::text(&l.to)
+                    );
+                }
+                keep
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Try to link two elements according to a link definition.
     /// Returns Ok if successful, Err if pads don't exist yet (dynamic pads).
     pub(super) fn try_link_elements(&self, link: &Link) -> Result<(), PipelineError> {
@@ -372,7 +456,13 @@ impl PipelineManager {
     /// 1. Dynamic pads with pending links - link them when they appear
     /// 2. Dynamic pads WITHOUT links - auto-attach a tee with allow-not-linked=true
     ///    so unlinked streams don't block the pipeline
-    pub(super) fn setup_dynamic_pad_handlers(&mut self) {
+    ///
+    /// `tees` maps each auto-tee construction inserted to the source it stands
+    /// in for, so an attempt is recorded against the link the flow declares.
+    pub(super) fn setup_dynamic_pad_handlers(
+        &mut self,
+        tees: &std::collections::HashMap<String, String>,
+    ) {
         info!(
             "Setting up dynamic pad handlers ({} pending link(s))",
             self.pending_links.len()
@@ -390,6 +480,11 @@ impl PipelineManager {
         let pending_links = self.pending_links.clone();
         let pipeline_weak: gst::glib::WeakRef<gst::Pipeline> = self.pipeline.downgrade();
         let dynamic_pad_tees = self.dynamic_pad_tees.clone();
+        let declared_links: Vec<Link> = pending_links
+            .iter()
+            .map(|link| Self::declared_link(link, tees))
+            .collect();
+        let unformed_links = self.unformed_links.clone();
 
         for (element_id, element) in &self.elements {
             let element_id = element_id.clone();
@@ -397,6 +492,8 @@ impl PipelineManager {
             let pending_links = pending_links.clone();
             let pipeline_weak = pipeline_weak.clone();
             let dynamic_pad_tees = dynamic_pad_tees.clone();
+            let declared_links = declared_links.clone();
+            let unformed_links = unformed_links.clone();
 
             // Connect to pad-added signal
             element.connect_pad_added(move |_elem, new_pad| {
@@ -411,7 +508,7 @@ impl PipelineManager {
 
                 // Check if any pending links match this pad
                 let mut found_link = false;
-                for link in &pending_links {
+                for (link, declared) in pending_links.iter().zip(&declared_links) {
                     let (from_elem, from_pad) = Self::parse_element_pad(&link.from);
                     let (to_elem, to_pad) = Self::parse_element_pad(&link.to);
 
@@ -464,6 +561,7 @@ impl PipelineManager {
                                                 "Sink pad {} not found on {}",
                                                 sink_pad_name, to_elem
                                             );
+                                            unformed_links.record(declared, &new_pad_name, false);
                                             continue;
                                         };
 
@@ -475,12 +573,14 @@ impl PipelineManager {
                                                     link.from, link.to
                                                 );
                                                 found_link = true;
+                                                unformed_links.record(declared, &new_pad_name, true);
                                             }
                                             Err(e) => {
                                                 error!(
                                                     "Failed to link dynamic pad {} -> {}: {}",
                                                     link.from, link.to, e
                                                 );
+                                                unformed_links.record(declared, &new_pad_name, false);
                                             }
                                         }
                                     }
@@ -679,12 +779,157 @@ impl PipelineManager {
                     } else {
                         info!(
                             "Set pad property {}:{}:{} = {:?}",
-                            element_id, pad_name, prop_name, prop_value
+                            element_id,
+                            pad_name,
+                            prop_name,
+                            crate::redact::value(prop_name, prop_value)
                         );
                     }
                 }
             }
         }
+    }
+
+    /// Put one reporting guard at the start of every link that leaves a vision
+    /// mixer's output (PGM, multiview), so a consumer outside the mixer that
+    /// refuses buffers does not stop the mixer or the other consumers (#1429).
+    ///
+    /// The link `mixer_out -> consumer` becomes `mixer_out -> guard` and
+    /// `guard -> consumer`. This runs before [`Self::insert_tees_if_needed`], so
+    /// a mixer output with several consumers gets a tee that feeds one guard
+    /// per consumer, and an output with one consumer is guarded the same way.
+    /// Links that do not start at a mixer output are returned as they are.
+    ///
+    /// Each guard is named `<consumer block or element id>:mixer_out_guard_<n>`.
+    /// Open Live attributes a warning to the part of the source before the first
+    /// colon, and ends the production on an error from the mixer's block, so the
+    /// name never carries the mixer's id.
+    ///
+    /// A consumer that is itself a mixing block is not guarded here: a guard
+    /// would turn its own errors into warnings, and a vision mixer's inputs
+    /// start with a guard of their own.
+    ///
+    /// Every output of the audio mixer (main, monitor, aux, group) is guarded
+    /// the same way, and those guards also contain `FLUSHING`: the ids are in
+    /// `contain_flushing` (#933).
+    pub(super) fn guard_mixer_output_consumers(
+        links: Vec<Link>,
+        blocks: &[BlockInstance],
+    ) -> GuardedLinks {
+        let mut outputs: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        for block in blocks {
+            // The audio mixer's guards also contain FLUSHING (#933).
+            let audio = block.block_definition_id == AUDIO_MIXER_BLOCK_ID;
+            for spec in mixer_output_specs(block) {
+                outputs.insert(spec, audio);
+            }
+        }
+        if outputs.is_empty() {
+            return GuardedLinks {
+                links,
+                guards: Vec::new(),
+                contain_flushing: Vec::new(),
+            };
+        }
+
+        let mut guarded = Vec::with_capacity(links.len());
+        let mut guards: Vec<String> = Vec::new();
+        let mut contain_flushing: Vec<String> = Vec::new();
+        for link in links {
+            let Some(&flushing) = outputs.get(&link.from) else {
+                guarded.push(link);
+                continue;
+            };
+            let consumer_element = ElementPadRef::from_string(&link.to).element_id;
+            let consumer = blocks
+                .iter()
+                .find(|b| consumer_element.starts_with(&format!("{}:", b.id)));
+            if consumer.is_some_and(|b| is_mixing_block(&b.block_definition_id)) {
+                guarded.push(link);
+                continue;
+            }
+            let owner = consumer.map_or(consumer_element.as_str(), |b| b.id.as_str());
+            let guard_id = format!("{}:mixer_out_guard_{}", owner, guards.len());
+            guarded.push(Link {
+                from: link.from,
+                to: format!("{}:sink", guard_id),
+            });
+            guarded.push(Link {
+                from: format!("{}:src", guard_id),
+                to: link.to,
+            });
+            if flushing {
+                contain_flushing.push(guard_id.clone());
+            }
+            guards.push(guard_id);
+        }
+        GuardedLinks {
+            links: guarded,
+            guards,
+            contain_flushing,
+        }
+    }
+
+    /// The link as the flow declares it, for a link construction may have
+    /// rewritten to start from an auto-tee.
+    pub(super) fn declared_link(
+        link: &Link,
+        tees: &std::collections::HashMap<String, String>,
+    ) -> Link {
+        let (from_ref, _) = link.to_pad_refs();
+        match tees.get(&from_ref.element_id) {
+            Some(source) => Link {
+                from: source.clone(),
+                to: link.to.clone(),
+            },
+            None => link.clone(),
+        }
+    }
+
+    /// `link` with a mixer output guard taken out of it: the end that is a
+    /// guard is replaced by what `guarded`, the links before tee insertion,
+    /// joins on the guard's other side.
+    pub(super) fn unguarded_link(link: Link, guards: &[String], guarded: &[Link]) -> Link {
+        let guard_of = |spec: &str| {
+            let element = ElementPadRef::from_string(spec).element_id;
+            guards.contains(&element).then_some(element)
+        };
+        let Link { mut from, mut to } = link;
+        if let Some(guard) = guard_of(&from) {
+            let sink = format!("{}:sink", guard);
+            if let Some(into) = guarded.iter().find(|l| l.to == sink) {
+                from = into.from.clone();
+            }
+        }
+        if let Some(guard) = guard_of(&to) {
+            let src = format!("{}:src", guard);
+            if let Some(out) = guarded.iter().find(|l| l.from == src) {
+                to = out.to.clone();
+            }
+        }
+        Link { from, to }
+    }
+
+    /// Whether `src` has, or can be asked for, a source pad named `pad_name`.
+    ///
+    /// A refused link to such a pad is never retried: the `pad-added` handler
+    /// only runs for pads that appear later, and a request pad that failed to
+    /// link was released again. A pad that only appears on its own, such as
+    /// `decodebin`'s `src_%u`, is still to come.
+    pub(super) fn source_pad_is_available(src: &gst::Element, pad_name: &str) -> bool {
+        if src
+            .static_pad(pad_name)
+            .is_some_and(|pad| pad.direction() == gst::PadDirection::Src)
+        {
+            return true;
+        }
+        src.pad_template_list().iter().any(|template| {
+            template.direction() == gst::PadDirection::Src
+                && template.presence() == gst::PadPresence::Request
+                // A block output on a tee is declared as `src_%u` itself.
+                && (pad_name == template.name_template()
+                    || name_fits_template(pad_name, template.name_template()))
+        })
     }
 
     /// Analyze links and insert tee elements where multiple links share the same source.
@@ -760,5 +1005,257 @@ impl PipelineManager {
             links: new_links,
             tees,
         }
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use strom_types::block::Position;
+
+    fn block(id: &str, definition: &str) -> BlockInstance {
+        BlockInstance {
+            id: id.to_string(),
+            block_definition_id: definition.to_string(),
+            name: None,
+            properties: HashMap::new(),
+            position: Position { x: 0.0, y: 0.0 },
+            runtime_data: None,
+            computed_external_pads: None,
+        }
+    }
+
+    fn link(from: &str, to: &str) -> Link {
+        Link {
+            from: from.to_string(),
+            to: to.to_string(),
+        }
+    }
+
+    fn pairs(links: &[Link]) -> Vec<(&str, &str)> {
+        links
+            .iter()
+            .map(|l| (l.from.as_str(), l.to.as_str()))
+            .collect()
+    }
+
+    /// Only the links that start at the mixer's PGM or multiview output get a
+    /// guard. The mixer's inputs, other blocks' outputs and plain elements stay
+    /// as they are, and the guard is named for the consumer, never the mixer.
+    #[test]
+    fn a_guard_is_added_only_on_mixer_output_links() {
+        let blocks = vec![
+            block("vm", "builtin.vision_mixer"),
+            block("rec", "builtin.recorder"),
+        ];
+        let links = vec![
+            // Into the mixer.
+            link("src:src", "vm:guard_0:sink"),
+            // PGM to a block, and to a plain element.
+            link("vm:queue_dist_out:src", "rec:video_in:sink"),
+            link("vm:queue_dist_out:src", "pgm_sink:sink"),
+            // Multiview to a plain element.
+            link("vm:queue_mv_out:src", "mv_sink:sink"),
+            // An element inside the mixer, and an unrelated link.
+            link("vm:queue_0:src", "vm:mixer:sink_0"),
+            link("other:src", "other_sink:sink"),
+        ];
+        let out = PipelineManager::guard_mixer_output_consumers(links, &blocks);
+
+        assert_eq!(
+            pairs(&out.links),
+            vec![
+                ("src:src", "vm:guard_0:sink"),
+                ("vm:queue_dist_out:src", "rec:mixer_out_guard_0:sink"),
+                ("rec:mixer_out_guard_0:src", "rec:video_in:sink"),
+                ("vm:queue_dist_out:src", "pgm_sink:mixer_out_guard_1:sink"),
+                ("pgm_sink:mixer_out_guard_1:src", "pgm_sink:sink"),
+                ("vm:queue_mv_out:src", "mv_sink:mixer_out_guard_2:sink"),
+                ("mv_sink:mixer_out_guard_2:src", "mv_sink:sink"),
+                ("vm:queue_0:src", "vm:mixer:sink_0"),
+                ("other:src", "other_sink:sink"),
+            ]
+        );
+        assert_eq!(
+            out.guards,
+            vec![
+                "rec:mixer_out_guard_0",
+                "pgm_sink:mixer_out_guard_1",
+                "mv_sink:mixer_out_guard_2",
+            ]
+        );
+        // Open Live attributes by the part before the first colon: never the
+        // mixer.
+        for guard in &out.guards {
+            assert_ne!(guard.split(':').next(), Some("vm"));
+        }
+    }
+
+    /// Without a vision mixer nothing changes, and a mixer feeding another
+    /// mixer is left to that mixer's own input guards.
+    #[test]
+    fn no_guard_without_a_mixer_output_link_or_for_another_mixer() {
+        let links = vec![link("a:src", "b:sink")];
+        let out = PipelineManager::guard_mixer_output_consumers(links.clone(), &[]);
+        assert_eq!(pairs(&out.links), pairs(&links));
+        assert!(out.guards.is_empty());
+
+        let blocks = vec![
+            block("vm1", "builtin.vision_mixer"),
+            block("vm2", "builtin.vision_mixer"),
+        ];
+        let links = vec![link("vm1:queue_dist_out:src", "vm2:guard_0:sink")];
+        let out = PipelineManager::guard_mixer_output_consumers(links.clone(), &blocks);
+        assert_eq!(pairs(&out.links), pairs(&links));
+        assert!(out.guards.is_empty());
+    }
+
+    /// The audio mixer's outputs are guarded too, and only those guards also
+    /// contain `FLUSHING` (#933). A vision mixer's guard does not.
+    #[test]
+    fn audio_mixer_output_guards_contain_flushing() {
+        let blocks = vec![
+            block("mix", "builtin.mixer"),
+            block("vm", "builtin.vision_mixer"),
+            block("rec", "builtin.recorder"),
+        ];
+        let links = vec![
+            link("mix:main_out_tee:src_%u", "rec:audio_in:sink"),
+            link("mix:monitor_out_tee:src_%u", "mon:sink"),
+            link("vm:queue_dist_out:src", "pgm:sink"),
+        ];
+        let out = PipelineManager::guard_mixer_output_consumers(links, &blocks);
+        assert_eq!(
+            out.guards,
+            vec![
+                "rec:mixer_out_guard_0",
+                "mon:mixer_out_guard_1",
+                "pgm:mixer_out_guard_2",
+            ]
+        );
+        assert_eq!(
+            out.contain_flushing,
+            vec!["rec:mixer_out_guard_0", "mon:mixer_out_guard_1"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod repeated_link_tests {
+    use super::*;
+    use crate::blocks::BlockRegistry;
+    use crate::events::EventBroadcaster;
+    use std::collections::HashMap;
+    use strom_types::{Element, Flow};
+
+    fn element(id: &str, element_type: &str) -> Element {
+        Element {
+            id: id.to_string(),
+            element_type: element_type.to_string(),
+            properties: HashMap::new(),
+            pad_properties: HashMap::new(),
+            position: (0.0, 0.0),
+        }
+    }
+
+    fn link(from: &str, to: &str) -> Link {
+        Link {
+            from: from.to_string(),
+            to: to.to_string(),
+        }
+    }
+
+    /// Only an exact repeat into one named sink pad is dropped, and each
+    /// dropped link is logged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drop_repeated_links_drops_and_logs_only_repeats_into_a_named_pad() {
+        gst::init().unwrap();
+        let mut flow = Flow::new("repeated link test");
+        flow.elements = vec![
+            element("mix", "audiomixer"),
+            element("ts", "mpegtsmux"),
+            element("out", "fakesink"),
+        ];
+        let manager = PipelineManager::new(
+            &flow,
+            EventBroadcaster::default(),
+            &BlockRegistry::new("test_blocks.json"),
+            vec!["stun:stun.l.google.com:19302".to_string()],
+            "all".to_string(),
+            None,
+            std::path::PathBuf::from("./media"),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
+        )
+        .expect("pipeline should build");
+
+        let named = link("a:src", "out:sink");
+        let kept_repeats = [
+            // No sink pad named.
+            link("b:src", "mix"),
+            // A request pad template.
+            link("c:src", "mix:sink_%u"),
+            // An element whose pad name is not used.
+            link("d:src", "ts:sink_65"),
+        ];
+        let mut links = vec![named.clone(), named.clone()];
+        let mut expected = vec![("a:src", "out:sink")];
+        for repeat in &kept_repeats {
+            links.extend([repeat.clone(), repeat.clone()]);
+            expected.extend([(repeat.from.as_str(), repeat.to.as_str()); 2]);
+        }
+
+        let (logs, _guard) = crate::redact::test_logs::capture();
+        let kept = manager.drop_repeated_links(&links);
+
+        let kept: Vec<(&str, &str)> = kept
+            .iter()
+            .map(|l| (l.from.as_str(), l.to.as_str()))
+            .collect();
+        assert_eq!(kept, expected);
+
+        let logs = logs.text();
+        let dropped: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("Dropping repeated link"))
+            .collect();
+        assert_eq!(dropped.len(), 1, "one link is dropped:\n{logs}");
+        assert!(
+            dropped[0].contains("Dropping repeated link: a:src -> out:sink"),
+            "the line must name both ends:\n{logs}"
+        );
+    }
+
+    /// Link ends are client-chosen ids, so the line that names a dropped link
+    /// masks a secret in either end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drop_repeated_links_logs_no_secret_from_either_end() {
+        gst::init().unwrap();
+        let mut flow = Flow::new("repeated link secret test");
+        flow.elements = vec![element("out", "fakesink")];
+        let manager = PipelineManager::new(
+            &flow,
+            EventBroadcaster::default(),
+            &BlockRegistry::new("test_blocks.json"),
+            vec!["stun:stun.l.google.com:19302".to_string()],
+            "all".to_string(),
+            None,
+            std::path::PathBuf::from("./media"),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
+        )
+        .expect("pipeline should build");
+        let secret = link("passphrase=hunter2:src", "token=hunter2:sink");
+
+        let (logs, _guard) = crate::redact::test_logs::capture();
+        manager.drop_repeated_links(&[secret.clone(), secret]);
+
+        let logs = logs.text();
+        assert!(
+            logs.contains("Dropping repeated link"),
+            "the repeat must be dropped and logged:\n{logs}"
+        );
+        crate::redact::test_logs::assert_no_secret(&logs);
     }
 }

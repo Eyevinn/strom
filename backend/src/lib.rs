@@ -51,6 +51,7 @@ pub mod paths;
 pub mod ports;
 pub mod process_threads;
 pub mod ptp_monitor;
+pub mod redact;
 pub mod relay;
 pub mod rtsp_server;
 pub mod server_hardening;
@@ -66,6 +67,7 @@ pub mod tams;
 pub mod thread_handle;
 pub mod thread_registry;
 pub mod tls;
+pub mod turn_credentials;
 pub mod version;
 pub mod whep_registry;
 pub mod whip_registry;
@@ -319,6 +321,11 @@ pub async fn create_app_with_config(
         .route(
             "/flows/{id}/probes/{probe_id}",
             delete(api::probes::deactivate_probe),
+        )
+        // Fault injection (testing only; refused unless switched on at startup)
+        .route(
+            "/flows/{id}/debug/fault",
+            post(api::debug_fault::inject_fault),
         )
         .route("/elements", get(api::elements::list_elements))
         .route("/elements/{name}", get(api::elements::get_element_info))

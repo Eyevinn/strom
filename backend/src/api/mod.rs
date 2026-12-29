@@ -2,6 +2,7 @@
 
 pub mod blocks;
 pub mod capabilities;
+pub mod debug_fault;
 pub mod devtools;
 pub mod discovery;
 pub mod elements;

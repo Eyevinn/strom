@@ -25,6 +25,9 @@
 //! unknown GPU keeps QSV. When another GPU is reported affected, its PCI ids
 //! are added to the list. Until then the operator can force the decision with
 //! [`QSV_ENV`].
+//!
+//! On Linux, [`super::intel_qsv_battlemage`] raises one QSV encoder's rank on
+//! Battlemage (#1719).
 
 /// Environment variable that overrides the detection: `auto` (or unset),
 /// `on`/`enable` (never block), `off`/`disable` (always block, on every

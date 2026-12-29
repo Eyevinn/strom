@@ -97,17 +97,27 @@ pub struct UpdatePropertyRequest {
 }
 
 /// Request to trigger a transition on a compositor block.
+///
+/// A vision mixer holds authoritative PGM/PVW bus state and takes between
+/// those two sources, so `from_input` and `to_input` are accepted and
+/// ignored. A plain compositor holds no such state, and there the two
+/// indices are the only thing naming which pads to animate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[cfg_attr(feature = "validation", derive(garde::Validate))]
 pub struct TriggerTransitionRequest {
-    /// Index of the currently active input (0-based). Required, except for a
-    /// "stinger", which always takes the vision mixer's PGM to its PVW.
+    /// Index of the currently active input (0-based).
+    ///
+    /// Ignored by a vision mixer: an index the client computed can already
+    /// be stale when the request arrives, so honoring it would make every
+    /// take a lost-update race. Required when the block has no live
+    /// PGM/PVW state. A "stinger" never reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "validation", garde(skip))]
     pub from_input: Option<usize>,
-    /// Index of the input to transition to (0-based). Required, except for a
-    /// "stinger".
+    /// Index of the input to transition to (0-based).
+    ///
+    /// Same rule as `from_input`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "validation", garde(skip))]
     pub to_input: Option<usize>,
@@ -1186,6 +1196,43 @@ pub struct MediaOperationResponse {
 }
 
 // ============================================================================
+// Fault Injection API Types (testing only)
+// ============================================================================
+
+/// How an injected fault makes an element fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FaultMode {
+    /// Post an ERROR message on the pipeline bus as if from the element.
+    Error,
+}
+
+/// Request to make a named element of a running flow fail. Testing only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct InjectFaultRequest {
+    /// Element to fail: a standalone element id, or `block_id:element` for an
+    /// element inside a block
+    pub element_id: String,
+    /// How to fail it
+    pub mode: FaultMode,
+    /// Text of the error (default "injected fault")
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Response after a fault was injected.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct InjectFaultResponse {
+    /// Element the fault was injected into
+    pub element_id: String,
+    /// How it was failed
+    pub mode: FaultMode,
+}
+
+// ============================================================================
 // Buffer Age Probe API Types
 // ============================================================================
 
@@ -1401,6 +1448,24 @@ pub struct VisionMixerState {
     /// the mixer's output stalled, not that every source stopped.
     #[serde(default)]
     pub input_media_age_ms: Vec<Option<u64>>,
+    /// Thumbnail grid of the multiview, fixed when the pipeline is built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiview_grid: Option<MultiviewGrid>,
+}
+
+/// The thumbnail grid under PVW and PGM in a vision mixer's multiview. Tiles
+/// are placed row by row, left to right: the inputs first, then the PiPs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct MultiviewGrid {
+    /// Number of tile rows.
+    pub rows: usize,
+    /// Number of tile columns. The last row may be only partly filled.
+    pub columns: usize,
+    /// Number of input tiles.
+    pub inputs: usize,
+    /// Number of PiP tiles.
+    pub pips: usize,
 }
 
 /// Request to set the multiview overlay alpha on a vision mixer block.
@@ -1517,5 +1582,49 @@ mod gpu_session_tests {
         .map(|s| serde_json::to_string(s).unwrap())
         .collect();
         assert_eq!(names, [r#""no_gpu""#, r#""ok""#, r#""failed""#]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clients written against the old schema sent both indices as required
+    /// integers. They must keep deserializing unchanged.
+    #[test]
+    fn transition_request_accepts_legacy_body() {
+        let req: TriggerTransitionRequest = serde_json::from_str(
+            r#"{"from_input":0,"to_input":1,"transition_type":"fade","duration_ms":300}"#,
+        )
+        .expect("legacy body must still deserialize");
+        assert_eq!(req.from_input, Some(0));
+        assert_eq!(req.to_input, Some(1));
+    }
+
+    /// A vision mixer client has no useful index to send, so omitting both
+    /// must be accepted rather than rejected as a missing field.
+    #[test]
+    fn transition_request_accepts_omitted_indices() {
+        let req: TriggerTransitionRequest =
+            serde_json::from_str(r#"{"transition_type":"cut"}"#).expect("indices are optional");
+        assert_eq!(req.from_input, None);
+        assert_eq!(req.to_input, None);
+        assert_eq!(req.transition_type, "cut");
+    }
+
+    /// `skip_serializing_if` keeps the omitted case off the wire entirely
+    /// instead of sending explicit nulls.
+    #[test]
+    fn transition_request_omits_absent_indices() {
+        let json = serde_json::to_string(&TriggerTransitionRequest {
+            from_input: None,
+            to_input: None,
+            transition_type: "cut".to_string(),
+            duration_ms: 0,
+            stinger_clip: None,
+        })
+        .expect("serialize");
+        assert!(!json.contains("from_input"), "got {}", json);
+        assert!(!json.contains("to_input"), "got {}", json);
     }
 }

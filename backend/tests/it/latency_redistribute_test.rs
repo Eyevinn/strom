@@ -39,6 +39,15 @@ const REQUIRED: &[&str] = &[
 const SETTLE: Duration = Duration::from_secs(3);
 /// How long drops are counted for.
 const WINDOW: Duration = Duration::from_secs(5);
+/// Most buffers that may be dropped to QoS in [`WINDOW`].
+///
+/// Without latency redistribution about 11 buffers a second are dropped on the
+/// video capsfilter; a loaded runner may drop a frame or two for real. The
+/// virtual macOS runner wakes timed waits late (#1249) and drops frames with
+/// redistribution too, so it has its own bound (#1784). Measured per window on
+/// `Build (macOS)` (job 161547841068): 28 to 38 with redistribution, 86 to 99
+/// with the pipeline's `do-latency` signal swallowed.
+const MAX_DROPS: u64 = if cfg!(target_os = "macos") { 60 } else { 5 };
 
 fn elem(id: &str, ty: &str, props: Vec<(&str, PV)>) -> strom_types::Element {
     strom_types::Element {
@@ -67,14 +76,6 @@ fn link(flow: &mut Flow, from: &str, to: &str) {
         from: from.to_string(),
         to: to.to_string(),
     });
-}
-
-/// A free UDP port for the SRT listener.
-fn srt_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|s| s.local_addr())
-        .map(|a| a.port())
-        .expect("no free UDP port for the SRT listener")
 }
 
 fn issue_flow(port: u16) -> Flow {
@@ -141,15 +142,8 @@ fn issue_flow(port: u16) -> Flow {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn a_live_flow_into_srt_output_drops_no_frames_to_qos() {
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "the virtual macOS runner wakes timed waits 40 ms late on average and up to about \
-         110 ms, so the live sources deliver late and the sinks drop frames to QoS whatever \
-         the pipeline latency",
-    ) {
-        return;
-    }
     gst::init().unwrap();
     let missing: Vec<_> = REQUIRED
         .iter()
@@ -160,7 +154,7 @@ async fn a_live_flow_into_srt_output_drops_no_frames_to_qos() {
         "missing GStreamer elements: {missing:?}"
     );
 
-    let port = srt_port();
+    let port = common::listener_port();
     let receiver = gst::parse::launch(&format!(
         "srtsrc uri=srt://127.0.0.1:{port}?mode=listener latency=200 ! fakesink sync=false"
     ))
@@ -212,12 +206,16 @@ async fn a_live_flow_into_srt_output_drops_no_frames_to_qos() {
     main_loop_thread.join().unwrap();
     let _ = receiver.set_state(gst::State::Null);
 
-    assert!(errors.is_empty(), "the flow failed: {errors:?}");
-    // About 11 drops a second on the video capsfilter alone when latency is
-    // not redistributed. A loaded runner may drop a frame or two for real.
     let total: u64 = drops.values().sum();
+    // Printed past libtest's capture, so that the CI log of a passing run shows
+    // how far the count was from the bound.
+    common::skip_notice(&format!(
+        "latency_redistribute qos drops: total={total} max={MAX_DROPS}"
+    ));
+
+    assert!(errors.is_empty(), "the flow failed: {errors:?}");
     assert!(
-        total <= 5,
+        total <= MAX_DROPS,
         "{total} buffers dropped to QoS in {WINDOW:?} of steady state: {drops:?}. \
          The flow's bus handler has to recalculate the pipeline latency when an \
          element posts a LATENCY message."

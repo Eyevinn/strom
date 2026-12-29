@@ -398,7 +398,7 @@ fn idle_fx_slots_pass_buffers_through_and_effects_still_apply() {
     // --- TAKE: a shader wipe from red (0) to white (1) must animate. ---
     h.reset_counters();
     h.manager
-        .trigger_transition(h.block_id, 0, 1, "wipe_left", 1500)
+        .trigger_transition(h.block_id, Some(0), Some(1), "wipe_left", 1500)
         .expect("wipe take");
     h.manager
         .update_vision_mixer_after_take(h.block_id, Some(1), Some(0), 2)
@@ -428,7 +428,7 @@ fn idle_fx_slots_pass_buffers_through_and_effects_still_apply() {
 
     // The next take resets the TAKE slots to neutral: all idle again.
     h.manager
-        .trigger_transition(h.block_id, 1, 0, "cut", 0)
+        .trigger_transition(h.block_id, Some(1), Some(0), "cut", 0)
         .expect("cut back");
     h.manager
         .update_vision_mixer_after_take(h.block_id, Some(0), Some(1), 2)
@@ -443,7 +443,7 @@ fn idle_fx_slots_pass_buffers_through_and_effects_still_apply() {
     // --- Master-FX take: the envelope renders on fx_pgm_take. ---
     h.reset_counters();
     h.manager
-        .trigger_transition(h.block_id, 0, 1, "glitch_cut", 600)
+        .trigger_transition(h.block_id, Some(0), Some(1), "glitch_cut", 600)
         .expect("glitch take");
     h.manager
         .update_vision_mixer_after_take(h.block_id, Some(1), Some(0), 2)
@@ -462,18 +462,23 @@ fn idle_fx_slots_pass_buffers_through_and_effects_still_apply() {
     // itself, without waiting for the next take. It switches when buffer PTS
     // passes the take's end, and on a loaded runner the pipeline's running
     // time trails the wall clock, so wait for the slot to stop rendering
-    // instead of sleeping a fixed time. Without the end-of-take switch it
-    // never stops, and this times out.
+    // instead of sleeping a fixed time. An interval only counts as "stopped"
+    // when frames reached the slot and all of them were passed through: an
+    // interval with no frames at all (a slow GL runner) says nothing about
+    // the take, and ending the wait there left the take still running
+    // (#1486). Without the end-of-take switch the slot never passes a frame
+    // through, so this times out.
     let stop_deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let before = h.slot("fx_pgm_take").get().1;
+        let (passed_before, rendered_before) = h.slot("fx_pgm_take").get();
         std::thread::sleep(Duration::from_millis(300));
-        if h.slot("fx_pgm_take").get().1 == before {
+        let (passed, rendered) = h.slot("fx_pgm_take").get();
+        if rendered == rendered_before && passed > passed_before {
             break;
         }
         assert!(
             Instant::now() < stop_deadline,
-            "fx_pgm_take kept rendering 10 s after the master-FX take ran out"
+            "fx_pgm_take did not return to passthrough 10 s after the master-FX take ran out"
         );
     }
     h.assert_all_idle("after the master-FX take ran out", window);

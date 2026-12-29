@@ -417,6 +417,8 @@ struct Entry {
     /// Where it is meant to go; `None` for a sidecar written before sidecars
     /// carried it.
     target: Option<ParkTarget>,
+    /// `ts_offset` to register with; `None` for a sidecar that has none.
+    ts_offset_ns: Option<i64>,
     bytes: u64,
     /// When the index learnt of it, so a directory snapshot taken before
     /// does not forget it (see [`Parking::sync_dir`]).
@@ -426,11 +428,12 @@ struct Entry {
 impl Entry {
     /// From a sidecar's contents; `None` when they do not parse.
     fn from_sidecar(contents: &str, bytes: u64, seen: Instant) -> Option<Self> {
-        let (start_ns, end_ns, target) = crate::tams::uploader::parse_sidecar(contents)?;
+        let meta = crate::tams::uploader::parse_sidecar(contents)?;
         Some(Self {
-            start_ns,
-            end_ns,
-            target,
+            start_ns: meta.start_ns,
+            end_ns: meta.end_ns,
+            target: meta.target,
+            ts_offset_ns: meta.ts_offset_ns,
             bytes,
             seen,
         })
@@ -444,6 +447,8 @@ pub struct ParkedSegment {
     pub start_ns: u64,
     pub end_ns: u64,
     pub target: Option<ParkTarget>,
+    /// `ts_offset` to register with; `None` when the segment has none.
+    pub ts_offset_ns: Option<i64>,
 }
 
 #[derive(Default)]
@@ -962,6 +967,7 @@ impl Parking {
                         start_ns: p.start_ns,
                         end_ns: p.end_ns,
                         target: p.target,
+                        ts_offset_ns: p.ts_offset_ns,
                         bytes: p.bytes,
                         seen: scanned_at,
                     },
@@ -1005,6 +1011,7 @@ impl Parking {
                     start_ns: e.start_ns,
                     end_ns: e.end_ns,
                     target: e.target.clone(),
+                    ts_offset_ns: e.ts_offset_ns,
                 })
             })
             .collect()
@@ -1366,6 +1373,7 @@ mod tests {
             start_ns: start_s * 1_000_000_000,
             end_ns: (start_s + 1) * 1_000_000_000,
             target: None,
+            ts_offset_ns: None,
             bytes: 100,
         };
         // The rescan begins and lists both.

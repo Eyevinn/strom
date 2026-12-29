@@ -13,6 +13,11 @@ fn cue(start: i64, end: i64) -> Command {
         end_action: None,
         source: None,
         block: None,
+        audio_tracks: None,
+        fade_in_ms: None,
+        fade_out_ms: None,
+        video_fade_in: None,
+        video_fade_out: None,
     }
 }
 

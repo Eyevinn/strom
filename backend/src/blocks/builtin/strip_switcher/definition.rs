@@ -1,10 +1,12 @@
 //! Block definition for the Strip Switcher.
 
+use super::backend::{BACKENDS, BACKEND_PROPERTY};
 use super::builder::{
     ACTIVE_INPUT_PROPERTY, PREVIEW_SELECTOR_ID, SELECTOR_ID, STRIP_MIXER_ID, STRIP_SET_PROPERTY,
 };
 use super::BLOCK_ID;
 use strom_types::block::*;
+use strom_types::mediaplayer::AUDIO_OUT_TRACKS_PROPERTY;
 use strom_types::{
     common_video_framerate_enum_values, common_video_resolution_enum_values, MediaType,
     PropertyValue,
@@ -62,6 +64,22 @@ fn block_property(
 
 fn definition() -> BlockDefinition {
     let exposed_properties = vec![
+        block_property(
+            BACKEND_PROPERTY,
+            "Backend",
+            "auto (default) uses the GPU where the host has the GL elements and hardware OpenGL, otherwise the CPU. cpu composes the strip on the CPU. gpu composes it with OpenGL and fails the build if the host lacks the GL elements. The cut and the outputs stay in system memory.",
+            PropertyType::Enum {
+                values: BACKENDS
+                    .iter()
+                    .map(|b| EnumValue {
+                        value: b.to_string(),
+                        label: Some(b.to_uppercase()),
+                        visible_when: None,
+                    })
+                    .collect(),
+            },
+            PropertyValue::String("auto".to_string()),
+        ),
         block_property(
             "num_inputs",
             "Number of Inputs",
@@ -146,6 +164,13 @@ fn definition() -> BlockDefinition {
             PropertyValue::UInt(DEFAULT_AUDIO_RATE as u64),
         ),
         block_property(
+            AUDIO_OUT_TRACKS_PROPERTY,
+            "Audio track pads",
+            "Needs audio. 0-8 pads audio_in_<i>_<k> and audio_pgm/prv_out_<k>, cut with the video. Unlinked input: gap while on a bus. 0 = off.",
+            PropertyType::UInt,
+            PropertyValue::UInt(0),
+        ),
+        block_property(
             "buses",
             "Buses",
             "1 or 2 independent selectors over the same inputs. 2 adds the pad prv_out (and audio_prv_out with audio), cut by the live property preview.",
@@ -210,7 +235,7 @@ fn definition() -> BlockDefinition {
     BlockDefinition {
         id: BLOCK_ID.to_string(),
         name: "Strip Switcher".to_string(),
-        description: "Cut-only switcher with a strip: the selected input as program, and all the inputs as tiles in one video (1 or 2 rows) for a monitor. One encode for the whole strip instead of one per source.".to_string(),
+        description: "Cut-only switcher with a strip: the selected input as program, and all the inputs as tiles in one video (1 or 2 rows) for a monitor. One encode for the whole strip instead of one per source. The strip is composed with OpenGL or on the CPU: backend auto (the default) uses the GPU where the host has the GL elements and hardware OpenGL, and the CPU otherwise; cpu and gpu force one.".to_string(),
         category: "Video".to_string(),
         exposed_properties,
         external_pads: ExternalPads {
@@ -247,5 +272,33 @@ fn definition() -> BlockDefinition {
             height: Some(2.5),
             ..Default::default()
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_property_defaults_to_auto_and_offers_all_three() {
+        let defs = get_blocks();
+        let def = defs.iter().find(|d| d.id == BLOCK_ID).expect("definition");
+        let prop = def
+            .exposed_properties
+            .iter()
+            .find(|p| p.name == BACKEND_PROPERTY)
+            .expect("backend property");
+        assert!(
+            matches!(&prop.default_value, Some(PropertyValue::String(s)) if s == "auto"),
+            "default is {:?}",
+            prop.default_value
+        );
+        let PropertyType::Enum { values } = &prop.property_type else {
+            panic!("backend is not an enum");
+        };
+        let offered: Vec<&str> = values.iter().map(|v| v.value.as_str()).collect();
+        for want in ["auto", "cpu", "gpu"] {
+            assert!(offered.contains(&want), "{want} not offered: {offered:?}");
+        }
     }
 }

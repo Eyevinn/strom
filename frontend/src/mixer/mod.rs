@@ -266,6 +266,10 @@ pub struct MixerEditor {
     /// Main bus limiter threshold (dB)
     main_limiter_threshold: f32,
 
+    /// The block's N-1 return settings. The editor has no controls for them;
+    /// a save writes them back so that it does not remove the returns.
+    return_properties: HashMap<String, PropertyValue>,
+
     /// API client
     api: ApiClient,
 

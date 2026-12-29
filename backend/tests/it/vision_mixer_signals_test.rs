@@ -131,6 +131,7 @@ fn ages(flow: &Flow, block_id: &str) -> Vec<Option<u64>> {
 /// null. Fails if the builder stops installing them, which the unit test on
 /// the probe helper cannot see.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn media_age_separates_live_stalled_and_unlinked_inputs() {
     let block_id = "vmsig_age";
     let flow = build_flow(block_id, 3, 2, &[]);
@@ -164,6 +165,7 @@ async fn media_age_separates_live_stalled_and_unlinked_inputs() {
 /// keeps the same box and animates only the crop. On air that is a zoom-out,
 /// so the take must report "morph", not "fade".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn punch_in_taken_to_plain_input_reports_morph() {
     let block_id = "vmsig_punch";
     let flow = build_flow(
@@ -214,6 +216,7 @@ fn ftb_active(flow: &Flow, block_id: &str) -> bool {
 /// buses stay where they were, and a program faded to black stays marked as
 /// faded, so the operator's next FTB press brings it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn unknown_transition_out_of_a_pip_is_refused() {
     let block_id = "vmsig_unknown";
     let flow = build_flow(
@@ -253,6 +256,7 @@ async fn unknown_transition_out_of_a_pip_is_refused() {
 
 /// The same refusal between plain inputs must not cancel fade-to-black either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn unknown_transition_between_inputs_keeps_fade_to_black() {
     let block_id = "vmsig_unknown_plain";
     let flow = build_flow(block_id, 2, 2, &[]);
@@ -289,6 +293,7 @@ async fn next_event(
 /// events (issue #993), from `AppState`, so REST and MCP callers alike are
 /// covered. The layout event carries the values after clamping.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
 async fn pip_preview_and_pip_config_are_broadcast() {
     use strom_types::vision_mixer::{NormRect, Zone};
     use strom_types::StromEvent;

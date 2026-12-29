@@ -15,12 +15,17 @@
 //! before removing the old ones, so an output fed by a pad of an earlier batch
 //! keeps it until that pad is removed, then takes its new stream. `decodebin`
 //! removes first, so its outputs are free when the new batch is ranked.
+//!
+//! With `encoded_audio_outputs` the demuxer side is encoded, and each output
+//! also has an encoded target. A stream an output carries gets one
+//! `decodebin` and a second `tee` for the decoded sound, so it is decoded once
+//! however many outputs carry it.
 
 use crate::events::EventBroadcaster;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use strom_types::{AudioOutputMapping, FlowId, StromEvent};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Name of the element message the demuxer posts each time it assigns the
 /// audio outputs. Fields, one entry per output in output order:
@@ -136,6 +141,9 @@ struct Output {
     /// Where a tee links: the identity's sink pad in passthrough, the head of
     /// the convert chain in decode mode.
     target: gst::glib::WeakRef<gst::Pad>,
+    /// Where the stream as it arrived links (`audio_enc_out_k`). `None`
+    /// without `encoded_audio_outputs`.
+    encoded: Option<gst::glib::WeakRef<gst::Pad>>,
 }
 
 struct Stream {
@@ -143,6 +151,22 @@ struct Stream {
     pad: gst::glib::WeakRef<gst::Pad>,
     pid: Option<u32>,
     tee: gst::glib::WeakRef<gst::Element>,
+    /// With `encoded_audio_outputs`, once an output carries the stream.
+    decoder: Option<Decoder>,
+}
+
+/// The one decoder of a stream, and the `tee` its decoded sound goes to.
+struct Decoder {
+    decodebin: gst::glib::WeakRef<gst::Element>,
+    tee: gst::glib::WeakRef<gst::Element>,
+}
+
+impl Stream {
+    /// Whether `element` is one of the tees that give out this stream.
+    fn gives_out_through(&self, element: &gst::Element) -> bool {
+        self.tee.upgrade().as_ref() == Some(element)
+            || self.decoder.as_ref().and_then(|d| d.tee.upgrade()).as_ref() == Some(element)
+    }
 }
 
 impl PidOrderedAudio {
@@ -156,6 +180,7 @@ impl PidOrderedAudio {
                 .map(|(name, pad)| Output {
                     name,
                     target: pad.downgrade(),
+                    encoded: None,
                 })
                 .collect(),
             streams: Vec::new(),
@@ -163,6 +188,16 @@ impl PidOrderedAudio {
             assignment: Vec::new(),
             next_id: 0,
         }
+    }
+
+    /// Give each output, in order, the pad its stream links into as it
+    /// arrived. The demuxer's audio is then encoded, and `targets` of
+    /// [`Self::new`] take it decoded. Empty leaves the outputs as they are.
+    pub(super) fn with_encoded_targets(mut self, pads: Vec<gst::Pad>) -> Self {
+        for (output, pad) in self.outputs.iter_mut().zip(pads) {
+            output.encoded = Some(pad.downgrade());
+        }
+        self
     }
 
     /// A demuxer audio pad was added: give it a `tee` and hold it until the
@@ -203,6 +238,7 @@ impl PidOrderedAudio {
             pad: pad.downgrade(),
             pid,
             tee: tee.downgrade(),
+            decoder: None,
         });
         self.open_batch.push(id);
     }
@@ -284,6 +320,7 @@ impl PidOrderedAudio {
             }
         }
 
+        self.add_decoders(demux);
         self.apply();
 
         let pids: Vec<i32> = assigned
@@ -311,18 +348,25 @@ impl PidOrderedAudio {
         let stream = self.streams.remove(index);
         self.open_batch.retain(|id| *id != stream.id);
 
+        let mut gone = Vec::new();
         if let Some(tee) = stream.tee.upgrade() {
-            for src in tee.src_pads() {
-                if let Some(peer) = src.peer() {
-                    let _ = src.unlink(&peer);
-                }
-                tee.release_request_pad(&src);
+            release_src_pads(&tee);
+            gone.push(tee);
+        }
+        if let Some(decoder) = &stream.decoder {
+            if let Some(tee) = decoder.tee.upgrade() {
+                release_src_pads(&tee);
+                gone.extend(decoder.decodebin.upgrade());
+                gone.push(tee);
             }
-            if !shutting_down(demux) {
-                tee.call_async(|tee| {
-                    let _ = tee.set_state(gst::State::Null);
-                    if let Some(bin) = tee.parent().and_then(|p| p.downcast::<gst::Bin>().ok()) {
-                        let _ = bin.remove(tee);
+        }
+        if !shutting_down(demux) {
+            for element in gone {
+                element.call_async(|element| {
+                    let _ = element.set_state(gst::State::Null);
+                    if let Some(bin) = element.parent().and_then(|p| p.downcast::<gst::Bin>().ok())
+                    {
+                        let _ = bin.remove(element);
                     }
                 });
             }
@@ -337,6 +381,31 @@ impl PidOrderedAudio {
         self.apply();
     }
 
+    /// With `encoded_audio_outputs`, give each assigned stream that has none
+    /// its decoder. A stream no output carries is not decoded.
+    fn add_decoders(&mut self, demux: &gst::Element) {
+        if !self.outputs.iter().any(|o| o.encoded.is_some()) {
+            return;
+        }
+        for stream in &mut self.streams {
+            if stream.decoder.is_some() || !self.assignment.contains(&stream.id) {
+                continue;
+            }
+            let Some(tee) = stream.tee.upgrade() else {
+                continue;
+            };
+            match attach_decoder(&self.instance_id, demux, &tee, stream.id) {
+                Ok(decoder) => stream.decoder = Some(decoder),
+                Err(e) => error!(
+                    "MPEGTSSRT Input {}: Could not decode audio PID {}: {}",
+                    self.instance_id,
+                    format_pid(stream.pid),
+                    e
+                ),
+            }
+        }
+    }
+
     /// Link each output to its assigned stream, where it is free to take it.
     ///
     /// An output still fed by a stream of an earlier batch keeps it until the
@@ -349,55 +418,163 @@ impl PidOrderedAudio {
             let Some(stream) = self.streams.iter().find(|s| s.id == wanted) else {
                 continue;
             };
-            let (Some(tee), Some(target)) = (stream.tee.upgrade(), output.target.upgrade()) else {
-                continue;
+            let decoded = match &output.encoded {
+                Some(encoded) => {
+                    let name = format!("{} (as it arrived)", output.name);
+                    self.feed(&stream.tee, encoded, &name, stream.pid);
+                    stream.decoder.as_ref().map(|d| &d.tee)
+                }
+                None => Some(&stream.tee),
             };
-
-            if let Some(feeder_pad) = target.peer() {
-                let feeder = feeder_pad.parent_element();
-                if feeder.as_ref() == Some(&tee) {
-                    continue;
-                }
-                let retiring = feeder.is_some()
-                    && self
-                        .streams
-                        .iter()
-                        .any(|s| !self.assignment.contains(&s.id) && s.tee.upgrade() == feeder);
-                if retiring {
-                    continue;
-                }
-                let _ = feeder_pad.unlink(&target);
-                if let Some(feeder) = feeder {
-                    feeder.release_request_pad(&feeder_pad);
-                }
-            }
-
-            let Some(src) = tee.request_pad_simple("src_%u") else {
-                warn!(
-                    "MPEGTSSRT Input {}: tee gave no pad for {}",
-                    self.instance_id, output.name
-                );
-                continue;
-            };
-            match src.link(&target) {
-                Ok(_) => info!(
-                    "MPEGTSSRT Input {}: Linked audio PID {} -> {}",
-                    self.instance_id,
-                    format_pid(stream.pid),
-                    output.name
-                ),
-                Err(e) => {
-                    warn!(
-                        "MPEGTSSRT Input {}: Failed to link audio PID {} -> {}: {:?}",
-                        self.instance_id,
-                        format_pid(stream.pid),
-                        output.name,
-                        e
-                    );
-                    tee.release_request_pad(&src);
-                }
+            if let Some(tee) = decoded {
+                self.feed(tee, &output.target, &output.name, stream.pid);
             }
         }
+    }
+
+    /// Link `target` to a new pad of `tee`, unless it already hangs off that
+    /// tee or still carries a stream of an earlier batch.
+    fn feed(
+        &self,
+        tee: &gst::glib::WeakRef<gst::Element>,
+        target: &gst::glib::WeakRef<gst::Pad>,
+        name: &str,
+        pid: Option<u32>,
+    ) {
+        let (Some(tee), Some(target)) = (tee.upgrade(), target.upgrade()) else {
+            return;
+        };
+
+        if let Some(feeder_pad) = target.peer() {
+            let feeder = feeder_pad.parent_element();
+            if feeder.as_ref() == Some(&tee) {
+                return;
+            }
+            let retiring = feeder.as_ref().is_some_and(|feeder| {
+                self.streams
+                    .iter()
+                    .any(|s| !self.assignment.contains(&s.id) && s.gives_out_through(feeder))
+            });
+            if retiring {
+                return;
+            }
+            let _ = feeder_pad.unlink(&target);
+            if let Some(feeder) = feeder {
+                feeder.release_request_pad(&feeder_pad);
+            }
+        }
+
+        let Some(src) = tee.request_pad_simple("src_%u") else {
+            warn!(
+                "MPEGTSSRT Input {}: tee gave no pad for {}",
+                self.instance_id, name
+            );
+            return;
+        };
+        match src.link(&target) {
+            Ok(_) => info!(
+                "MPEGTSSRT Input {}: Linked audio PID {} -> {}",
+                self.instance_id,
+                format_pid(pid),
+                name
+            ),
+            Err(e) => {
+                warn!(
+                    "MPEGTSSRT Input {}: Failed to link audio PID {} -> {}: {:?}",
+                    self.instance_id,
+                    format_pid(pid),
+                    name,
+                    e
+                );
+                tee.release_request_pad(&src);
+            }
+        }
+    }
+}
+
+/// Add `tee -> decodebin -> tee` beside `demux` for one stream, `tee` being
+/// the stream's own.
+fn attach_decoder(
+    instance_id: &str,
+    demux: &gst::Element,
+    tee: &gst::Element,
+    id: u64,
+) -> Result<Decoder, String> {
+    let bin = demux
+        .parent()
+        .and_then(|p| p.downcast::<gst::Bin>().ok())
+        .ok_or("demuxer has no parent bin")?;
+    let decodebin = gst::ElementFactory::make("decodebin")
+        .name(format!("{}:audio_decodebin_{}", instance_id, id))
+        // Joining a running pipeline must not take it out of PLAYING.
+        .property("async-handling", true)
+        .build()
+        .map_err(|e| format!("decodebin: {}", e))?;
+    let decoded = gst::ElementFactory::make("tee")
+        .name(format!("{}:audio_raw_tee_{}", instance_id, id))
+        .property("allow-not-linked", true)
+        .build()
+        .map_err(|e| format!("tee: {}", e))?;
+    let decoded_sink = decoded.static_pad("sink").ok_or("tee has no sink pad")?;
+    let decodebin_sink = decodebin
+        .static_pad("sink")
+        .ok_or("decodebin has no sink pad")?;
+
+    let decoded_sink = decoded_sink.downgrade();
+    let label = instance_id.to_string();
+    decodebin.connect_pad_added(move |_, pad| {
+        let Some(sink) = decoded_sink.upgrade() else {
+            return;
+        };
+        if sink.is_linked() {
+            return;
+        }
+        if let Err(e) = pad.link(&sink) {
+            error!(
+                "MPEGTSSRT Input {}: Failed to link decoded audio pad {}: {:?}",
+                label,
+                pad.name(),
+                e
+            );
+        }
+    });
+
+    bin.add_many([&decodebin, &decoded])
+        .map_err(|e| format!("add decoder: {}", e))?;
+    let linked = decoded
+        .sync_state_with_parent()
+        .and_then(|_| decodebin.sync_state_with_parent())
+        .map_err(|e| format!("sync decoder: {}", e))
+        .and_then(|_| {
+            tee.request_pad_simple("src_%u")
+                .ok_or("tee gave no pad".to_string())
+        })
+        .and_then(|src| {
+            src.link(&decodebin_sink).map_err(|e| {
+                tee.release_request_pad(&src);
+                format!("link tee -> decodebin: {:?}", e)
+            })
+        });
+    if let Err(e) = linked {
+        for element in [&decodebin, &decoded] {
+            let _ = element.set_state(gst::State::Null);
+            let _ = bin.remove(element);
+        }
+        return Err(e);
+    }
+    Ok(Decoder {
+        decodebin: decodebin.downgrade(),
+        tee: decoded.downgrade(),
+    })
+}
+
+/// Unlink and release every source pad of `tee`.
+fn release_src_pads(tee: &gst::Element) {
+    for src in tee.src_pads() {
+        if let Some(peer) = src.peer() {
+            let _ = src.unlink(&peer);
+        }
+        tee.release_request_pad(&src);
     }
 }
 

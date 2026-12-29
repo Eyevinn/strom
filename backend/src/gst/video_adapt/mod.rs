@@ -24,9 +24,13 @@
 //! | [`Consumer::Exactly`] | as above, in a pixel format the download does not take | [`Refusal::NotDownloadable`] |
 //! | [`Consumer::Exactly`] | raw video in any other memory the consumer's caps leave out | [`Refusal::UnsupportedMemory`] |
 //! | [`Consumer::Exactly`] | anything but raw video, which the consumer's caps leave out | [`Refusal::NotRawVideo`] |
+//! | [`Consumer::Exactly`] or [`Consumer::ExactlySubsampled`] | raw video in GL memory only, consumer takes VA memory and no GL memory, [`GL_TO_VA_ENV`] on, GStreamer 1.24 or later, `glshader` takes it and `vapostproc` bridges DMABuf to the consumer's VA memory | [`Adapter::GlToVa`] in place of what the other rows give |
+//! | [`Consumer::ExactlySubsampled`] | 8-bit RGB in GL memory only, even width and height, which [`Consumer::Exactly`] would download, GStreamer 1.24 or later | [`Adapter::GlToNv12`], [`Adapter::GlDownload`], [`Adapter::SystemMemoryPin`] |
+//! | [`Consumer::ExactlySubsampled`] | anything else | as [`Consumer::Exactly`] |
 //! | [`Consumer::SystemMemory`] | raw video in system memory | none |
 //! | [`Consumer::SystemMemory`] | raw video in GL memory only | [`Adapter::GlDownload`] |
 //! | [`Consumer::SystemMemory`] | raw video in CUDA, D3D12 or D3D11 memory only | [`Adapter::CudaDownload`], [`Adapter::D3d12Download`] or [`Adapter::D3d11Download`] |
+//! | [`Consumer::SystemMemory`] | raw video in DMABuf only, which `glupload` takes | [`Adapter::GlUpload`], [`Adapter::GlDownload`], [`Adapter::SystemMemoryPin`] |
 //! | [`Consumer::SystemMemory`] | raw video in any other memory | [`Refusal::UnsupportedMemory`] |
 //! | [`Consumer::SystemMemory`] | encoded video, audio, anything but raw video | [`Refusal::NotRawVideo`] |
 //! | [`Consumer::OtherPipeline`] | raw video in GL memory only | [`Adapter::GlDownload`], [`Adapter::SystemMemoryPin`] |
@@ -38,6 +42,7 @@
 //! | [`Consumer::ScaleConvert`] | as above, but the output does not take that memory | the GPU scaler, its download, [`Adapter::SystemMemoryPin`], [`Adapter::VideoConvert`]: the smaller frame crosses the bus |
 //! | [`Consumer::ScaleConvert`] | raw video in GPU memory whose scaler is missing or does not take the pixel format | its download, [`Adapter::SystemMemoryPin`], [`Adapter::VideoScale`], [`Adapter::VideoConvert`] |
 //! | [`Consumer::ScaleConvert`] | as above, in a pixel format the download does not take | [`Refusal::NotDownloadable`] |
+//! | [`Consumer::ScaleConvert`] | raw video in DMABuf, which `glupload` takes | [`Adapter::GlUpload`], then what GL memory gets |
 //! | [`Consumer::ScaleConvert`] | raw video in any other memory | [`Refusal::UnsupportedMemory`] |
 //! | [`Consumer::ScaleConvert`] | encoded video, audio, anything but raw video | [`Refusal::NotRawVideo`] |
 //!
@@ -48,16 +53,25 @@
 //! [`Consumer::Exactly`] the same goes for `gldownload`.
 //!
 //! Encoded video, audio, `ANY` and `EMPTY` need nothing for the other
-//! consumers, and `ANY` and `EMPTY` need nothing for any consumer. For
-//! [`Consumer::Accepts`], CUDA, NVMM, VA and DMABuf memory are never
+//! consumers, and `ANY` and `EMPTY` need nothing for any consumer.
+//!
+//! DMABuf that `glupload`'s sink template does not take (`format=DMA_DRM`
+//! before GStreamer 1.24) is [`Refusal::UnsupportedMemory`], and a missing
+//! `glupload` is [`Refusal::MissingFactory`].
+//!
+//! For [`Consumer::Accepts`], CUDA, NVMM, VA and DMABuf memory are never
 //! downloaded: the consumers that advertise those really do take them. D3D
 //! memory is downloaded only when the consumer's caps leave it out, as
 //! WHEP Output's corrected caps do.
 
 use gstreamer as gst;
+use gstreamer_video as gst_video;
 
 mod adapter;
 pub use adapter::*;
+mod gl_to_va;
+use gl_to_va::VaBridge;
+pub use gl_to_va::*;
 
 #[cfg(test)]
 mod tests;
@@ -90,6 +104,16 @@ pub enum Consumer<'a> {
     /// type: WHEP Output's corrected caps leave out the GPU memory its sink
     /// takes, so they cannot be read this way.
     Exactly(&'a gst::CapsRef),
+    /// [`Consumer::Exactly`] for a consumer whose output is 8-bit 4:2:0
+    /// whatever arrives, such as an encoder on its default profile. 8-bit RGB
+    /// in GL memory is made NV12 on the GPU before its download: the chroma is
+    /// subsampled either way, and 1.5 bytes per pixel cross the bus instead
+    /// of 4.
+    ///
+    /// The RGBA download can also be far slower per byte: on Mesa's Intel
+    /// driver (Battlemage) a mixer feeding three encoders ran at half its
+    /// frame rate (#1718, docs/UPSTREAM_NOTES.md).
+    ExactlySubsampled(&'a gst::CapsRef),
     /// A consumer that reads frames on the CPU and takes raw video in system
     /// memory only, with no scaling of its own (WHEP Output's bridge, for
     /// its CPU path). The producer caps are the negotiated caps.
@@ -163,16 +187,38 @@ pub fn decide(
     consumer: Consumer<'_>,
     available: impl Fn(&str) -> bool,
 ) -> Result<Vec<Adapter>, Refusal> {
-    decide_with(producer, consumer, available, &|adapter| {
-        adapter.sink_template().cloned()
-    })
+    decide_with_gl_to_va(
+        producer,
+        consumer,
+        available,
+        &|adapter| adapter.sink_template().cloned(),
+        &VaBridge::from_process(),
+    )
+}
+
+/// [`decide_with`], with [`Adapter::GlToVa`] put in place of its answer where
+/// `bridge` picks it.
+fn decide_with_gl_to_va(
+    producer: &gst::CapsRef,
+    consumer: Consumer<'_>,
+    available: impl Fn(&str) -> bool,
+    templates: SinkTemplates<'_>,
+    bridge: &VaBridge,
+) -> Result<Vec<Adapter>, Refusal> {
+    if let Consumer::Exactly(takes) | Consumer::ExactlySubsampled(takes) = consumer {
+        if bridge.picks(producer, takes, &available, templates) {
+            return Ok(vec![Adapter::GlToVa]);
+        }
+    }
+    decide_with(producer, consumer, available, templates)
 }
 
 /// What an adapter's first element takes, in the adapter's own memory for a
 /// scaler: [`Adapter::sink_template`], or a stand-in in tests.
 type SinkTemplates<'a> = &'a dyn Fn(Adapter) -> Option<gst::Caps>;
 
-/// [`decide`], with the adapters' sink templates from `templates`.
+/// [`decide`] without the GL to VA bridge, with the adapters' sink templates
+/// from `templates`.
 fn decide_with(
     producer: &gst::CapsRef,
     consumer: Consumer<'_>,
@@ -209,35 +255,25 @@ fn decide_with(
                 _ => Ok(Vec::new()),
             }
         }
-        Consumer::Exactly(takes) => {
-            if producer.is_any()
-                || producer.is_empty()
-                || takes.is_any()
-                || takes.can_intersect(producer)
+        Consumer::Exactly(takes) => exactly(producer, takes, available, templates),
+        Consumer::ExactlySubsampled(takes) => {
+            let mut adapters = exactly(producer, takes, &available, templates)?;
+            let (major, minor, _, _) = gst::version();
+            if adapters.first() == Some(&Adapter::GlDownload)
+                && gl_rgb_to_yuv_is_correct(major, minor)
+                && is_even_8bit_rgb(producer)
+                && available(Adapter::GlToNv12.factory())
+                && templates(Adapter::GlToNv12).is_some_and(|sink| producer.can_intersect(&sink))
             {
-                return Ok(Vec::new());
+                adapters.insert(0, Adapter::GlToNv12);
             }
-            if let Some(media) = offers_no_raw_video(producer) {
-                return Err(Refusal::NotRawVideo { media });
-            }
-            let download = if offers_only(producer, GL_MEMORY_FEATURE) {
-                Some(Adapter::GlDownload)
-            } else {
-                device_download(producer)
-            };
-            match download {
-                // A download produces system memory, so it helps only a
-                // consumer that takes that.
-                Some(download) if accepts_system_memory_raw_video(takes) => {
-                    pinned_download(download, producer, available, templates)
-                }
-                _ => match unreadable_memory(producer) {
-                    Some(feature) => Err(Refusal::UnsupportedMemory { feature }),
-                    // System memory the consumer does not take: a pixel
-                    // format, which a download does not change.
-                    None => Ok(Vec::new()),
-                },
-            }
+            Ok(adapters)
+        }
+        Consumer::ScaleConvert(output) if is_dmabuf_video(producer) => {
+            let uploaded = dmabuf_upload(producer, &available, templates)?;
+            let mut adapters = vec![Adapter::GlUpload];
+            adapters.extend(scale_convert(&uploaded, output, available, templates)?);
+            Ok(adapters)
         }
         Consumer::ScaleConvert(output) => scale_convert(producer, output, available, templates),
         Consumer::SystemMemory => {
@@ -246,6 +282,17 @@ fn decide_with(
             }
             if let Some(download) = device_download(producer) {
                 return require(download, available);
+            }
+            if offers_only(producer, DMABUF_MEMORY_FEATURE) {
+                let uploaded = dmabuf_upload(producer, &available, templates)?;
+                let mut adapters = vec![Adapter::GlUpload];
+                adapters.extend(pinned_download(
+                    Adapter::GlDownload,
+                    &uploaded,
+                    available,
+                    templates,
+                )?);
+                return Ok(adapters);
             }
             if let Some(media) = offers_no_raw_video(producer) {
                 return Err(Refusal::NotRawVideo { media });
@@ -262,6 +309,57 @@ fn decide_with(
         }
         Consumer::OtherPipeline => Ok(Vec::new()),
     }
+}
+
+/// [`decide_with`] for [`Consumer::Exactly`].
+fn exactly(
+    producer: &gst::CapsRef,
+    takes: &gst::CapsRef,
+    available: impl Fn(&str) -> bool,
+    templates: SinkTemplates<'_>,
+) -> Result<Vec<Adapter>, Refusal> {
+    if producer.is_any() || producer.is_empty() || takes.is_any() || takes.can_intersect(producer) {
+        return Ok(Vec::new());
+    }
+    if let Some(media) = offers_no_raw_video(producer) {
+        return Err(Refusal::NotRawVideo { media });
+    }
+    let download = if offers_only(producer, GL_MEMORY_FEATURE) {
+        Some(Adapter::GlDownload)
+    } else {
+        device_download(producer)
+    };
+    match download {
+        // A download produces system memory, so it helps only a consumer that
+        // takes that.
+        Some(download) if accepts_system_memory_raw_video(takes) => {
+            pinned_download(download, producer, available, templates)
+        }
+        _ => match unreadable_memory(producer) {
+            Some(feature) => Err(Refusal::UnsupportedMemory { feature }),
+            // System memory the consumer does not take: a pixel format, which
+            // a download does not change.
+            None => Ok(Vec::new()),
+        },
+    }
+}
+
+/// True for raw video caps in one 8-bit RGB format, with or without alpha,
+/// whose width and height are even.
+fn is_even_8bit_rgb(caps: &gst::CapsRef) -> bool {
+    let Some(structure) = caps.structure(0) else {
+        return false;
+    };
+    let even = |field| structure.get::<i32>(field).is_ok_and(|size| size % 2 == 0);
+    let Some(format) = structure
+        .get::<&str>("format")
+        .ok()
+        .and_then(|f| f.parse::<gst_video::VideoFormat>().ok())
+    else {
+        return false;
+    };
+    let info = gst_video::VideoFormatInfo::from_format(format);
+    info.is_rgb() && info.depth().iter().all(|bits| *bits == 8) && even("width") && even("height")
 }
 
 /// Scale and convert `producer` where it is, for an output that takes
@@ -319,6 +417,34 @@ fn scale_convert(
         Adapter::SystemMemoryPin,
         Adapter::VideoConvert,
     ])
+}
+
+/// True when the first structure of `caps` is raw video in DMABuf.
+fn is_dmabuf_video(caps: &gst::CapsRef) -> bool {
+    caps.structure(0)
+        .is_some_and(|structure| structure.name() == "video/x-raw")
+        && caps
+            .features(0)
+            .is_some_and(|features| features.contains(DMABUF_MEMORY_FEATURE))
+}
+
+/// The GL memory caps `glupload` makes of DMABuf `producer`, when it is
+/// installed and its sink template takes them. The template is the GStreamer
+/// version gate: `format=DMA_DRM` is taken from 1.24.
+fn dmabuf_upload(
+    producer: &gst::CapsRef,
+    available: impl Fn(&str) -> bool,
+    templates: SinkTemplates<'_>,
+) -> Result<gst::Caps, Refusal> {
+    require(Adapter::GlUpload, available)?;
+    if !templates(Adapter::GlUpload).is_some_and(|sink| producer.can_intersect(&sink)) {
+        return Err(Refusal::UnsupportedMemory {
+            feature: DMABUF_MEMORY_FEATURE.to_string(),
+        });
+    }
+    Ok(gst::Caps::builder("video/x-raw")
+        .features([GL_MEMORY_FEATURE])
+        .build())
 }
 
 /// `download`, pinned to system memory, when its element is installed and

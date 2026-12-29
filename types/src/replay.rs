@@ -34,8 +34,212 @@ pub const REPLAY_FEATURES: &[&str] = &[
     "audio",
     "audio_levels",
     "audio_tracks",
+    "audio_out_tracks",
     "still",
+    "clip_source",
+    "clip_audio_tracks",
+    "audio_transitions",
+    "video_transitions",
 ];
+
+/// Longest audio transition, fade-in or fade-out, ms.
+pub const MAX_TRANSITION_MS: i64 = 2_000;
+
+/// Furthest a transition's offset moves it, ms, either way.
+pub const MAX_TRANSITION_OFFSET_MS: i64 = 2_000;
+
+/// How the audio goes from one clip to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayTransitionType {
+    /// The outgoing clip stops and the incoming one starts at once (with a
+    /// 5 ms fade, so it does not click). Duration and alignment are not used.
+    Cut,
+    /// Both fade over the whole duration.
+    Mix,
+    /// The outgoing clip stops at the start; the incoming one fades in over
+    /// the duration.
+    FadeIn,
+    /// The outgoing clip fades out over the duration; the incoming one starts
+    /// at the end.
+    FadeOut,
+    /// The outgoing clip fades to silence in the first half, the incoming one
+    /// fades in during the second.
+    VFade,
+}
+
+/// Where a transition sits relative to the clip boundary (the moment the
+/// picture changes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayTransitionAlignment {
+    /// Half before the boundary, half after.
+    #[default]
+    Centred,
+    /// Starts at the boundary.
+    Start,
+    /// Ends at the boundary.
+    End,
+}
+
+/// The gain curve of a `mix`; the other types fade linearly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayTransitionCurve {
+    /// Cosine and sine: the power of two unrelated signals stays constant.
+    #[default]
+    EqualPower,
+    /// The two gains add to one.
+    Linear,
+}
+
+/// The audio transition into a clip from the one before it. Durations and
+/// offsets are in output (playback) time, whatever the clips' speeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ReplayTransition {
+    #[serde(rename = "type")]
+    pub kind: ReplayTransitionType,
+    /// 0 .. 2000 ms; 0 (the default) is a cut.
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub alignment: ReplayTransitionAlignment,
+    /// -2000 .. 2000 ms: moves the transition earlier (negative) or later.
+    #[serde(default)]
+    pub offset_ms: i64,
+    #[serde(default)]
+    pub curve: ReplayTransitionCurve,
+}
+
+impl ReplayTransition {
+    /// Whether the values are within their limits; else why not.
+    pub fn validate(&self) -> Result<(), String> {
+        check_transition_ms("transition duration_ms", self.duration_ms)?;
+        if !(-MAX_TRANSITION_OFFSET_MS..=MAX_TRANSITION_OFFSET_MS).contains(&self.offset_ms) {
+            return Err(format!(
+                "transition offset_ms {} is not in -{}..{}",
+                self.offset_ms, MAX_TRANSITION_OFFSET_MS, MAX_TRANSITION_OFFSET_MS
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The limit of a duration: a transition's, a fade-in's or a fade-out's.
+pub fn check_transition_ms(name: &str, ms: i64) -> Result<(), String> {
+    if (0..=MAX_TRANSITION_MS).contains(&ms) {
+        Ok(())
+    } else {
+        Err(format!("{name} {ms} is not in 0..{MAX_TRANSITION_MS}"))
+    }
+}
+
+/// How the picture goes from one clip to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayVideoTransitionType {
+    /// The picture changes at the clip boundary.
+    Cut,
+    /// The incoming picture becomes visible over the whole duration.
+    Mix,
+    /// The incoming picture is revealed behind a moving edge.
+    Wipe,
+    /// The outgoing clip stops at the start; the incoming one fades in from
+    /// the colour.
+    FadeIn,
+    /// The outgoing clip fades to the colour; the incoming one is shown from
+    /// the end.
+    FadeOut,
+    /// To the colour in the first half, from it in the second.
+    VFade,
+}
+
+/// How a video transition changes over its frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayVideoTransitionCurve {
+    /// The same change in every frame.
+    #[default]
+    Linear,
+}
+
+/// The way the edge of a wipe moves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayWipeDirection {
+    #[default]
+    LeftToRight,
+    RightToLeft,
+}
+
+/// The video transition into a clip from the one before it. The duration is
+/// in output (playback) time, whatever the clips' speeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ReplayVideoTransition {
+    #[serde(rename = "type")]
+    pub kind: ReplayVideoTransitionType,
+    /// 0 .. 2000 ms, rounded to whole output frames; 0 (the default) is a cut.
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub alignment: ReplayTransitionAlignment,
+    #[serde(default)]
+    pub curve: ReplayVideoTransitionCurve,
+    /// `#RRGGBB` for `fade_in`, `fade_out` and `v_fade`; default black.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// For `wipe`.
+    #[serde(default)]
+    pub direction: ReplayWipeDirection,
+}
+
+impl ReplayVideoTransition {
+    /// Whether the values are within their limits; else why not.
+    pub fn validate(&self) -> Result<(), String> {
+        check_transition_ms("video_transition duration_ms", self.duration_ms)?;
+        check_color("video_transition color", self.color.as_deref())
+    }
+}
+
+/// A video fade from or to a colour, at the start or the end of a clip list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ReplayVideoFade {
+    /// 0 .. 2000 ms of output time, rounded to whole output frames.
+    pub duration_ms: i64,
+    /// `#RRGGBB`; default black.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+impl ReplayVideoFade {
+    /// Whether the values are within their limits; else why not. `name` is
+    /// the field the fade was given in.
+    pub fn validate(&self, name: &str) -> Result<(), String> {
+        check_transition_ms(&format!("{name} duration_ms"), self.duration_ms)?;
+        check_color(&format!("{name} color"), self.color.as_deref())
+    }
+}
+
+fn check_color(name: &str, color: Option<&str>) -> Result<(), String> {
+    match color {
+        Some(c) if crate::effects::parse_hex_rgb(c).is_none() => {
+            Err(format!("{name} '{c}' is not #RRGGBB"))
+        }
+        _ => Ok(()),
+    }
+}
 
 /// Largest time offset of a source (or a player), ms: 24 h either way.
 pub const MAX_SOURCE_OFFSET_MS: i64 = 86_400_000;
@@ -251,6 +455,29 @@ pub enum ReplayCommand {
         /// The angle that switches; may be left out when the group has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block: Option<String>,
+        /// The audio tracks that are heard while this clip is held, as on
+        /// the `audio` command, used instead of that command's choice.
+        /// Absent means the group's choice; `[]` means silence. An index of
+        /// 8 or more is refused (`out_of_range`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_tracks: Option<Vec<u32>>,
+        /// Fade the audio in over this long from `in`, 0 .. 2000 ms of
+        /// output time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fade_in_ms: Option<i64>,
+        /// Fade the audio out, ending at `out`, 0 .. 2000 ms of output time.
+        /// Used only when no clip is queued behind this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fade_out_ms: Option<i64>,
+        /// Fade the picture in from a colour, from `in`. A cued clip that
+        /// waits shows its first picture; the fade starts on play.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video_fade_in: Option<ReplayVideoFade>,
+        /// Fade the picture out to a colour, ending at `out`; the colour is
+        /// held while the clip is held at its out. Used only when no clip is
+        /// queued behind this one, and not with `end_action: loop`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video_fade_out: Option<ReplayVideoFade>,
     },
     /// Switch angle `block` to another source in the same store, without a
     /// rebuild. The angle holds its last picture until the new source has
@@ -289,6 +516,27 @@ pub enum ReplayCommand {
         /// Empty the queue before this clip is added.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replace: Option<bool>,
+        /// The audio tracks that are heard from the start of this clip, as
+        /// on the `audio` command, used instead of that command's choice.
+        /// Absent means the group's choice; `[]` means silence. An index of
+        /// 8 or more is refused (`out_of_range`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_tracks: Option<Vec<u32>>,
+        /// The audio transition into this clip from the one before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition: Option<ReplayTransition>,
+        /// Fade the audio out, ending at `out`, 0 .. 2000 ms of output time.
+        /// Used only when no clip is queued behind this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fade_out_ms: Option<i64>,
+        /// The video transition into this clip from the one before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video_transition: Option<ReplayVideoTransition>,
+        /// Fade the picture out to a colour, ending at `out`; the colour is
+        /// held while the clip is held at its out. Used only when no clip is
+        /// queued behind this one, and not with `end_action: loop`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video_fade_out: Option<ReplayVideoFade>,
     },
     /// Empty the queue. The clip playing goes on to its out point.
     ClearQueue {},
@@ -561,6 +809,19 @@ pub struct ReplayAngleState {
     /// The hole of the recording the last tick's time was in.
     pub in_gap: Option<ReplaySpan>,
     pub gaps: Vec<ReplaySpan>,
+    /// Offline export: the segments that gave fewer frames than their
+    /// timerange, where a picture was held (at most 64).
+    #[serde(default)]
+    pub held_frames: Vec<ReplayHeldFrames>,
+}
+
+/// Output frames an export held for one short segment: the group time of the
+/// first of them, and their number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReplayHeldFrames {
+    pub at: ReplayInstant,
+    pub frames: u64,
 }
 
 /// The level of one player's audio, per channel `[left, right]`, in dBFS
@@ -1024,6 +1285,23 @@ mod tests {
     }
 
     #[test]
+    fn audio_tracks_on_cue_and_cue_next_is_optional_and_additive() {
+        for cmd in ["cue", "cue_next"] {
+            let without = json!({"cmd": cmd, "in": {"t": "1"}, "out": {"t": "2"}});
+            let c: ReplayCommand = serde_json::from_value(without.clone()).unwrap();
+            let wire = serde_json::to_value(&c).unwrap();
+            assert!(wire.get("audio_tracks").is_none(), "{}", wire);
+            let mut with = without;
+            with["audio_tracks"] = json!([1, 3]);
+            let c: ReplayCommand = serde_json::from_value(with).unwrap();
+            assert_eq!(
+                serde_json::to_value(&c).unwrap()["audio_tracks"],
+                json!([1, 3])
+            );
+        }
+    }
+
+    #[test]
     fn audio_tracks_is_optional_and_additive() {
         // Absent stays absent on the wire (older clients see no new field).
         let c: ReplayCommand =
@@ -1046,7 +1324,10 @@ mod tests {
         )
         .is_err());
         assert!(REPLAY_FEATURES.contains(&"audio_tracks"));
+        assert!(REPLAY_FEATURES.contains(&"audio_out_tracks"));
         assert!(REPLAY_FEATURES.contains(&"still"));
+        assert!(REPLAY_FEATURES.contains(&"clip_source"));
+        assert!(REPLAY_FEATURES.contains(&"clip_audio_tracks"));
     }
 
     #[test]

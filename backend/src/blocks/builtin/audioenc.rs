@@ -4,8 +4,13 @@
 //!
 //! The rate capsfilter pins sample rate and channels when configured, the parser gives
 //! downstream muxers framed data, and the final capsfilter pins the output codec.
+//!
+//! An AAC encoder puts priming samples in front of the audio and timestamps them as
+//! the input, so decoded sound is late by the encoder delay. MPEG-TS has no edit
+//! list to say so, so the block shifts its output earlier by the delay (#1701).
 
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
+use crate::gst::aac_delay::encoder_delay_offset_ns;
 use crate::gst::pipeline::properties::set_property_checked;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -22,6 +27,9 @@ const DEFAULT_BITRATE_KBPS: u64 = 128;
 /// Default output sample rate. WebRTC ingest is 48 kHz and Opus accepts only a fixed
 /// set of rates, so 48000 keeps every codec negotiable.
 const DEFAULT_SAMPLE_RATE: &str = "48000";
+
+/// Rate the encoder delay is timed at when the sample rate follows the source.
+const ASSUMED_SOURCE_RATE: i32 = 48_000;
 
 /// Sample rates Opus can encode. Anything else has to be resampled first.
 const OPUS_SAMPLE_RATES: [i32; 5] = [8000, 12000, 16000, 24000, 48000];
@@ -112,6 +120,24 @@ impl BlockBuilder for AudioEncBuilder {
             .property("caps", &caps)
             .build()
             .map_err(|e| BlockBuildError::ElementCreation(format!("capsfilter: {}", e)))?;
+
+        // A pad offset, set before any data flows, so no sticky event is resent
+        // and no probe is needed. It moves the running time of the output, which
+        // is what muxers and the TAMS segmenter write.
+        // `avenc_aac` is left alone here: it has rank NONE, so it is not picked
+        // by default, and it can mark its priming with an `AudioClippingMeta`
+        // that some consumers already act on.
+        let offset_ns = if encoder_name == "avenc_aac" {
+            0
+        } else {
+            encoder_delay_offset_ns(&encoder_name, sample_rate.unwrap_or(ASSUMED_SOURCE_RATE))
+        };
+        if offset_ns != 0 {
+            let src_pad = capsfilter.static_pad("src").ok_or_else(|| {
+                BlockBuildError::ElementCreation("capsfilter has no src pad".to_string())
+            })?;
+            src_pad.set_offset(offset_ns);
+        }
 
         info!(
             "AudioEncoder block created (chain: audioconvert -> audioresample -> capsfilter -> {} -> {} -> capsfilter [{}])",

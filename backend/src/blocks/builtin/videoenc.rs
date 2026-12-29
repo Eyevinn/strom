@@ -18,7 +18,8 @@
 //!
 //! The block creates a chain: input -> videoconvert -> [rawcaps] -> encoder -> [parser] -> capsfilter
 //! - input: `identity` whose sink pad adapts the memory that arrives to what the
-//!   encoder takes, from the negotiated caps (see `gst::download_front`)
+//!   encoder takes, from the negotiated caps (see `gst::download_front`). With an
+//!   8-bit 4:2:0 profile, RGB in GL memory is made NV12 before it is downloaded
 //! - videoconvert: Ensures compatible pixel format for the encoder. Plain
 //!   `videoconvert`, never `autovideoconvert`: it passes GPU memory the encoder
 //!   takes straight through, and converts system memory on the CPU
@@ -159,7 +160,14 @@ impl BlockBuilder for VideoEncBuilder {
 
         // What arrives depends on the producer, often a decoder `decodebin`
         // picks at runtime, so the memory is adapted from the negotiated caps.
-        let front = download_front::convert_front(
+        // With an 8-bit 4:2:0 output, RGB from the GPU may be subsampled
+        // before it is downloaded.
+        let convert_front = if encodes_8bit_420(profile) {
+            download_front::convert_front_subsampled
+        } else {
+            download_front::convert_front
+        };
+        let front = convert_front(
             &input_id,
             &convert_id,
             &format!("Video Encoder ({})", encoder_name),
@@ -758,11 +766,7 @@ fn set_encoder_properties(
         // - vbv-buffer-size (kbits): one VBV window of target bitrate,
         //   bounding how large any single frame can get
         let limits = BurstLimits::for_bitrate_kbps(bitrate);
-        if encoder.has_property("max-bitrate") {
-            let max_bitrate =
-                clamp_to_property_range(encoder, "max-bitrate", limits.peak_bits_per_sec / 1000);
-            set_encoder_property(encoder, "max-bitrate", &max_bitrate.to_string())?;
-        }
+        set_peak_bitrate_cap(encoder, limits)?;
         if encoder.has_property("vbv-buffer-size") {
             let vbv_size =
                 clamp_to_property_range(encoder, "vbv-buffer-size", limits.vbv_bits / 1000);
@@ -789,21 +793,27 @@ fn set_encoder_properties(
         // QSV: target-usage for quality/speed tradeoff (1=best quality, 7=fastest)
         let target_usage = map_quality_preset_qsv(quality_preset);
         set_encoder_property(encoder, "target-usage", &target_usage.to_string())?;
+        // QSV: without low-latency the encoder holds several frames. Driven
+        // by the tune, like VideoToolbox `realtime`, not by the quality preset.
+        if let Some(low_latency) = qsv_low_latency(tune, |name| encoder.has_property(name)) {
+            let value = if low_latency { "true" } else { "false" };
+            set_encoder_property(encoder, "low-latency", value)?;
+        }
+        // QSV: `max-bitrate` is 0 unless set, which leaves VBR peaks
+        // uncapped (#1902). Same peak as NVENC.
+        set_peak_bitrate_cap(encoder, BurstLimits::for_bitrate_kbps(bitrate))?;
+        set_listed_rate_control(encoder, encoder_name, rate_control)?;
     } else if encoder_name.starts_with("va") {
         // VA-API: bitrate in kbps. The keyframe interval goes to `key-int-max`
         // below, as for every encoder that names it so.
         set_encoder_property(encoder, "bitrate", &bitrate_str)?;
-        // `rate-control` lists only the modes the driver supports, so its
-        // values differ between GPUs.
-        let rc_nick = va_rate_control_nick(rate_control);
-        if enum_property_has_nick(encoder, "rate-control", rc_nick) {
-            set_encoder_property(encoder, "rate-control", rc_nick)?;
-        } else {
-            warn!(
-                "{} does not offer rate-control={}; the driver's default is used",
-                encoder_name, rc_nick
-            );
+        // VA-API: the same 1-7 `target-usage` scale as QSV (#1903). Not every
+        // va encoder has it.
+        if encoder.has_property("target-usage") {
+            let target_usage = map_quality_preset_qsv(quality_preset);
+            set_encoder_property(encoder, "target-usage", &target_usage.to_string())?;
         }
+        set_listed_rate_control(encoder, encoder_name, rate_control)?;
     } else if encoder_name.starts_with("amf") {
         // AMD AMF: bitrate in kbps
         set_encoder_property(encoder, "bitrate", &bitrate_str)?;
@@ -1049,7 +1059,29 @@ fn vpx_end_usage(rate_control: RateControl) -> &'static str {
     }
 }
 
-/// VA-API `rate-control` value for the block's rate control.
+/// Set `rate-control` on a VA-API or QSV encoder, if the element lists the
+/// mode. The va elements list only the modes the driver supports, so the values
+/// differ between GPUs. A mode that is not listed leaves the element at its
+/// default, with a warning.
+fn set_listed_rate_control(
+    encoder: &gst::Element,
+    encoder_name: &str,
+    rate_control: RateControl,
+) -> Result<(), BlockBuildError> {
+    let rc_nick = va_rate_control_nick(rate_control);
+    if enum_property_has_nick(encoder, "rate-control", rc_nick) {
+        set_encoder_property(encoder, "rate-control", rc_nick)?;
+    } else {
+        warn!(
+            "{} does not offer rate-control={}; the element's default is used",
+            encoder_name, rc_nick
+        );
+    }
+    Ok(())
+}
+
+/// `rate-control` value for the block's rate control. The va and qsv elements
+/// name these modes alike.
 fn va_rate_control_nick(rate_control: RateControl) -> &'static str {
     match rate_control {
         RateControl::CBR => "cbr",
@@ -1132,6 +1164,21 @@ impl BurstLimits {
     }
 }
 
+/// Write the VBR peak of `limits` to `max-bitrate` (kbit/s), where the element
+/// has that property. The peak is derived from `bitrate`, so it is clamped to
+/// the property's range rather than refused.
+fn set_peak_bitrate_cap(
+    encoder: &gst::Element,
+    limits: BurstLimits,
+) -> Result<(), BlockBuildError> {
+    if encoder.has_property("max-bitrate") {
+        let max_bitrate =
+            clamp_to_property_range(encoder, "max-bitrate", limits.peak_bits_per_sec / 1000);
+        set_encoder_property(encoder, "max-bitrate", &max_bitrate.to_string())?;
+    }
+    Ok(())
+}
+
 /// The encoded media type `codec` produces, as it appears in an encoder's
 /// source pad template.
 fn codec_media_type(codec: Codec) -> &'static str {
@@ -1158,6 +1205,12 @@ fn keyframe_interval_property(has_property: impl Fn(&str) -> bool) -> Option<&'s
     ]
     .into_iter()
     .find(|name| has_property(name))
+}
+
+/// The value for a QSV encoder's `low-latency` property, or `None` when the
+/// element has no such property and nothing is to be set.
+fn qsv_low_latency(tune: &str, has_property: impl Fn(&str) -> bool) -> Option<bool> {
+    has_property("low-latency").then(|| tune == "zerolatency")
 }
 
 /// Map quality preset to x264/x265 speed-preset enum nick (string value for enum lookup).
@@ -1310,6 +1363,21 @@ fn pinned_profile(codec: Codec, profile: Profile) -> Option<&'static str> {
         profile
     };
     effective.as_caps_str()
+}
+
+/// True for the profiles whose output is 8-bit 4:2:0: [`Profile::Auto`] and
+/// the 8-bit 4:2:0 ones. False for [`Profile::None`], where the encoder follows
+/// its input, and for the 10-bit, 4:2:2 and 4:4:4 profiles.
+fn encodes_8bit_420(profile: Profile) -> bool {
+    matches!(
+        profile,
+        Profile::Auto
+            | Profile::ConstrainedBaseline
+            | Profile::Baseline
+            | Profile::Main
+            | Profile::High
+            | Profile::MainStillPicture
+    )
 }
 
 /// 8-bit 4:2:0 raw formats: the input that gives VP9 profile 0 and AV1 Main.
@@ -1545,7 +1613,7 @@ fn videoenc_definition() -> BlockDefinition {
             ExposedProperty {
                 name: "tune".to_string(),
                 label: "Tune".to_string(),
-                description: "Optimize encoder for specific use case (x264/x265). Zero latency disables look-ahead for minimal delay; on VP8 it also turns on error resilience, on VideoToolbox real-time mode, and on the software AV1 encoders live settings.".to_string(),
+                description: "Encoder tuning (x264/x265). Zero latency minimizes delay, and sets QSV low-latency, VideoToolbox real-time, live software AV1 and VP8 resilience.".to_string(),
                 property_type: PropertyType::Enum {
                     values: vec![
                         EnumValue { value: "zerolatency".to_string(), label: Some("Zero Latency (streaming/real-time)".to_string()), visible_when: None },

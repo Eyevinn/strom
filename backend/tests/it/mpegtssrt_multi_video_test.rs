@@ -190,7 +190,7 @@ fn output_props() -> HashMap<String, PV> {
             "srt_uri".to_string(),
             PV::String(format!(
                 "srt://127.0.0.1:{}?mode=listener",
-                common::free_udp_port()
+                common::listener_port()
             )),
         ),
     ])
@@ -247,6 +247,7 @@ fn start(flow: &Flow) -> PipelineManager {
 /// names the Video Encoder block. Before the fix the flow ran with no error at
 /// all, because no video link was ever made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn four_raw_video_tracks_fail_the_flow_naming_the_video_encoder() {
     gst::init().expect("gstreamer init");
     if !common::plugins_available(REQUIRED) {
@@ -254,7 +255,7 @@ async fn four_raw_video_tracks_fail_the_flow_naming_the_video_encoder() {
     }
     run_default_main_loop();
     let block_id = "tsout_raw";
-    let flow = sender_flow(block_id, common::free_udp_port(), false);
+    let flow = sender_flow(block_id, common::listener_port(), false);
     let mut manager = common::manager::build(&flow).expect("flow builds");
     let bus = manager.pipeline().bus().expect("pipeline bus");
     let errors_rx = common::bus::watch_errors(&bus);
@@ -299,12 +300,13 @@ async fn four_raw_video_tracks_fail_the_flow_naming_the_video_encoder() {
 /// muxer, and a receiving MPEG-TS/SRT Input decodes frames on all four video
 /// outputs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn four_encoded_video_tracks_reach_the_receiver() {
     gst::init().expect("gstreamer init");
     if !common::plugins_available(REQUIRED) {
         return;
     }
-    let port = common::free_udp_port();
+    let port = common::listener_port();
     let mut sender = start(&sender_flow("tsout_h264", port, true));
     let mut receiver = start(&receiver_flow("tsin_h264", port));
 

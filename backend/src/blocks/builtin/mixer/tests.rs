@@ -10,6 +10,7 @@ use strom_types::block::ExposedProperty;
 use strom_types::mixer::{
     DEFAULT_GATE_HOLD, DEFAULT_GATE_REDUCTION, DEFAULT_INTERNAL_BUS_LATENCY_MS,
     DEFAULT_LIMITER_ATTACK, DEFAULT_LIMITER_LOOKAHEAD, DEFAULT_LIMITER_RELEASE,
+    DEFAULT_LIMITER_THRESHOLD,
 };
 use strom_types::PropertyValue;
 
@@ -377,9 +378,9 @@ fn lv2_elements() -> [gst::Element; 4] {
 #[test]
 fn test_lv2_backend_falls_back_to_identity() {
     init_gst();
-    // Without lsp-plugins-lv2 (as in CI) every LV2 stage must still build, as
-    // a passthrough identity. With the plugins installed, it must be the
-    // plugin and not the fallback.
+    // Without lsp-plugins-lv2 every LV2 stage must still build, as a
+    // passthrough identity. With the plugins installed, as in the Linux CI
+    // image, it must be the plugin and not the fallback.
     for (factory, element) in LV2_FACTORIES.iter().zip(lv2_elements()) {
         let installed = gst::ElementFactory::find(factory).is_some();
         assert_eq!(
@@ -392,7 +393,10 @@ fn test_lv2_backend_falls_back_to_identity() {
 }
 
 #[test]
-#[ignore = "needs lsp-plugins-lv2, which CI does not install"]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "needs lsp-plugins-lv2, which CI installs only on Linux (#1802)"
+)]
 fn test_lv2_backend_elements_take_their_settings() {
     init_gst();
     let [gate, comp, eq, _lim] = lv2_elements();
@@ -718,7 +722,10 @@ fn test_every_live_property_targets_a_built_element() {
     // builder names elements separately. A rename on either side silently
     // breaks live control, so resolve every in-range live property the way
     // update_element_property does: translation first, then the raw name.
-    let m = assemble(&small_mixer_props(&[]));
+    let m = assemble(&small_mixer_props(&[
+        ("ch1_return", PropertyValue::Bool(true)),
+        ("ch2_return", PropertyValue::Bool(true)),
+    ]));
     let def = mixer_definition();
     let mut checked = 0;
     for prop in &def.exposed_properties {
@@ -1394,13 +1401,46 @@ fn test_unfed_channel_does_not_change_reported_latency() {
 ///
 /// `synced` is the output whose consumer syncs to the clock, `free` the one
 /// whose consumer does not; `flow_latency_ms` is the flow's latency.
+///
+/// The run is repeated `repetitions` times, each on a fresh pipeline, and every
+/// repetition has to pass. The Monitor case was quiet on Linux in some runs
+/// and not in others, for a cause that is not known (#1798).
 fn assert_free_bus_keeps_input(
     extra: &[(&str, PropertyValue)],
     synced: &str,
     free: &str,
     flow_latency_ms: u64,
     run: Duration,
+    repetitions: usize,
 ) {
+    let mut failures = Vec::new();
+    for repetition in 1..=repetitions {
+        let label = format!("{repetition}/{repetitions}");
+        let outcome = run_free_bus(extra, synced, free, flow_latency_ms, run, &label);
+        if let Err(failure) = outcome {
+            failures.push(format!("repetition {label}: {failure}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {repetitions} repetitions failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// One run of `assert_free_bus_keeps_input` on a pipeline of its own.
+///
+/// Writes a summary line to stderr, also when it passes, and one line per level
+/// interval of the free bus when any interval was quiet.
+fn run_free_bus(
+    extra: &[(&str, PropertyValue)],
+    synced: &str,
+    free: &str,
+    flow_latency_ms: u64,
+    run: Duration,
+    label: &str,
+) -> Result<(), String> {
     let mut properties = small_mixer_props(&[
         ("ch1_aux1_level", PropertyValue::Float(1.0)),
         // Only channel 1 carries the tone: a timed-out channel then leaves
@@ -1436,6 +1476,14 @@ fn assert_free_bus_keeps_input(
     tap(&m, free, "audio/x-raw", "tap_free");
     m.pipeline
         .set_latency(gst::ClockTime::from_mseconds(flow_latency_ms));
+    let queues: Vec<(&str, &gst::Element)> = m
+        .result
+        .elements
+        .iter()
+        .filter(|(_, e)| type_name(e) == "GstQueue")
+        .map(|(id, e)| (id.trim_start_matches("mx:"), e))
+        .collect();
+    let mut report = Vec::new();
 
     m.pipeline.set_state(gst::State::Playing).unwrap();
     let bus = m.pipeline.bus().unwrap();
@@ -1469,6 +1517,32 @@ fn assert_free_bus_keeps_input(
             .into_iter()
             .fold(f64::NEG_INFINITY, f64::max);
         let audible = peak > -30.0;
+        // Running time of the interval against the pipeline clock, and what
+        // every queue holds (time/buffers) as the message is read.
+        let interval = if onset.is_some() || audible {
+            format!("{checked}")
+        } else {
+            "pre".to_string()
+        };
+        let interval_ms = structure
+            .get::<u64>("running-time")
+            .ok()
+            .map(|t| t / 1_000_000);
+        let clock_ms = m.pipeline.current_running_time().map(|t| t.mseconds());
+        let levels: Vec<String> = queues
+            .iter()
+            .map(|(name, queue)| {
+                let ms = queue.property::<u64>("current-level-time") / 1_000_000;
+                let buffers = queue.property::<u32>("current-level-buffers");
+                format!("{name}={ms}ms/{buffers}")
+            })
+            .collect();
+        report.push(format!(
+            "interval={interval} peak={peak:.1} quiet={} running_ms={interval_ms:?} \
+             clock_ms={clock_ms:?} {}",
+            !audible,
+            levels.join(" ")
+        ));
         if onset.is_none() {
             if !audible {
                 continue;
@@ -1481,19 +1555,38 @@ fn assert_free_bus_keeps_input(
         }
         checked += 1;
     }
-    assert!(
-        onset.is_some(),
-        "{free} never carried the channel's tone while {synced} waited {flow_latency_ms} ms \
-         for a clock-synced consumer"
+    // Written straight to stderr, past libtest's capture, in one piece so that
+    // tests running beside this one do not split it.
+    let mut diag = format!(
+        "DIAG #1798 free={free} synced={synced} flow_latency_ms={flow_latency_ms} \
+         repetition={label}: {quiet} quiet of {checked} intervals"
     );
-    assert!(checked >= 10, "only {checked} level messages from {free}");
+    if onset.is_none() || quiet > 0 {
+        diag.push('\n');
+        diag.push_str(&report.join("\n"));
+    }
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{diag}");
+    }
+    if onset.is_none() {
+        return Err(format!(
+            "{free} never carried the channel's tone while {synced} waited {flow_latency_ms} ms \
+             for a clock-synced consumer"
+        ));
+    }
+    if checked < 10 {
+        return Err(format!("only {checked} level messages from {free}"));
+    }
     // A blocked channel silences nearly every interval; allow a few quiet
     // ones for a scheduling stall on a busy machine.
-    assert!(
-        quiet * 5 < checked,
-        "{free} lost its input in {quiet} of {checked} intervals (at {quiet_at:?}) while \
-         {synced} waited {flow_latency_ms} ms for a clock-synced consumer"
-    );
+    if quiet * 5 >= checked {
+        return Err(format!(
+            "{free} lost its input in {quiet} of {checked} intervals (at {quiet_at:?}) while \
+             {synced} waited {flow_latency_ms} ms for a clock-synced consumer"
+        ));
+    }
+    Ok(())
 }
 
 #[test]
@@ -1504,6 +1597,7 @@ fn test_channel_keeps_feeding_aux_while_main_waits_for_its_consumer() {
         "aux0_out_tee",
         600,
         Duration::from_millis(2500),
+        1,
     );
 }
 
@@ -1515,6 +1609,7 @@ fn test_channel_keeps_feeding_main_while_aux_waits_for_its_consumer() {
         "main_out_tee",
         600,
         Duration::from_millis(2500),
+        1,
     );
 }
 
@@ -1529,24 +1624,26 @@ fn test_channel_keeps_feeding_aux_while_group_waits_for_its_consumer() {
         "aux0_out_tee",
         600,
         Duration::from_millis(2500),
+        1,
     );
 }
 
 #[test]
-#[ignore = "fails on the Linux CI runner (aux silent in ~60% of intervals at 1.5 s and 2.5 s \
-            flow latency, queues in place) but passes on macOS; cause not yet understood"]
 fn test_channel_keeps_feeding_aux_while_monitor_waits_for_its_consumer() {
     // Monitor listens to the solo bus, which takes the channel's PFL and AFL
     // taps. Both taps carry audio whether or not they are switched on (the
     // switch is a volume gate), so this covers the PFL and the AFL send.
     // 2.5 s of flow latency holds the solo bus behind Monitor for longer than
     // the queue between them holds (1 s), so the solo bus itself falls behind.
+    // Repeated because one green run did not show this case to be stable
+    // (#1012); one repetition takes about 7 s.
     assert_free_bus_keeps_input(
         &[("ch1_pfl", PropertyValue::Bool(true))],
         "monitor_out_tee",
         "aux0_out_tee",
         2500,
         Duration::from_millis(4500),
+        25,
     );
 }
 
@@ -1855,4 +1952,166 @@ fn test_translate_stromdsp_properties() {
     let r = translate_property_for_element(&lim, "th", &PropertyValue::Float(0.1));
     assert_eq!(r[0].0, "threshold");
     assert!((float(&r[0].1) + 20.0).abs() < 1e-6);
+}
+
+// ---- Main limiter: after the master fader, on by default (#1023) ----
+
+/// The element a pad of `id` is linked to, without the instance prefix.
+fn main_bus_next(m: &Assembled, id: &str) -> String {
+    let peer = m
+        .element(id)
+        .static_pad("src")
+        .unwrap_or_else(|| panic!("{id} has no src pad"))
+        .peer()
+        .unwrap_or_else(|| panic!("{id} src is not linked"))
+        .parent_element()
+        .expect("peer pad has a parent element");
+    peer.name()
+        .trim_start_matches(&format!("{INSTANCE}:"))
+        .to_string()
+}
+
+#[test]
+fn test_main_bus_limiter_is_after_the_fader_and_before_the_meter() {
+    // Guards #1023: the limiter was linked before main_volume, so a master
+    // fader above unity pushed the output past the ceiling. Reverting the link
+    // order makes main_volume feed main_level and main_eq feed main_limiter.
+    let m = assemble(&small_mixer_props(&[]));
+    let chain = [
+        ("main_comp", "main_eq"),
+        ("main_eq", "main_volume"),
+        ("main_volume", "main_limiter"),
+        ("main_limiter", "main_level"),
+        ("main_level", "main_out_tee"),
+    ];
+    for (from, to) in chain {
+        assert_eq!(main_bus_next(&m, from), to, "{from} should feed {to}");
+    }
+}
+
+#[test]
+fn test_main_limiter_defaults_to_on_at_the_shared_threshold() {
+    // Guards #1023: the builder, the block definition and the GUI default to
+    // an enabled limiter. Reverting the builder default to `false` or the
+    // threshold literal to another value fails here.
+    let def = mixer_definition();
+    assert!(
+        matches!(
+            exposed(&def, "main_limiter_enabled").default_value,
+            Some(PropertyValue::Bool(true))
+        ),
+        "definition default is {:?}",
+        exposed(&def, "main_limiter_enabled").default_value
+    );
+    assert!(
+        matches!(
+            exposed(&def, "main_limiter_threshold").default_value,
+            Some(PropertyValue::Float(t)) if t == DEFAULT_LIMITER_THRESHOLD as f64
+        ),
+        "definition threshold default is {:?}",
+        exposed(&def, "main_limiter_threshold").default_value
+    );
+
+    // Neither property set: the builder's own defaults apply.
+    let m = assemble(&small_mixer_props(&[]));
+    let lim = m.element("main_limiter");
+    assert_eq!(type_name(lim), "StromDspLimiter");
+    assert!(lim.property::<bool>("enabled"), "limiter is off by default");
+    assert_eq!(lim.property::<f32>("threshold"), DEFAULT_LIMITER_THRESHOLD);
+
+    // An explicit choice still wins.
+    let off = assemble(&small_mixer_props(&[(
+        "main_limiter_enabled",
+        PropertyValue::Bool(false),
+    )]));
+    assert!(!off.element("main_limiter").property::<bool>("enabled"));
+}
+
+/// Loudest main output peak in dB, measured at `main_out_tee` while a full
+/// scale 440 Hz tone plays into channel 1. Measuring starts once the tone has
+/// arrived and half a second has passed, so the limiter has settled.
+fn main_peak_db(properties: &HashMap<String, PropertyValue>) -> f64 {
+    let m = assemble(properties);
+    tap(&m, "main_out_tee", "audio/x-raw", "tap_main");
+    let src = gst::ElementFactory::make("audiotestsrc")
+        .property("is-live", true)
+        .property("volume", 1.0f64)
+        .build()
+        .unwrap();
+    m.pipeline.add(&src).unwrap();
+    src.link_pads(None, m.element("convert_0"), Some("sink"))
+        .unwrap();
+    m.pipeline.set_state(gst::State::Playing).unwrap();
+
+    let bus = m.pipeline.bus().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut heard = false;
+    let mut settle = 0;
+    let mut peaks = Vec::new();
+    while peaks.len() < 10 {
+        assert!(Instant::now() < deadline, "no main level in time");
+        let Some(msg) = bus.timed_pop_filtered(
+            gst::ClockTime::from_mseconds(50),
+            &[gst::MessageType::Error, gst::MessageType::Element],
+        ) else {
+            continue;
+        };
+        if let gst::MessageView::Error(err) = msg.view() {
+            panic!("pipeline error: {err:?}");
+        }
+        let (Some(from), Some(structure)) = (msg.src(), msg.structure()) else {
+            continue;
+        };
+        if structure.name() != "level" || from.name() != "tap_main" {
+            continue;
+        }
+        let peak = extract_level_values(structure, "peak")
+            .into_iter()
+            .fold(f64::NEG_INFINITY, f64::max);
+        if !heard {
+            heard = peak > -40.0;
+        } else if settle < 10 {
+            settle += 1;
+        } else {
+            peaks.push(peak);
+        }
+    }
+    peaks.into_iter().fold(f64::NEG_INFINITY, f64::max)
+}
+
+#[test]
+fn test_main_fader_above_unity_stays_under_the_limiter_ceiling() {
+    // Guards #1023: a hot tone at +6 dB of master fader. With the limiter
+    // after the fader and on by default the main peak stays at the ceiling;
+    // before the change it was about +6 dB, or +3 dB with the limiter before
+    // the fader. The limiter is left at its defaults on purpose, so this also
+    // covers the default.
+    let tolerance_db = 1.0;
+    let ceiling = DEFAULT_LIMITER_THRESHOLD as f64;
+
+    let hot = small_mixer_props(&[("main_fader", PropertyValue::Float(2.0))]);
+    {
+        // StromDspLimiter, not the identity fallback, which would pass audio
+        // through and make the peak check below meaningless.
+        let m = assemble(&hot);
+        assert_eq!(type_name(m.element("main_limiter")), "StromDspLimiter");
+    }
+    let limited = main_peak_db(&hot);
+    assert!(
+        limited <= ceiling + tolerance_db,
+        "main peak {limited} dB is over the {ceiling} dB ceiling (+{tolerance_db} dB tolerance)"
+    );
+
+    // Control: the same signal is over the ceiling with the limiter off, so
+    // the check above is measuring the limiter and not a quiet input.
+    let mut unlimited = hot.clone();
+    unlimited.insert(
+        "main_limiter_enabled".to_string(),
+        PropertyValue::Bool(false),
+    );
+    let raw = main_peak_db(&unlimited);
+    assert!(
+        raw > ceiling + tolerance_db,
+        "control: main peak {raw} dB with the limiter off is not over the ceiling"
+    );
 }

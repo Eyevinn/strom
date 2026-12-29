@@ -12,9 +12,13 @@
 //! rasteriser, and a pipeline then fails to reach PLAYING.
 
 use crate::common;
+use crate::vision_mixer_input_format::{
+    collect_bus_errors, describe_start_failure, not_playing, BUS_ERROR_WAIT,
+};
 
 use gstreamer::prelude::*;
 use std::collections::HashMap;
+use strom::events::EventBroadcaster;
 use strom::gst::pipeline::PipelineManager;
 use strom_types::{Flow, PropertyValue as PV};
 
@@ -221,26 +225,58 @@ struct Running {
 }
 
 impl Running {
+    /// Start `flow`, or panic with the text [`Running::try_start`] builds.
     fn start(flow: Flow) -> Running {
+        Self::try_start(flow).unwrap_or_else(|e| panic!("start GPU vision mixer pipeline: {e}"))
+    }
+
+    /// [`Running::start`], returning the failure instead of panicking.
+    ///
+    /// `PipelineManager::start` reports a failed PAUSED -> PLAYING transition
+    /// as a bare "current: Paused, pending: Playing", which does not say which
+    /// element refused (#1565, as #1494). The `Err` text adds what the bus said
+    /// and where each element stands, through the helpers the other vision
+    /// mixer tests share. This file keeps its own `Running` for the main loop
+    /// and the geometry helpers below.
+    fn try_start(flow: Flow) -> Result<Running, String> {
         let main_loop = gstreamer::glib::MainLoop::new(None, false);
         let main_loop_thread = {
             let ml = main_loop.clone();
             std::thread::spawn(move || ml.run())
         };
-        let mut manager = common::manager::build(&flow).expect("build GPU vision mixer pipeline");
-        manager.start().expect("start GPU vision mixer pipeline");
+        // Own broadcaster, subscribed before `start`, so no PipelineError can
+        // be missed.
+        let events = EventBroadcaster::with_capacity(64);
+        let mut receiver = events.subscribe();
+        let mut manager = common::manager::build_with(&flow, events, std::env::temp_dir())
+            .expect("build GPU vision mixer pipeline");
+        if let Err(start_error) = manager.start() {
+            // A bus error is dispatched on the main loop thread and can land
+            // after `start` has returned: wait for it, then give up.
+            let bus_errors = collect_bus_errors(&mut receiver, BUS_ERROR_WAIT);
+            let text = describe_start_failure(
+                &start_error.to_string(),
+                &bus_errors,
+                &not_playing(manager.pipeline()),
+            );
+            let _ = manager.stop();
+            drop(manager);
+            main_loop.quit();
+            let _ = main_loop_thread.join();
+            return Err(text);
+        }
         let appsink = manager
             .pipeline()
             .by_name("pgmsink")
             .expect("appsink in pipeline")
             .downcast::<gstreamer_app::AppSink>()
             .expect("appsink type");
-        Running {
+        Ok(Running {
             manager,
             appsink,
             main_loop,
             main_loop_thread,
-        }
+        })
     }
 
     fn element(&self, name: &str) -> gstreamer::Element {
@@ -670,4 +706,51 @@ async fn pip_crop_follows_a_source_resized_during_ftb() {
         "the crop after FTB off is still sized for the old source"
     );
     running.stop();
+}
+
+/// A flow that cannot start: `identity error-after=1` errors on the first
+/// buffer, during preroll, as in `vision_mixer_start_failure_test`. Core
+/// elements only, so it runs in CI without GL.
+fn failing_flow() -> Flow {
+    let mut flow = Flow::new("vm_source_resize_start_failure");
+    flow.elements.push(elem("src", "audiotestsrc", Vec::new()));
+    flow.elements
+        .push(elem("fail", "identity", vec![("error-after", PV::Int(1))]));
+    flow.elements.push(elem("sink", "fakesink", Vec::new()));
+    for (from, to) in [("src:src", "fail:sink"), ("fail:src", "sink:sink")] {
+        flow.links.push(strom_types::Link {
+            from: from.to_string(),
+            to: to.to_string(),
+        });
+    }
+    flow
+}
+
+/// A pipeline of this file that fails to start panics with the element that
+/// refused (#1565), not with the bare "current: Paused, pending: Playing".
+/// Goes through `Running::start`, the path every test above starts by, and
+/// reads the panic text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_start_panic_names_the_failing_element() {
+    gstreamer::init().unwrap();
+    common::init_static_plugins();
+
+    let start = std::panic::AssertUnwindSafe(|| Running::start(failing_flow()));
+    let panic = std::panic::catch_unwind(start)
+        .err()
+        .expect("a pipeline whose identity errors in preroll must not start");
+    let text = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+        .expect("panic payload is text");
+
+    assert!(text.contains("start GPU vision mixer pipeline"), "{text}");
+    assert!(text.contains("pending: Playing"), "{text}");
+    // The bus error, with the element that posted it.
+    assert!(text.contains("bus error from fail:"), "{text}");
+    assert!(!text.contains("no bus error arrived"), "{text}");
+    // The element that never reached Playing, with its states.
+    assert!(text.contains("elements not in Playing:"), "{text}");
+    assert!(text.contains("sink (fakesink): current="), "{text}");
 }

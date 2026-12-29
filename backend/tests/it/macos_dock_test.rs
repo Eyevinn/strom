@@ -15,8 +15,8 @@
 //!   knows the process (a developer's Mac) and noted as unchecked elsewhere.
 #![cfg(target_os = "macos")]
 
+use crate::common;
 use std::io::Read;
-use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,7 @@ struct Server {
 impl Server {
     /// Start a headless server and wait until it listens. Retries with a new
     /// port when the server exits before that: the port is picked here and
-    /// released before the server binds it, so a parallel test can take it.
+    /// bound later by the server, so another process can take it in between.
     fn start_headless() -> Self {
         for _ in 0..3 {
             let mut server = Self::spawn_headless();
@@ -61,10 +61,7 @@ impl Server {
         let log = tempfile::NamedTempFile::new().expect("create a log file");
         // The test needs the port to reach the API, and the server logs the
         // address it was given rather than the one it bound, so pick one here.
-        let port = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("find a free port")
-            .port();
+        let port = common::tcp_listener_port();
         let child = Command::new(env!("CARGO_BIN_EXE_strom"))
             .args(["--headless", "--no-auto-restart", "--port"])
             .arg(port.to_string())

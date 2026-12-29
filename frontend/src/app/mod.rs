@@ -535,6 +535,23 @@ impl LogEntry {
     }
 }
 
+/// The log text of a pipeline warning. A contained failure (a part of the flow
+/// failed, was cut off and stays off until the flow restarts) starts with a
+/// marker that names the block and, when there is one, the part; any other
+/// warning is its own text.
+fn warning_log_message(
+    warning: String,
+    contained: Option<&strom_types::ContainedFailure>,
+) -> String {
+    match contained {
+        Some(contained) => match &contained.part {
+            Some(part) => format!("[contained: {} / {}] {}", contained.block_id, part, warning),
+            None => format!("[contained: {}] {}", contained.block_id, warning),
+        },
+        None => warning,
+    }
+}
+
 // Cross-platform task spawning
 #[cfg(target_arch = "wasm32")]
 pub fn spawn_task<F>(future: F)
@@ -845,6 +862,31 @@ pub struct StromApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_contained_failure_is_marked_in_the_log_text() {
+        let contained = strom_types::ContainedFailure {
+            block_id: "mixer".to_string(),
+            part: Some("multiviewer".to_string()),
+        };
+        assert_eq!(
+            warning_log_message("it failed".to_string(), Some(&contained)),
+            "[contained: mixer / multiviewer] it failed"
+        );
+        let whole_block = strom_types::ContainedFailure {
+            block_id: "rec".to_string(),
+            part: None,
+        };
+        assert_eq!(
+            warning_log_message("it failed".to_string(), Some(&whole_block)),
+            "[contained: rec] it failed"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_warning_is_logged_as_it_is() {
+        assert_eq!(warning_log_message("careful".to_string(), None), "careful");
+    }
 
     const MPEGTS_OUT: &str = "builtin.mpegtssrt_output";
     const PUBLIC: Option<&str> = Some("relay.example.com:9000");

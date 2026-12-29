@@ -198,6 +198,69 @@ pub fn stinger_matte_uniforms(
     ])
 }
 
+/// The incoming picture of a replay wipe: transparent beyond the edge.
+const REPLAY_WIPE_BODY: &str = r#"
+uniform float u_edge;
+uniform float u_from_right;
+void main() {
+    float x = mix(v_texcoord.x, 1.0 - v_texcoord.x, u_from_right);
+    vec4 c = texture2D(tex, v_texcoord);
+    gl_FragColor = vec4(c.rgb, c.a * step(x, u_edge));
+}
+"#;
+
+/// Two tints towards a colour, one on top of the other.
+const REPLAY_TINT_BODY: &str = r#"
+uniform float u_r1;
+uniform float u_g1;
+uniform float u_b1;
+uniform float u_a1;
+uniform float u_r2;
+uniform float u_g2;
+uniform float u_b2;
+uniform float u_a2;
+void main() {
+    vec3 c = texture2D(tex, v_texcoord).rgb;
+    c = mix(c, vec3(u_r1, u_g1, u_b1), u_a1);
+    c = mix(c, vec3(u_r2, u_g2, u_b2), u_a2);
+    gl_FragColor = vec4(c, 1.0);
+}
+"#;
+
+/// Fragment of the wipe of a replay export's video transition.
+pub fn replay_wipe_fragment() -> String {
+    format!("{}{}", PRELUDE, REPLAY_WIPE_BODY)
+}
+
+/// Uniforms for [`replay_wipe_fragment`]: the share of the width taken.
+pub fn replay_wipe_uniforms(edge: f32, from_right: bool) -> gst::Structure {
+    uniforms(&[
+        ("u_edge", edge),
+        ("u_from_right", if from_right { 1.0 } else { 0.0 }),
+    ])
+}
+
+/// Fragment of the colour fades of a replay export.
+pub fn replay_tint_fragment() -> String {
+    format!("{}{}", PRELUDE, REPLAY_TINT_BODY)
+}
+
+/// Uniforms for [`replay_tint_fragment`]: each tint's colour and share.
+pub fn replay_tint_uniforms(tints: &[Option<([u8; 3], f32)>; 2]) -> gst::Structure {
+    let [(a, x), (b, y)] =
+        tints.map(|t| t.map_or(([0.0; 3], 0.0), |(c, v)| (c.map(|c| c as f32 / 255.0), v)));
+    uniforms(&[
+        ("u_r1", a[0]),
+        ("u_g1", a[1]),
+        ("u_b1", a[2]),
+        ("u_a1", x),
+        ("u_r2", b[0]),
+        ("u_g2", b[1]),
+        ("u_b2", b[2]),
+        ("u_a2", y),
+    ])
+}
+
 /// Default soft-edge width for wipes, in normalized ordering units.
 const DEFAULT_WIPE_SOFTNESS: f32 = 0.05;
 
@@ -723,6 +786,8 @@ pub fn all_fragments() -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = vec![
         ("identity".to_string(), identity_fragment()),
         ("stinger_matte".to_string(), stinger_matte_fragment()),
+        ("replay_wipe".to_string(), replay_wipe_fragment()),
+        ("replay_tint".to_string(), replay_tint_fragment()),
     ];
     let looks = [
         VideoEffect::ChromaKey {

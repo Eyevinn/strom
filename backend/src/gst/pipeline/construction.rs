@@ -1,4 +1,7 @@
 use super::{PipelineError, PipelineManager, QoSAggregator};
+use crate::blocks::builtin::branch_guard::{
+    branch_guard_mixer_output, branch_guard_mixer_output_flushing,
+};
 use crate::blocks::builtin::html_input;
 use crate::blocks::BlockRegistry;
 use crate::events::EventBroadcaster;
@@ -24,7 +27,8 @@ fn is_sink_element(element: &gst::Element) -> bool {
 ///
 /// Used on qos-enabled sink pads to stop the per-buffer upstream QoS event
 /// storm from propagating (and leaking) into the rest of the pipeline. See the
-/// call site in `add_element` for the rationale.
+/// call site in `add_element` for the rationale. MPEG-TS/SRT Output uses it on
+/// its `srtsink` too (#1876).
 ///
 /// Returns `Handled`, not `Drop`. gstreamer-rs takes the event out of the
 /// probe info and frees it itself either way; after `Drop`, GStreamer before
@@ -33,7 +37,7 @@ fn is_sink_element(element: &gst::Element) -> bool {
 /// 'mini_object != NULL' failed` — once per QoS event, i.e. per buffer at
 /// every qos-enabled sink. `Handled` means "consumed by the probe": the core
 /// does not touch the event again, and the push still counts as a success.
-fn drop_upstream_qos_events(pad: &gst::Pad) {
+pub(crate) fn drop_upstream_qos_events(pad: &gst::Pad) {
     pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_pad, info| {
         if let Some(gst::PadProbeData::Event(ref event)) = info.data {
             if event.type_() == gst::EventType::Qos {
@@ -89,9 +93,11 @@ impl PipelineManager {
             elements: HashMap::new(),
             events,
             pending_links: Vec::new(),
+            unformed_links: Default::default(),
             properties: flow.properties.clone(),
             pad_properties: HashMap::new(),
             block_message_handlers: Vec::new(),
+            start_errors: Default::default(),
             bus_signal_watches: 0,
             block_message_connect_fns: Vec::new(),
             element_setup_fns: Vec::new(),
@@ -101,11 +107,14 @@ impl PipelineManager {
             flow_ended: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             thread_priority_state: None,
             thread_registry: None,
+            gl_watch: None,
             assigned_cpus: None,
             session_thread_config: session_thread_config.clone(),
             cached_state: std::sync::Arc::new(std::sync::RwLock::new(PipelineState::Null)),
             qos_aggregator: QoSAggregator::new(),
             qos_broadcast_task: None,
+            block_health: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
+            block_health_task: None,
             ptp_clock: None,
             ptp_stats: std::sync::Arc::new(std::sync::RwLock::new(None)),
             ntp_clock: None,
@@ -113,6 +122,7 @@ impl PipelineManager {
             dynamic_pad_tees: std::sync::Arc::new(std::sync::RwLock::new(HashMap::new())),
             whep_endpoints: Vec::new(),
             whip_endpoints: Vec::new(),
+            whip_session_manager: None,
             whip_endpoint_configs: Vec::new(),
             dynamic_webrtcbins: Arc::clone(&dynamic_webrtcbins),
             thumbnail_taps: crate::gst::new_tap_store(),
@@ -121,6 +131,7 @@ impl PipelineManager {
             blocks: flow.blocks.clone(),
             block_definitions: HashMap::new(),
             volume_ramps: crate::gst::volume_ramp::VolumeRampManager::new(),
+            return_taps: Default::default(),
             null_state_wedged: false,
         };
 
@@ -254,7 +265,14 @@ impl PipelineManager {
         manager.whip_endpoint_configs = expanded.whip_endpoint_configs;
 
         // Analyze links and auto-insert tee elements where needed
-        let all_links = expanded.links;
+        // Each consumer of a mixer's outputs gets a guard first, so the
+        // tee, if one is needed, feeds the guards (#1429).
+        let guarded = Self::guard_mixer_output_consumers(expanded.links, &flow.blocks);
+        for guard_id in &guarded.guards {
+            let contain_flushing = guarded.contain_flushing.contains(guard_id);
+            manager.add_mixer_output_guard(guard_id, contain_flushing)?;
+        }
+        let all_links = manager.drop_repeated_links(&guarded.links);
         debug!("Analyzing links and inserting tee elements if needed...");
         let processed_links = Self::insert_tees_if_needed(&all_links);
         info!(
@@ -292,6 +310,27 @@ impl PipelineManager {
                     "Could not link immediately: {} -> {} (error: {}). Will retry when pad becomes available.",
                     link.from, link.to, e
                 );
+                // Nothing retries a link whose source pad is already there.
+                let (from_ref, _) = link.to_pad_refs();
+                let pad_name = from_ref.pad_name.as_deref().unwrap_or("src");
+                if manager
+                    .elements
+                    .get(&from_ref.element_id)
+                    .is_some_and(|src| Self::source_pad_is_available(src, pad_name))
+                {
+                    let declared = Self::declared_link(link, &processed_links.tees);
+                    // The failure lands on the block this end belongs to (a
+                    // guard is named for the consumer); the message names the
+                    // link the flow declares.
+                    let block = super::health::owning_block(&declared.to_pad_refs().0.element_id)
+                        .to_string();
+                    manager.unformed_links.record_for_block(
+                        &block,
+                        &Self::unguarded_link(declared, &guarded.guards, &all_links),
+                        pad_name,
+                        false,
+                    );
+                }
                 // Store as pending link
                 manager.pending_links.push(link.clone());
             } else {
@@ -305,7 +344,7 @@ impl PipelineManager {
 
         // Set up dynamic pad handlers for all elements that might have dynamic pads
         debug!("Setting up dynamic pad handlers...");
-        manager.setup_dynamic_pad_handlers();
+        manager.setup_dynamic_pad_handlers(&processed_links.tees);
         debug!("Dynamic pad handlers set up");
 
         // Note: Pad properties are applied in start() after reaching READY state
@@ -457,6 +496,41 @@ impl PipelineManager {
         })?;
 
         self.elements.insert(element_def.id.clone(), element);
+        Ok(())
+    }
+
+    /// Add the guard that stands between a vision mixer's output and one of
+    /// its consumers (#1429).
+    ///
+    /// `guard_id` starts with the consumer's id, not the mixer's: Open Live
+    /// attributes a warning to the part before the first colon, and ends the
+    /// production on an error from the mixer's block. The guard posts one
+    /// warning when it latches, which the bus handler sends as a
+    /// `PipelineWarning`, and stays off until the flow restarts.
+    pub(super) fn add_mixer_output_guard(
+        &mut self,
+        guard_id: &str,
+        contain_flushing: bool,
+    ) -> Result<(), PipelineError> {
+        debug!("Creating mixer output guard: {}", guard_id);
+
+        let made = if contain_flushing {
+            branch_guard_mixer_output_flushing(guard_id)
+        } else {
+            branch_guard_mixer_output(guard_id)
+        };
+        let guard = made.map_err(|e| {
+            PipelineError::ElementCreation(format!("Failed to create guard {}: {}", guard_id, e))
+        })?;
+
+        self.pipeline.add(&guard).map_err(|e| {
+            PipelineError::ElementCreation(format!(
+                "Failed to add guard {} to pipeline: {}",
+                guard_id, e
+            ))
+        })?;
+
+        self.elements.insert(guard_id.to_string(), guard);
         Ok(())
     }
 

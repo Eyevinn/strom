@@ -166,7 +166,7 @@ fn run(definition_id: &str, latency: gst::ClockTime) -> Option<Outcome> {
     }
     let (caps, frames) = encode_frames();
 
-    let port = common::free_udp_port();
+    let port = common::listener_port();
     let (listener, received) = start_listener(port);
 
     let mut props: HashMap<String, PropertyValue> = HashMap::new();
@@ -370,12 +370,14 @@ fn assert_no_drops(definition_id: &str) {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn mpegtssrt_connected_caller_drops_nothing_at_high_latency_and_bitrate() {
     assert_no_drops("builtin.mpegtssrt_output");
 }
 
 #[cfg(feature = "efp")]
 #[test]
+#[serial_test::serial(srt)]
 fn efpsrt_connected_caller_drops_nothing_at_high_latency_and_bitrate() {
     assert_no_drops("builtin.efpsrt_output");
 }

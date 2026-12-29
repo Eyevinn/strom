@@ -65,6 +65,12 @@ impl TrackMask {
         k < MAX_TRACKS && self.0 & (1 << k) != 0
     }
 
+    /// Track `k` alone when the mask has it, else no track.
+    pub fn just(self, k: usize) -> Self {
+        let bit: u8 = if k < MAX_TRACKS { 1 << k } else { 0 };
+        Self(self.0 & bit)
+    }
+
     fn only(self, other: Self) -> Self {
         Self(self.0 & !other.0)
     }
@@ -80,7 +86,7 @@ impl Default for TrackMask {
     }
 }
 /// Fade at the edges of a span of audio and over a jump: 5 ms.
-const FADE: usize = 240;
+pub(super) const FADE: usize = 240;
 /// Gaps up to this many samples between clips count as no gap.
 const SEAM: i64 = 2;
 /// A source position within this many samples of where the last chunk ended
@@ -241,11 +247,23 @@ impl AudioStore {
         self.tracks.len()
     }
 
+    /// The stretches `[a, b)` (samples) that the tracks in `mask` cover
+    /// together, in order, clips that abut or overlap merged.
+    pub(super) fn coverage(&self, mask: TrackMask) -> Vec<(i64, i64)> {
+        merge_spans(
+            self.tracks
+                .iter()
+                .filter(|(k, _)| mask.has(**k))
+                .flat_map(|(_, t)| t.clips.values().map(|c| (c.start, c.end())))
+                .collect(),
+        )
+    }
+
     /// The sum at unity of the audio of the tracks in `mask` at
     /// `[from, from + out.len()/CHANNELS)`, with the edge fades of each
     /// track; `out` is zeroed by the caller. Whether any of them had audio
     /// there. A track in `mask` that the store lacks adds nothing.
-    fn read_faded(&self, from: i64, mask: TrackMask, out: &mut [f32]) -> bool {
+    pub(super) fn read_faded(&self, from: i64, mask: TrackMask, out: &mut [f32]) -> bool {
         let mut any = false;
         let mut first = true;
         let mut scratch: Vec<f32> = Vec::new();
@@ -298,15 +316,7 @@ impl TrackClips {
                 spans.push((c.start, c.end()));
             }
         }
-        spans.sort_unstable();
-        let mut merged: Vec<(i64, i64)> = Vec::new();
-        for (a, b) in spans {
-            match merged.last_mut() {
-                Some(last) if a <= last.1 + SEAM => last.1 = last.1.max(b),
-                _ => merged.push((a, b)),
-            }
-        }
-        merged
+        merge_spans(spans)
     }
 
     /// Copy the audio at `[from, from + out.len()/CHANNELS)` into `out`
@@ -323,7 +333,46 @@ impl TrackClips {
             out[(a - from) as usize * CHANNELS..(b - from) as usize * CHANNELS]
                 .copy_from_slice(src);
         }
+        self.bridge(from, out);
     }
+
+    /// Fill the holes of at most [`SEAM`] samples between two clips, in a line
+    /// from the one to the other. Such a hole comes from placing each clip on
+    /// the sample grid by its own time, and counts as no gap (see
+    /// [`merge_spans`]), so nothing fades there: left at zero it clicks.
+    fn bridge(&self, from: i64, out: &mut [f32]) {
+        let to = from + (out.len() / CHANNELS) as i64;
+        let mut next: Option<&AudioClip> = None;
+        for c in self.clips.range(..to + SEAM).map(|(_, c)| c).rev().take(9) {
+            if let Some(n) = next.replace(c) {
+                let hole = n.start - c.end();
+                if hole <= 0 || hole > SEAM || c.frames() == 0 || n.frames() == 0 {
+                    continue;
+                }
+                let last = &c.data[c.data.len() - CHANNELS..];
+                for s in c.end().max(from)..n.start.min(to) {
+                    let w = (s - c.end() + 1) as f32 / (hole + 1) as f32;
+                    let at = (s - from) as usize * CHANNELS;
+                    for ch in 0..CHANNELS {
+                        out[at + ch] = last[ch] + (n.data[ch] - last[ch]) * w;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Spans `[a, b)` (samples) sorted, with those that abut or overlap merged.
+pub(super) fn merge_spans(mut spans: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    spans.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (a, b) in spans {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 + SEAM => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    merged
 }
 
 /// Multiply a run of interleaved samples (starting at sample frame `at` of
@@ -388,6 +437,11 @@ impl Default for Limiter {
 }
 
 impl Limiter {
+    /// Whether the gain is still coming back from a peak.
+    pub fn is_limiting(&self) -> bool {
+        self.gain < 1.0
+    }
+
     /// Limit interleaved samples in place; the gain carries over to the next
     /// call. A sample that is not finite becomes silence.
     pub fn process(&mut self, buf: &mut [f32]) {
@@ -428,11 +482,22 @@ pub struct AudioOut {
     /// The tracks the last chunk with audio was made from.
     tracks: TrackMask,
     limiter: Limiter,
+    /// Leave the limiter out.
+    unlimited: bool,
 }
 
 impl AudioOut {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An output without the limiter, for one track on its own: nothing is
+    /// summed, so it goes out at unity as decoded.
+    pub fn unlimited() -> Self {
+        Self {
+            unlimited: true,
+            ..Self::default()
+        }
     }
 
     /// The audio for the tick that spans running time `[rt, rt + period)`.
@@ -444,6 +509,20 @@ impl AudioOut {
         rt_ns: i64,
         period_ns: i64,
         want: Want,
+    ) -> Option<Chunk> {
+        self.chunk_shaped(store, rt_ns, period_ns, want, |_, _| false)
+    }
+
+    /// [`Self::chunk`] with `shape` run on the samples before the limiter. It
+    /// gets the running-time sample number of the first one and returns
+    /// whether it changed any (see [`super::transition`]).
+    pub fn chunk_shaped(
+        &mut self,
+        store: &AudioStore,
+        rt_ns: i64,
+        period_ns: i64,
+        want: Want,
+        shape: impl FnOnce(i64, &mut [f32]) -> bool,
     ) -> Option<Chunk> {
         let tick_start = sample_of(rt_ns.max(0));
         let tick_end = sample_of((rt_ns + period_ns).max(0));
@@ -530,9 +609,14 @@ impl AudioOut {
                 }
             }
         }
-        // The sum of the tracks (and of a crossfade) is kept within full
-        // scale.
-        self.limiter.process(&mut samples);
+        if shape(first, &mut samples) {
+            audible = samples.iter().any(|v| *v != 0.0);
+        }
+        // The sum of the tracks (and of a crossfade or a mix) is kept within
+        // full scale.
+        if !self.unlimited {
+            self.limiter.process(&mut samples);
+        }
         Some(Chunk {
             pts_ns: ns_of(first),
             duration_ns: ns_of(first + n as i64) - ns_of(first),
@@ -1000,6 +1084,33 @@ mod tests {
             assert!((ns_of(sample_of(t)) - t).abs() <= 21_000);
         }
         assert_eq!(sample_of(1_000_000_000), RATE);
+    }
+
+    /// Clips whose starts round to a sample or two after the end of the one
+    /// before leave no zero samples between them (#1976).
+    #[test]
+    fn a_hole_of_a_sample_or_two_between_clips_is_bridged() {
+        let mut s = AudioStore::default();
+        s.insert(clip(1, 0, 1000, 0.25));
+        // One sample missing at 1000, two at 2000 and 2001.
+        s.insert(clip(2, 1001, 999, 0.25));
+        s.insert(clip(3, 2002, 998, 0.25));
+        // Each hole inside a read, at its start and at its end.
+        for (from, len) in [
+            (900, 200),
+            (1000, 100),
+            (901, 100),
+            (1950, 100),
+            (2001, 100),
+            (1901, 100),
+        ] {
+            let mut out = vec![0.0f32; len * CHANNELS];
+            assert!(s.read_faded(from, TrackMask::ALL, &mut out));
+            assert!(
+                out.iter().all(|v| (v - 0.25).abs() < 1e-6),
+                "a hole in the {len} samples from {from}"
+            );
+        }
     }
 
     #[test]
