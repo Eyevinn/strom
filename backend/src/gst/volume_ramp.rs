@@ -381,7 +381,7 @@ impl VolumeRampManager {
         let g = gens.entry(send_id.to_string()).or_insert(0);
         *g = g.wrapping_add(1);
         let was_closed = gate.property::<bool>("drop");
-        gate.set_property("drop", !open);
+        set_gate_drop(gate, !open);
         if open && was_closed {
             self.gate_hold
                 .lock()
@@ -445,7 +445,7 @@ impl VolumeRampManager {
                 // Once it moves again, the buffer with the end of the ramp is
                 // past the gate.
                 if position > *reached.get_or_insert(position) {
-                    gate.set_property("drop", true);
+                    set_gate_drop(&gate, true);
                     return;
                 }
             }
@@ -471,6 +471,32 @@ impl VolumeRampManager {
 impl Default for VolumeRampManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Set the `drop` property of a send gate without renegotiating the channel.
+///
+/// `valve` pushes a RECONFIGURE event upstream on every change of `drop`. It
+/// reaches the source of the channel, and the renegotiation that follows sends
+/// ALLOCATION queries which wait behind the buffers in each queue downstream.
+/// The channel stalls, the bus gets late audio and cuts off its start, ramp
+/// included (#1977). Nothing about the format changes with a gate, so the
+/// event is dropped. The probe sits on the pad only for the write.
+fn set_gate_drop(gate: &gst::Element, drop: bool) {
+    let probe = gate.static_pad("sink").and_then(|pad| {
+        let id = pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, info| {
+            if let Some(gst::PadProbeData::Event(ref event)) = info.data {
+                if event.type_() == gst::EventType::Reconfigure {
+                    return gst::PadProbeReturn::Drop;
+                }
+            }
+            gst::PadProbeReturn::Ok
+        })?;
+        Some((pad, id))
+    });
+    gate.set_property("drop", drop);
+    if let Some((pad, id)) = probe {
+        pad.remove_probe(id);
     }
 }
 

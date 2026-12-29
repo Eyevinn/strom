@@ -186,6 +186,21 @@ fn count(pad: &gst::Pad) -> Arc<AtomicU64> {
     buffers
 }
 
+/// Counts the RECONFIGURE events that go upstream through `pad`.
+fn count_reconfigures(pad: &gst::Pad) -> Arc<AtomicU64> {
+    let events = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&events);
+    pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
+        if let Some(gst::PadProbeData::Event(ref event)) = info.data {
+            if event.type_() == gst::EventType::Reconfigure {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+    events
+}
+
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + DEADLINE;
     while !done() {
@@ -464,6 +479,12 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
     wait_for_stream_time(&main, 1_500_000_000);
     let start = started.running_time();
     let latency = started.min_latency("main");
+    // A gate must not make the channel renegotiate: that stalls it, and the
+    // bus then cuts off the start of the send, only on some runs.
+    let reconfigures: Vec<_> = ["mix:to_grp0_vol_0", "mix:aux_send_0_0"]
+        .into_iter()
+        .map(|send| (send, count_reconfigures(&started.pad(send, "sink"))))
+        .collect();
 
     // The group and the aux bus again and again: a bus pad that has been closed
     // resumes differently from one that never had data, and a ramp lost at the
@@ -515,6 +536,14 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
                 .filter(|(t, _)| *t > closed + HEARD_WITHIN)
                 .all(|(_, s)| s.abs() < 0.001),
             "{what}: still heard after it was closed"
+        );
+    }
+
+    for (send, events) in &reconfigures {
+        assert_eq!(
+            events.load(Ordering::Relaxed),
+            0,
+            "{send}: opening and closing it sent RECONFIGURE upstream"
         );
     }
 
