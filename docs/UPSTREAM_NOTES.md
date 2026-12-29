@@ -1331,6 +1331,20 @@ workaround can go once we move past that version.
   to `NULL` by itself (`set_pipeline_null` in `backend/src/gst/pipeline/lifecycle.rs`). Not yet
   repeated on a beta build.
 
+### `valve` renegotiates everything upstream on each change of `drop`
+- **Seen on:** read in the 1.28 sources; the step below in Strom's Linux CI.
+- **Symptom:** in a live audio mixer, opening a closed `valve` for the second time sometimes
+  gave a step from silence to near full level on the bus (measured: 0.29 and 0.46 of a 0.5
+  tone). That the event below is the cause of the step is a guess.
+- **Repro:** not tried with `gst-launch-1.0`.
+- **Hint:** `gst_valve_set_property` in `gstvalve.c` pushes `gst_event_new_reconfigure` out of
+  the sink pad whenever `drop` changes, also with `drop-mode=forward-sticky-events`. `tee` and
+  transform elements pass it on; they and the source then renegotiate on the next buffer, and a
+  serialized ALLOCATION query waits behind the data in each `queue` (`gstqueue.c`).
+- **Tests:** `audio_mixer_idle_send_test`, which checks that the event does not go upstream.
+- **Upstream:** not searched.
+- **Found in:** #1977.
+
 ## Switching
 
 ### `glcolorscale` in passthrough offers only the downstream size, and refuses new input caps
