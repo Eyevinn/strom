@@ -30,15 +30,7 @@ cef_start_xvfb() {
     # Clean up stale X server lock files from previous runs/crashes
     rm -f "$XVFB_LOCK" "$XVFB_SOCKET" 2>/dev/null
 
-    # Xvfb renders in software (Mesa). On a GPU node the NVIDIA driver is
-    # mounted and libglvnd would load NVIDIA's EGL into Xvfb, which crashes it
-    # (docs/UPSTREAM_NOTES.md). Point libglvnd at Mesa's EGL for this process
-    # only: Strom, GStreamer and CEF must keep seeing NVIDIA's.
-    local xvfb_env=()
-    if [ -f "$XVFB_EGL_VENDOR" ]; then
-        xvfb_env=("__EGL_VENDOR_LIBRARY_FILENAMES=$XVFB_EGL_VENDOR")
-    fi
-    env "${xvfb_env[@]}" Xvfb ":$XVFB_DISPLAY_NUM" -screen 0 1920x1080x24 &
+    Xvfb ":$XVFB_DISPLAY_NUM" -screen 0 1920x1080x24 &
     XVFB_PID=$!
     export DISPLAY=":$XVFB_DISPLAY_NUM"
 }

@@ -112,9 +112,8 @@ export GST_CEF_LOG_SEVERITY="${GST_CEF_LOG_SEVERITY:-warning}"
 # See cef-env.sh for why
 cef_preload_mallinfo_shim
 
-# Wait for Xvfb. Without it only HTML rendering is lost, so say so and start
-# Strom anyway.
-cef_check_xvfb || true
+# Wait briefly for Xvfb to initialize
+sleep 0.5
 
 # Execute the command (defaults to /app/strom via CMD)
 exec "$@"
