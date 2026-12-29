@@ -46,7 +46,7 @@
 //!   can produce.
 
 use crate::gst::video_adapt::{
-    self, factory_template, in_memory, Adapter, Consumer, Refusal, Scaler, DMABUF_MEMORY_FEATURE,
+    self, factory_template, in_memory, Adapter, Consumer, Refusal, Scaler,
 };
 use crate::gst::video_input_bridge::resplice;
 use gstreamer as gst;
@@ -57,11 +57,10 @@ use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
 
 /// Fields a scaler and converter can change.
-const ADAPTABLE_FIELDS: [&str; 7] = [
+const ADAPTABLE_FIELDS: [&str; 6] = [
     "width",
     "height",
     "format",
-    "drm-format",
     "pixel-aspect-ratio",
     "colorimetry",
     "chroma-site",
@@ -323,10 +322,6 @@ fn takes(output_takes: &gst::CapsRef, available: impl Fn(&str) -> bool) -> gst::
     }
     answer.merge(direct);
     answer.merge(downloaded);
-    let dmabuf = video_adapt::dmabuf_template();
-    if !dmabuf.is_empty() && plan(&dmabuf, output_takes, &available).is_ok() {
-        answer.merge(dmabuf);
-    }
     answer
 }
 
@@ -362,14 +357,7 @@ fn deliverable(
                 .append_structure_full(structure.to_owned(), Some(features.to_owned()));
             let mut adaptable = structure.to_owned();
             adaptable.remove_fields(ADAPTABLE_FIELDS);
-            // DMABuf has no scaler of its own: `glupload` takes it into GL
-            // memory.
-            let dmabuf = features.contains(DMABUF_MEMORY_FEATURE);
-            let scaler = if dmabuf {
-                Some(Scaler::Gl)
-            } else {
-                Scaler::for_features(features)
-            };
+            let scaler = Scaler::for_features(features);
             let stays = scaler.is_some_and(|scaler| {
                 let mut any_gpu = gst::Caps::new_empty_simple("video/x-raw");
                 any_gpu
@@ -382,7 +370,7 @@ fn deliverable(
             let (stays, to_system) = match scaler {
                 // No chain at all: offer what is installed, and let the CAPS
                 // event post the refusal.
-                Some(scaler) if !stays && !to_system && !dmabuf => (
+                Some(scaler) if !stays && !to_system => (
                     scaler.adapter().factories().iter().all(|f| available(f)),
                     available(scaler.download().factory()),
                 ),

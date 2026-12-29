@@ -337,16 +337,8 @@ fn input_caps(
     filter: Option<&gst::Caps>,
     available: impl Fn(&str) -> bool,
 ) -> gst::Caps {
-    let mut dmabuf = video_adapt::dmabuf_template();
-    if video_adapt::decide(&dmabuf, Consumer::SystemMemory, available).is_err() {
-        return sink;
-    }
-    if let Some(filter) = filter {
-        dmabuf = filter.intersect_with_mode(&dmabuf, gst::CapsIntersectMode::First);
-    }
-    let mut answer = sink;
-    answer.merge(dmabuf);
-    answer
+    let _ = (filter, available);
+    sink
 }
 
 /// The sink's pad: the original peer of `pad`, whatever is spliced in front of
