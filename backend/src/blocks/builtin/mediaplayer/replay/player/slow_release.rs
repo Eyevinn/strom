@@ -4,10 +4,19 @@
 
 use gstreamer as gst;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 type Players = Mutex<Vec<(&'static str, Arc<Freed>)>>;
+
+/// Stands for a context of the whole process, such as a device's: the frees
+/// of the shared mode go through it one at a time, whichever thread makes
+/// them. Only these tests have it.
+static DEVICE: Mutex<()> = Mutex::new(());
+
+fn device() -> MutexGuard<'static, ()> {
+    DEVICE.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 /// Players whose pictures read for a transition are slow.
 static SLOW: Players = Mutex::new(Vec::new());
@@ -17,6 +26,8 @@ static SLOW_DECODED: Players = Mutex::new(Vec::new());
 /// The pictures of one player that have been freed.
 pub struct Freed {
     delay: Duration,
+    /// Frees hold [`DEVICE`].
+    shared: bool,
     all: AtomicUsize,
     on_tick: AtomicUsize,
 }
@@ -34,17 +45,36 @@ impl Freed {
 /// Make the pictures of the player of block `block_id` take `delay` to free.
 /// The id is the test's own: it holds for the rest of the process.
 pub fn slow(block_id: &'static str, delay: Duration) -> Arc<Freed> {
-    register(&SLOW, block_id, delay)
+    register(&SLOW, block_id, delay, false)
 }
 
 /// The same for the pictures the lanes of that player decode.
 pub fn slow_decoded(block_id: &'static str, delay: Duration) -> Arc<Freed> {
-    register(&SLOW_DECODED, block_id, delay)
+    register(&SLOW_DECODED, block_id, delay, false)
 }
 
-fn register(players: &Players, block_id: &'static str, delay: Duration) -> Arc<Freed> {
+/// [`slow`] and [`slow_decoded`] through one lock of the process: the counts
+/// of the transitions' pictures, and of the decoded ones.
+pub fn slow_shared(
+    block_id: &'static str,
+    delay: Duration,
+    decoded_delay: Duration,
+) -> (Arc<Freed>, Arc<Freed>) {
+    (
+        register(&SLOW, block_id, delay, true),
+        register(&SLOW_DECODED, block_id, decoded_delay, true),
+    )
+}
+
+fn register(
+    players: &Players,
+    block_id: &'static str,
+    delay: Duration,
+    shared: bool,
+) -> Arc<Freed> {
     let freed = Arc::new(Freed {
         delay,
+        shared,
         all: AtomicUsize::new(0),
         on_tick: AtomicUsize::new(0),
     });
@@ -64,7 +94,10 @@ impl AsRef<[u8]> for Slow {
 
 impl Drop for Slow {
     fn drop(&mut self) {
-        std::thread::sleep(self.1.delay);
+        {
+            let _device = self.1.shared.then(device);
+            std::thread::sleep(self.1.delay);
+        }
         let thread = std::thread::current();
         if thread.name().is_some_and(|n| n.starts_with("replay-tick-")) {
             self.1.on_tick.fetch_add(1, Ordering::SeqCst);
