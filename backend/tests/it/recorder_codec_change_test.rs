@@ -21,10 +21,10 @@
 //! same-codec case reads its file back too, as a control on that read-back.
 //!
 //! A refusal must not end the flow either: a pipeline EOS from the block's only
-//! sink is reported as `PipelineEos`. The Live Recorder posted one when it ended
-//! its only track, and the video-only Live Recorder case guards that. The
-//! silent-audio case covers the release of the silent track after the refusal
-//! (#2044). Both record video only (or with an audio input that never carries
+//! sink is reported as `PipelineEos`. Both blocks posted one when they ended
+//! their only track, and the two video-only cases guard that. The silent-audio
+//! case covers the release of the silent track after the refusal (#2044). All
+//! three record video only (or with an audio input that never carries
 //! anything), and have no other sink: an `appsink` that never ends would hide a
 //! pipeline EOS.
 //!
@@ -32,10 +32,12 @@
 //! They fail when an element is missing instead of skipping, so a CI image that
 //! lacks one cannot let them go quiet.
 
+use crate::common::bounded::run_bounded;
 use crate::recorder::{self, add_mp4_recorder, audio_source};
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,6 +67,9 @@ const AFTER_SWITCH: Duration = Duration::from_secs(6);
 
 /// How long a test waits for something that must happen.
 const DEADLINE: Duration = Duration::from_secs(30);
+
+/// How many times the video-only Recorder case runs, each on a new pipeline.
+const LONE_TRACK_ROUNDS: u32 = 5;
 
 /// What these tests need beyond `recorder::REQUIRED`.
 const EXTRA_REQUIRED: &[&str] = &[
@@ -122,6 +127,9 @@ struct Under {
     video_input: gst::Element,
     audio_input: Option<gst::Element>,
     setups: Box<dyn Fn()>,
+    /// The block's stop drains. The Live Recorder registers none: its sink
+    /// drains on the way down.
+    stop_drains: Box<dyn Fn()>,
 }
 
 fn build_block(
@@ -133,11 +141,13 @@ fn build_block(
 ) -> Under {
     match block {
         Block::Recorder => {
-            let rec = add_mp4_recorder(pipeline, id, media_root, 1, num_audio);
+            let rec = Rc::new(add_mp4_recorder(pipeline, id, media_root, 1, num_audio));
+            let drained = Rc::clone(&rec);
             Under {
                 video_input: rec.input("video_input_0"),
                 audio_input: (num_audio > 0).then(|| rec.input("audio_input_0")),
                 setups: Box::new(move || rec.run_setups()),
+                stop_drains: Box::new(move || drained.run_stop_drains()),
             }
         }
         Block::LiveRecorder => {
@@ -169,6 +179,7 @@ fn build_block(
                 video_input: input("video_input_0"),
                 audio_input: (num_audio > 0).then(|| input("audio_input_0")),
                 setups: Box::new(move || crate::common::block::run_setups(&ctx)),
+                stop_drains: Box::new(|| {}),
             }
         }
     }
@@ -638,7 +649,9 @@ fn run(block: Block, tracks: Tracks, id: &str, second: (&str, i32, i32), refused
             "the flow should still be running"
         );
         let since_switch = switched.elapsed();
-        // Stop as a flow stop does: to NULL, with no EOS from the sources.
+        // Stop as a flow stop does: the blocks' stop drains, then NULL, with no
+        // EOS from the sources.
+        (under.stop_drains)();
         pipeline
             .set_state(gst::State::Null)
             .expect("pipeline stops");
@@ -662,6 +675,7 @@ fn run(block: Block, tracks: Tracks, id: &str, second: (&str, i32, i32), refused
         // file, stopped the same way, gives both tracks.
         if matches!(block, Block::Recorder) {
             std::thread::sleep(AFTER_SWITCH.saturating_sub(switched.elapsed()));
+            (under.stop_drains)();
             pipeline
                 .set_state(gst::State::Null)
                 .expect("pipeline stops");
@@ -681,6 +695,26 @@ fn a_recorder_video_track_that_changes_codec_is_refused_and_the_source_runs() {
         ("x265enc", 320, 240),
         true,
     );
+}
+
+/// The video track is the Recorder's only one, so ending it at the refusal would
+/// end `splitmuxsink` and the pipeline. It is left open and the stop drain ends
+/// it, which writes the video up to the switch into the file. Repeated, because
+/// the Recorder without the fix did not post the EOS on every run.
+#[test]
+fn a_video_only_recorder_that_refuses_a_codec_change_does_not_end_the_flow() {
+    for round in 0..LONE_TRACK_ROUNDS {
+        run_bounded(move |progress| {
+            progress.at(format!("video-only Recorder, round {round}"));
+            run(
+                Block::Recorder,
+                Tracks::VideoOnly,
+                &format!("rec_lone_{round}"),
+                ("x265enc", 320, 240),
+                true,
+            );
+        });
+    }
 }
 
 #[test]
