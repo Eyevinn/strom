@@ -138,4 +138,4 @@ async function openAnswerer(context, tracks) {
     return page;
 }
 
-module.exports = { ORIGIN, serve, openAnswerer };
+module.exports = { ORIGIN, ASSETS, serve, openAnswerer };

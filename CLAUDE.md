@@ -133,6 +133,7 @@ The block contract (what a block emits and accepts, memory formats, output block
 - Static files (HTML/JS/CSS in `backend/static/`) are embedded at compile time via rust-embed
 - Editing static files requires `cargo build` + server restart to take effect
 - Bump the version number in the HTML after changes so the browser-loaded version can be verified
+- A page that loads `whep.js` or `whip.js` loads `/static/webrtc.js` before it: they call its globals, and the Replay page showed no video without it (#2035). Guarded by `backend/static/tests/page_scripts.test.js`.
 
 ## Process Management
 - Before starting the server or any test process, check if it is already running (`ps`, `curl`, log grep)
