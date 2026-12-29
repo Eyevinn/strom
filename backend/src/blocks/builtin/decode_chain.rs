@@ -4,6 +4,7 @@
 //! which rejects interlaced frames at `glupload`. Interlaced broadcast feeds
 //! (e.g. 1080i50) must therefore be deinterlaced in the source.
 
+use crate::gst::video_adapt::{self, Adapter, Consumer};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use tracing::{debug, warn};
@@ -225,8 +226,47 @@ pub(crate) fn link_raw_video(
     Ok(())
 }
 
+/// What goes between a decoded pad with `caps` and `deinterlace`, which takes
+/// system memory only: nothing for system memory, otherwise the download out of
+/// the decoder's memory (`nvh264dec` outputs CUDA memory, #1971), pinned to
+/// system memory. `available` says whether an element factory exists.
+///
+/// DMABuf is refused: its only way down goes through `glupload`, which does not
+/// take interlaced video.
+fn adapters_for_deinterlace(
+    caps: &gst::CapsRef,
+    available: impl Fn(&str) -> bool,
+) -> Result<Vec<Adapter>, String> {
+    let memory = caps
+        .features(0)
+        .and_then(|features| {
+            features
+                .iter()
+                .find(|f| f.starts_with("memory:"))
+                .map(|f| f.to_string())
+        })
+        .unwrap_or_else(|| "system memory".to_string());
+    let refused = |reason: String| format!("cannot deinterlace video in {}: {}", memory, reason);
+    let mut adapters = video_adapt::decide(caps, Consumer::SystemMemory, available)
+        .map_err(|refusal| refused(refusal.to_string()))?;
+    if adapters.contains(&Adapter::GlUpload) {
+        return Err(refused(
+            "glupload does not take interlaced video".to_string(),
+        ));
+    }
+    // Pinned: `cudadownload` also outputs GL memory.
+    if !adapters.is_empty() {
+        adapters.push(Adapter::SystemMemoryPin);
+    }
+    Ok(adapters)
+}
+
 /// Link a decoded raw-video source pad into the block's video output `identity`
 /// through a `deinterlace` element.
+///
+/// When `raw_src` already has caps in GPU memory, its download goes in front of
+/// `deinterlace` ([`adapters_for_deinterlace`]); memory that cannot be
+/// downloaded is an error, and nothing is linked.
 ///
 /// A one-shot CAPS-event probe pins the deinterlace mode from the negotiated
 /// `interlace-mode`: `interleaved`/`mixed` -> `mode=interlaced` (force),
@@ -243,8 +283,8 @@ pub(crate) fn link_raw_video(
 /// than caps-at-link-time, this works for both decodebin pads (caps known at
 /// pad-added) and explicit decoder pads (caps known only once data flows).
 ///
-/// Links downstream first (`deinterlace -> identity`), syncs state, then links
-/// `raw_src` last so data only flows once the chain is fully connected.
+/// Links downstream first (up to `identity`), syncs state, then links `raw_src`
+/// last so data only flows once the chain is fully connected.
 ///
 /// `pad_label` is used only to build a unique element name.
 pub(crate) fn link_raw_video_through_deinterlace(
@@ -255,6 +295,13 @@ pub(crate) fn link_raw_video_through_deinterlace(
     pad_label: &str,
 ) -> Result<(), String> {
     let name = format!("{}:deinterlace_{}", instance_id, pad_label);
+    // Decided before anything is added, so a refusal leaves the bin as it was.
+    // A pad with no caps yet (an explicit decoder) gets no adapter.
+    let adapters = match raw_src.current_caps() {
+        Some(caps) => adapters_for_deinterlace(&caps, video_adapt::factory_available)?,
+        None => Vec::new(),
+    };
+    let mut chain = video_adapt::build_elements(&adapters, &name)?;
     let deinterlace = gst::ElementFactory::make("deinterlace")
         .name(&name)
         .property_from_str("mode", "auto")
@@ -264,8 +311,11 @@ pub(crate) fn link_raw_video_through_deinterlace(
         .build()
         .map_err(|e| format!("deinterlace: {}", e))?;
 
-    bin.add(&deinterlace)
-        .map_err(|e| format!("add deinterlace: {}", e))?;
+    chain.push(deinterlace.clone());
+    for element in &chain {
+        bin.add(element)
+            .map_err(|e| format!("add {}: {}", element.name(), e))?;
+    }
 
     let deinterlace_sink = deinterlace
         .static_pad("sink")
@@ -308,19 +358,30 @@ pub(crate) fn link_raw_video_through_deinterlace(
         gst::PadProbeReturn::Remove
     });
 
-    // Link downstream first: deinterlace -> identity
+    // Link downstream first: adapters -> deinterlace -> identity
     deinterlace_src
         .link(&identity_sink)
         .map_err(|e| format!("link deinterlace -> identity: {:?}", e))?;
+    for pair in chain.windows(2) {
+        pair[0]
+            .link(&pair[1])
+            .map_err(|e| format!("link {}: {}", pair[1].name(), e))?;
+    }
 
-    deinterlace
-        .sync_state_with_parent()
-        .map_err(|e| format!("sync deinterlace: {}", e))?;
+    for element in chain.iter().rev() {
+        element
+            .sync_state_with_parent()
+            .map_err(|e| format!("sync {}: {}", element.name(), e))?;
+    }
 
     // Link source pad last to start data flow only when the chain is ready
+    let first_sink = chain
+        .first()
+        .and_then(|element| element.static_pad("sink"))
+        .ok_or("deinterlace chain has no sink pad")?;
     raw_src
-        .link(&deinterlace_sink)
-        .map_err(|e| format!("link pad -> deinterlace: {:?}", e))?;
+        .link(&first_sink)
+        .map_err(|e| format!("link pad -> deinterlace chain: {:?}", e))?;
 
     Ok(())
 }
@@ -398,6 +459,99 @@ mod tests {
         let (bin, src, identity) = setup(None);
         link_raw_video(&bin, &src, &identity, "test", "src_0").unwrap();
         assert!(has_deinterlace(&bin));
+    }
+
+    fn raw_caps(memory: &str) -> gst::Caps {
+        let caps = format!("video/x-raw{}, format=NV12, interlace-mode=mixed", memory);
+        gst::Caps::from_str(&caps).unwrap()
+    }
+
+    /// `deinterlace` takes system memory only, so GPU memory is downloaded in
+    /// front of it (#1971).
+    #[test]
+    fn interlaced_gpu_memory_is_downloaded_before_deinterlace() {
+        gst::init().unwrap();
+        for (memory, download) in [
+            ("(memory:CUDAMemory)", Adapter::CudaDownload),
+            ("(memory:D3D12Memory)", Adapter::D3d12Download),
+            ("(memory:D3D11Memory)", Adapter::D3d11Download),
+            ("(memory:GLMemory)", Adapter::GlDownload),
+        ] {
+            assert_eq!(
+                adapters_for_deinterlace(&raw_caps(memory), |_| true),
+                Ok(vec![download, Adapter::SystemMemoryPin]),
+                "{}",
+                memory
+            );
+        }
+        assert_eq!(
+            adapters_for_deinterlace(&raw_caps(""), |_| true),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn memory_that_cannot_be_deinterlaced_is_refused_by_name() {
+        gst::init().unwrap();
+        for memory in ["memory:DMABuf", "memory:SomethingElse"] {
+            let caps = raw_caps(&format!("({})", memory));
+            let error = adapters_for_deinterlace(&caps, |_| true).unwrap_err();
+            assert!(error.contains(memory), "{}", error);
+        }
+        let cuda = raw_caps("(memory:CUDAMemory)");
+        let error = adapters_for_deinterlace(&cuda, |_| false).unwrap_err();
+        assert!(error.contains("cudadownload"), "{}", error);
+    }
+
+    /// What `nvh264dec` gives for an interlaced stream. Which branch runs
+    /// depends on whether nvcodec registered its elements on this machine.
+    #[test]
+    fn an_interlaced_cuda_pad_is_not_linked_straight_to_deinterlace() {
+        let (bin, src, identity) = setup(Some(
+            "video/x-raw(memory:CUDAMemory), format=NV12, interlace-mode=mixed",
+        ));
+        let installed = factory("cudadownload").is_some();
+        let result = link_raw_video(&bin, &src, &identity, "test", "src_0");
+        if installed {
+            result.unwrap();
+            let first = peer_element(&src).and_then(|e| e.factory());
+            assert_eq!(
+                first.map(|f| f.name().to_string()).as_deref(),
+                Some("cudadownload")
+            );
+            assert!(has_deinterlace(&bin));
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.contains("cudadownload"), "{}", error);
+            assert!(!src.is_linked());
+            assert!(!has_deinterlace(&bin));
+        }
+    }
+
+    /// The download linked in front of `deinterlace`, with GL memory: CI has
+    /// `gldownload` and no nvcodec elements. No GL context is needed while the
+    /// bin is in NULL (#1971).
+    #[test]
+    fn an_interlaced_gl_pad_is_downloaded_then_deinterlaced() {
+        if !require_elements(&["gldownload", "capsfilter", "deinterlace", "identity"]) {
+            return;
+        }
+        let (bin, src, identity) = setup(Some(
+            "video/x-raw(memory:GLMemory), format=NV12, interlace-mode=mixed",
+        ));
+
+        link_raw_video(&bin, &src, &identity, "test", "src_0").unwrap();
+
+        let mut chain = Vec::new();
+        let mut next = peer_element(&src);
+        while let Some(element) = next {
+            chain.push(element.factory().unwrap().name().to_string());
+            next = element.static_pad("src").and_then(|pad| peer_element(&pad));
+        }
+        assert_eq!(
+            chain,
+            ["gldownload", "capsfilter", "deinterlace", "identity"]
+        );
     }
 
     const DMABUF: &str = "video/x-raw(memory:DMABuf), format=DMA_DRM";
