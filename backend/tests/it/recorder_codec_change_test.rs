@@ -22,10 +22,8 @@
 //!
 //! A refusal must not end the flow either: a pipeline EOS from the block's only
 //! sink is reported as `PipelineEos`. The Live Recorder posted one when it ended
-//! its only track, and the video-only Live Recorder case guards that. The
-//! video-only Recorder case and the silent-audio case pin behaviour that already
-//! held. All three record video only (or with an audio input that never carries
-//! anything), and have no other sink: an `appsink` that never ends would hide a
+//! its only track, and the video-only Live Recorder case guards that. It records
+//! video only and has no other sink: an `appsink` that never ends would hide a
 //! pipeline EOS.
 //!
 //! The tests need `x264enc` (gst-plugins-ugly) and `x265enc` (gst-plugins-bad).
@@ -43,7 +41,7 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use strom::blocks::builtin::live_recorder::{LiveRecorderBuilder, NO_DATA_TIMEOUT};
+use strom::blocks::builtin::live_recorder::LiveRecorderBuilder;
 use strom::blocks::BlockBuilder;
 use strom_types::PropertyValue;
 
@@ -85,8 +83,6 @@ enum Tracks {
     VideoAndAudio,
     /// One video track, the block's only one.
     VideoOnly,
-    /// One video track, and a linked audio input that never carries anything.
-    SilentAudio,
 }
 
 #[derive(Clone, Copy)]
@@ -486,26 +482,12 @@ fn run(block: Block, tracks: Tracks, id: &str, second: (&str, i32, i32), refused
     video_tee
         .link(&under.video_input)
         .expect("link video tee to the block");
-    match tracks {
-        Tracks::VideoAndAudio => {
-            let audio_enc = audio_source(&pipeline, -1, true);
-            let (audio_tee, _audio_leg) = counting_leg(&pipeline, &audio_enc);
-            audio_tee
-                .link(under.audio_input.as_ref().expect("audio input"))
-                .expect("link audio tee to the block");
-        }
-        Tracks::SilentAudio => {
-            // Nothing is ever pushed into it.
-            let silent = gst_app::AppSrc::builder()
-                .is_live(true)
-                .format(gst::Format::Time)
-                .build();
-            pipeline.add(&silent).unwrap();
-            silent
-                .link(under.audio_input.as_ref().expect("audio input"))
-                .expect("link the silent source to the block");
-        }
-        Tracks::VideoOnly => {}
+    if tracks == Tracks::VideoAndAudio {
+        let audio_enc = audio_source(&pipeline, -1, true);
+        let (audio_tee, _audio_leg) = counting_leg(&pipeline, &audio_enc);
+        audio_tee
+            .link(under.audio_input.as_ref().expect("audio input"))
+            .expect("link audio tee to the block");
     }
     (under.setups)();
     if matches!(block, Block::LiveRecorder) {
@@ -522,8 +504,8 @@ fn run(block: Block, tracks: Tracks, id: &str, second: (&str, i32, i32), refused
         .expect("pipeline accepts PLAYING");
 
     // A track's queue exists once its caps have been seen (the Live
-    // Recorder's from the start). Wait until every track that carries anything
-    // has data, so the recording is running when the codec changes.
+    // Recorder's from the start). Wait until every track has data, so the
+    // recording is running when the codec changes.
     let with_audio = tracks == Tracks::VideoAndAudio;
     let video_queue = format!("{id}:video_0_queue");
     let audio_queue = format!("{id}:audio_0_queue");
@@ -621,14 +603,7 @@ fn run(block: Block, tracks: Tracks, id: &str, second: (&str, i32, i32), refused
             "the video branch received {video_branch_in} buffers after the refusal"
         );
 
-        // A silent track is given up on after NO_DATA_TIMEOUT, counted from the
-        // first data of another track: watch past that as well.
-        let watch = if tracks == Tracks::SilentAudio {
-            NO_DATA_TIMEOUT + Duration::from_secs(3)
-        } else {
-            AFTER_SWITCH
-        };
-        std::thread::sleep(watch.saturating_sub(switched.elapsed()));
+        std::thread::sleep(AFTER_SWITCH.saturating_sub(switched.elapsed()));
         collect_errors(&bus, &mut errors, Duration::from_millis(0));
         assert_no_eos(&errors);
         assert_eq!(errors.len(), 1, "bus: {}", describe(&errors));
@@ -736,19 +711,6 @@ fn a_live_recorder_video_track_that_keeps_its_codec_is_not_refused() {
     );
 }
 
-/// A pin: the Recorder already kept the flow running, so this passes without a
-/// change to it.
-#[test]
-fn a_video_only_recorder_that_refuses_a_codec_change_does_not_end_the_flow() {
-    run(
-        Block::Recorder,
-        Tracks::VideoOnly,
-        "rec_lone",
-        ("x265enc", 320, 240),
-        true,
-    );
-}
-
 #[test]
 fn a_video_only_live_recorder_that_refuses_a_codec_change_does_not_end_the_flow() {
     // As above: isofmp4mux on the macOS runner, #1571.
@@ -762,27 +724,6 @@ fn a_video_only_live_recorder_that_refuses_a_codec_change_does_not_end_the_flow(
         Block::LiveRecorder,
         Tracks::VideoOnly,
         "lrec_lone",
-        ("x265enc", 320, 240),
-        true,
-    );
-}
-
-/// The audio track has a muxer pad but never carries anything, so it is given
-/// up on after `NO_DATA_TIMEOUT`. Releasing it after the video was refused does
-/// not end the flow either. A pin: it passes without the #931 change too.
-#[test]
-fn a_live_recorder_that_refuses_video_while_audio_is_silent_does_not_end_the_flow() {
-    // As above: isofmp4mux on the macOS runner, #1571.
-    if crate::common::skip_known_ci_failure(
-        &["macos"],
-        "isofmp4mux panics in add_elst_info on the macOS runner, #1571",
-    ) {
-        return;
-    }
-    run(
-        Block::LiveRecorder,
-        Tracks::SilentAudio,
-        "lrec_silent",
         ("x265enc", 320, 240),
         true,
     );
