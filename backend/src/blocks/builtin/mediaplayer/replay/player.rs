@@ -35,8 +35,8 @@ use super::cache::Hold;
 use super::cache::{by_urgency, within_budget, Fetcher, SegmentStore};
 use super::decode::{
     caps_frame_rate, choose_memory, decode_timeout, demux_av, demux_bytes, map_to_grid, origin_pts,
-    pick_decoder, preroll_tail, CodedFrame, DecodeError, DemuxedAudio, FrameMemory, PipelineThreads,
-    SegmentDecoder,
+    pick_decoder, preroll_tail, CodedFrame, DecodeError, DemuxedAudio, FrameMemory,
+    PipelineThreads, SegmentDecoder,
 };
 use super::source::{Segment, SourceIndex};
 use super::video_transition::ClipVideo;
