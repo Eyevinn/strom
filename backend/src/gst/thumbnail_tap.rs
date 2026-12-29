@@ -26,9 +26,8 @@
 //! whose scaler is missing, its download, then `videoscale ! videoconvert`;
 //! for system memory, `videoscale ! videoconvert`. What it cannot read (GPU
 //! memory nothing here downloads, anything but raw video) is refused before
-//! anything is attached to the tee. So is DMABuf, although `decide` has a
-//! chain for it: attaching that chain to a running pipeline made the decoder
-//! stop its source on Intel VA (#1972). A thumbnail of DMABuf is #2036.
+//! anything is attached to the tee. DMABuf goes through `glupload`; its branch
+//! answers the tee's ALLOCATION query itself, see [`offer_video_meta`].
 //!
 //! Frame rate is limited via a pad probe on the queue src pad that drops
 //! buffers arriving sooner than `update_interval`. This is invisible to
@@ -47,7 +46,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
 use crate::gst::thumbnail::ThumbnailError;
-use crate::gst::video_adapt::{self, Consumer, Refusal, DMABUF_MEMORY_FEATURE};
+use crate::gst::video_adapt::{self, Consumer, DMABUF_MEMORY_FEATURE};
 
 /// Configuration for a thumbnail tap.
 #[derive(Debug, Clone)]
@@ -258,24 +257,14 @@ impl ThumbnailTap {
         // the CPU. What the CPU cannot read is refused here, before anything
         // is attached. A branch that cannot take the tee's caps would only
         // have its link refused.
-        //
-        // DMABuf is refused without asking `decide`: attaching its chain to
-        // the running tee made `vah264dec` fail its allocation and stop the
-        // source, programme output with it (#1972, #2036).
         let dmabuf = tee_caps
             .features(0)
             .is_some_and(|features| features.contains(DMABUF_MEMORY_FEATURE));
-        let decided = if dmabuf {
-            Err(Refusal::UnsupportedMemory {
-                feature: DMABUF_MEMORY_FEATURE.to_string(),
-            })
-        } else {
-            video_adapt::decide(
-                &tee_caps,
-                Consumer::ScaleConvert(&caps),
-                video_adapt::factory_available,
-            )
-        };
+        let decided = video_adapt::decide(
+            &tee_caps,
+            Consumer::ScaleConvert(&caps),
+            video_adapt::factory_available,
+        );
         let adapters = match decided {
             Ok(adapters) => {
                 state.refused_caps = None;
@@ -485,6 +474,10 @@ impl ThumbnailTap {
             let queue_sink = queue
                 .static_pad("sink")
                 .ok_or_else(|| ThumbnailError::PadNotFound("queue sink".to_string()))?;
+            // Before the link: linking is what makes the decoder ask again.
+            if dmabuf {
+                offer_video_meta(&queue_sink);
+            }
             tee_pad.link(&queue_sink).map_err(|e| {
                 ThumbnailError::FrameMapping(format!("Failed to link tee→queue: {}", e))
             })?;
@@ -577,6 +570,32 @@ impl std::fmt::Debug for ThumbnailTap {
             .field("config", &self.config)
             .finish()
     }
+}
+
+/// Answer ALLOCATION queries at the DMABuf branch's entry with `GstVideoMeta`.
+///
+/// Linking the branch to a running tee makes the decoder negotiate its
+/// allocation again, and `tee` asks every branch. The new one has not seen caps
+/// yet, so its `glupload` fails the query; `tee` then drops every meta, also
+/// those of the other branches, and `vah264dec` stops its source on DMABuf
+/// without `GstVideoMeta` (#1972, `docs/UPSTREAM_NOTES.md`). `glupload` reads
+/// the meta, and the queue in between passes it on.
+///
+/// The probe fires per query, never per buffer, and lives as long as the pad.
+fn offer_video_meta(queue_sink: &gst::Pad) {
+    queue_sink.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+        if info.mask.contains(gst::PadProbeType::PULL) {
+            return gst::PadProbeReturn::Ok;
+        }
+        let Some(gst::PadProbeData::Query(ref mut query)) = info.data else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let gst::QueryViewMut::Allocation(allocation) = query.view_mut() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        allocation.add_allocation_meta::<gst_video::VideoMeta>(None);
+        gst::PadProbeReturn::Handled
+    });
 }
 
 /// The thumbnail's size for the tee's negotiated caps: see [`fit_size`].
@@ -879,95 +898,6 @@ mod tests {
             stopped_at, None,
             "the chain stopped after attaching the branch"
         );
-    }
-
-    /// A tee carrying DMABuf gets no branch: attaching one made a VA decoder
-    /// stop its source (#1972). The buffers here are system memory under
-    /// DMABuf caps, which `fakesink` takes; CI has no real DMABuf.
-    #[test]
-    fn test_dmabuf_is_refused_before_anything_is_attached() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        gst::init().unwrap();
-        for format in [
-            "format=DMA_DRM,drm-format=NV12:0x0100000000000009",
-            "format=NV12",
-        ] {
-            let pipeline = gst::parse::launch(
-                "appsrc name=src is-live=true format=time do-timestamp=true ! \
-                 tee name=t allow-not-linked=true ! queue ! fakesink name=out sync=false",
-            )
-            .unwrap()
-            .downcast::<gst::Pipeline>()
-            .unwrap();
-            let src = pipeline
-                .by_name("src")
-                .unwrap()
-                .downcast::<gst_app::AppSrc>()
-                .unwrap();
-            let caps = gst::Caps::from_str(&format!(
-                "video/x-raw(memory:DMABuf),{format},width=64,height=36,framerate=30/1"
-            ))
-            .unwrap();
-            src.set_caps(Some(&caps));
-            let passed = Arc::new(AtomicU64::new(0));
-            let counter = passed.clone();
-            pipeline
-                .by_name("out")
-                .unwrap()
-                .static_pad("sink")
-                .unwrap()
-                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                    counter.fetch_add(1, Ordering::Relaxed);
-                    gst::PadProbeReturn::Ok
-                });
-            // Push one buffer and wait for it to reach the sink.
-            let flows = || {
-                let before = passed.load(Ordering::Relaxed);
-                if src
-                    .push_buffer(gst::Buffer::with_size(64 * 36 * 3 / 2).unwrap())
-                    .is_err()
-                {
-                    return false;
-                }
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while passed.load(Ordering::Relaxed) == before && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                passed.load(Ordering::Relaxed) != before
-            };
-            let tee = pipeline.by_name("t").unwrap();
-            let tap = ThumbnailTap::new_with_tee(
-                &pipeline,
-                "dmabuf_test",
-                tee.clone(),
-                Default::default(),
-            );
-            pipeline.set_state(gst::State::Playing).unwrap();
-            assert!(flows(), "no buffer before the request ({format})");
-            let (res, _, _) = pipeline.state(gst::ClockTime::from_seconds(5));
-            assert!(res.is_ok());
-
-            let children = pipeline.children().len();
-            let picture = tap.get_thumbnail();
-            let children_after = pipeline.children().len();
-            let tee_pad = tee.static_pad("src_999");
-            let flows_after = flows();
-            pipeline.set_state(gst::State::Null).unwrap();
-
-            assert!(
-                matches!(
-                    &picture,
-                    Err(ThumbnailError::UnsupportedFormat(reason))
-                        if reason.contains("memory:DMABuf cannot be read on the CPU")
-                ),
-                "DMABuf ({format}) answered {:?}",
-                picture.map(|jpeg| jpeg.len())
-            );
-            assert_eq!(children_after, children, "elements were added ({format})");
-            assert!(tee_pad.is_none(), "a tee pad was requested ({format})");
-            assert!(flows_after, "the tapped chain stopped ({format})");
-        }
     }
 
     /// `max_age` never undercuts the tap's own grab interval.

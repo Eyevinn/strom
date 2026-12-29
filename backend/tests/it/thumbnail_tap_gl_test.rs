@@ -28,11 +28,15 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_gl as gst_gl;
 use gstreamer_gl::prelude::*;
+#[cfg(target_os = "linux")]
+use gstreamer_video as gst_video;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use strom::blocks::builtin::thumbnail::ThumbnailBuilder;
 use strom::blocks::{BlockBuildContext, BlockBuilder};
+#[cfg(target_os = "linux")]
+use strom::gst::thumbnail::ThumbnailError;
 use strom::gst::{ThumbnailTap, ThumbnailTapConfig};
 
 const GL_REQUIRED: &[&str] = &["gltestsrc", "glcolorconvert", "glcolorscale", "gldownload"];
@@ -317,4 +321,105 @@ fn gl_portrait_source_gives_a_portrait_thumbnail() {
         (w, h),
         "the JPEG is not the size of the frame"
     );
+}
+
+/// Answer ALLOCATION queries on `pad` with `GstVideoMeta`, as the GPU mixer's
+/// `glupload` on the programme branch does.
+#[cfg(target_os = "linux")]
+fn answer_video_meta(pad: &gst::Pad) {
+    pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+        if info.mask.contains(gst::PadProbeType::PULL) {
+            return gst::PadProbeReturn::Ok;
+        }
+        let Some(gst::PadProbeData::Query(ref mut query)) = info.data else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let gst::QueryViewMut::Allocation(allocation) = query.view_mut() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        allocation.add_allocation_meta::<gst_video::VideoMeta>(None);
+        gst::PadProbeReturn::Handled
+    });
+}
+
+/// With the thumbnail branch attached to a tee that carries DMABuf, an
+/// ALLOCATION query through the tee still says `GstVideoMeta`: without it
+/// `vah264dec` stops its source (#1972, #2036). CI has no real DMABuf: one
+/// system-memory buffer under DMABuf caps gives the tee its caps, before the
+/// branch is attached, and nothing is pushed after, so the branch is asked
+/// while it has no caps, as on the running flow.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial(gl)]
+fn a_dmabuf_tee_keeps_video_meta_with_the_thumbnail_attached() {
+    if !common::gl_available(&["glupload", "glcolorconvert", "glcolorscale", "gldownload"]) {
+        return;
+    }
+    let caps: gst::Caps = "video/x-raw(memory:DMABuf), format=DMA_DRM, \
+         drm-format=NV12:0x0100000000000009, width=64, height=36, framerate=30/1"
+        .parse()
+        .unwrap();
+    let taken = gst::ElementFactory::find("glupload").is_some_and(|factory| {
+        factory.static_pad_templates().iter().any(|template| {
+            template.direction() == gst::PadDirection::Sink && caps.can_intersect(&template.caps())
+        })
+    });
+    if !taken {
+        common::skip_notice("SKIP: glupload takes no DMA_DRM DMABuf here, nothing is checked");
+        return;
+    }
+    let pipeline = gst::parse::launch(
+        "appsrc name=src is-live=true format=time do-timestamp=true ! \
+         tee name=t allow-not-linked=true ! queue ! fakesink name=out sync=false",
+    )
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let src = pipeline
+        .by_name("src")
+        .unwrap()
+        .downcast::<gst_app::AppSrc>()
+        .unwrap();
+    src.set_caps(Some(&caps));
+    let programme = pipeline.by_name("out").unwrap();
+    answer_video_meta(&programme.static_pad("sink").unwrap());
+    let tee = pipeline.by_name("t").unwrap();
+    let tee_sink = tee.static_pad("sink").unwrap();
+    let tap = ThumbnailTap::new_with_tee(&pipeline, "dmabuf", tee.clone(), Default::default());
+    pipeline.set_state(gst::State::Playing).unwrap();
+    src.push_buffer(gst::Buffer::with_size(64 * 36 * 3 / 2).unwrap())
+        .unwrap();
+    let (res, _, _) = pipeline.state(gst::ClockTime::from_seconds(5));
+    assert!(res.is_ok());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while tee_sink.current_caps().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let first = tap.get_thumbnail();
+    assert!(
+        matches!(first, Err(ThumbnailError::Timeout)),
+        "the branch was not attached: {:?}",
+        first.map(|jpeg| jpeg.len())
+    );
+    assert!(
+        tee.static_pad("src_999").is_some_and(|pad| pad.is_linked()),
+        "no branch on the tee"
+    );
+
+    // Bounded: the query waits for the queues' streaming threads.
+    let (send, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut query = gst::query::Allocation::new(Some(&caps), true);
+        let answered = tee_sink.query(&mut query);
+        let video_meta = query
+            .find_allocation_meta::<gst_video::VideoMeta>()
+            .is_some();
+        let _ = send.send((answered, video_meta));
+    });
+    let answer = answer
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the ALLOCATION query through the tee hung");
+    pipeline.set_state(gst::State::Null).unwrap();
+    assert_eq!(answer, (true, true), "(answered, GstVideoMeta)");
 }

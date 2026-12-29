@@ -428,6 +428,16 @@ fn is_dmabuf_video(caps: &gst::CapsRef) -> bool {
             .is_some_and(|features| features.contains(DMABUF_MEMORY_FEATURE))
 }
 
+/// The DMABuf entries of `glupload`'s sink template: what a consumer that
+/// takes DMABuf through it can offer upstream. Empty when it is not
+/// installed. Whether there is a chain for them is [`decide`]'s call.
+pub fn dmabuf_template() -> gst::Caps {
+    Adapter::GlUpload
+        .sink_template()
+        .map(|template| in_memory(template, Some(DMABUF_MEMORY_FEATURE)))
+        .unwrap_or_else(gst::Caps::new_empty)
+}
+
 /// The GL memory caps `glupload` makes of DMABuf `producer`, when it is
 /// installed and its sink template takes them. The template is the GStreamer
 /// version gate: `format=DMA_DRM` is taken from 1.24.

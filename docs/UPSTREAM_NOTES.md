@@ -1114,6 +1114,24 @@ workaround can go once we move past that version.
 
 ## Data flow
 
+### `tee` drops every allocation meta when a branch attached at runtime has no caps yet
+- **Seen on:** GStreamer 1.28.2, Intel VA (`vah264dec`, iHD 1.24.0), Linux `xe`.
+- **Symptom:** linking `queue ! glupload ...` to a running `tee` that carries
+  `video/x-raw(memory:DMABuf), format=DMA_DRM` makes `vah264dec` log "DMABuf caps negotiated
+  without the mandatory support of VideoMeta", and the source stops with `not-negotiated`.
+  The same branch built before PLAYING runs. Measured on hardware by the reporter of #1972.
+- **Repro:** not with `gst-launch-1.0`, the attach has to be at runtime. CI has no real DMABuf.
+- **Hint:** read in the 1.28.2 source, not traced on the failing host: linking sends
+  RECONFIGURE, the decoder asks for allocation again, `gst_tee_query_allocation` returns
+  FALSE when any linked branch fails the query and `tee` then clears every meta.
+  `GstBaseTransform` (`glupload`) fails it until it has seen caps. `gstvabasedec.c`
+  `decide_allocation` requires `GstVideoMeta` for DMA_DRM caps. Strom answers the query on
+  the branch's entry pad.
+- **Tests:** `a_dmabuf_tee_keeps_video_meta_with_the_thumbnail_attached`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1972](https://github.com/Eyevinn/strom/issues/1972),
+  [#2036](https://github.com/Eyevinn/strom/issues/2036).
+
 ### `matroskamux` writes a block before its cluster's time, and `matroskademux` plays one before zero at zero
 - **Seen on:** GStreamer on the macOS CI runner (Homebrew, version not recorded) and on the
   Windows CI runner (version not recorded; -2 ms measured, #1863).
