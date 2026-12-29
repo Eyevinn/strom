@@ -191,7 +191,11 @@ fn consumer(flow: &mut Flow, block: &str, output: &str, element_type: &str) {
         element_type,
         vec![("sync", PV::Bool(false)), ("async", PV::Bool(false))],
     ));
-    link(flow, &format!("{block}:{output}"), &format!("{output}:sink"));
+    link(
+        flow,
+        &format!("{block}:{output}"),
+        &format!("{output}:sink"),
+    );
 }
 
 /// A started flow. Stops it and the main loop when dropped, also on a failed

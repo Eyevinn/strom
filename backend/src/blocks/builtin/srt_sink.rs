@@ -259,7 +259,10 @@ pub(crate) fn bus_queue(
         .property_from_str("leaky", "downstream")
         .build()
         .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", queue_name, e)))?;
-    install_queue_monitor(QueueDropMonitor::mixer_bus(instance_id, bus, channel), &queue);
+    install_queue_monitor(
+        QueueDropMonitor::mixer_bus(instance_id, bus, channel),
+        &queue,
+    );
     Ok(queue)
 }
 
