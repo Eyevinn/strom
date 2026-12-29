@@ -17,13 +17,52 @@ CEF_SOFTWARE_FLAGS="no-sandbox,disable-gpu,disable-gpu-compositing,use-gl=disabl
 # NVIDIA's Vulkan ICD visible in the container.
 CEF_GPU_FLAGS="no-sandbox,use-gl=angle,use-angle=vulkan,enable-gpu-rasterization,ignore-gpu-blocklist,enable-zero-copy,${CEF_COMMON_FLAGS}"
 
+# Xvfb's display number and the files it makes for it. Settable so that a test
+# can run these scripts without touching a real display :99.
+XVFB_DISPLAY_NUM="${STROM_XVFB_DISPLAY_NUM:-99}"
+XVFB_LOCK="${STROM_XVFB_LOCK:-/tmp/.X${XVFB_DISPLAY_NUM}-lock}"
+XVFB_SOCKET="${STROM_XVFB_SOCKET:-/tmp/.X11-unix/X${XVFB_DISPLAY_NUM}}"
+XVFB_EGL_VENDOR="${STROM_XVFB_EGL_VENDOR:-/usr/share/glvnd/egl_vendor.d/50_mesa.json}"
+
 # Start Xvfb on display :99. CEF requires an X server to render HTML content,
 # even in windowless mode.
 cef_start_xvfb() {
     # Clean up stale X server lock files from previous runs/crashes
-    rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 2>/dev/null
-    Xvfb :99 -screen 0 1920x1080x24 &
-    export DISPLAY=:99
+    rm -f "$XVFB_LOCK" "$XVFB_SOCKET" 2>/dev/null
+
+    # Xvfb renders in software (Mesa). On a GPU node the NVIDIA driver is
+    # mounted and libglvnd would load NVIDIA's EGL into Xvfb, which crashes it
+    # (docs/UPSTREAM_NOTES.md). Point libglvnd at Mesa's EGL for this process
+    # only: Strom, GStreamer and CEF must keep seeing NVIDIA's.
+    local xvfb_env=()
+    if [ -f "$XVFB_EGL_VENDOR" ]; then
+        xvfb_env=("__EGL_VENDOR_LIBRARY_FILENAMES=$XVFB_EGL_VENDOR")
+    fi
+    env "${xvfb_env[@]}" Xvfb ":$XVFB_DISPLAY_NUM" -screen 0 1920x1080x24 &
+    XVFB_PID=$!
+    export DISPLAY=":$XVFB_DISPLAY_NUM"
+}
+
+# Wait, at most about 11 s, for the Xvfb that cef_start_xvfb started. Returns 1
+# and says why if it is not running.
+cef_check_xvfb() {
+    local reason="it exited" _
+    for _ in $(seq 100); do
+        kill -0 "$XVFB_PID" 2>/dev/null || break
+        if [ -e "$XVFB_SOCKET" ]; then
+            # An X server opens its socket before it loads GLX and the other
+            # extensions, so it can still die after this. Look again.
+            sleep 1
+            kill -0 "$XVFB_PID" 2>/dev/null && return 0
+            break
+        fi
+        sleep 0.1
+    done
+    if kill -0 "$XVFB_PID" 2>/dev/null; then
+        reason="no socket at $XVFB_SOCKET after 10 s"
+    fi
+    echo "ERROR: Xvfb did not start ($reason) - HTML rendering (cefsrc, HTML Input) will not work" >&2
+    return 1
 }
 
 # CEF cache directory. It holds the browser profiles HTML sources keep their

@@ -303,7 +303,8 @@ impl ReplayPlayer {
         let container = info.container.as_deref();
         let mut store = AudioStore::default();
         let mut recorded = Vec::new();
-        let mut last: Option<(i64, Arc<Vec<u8>>)> = None;
+        // The segment before the one at hand, and what its preroll comes from.
+        let mut last: Option<(i64, Preroll)> = None;
         for (i, seg) in segs.iter().enumerate() {
             if !self.alive() {
                 return Err(None);
@@ -320,22 +321,39 @@ impl ReplayPlayer {
                 .filter(|p| (p.end_ns - seg.start_ns).abs() <= SEAM_NS);
             let preroll = match previous {
                 Some(p) => match &last {
-                    Some((start, b)) if *start == p.start_ns => Some(Arc::clone(b)),
-                    _ => Some(Arc::new(source.request(source.index.fetch(p))?)),
+                    Some((start, kept)) if *start == p.start_ns => Some(kept.clone()),
+                    _ => Some(Preroll::Object(Arc::new(
+                        source.request(source.index.fetch(p))?,
+                    ))),
                 },
                 None => None,
             };
-            last = Some((seg.start_ns, Arc::clone(&bytes)));
             // The audio is placed from the picture's first PTS, as when the
-            // whole segment is decoded.
-            let origin = demux_bytes(
+            // whole segment is decoded: both from one demux pass, the picture
+            // alone when that fails.
+            let timeout = decode_timeout(seg.duration_ns());
+            let caps = gst::Caps::new_any();
+            let both = demux_av(
                 Arc::clone(&bytes),
                 container,
-                &gst::Caps::new_any(),
-                decode_timeout(seg.duration_ns()),
+                &caps,
+                timeout,
                 &self.threads,
-            )
-            .map(|d| d.first_pts);
+                info.audio_ids.clone(),
+            );
+            let (origin, demuxed) = match both {
+                Ok((video, audio)) => (Ok(video.first_pts), Some(audio)),
+                Err(_) => (
+                    demux_bytes(Arc::clone(&bytes), container, &caps, timeout, &self.threads)
+                        .map(|d| d.first_pts),
+                    None,
+                ),
+            };
+            let kept = match &demuxed {
+                Some(a) => Preroll::Tail(preroll_tail(&a.tracks)),
+                None => Preroll::Object(Arc::clone(&bytes)),
+            };
+            last = Some((seg.start_ns, kept));
             let origin = match origin {
                 Ok(Some(o)) => o,
                 Ok(None) => continue,
@@ -354,6 +372,7 @@ impl ReplayPlayer {
                 container,
                 info.audio_ids.as_ref(),
                 origin,
+                demuxed,
                 preroll,
             );
             store.replace_seg(seg.start_ns, clips);

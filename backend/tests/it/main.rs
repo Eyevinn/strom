@@ -191,3 +191,5 @@ pub mod whip_slot_decoder_reuse_test;
 pub mod whip_slot_native_video_test;
 pub mod whip_video_damage_test;
 pub mod whip_whep_ice_transport_policy_test;
+#[cfg(target_os = "linux")]
+pub mod xvfb_start_test;
