@@ -153,8 +153,14 @@ async fn the_state_route_reports_the_grid_on_screen() {
         (2, 1, "fill"),
         (3, 0, "fill"),
         (5, 0, "standard"),
+        (4, 1, "fill"),
+        (5, 0, "fill"),
         (5, 1, "fill"),
+        (7, 1, "fill"),
+        (8, 0, "fill"),
         (12, 0, "fill"),
+        (12, 1, "fill"),
+        (13, 0, "fill"),
         (16, 1, "fill"),
     ] {
         let case = format!("{inputs} inputs, {pips} PiPs, {layout}");
@@ -275,9 +281,126 @@ async fn the_program_output_is_the_same_with_both_layouts() {
     assert!(standard.frame == fill.frame, "PGM frames differ");
 }
 
-/// CPU time the multiview compositor's thread spends per frame with three
-/// 1280x720 inputs, printed for both layouts. A measurement, not a check: it
-/// has no bound and passes whatever the figures are.
+/// `overlay_alpha` fades the names on the pictures with their background, so
+/// that at 0 each tile is the source alone (#2057).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
+async fn overlay_alpha_0_leaves_nothing_of_the_names_on_the_tiles() {
+    const WIDTH: usize = 1280;
+    const INPUTS: usize = 2;
+
+    let mut flow = build_flow(INPUTS, 0, "fill", INPUTS, (320, 180));
+    for e in &mut flow.elements {
+        if e.element_type == "videotestsrc" {
+            e.properties.insert("pattern".to_string(), text("white"));
+        }
+    }
+    // Read the multiview instead of throwing it away.
+    let multiview_out = format!("{BLOCK}:multiview_out");
+    flow.links.retain(|l| l.from != multiview_out);
+    flow.elements.retain(|e| e.id != "mvsink");
+    flow.elements
+        .push(element("mvconv", "videoconvert", vec![]));
+    flow.elements.push(element(
+        "mvcaps",
+        "capsfilter",
+        vec![("caps", text("video/x-raw,format=RGBA"))],
+    ));
+    flow.elements.push(element(
+        "mvsink",
+        "appsink",
+        vec![
+            ("sync", PropertyValue::Bool(false)),
+            ("max-buffers", PropertyValue::UInt(1)),
+            ("drop", PropertyValue::Bool(true)),
+        ],
+    ));
+    for (from, to) in [
+        (multiview_out.as_str(), "mvconv:sink"),
+        ("mvconv:src", "mvcaps:sink"),
+        ("mvcaps:src", "mvsink:sink"),
+    ] {
+        flow.links.push(strom_types::Link {
+            from: from.to_string(),
+            to: to.to_string(),
+        });
+    }
+
+    let mut manager = build(&flow);
+    manager.start().expect("CPU vision mixer should start");
+    let sink = manager
+        .pipeline()
+        .by_name("mvsink")
+        .expect("appsink in pipeline")
+        .downcast::<gstreamer_app::AppSink>()
+        .expect("appsink type");
+    let overlay = get_overlay_state(&manager.flow_id(), BLOCK).expect("overlay state");
+    let tiles: Vec<(usize, usize, usize, usize)> = overlay
+        .layout
+        .thumbnail_rects
+        .iter()
+        .map(|r| {
+            let (x, y, w, h) = r.as_ints();
+            (x as usize, y as usize, w as usize, h as usize)
+        })
+        .collect();
+
+    let wait_for = |what: &str, done: &dyn Fn(&[u8]) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no multiview frame with {what} within 20s"
+            );
+            let Some(sample) = sink.try_pull_sample(gstreamer::ClockTime::from_mseconds(500)) else {
+                continue;
+            };
+            let map = sample
+                .buffer()
+                .expect("buffer")
+                .map_readable()
+                .expect("map");
+            if done(&map) {
+                return;
+            }
+        }
+    };
+    let rgb = |frame: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let at = (y * WIDTH + x) * 4;
+        [frame[at], frame[at + 1], frame[at + 2]]
+    };
+
+    // With the overlay up, the source is in each tile and something dark, the
+    // name's background, is across the lower third of it, inside the borders.
+    wait_for("both sources and their names", &|frame: &[u8]| {
+        tiles.iter().all(|&(x, y, w, h)| {
+            let source_in = rgb(frame, x + w / 2, y + h / 3).iter().all(|&c| c >= 245);
+            let named = (y + h - h / 3..y + h - 8).any(|py| {
+                (x + w / 4..x + w * 3 / 4).any(|px| rgb(frame, px, py).iter().all(|&c| c < 150))
+            });
+            source_in && named
+        })
+    });
+
+    manager
+        .set_overlay_alpha(BLOCK, INPUTS, 0.0)
+        .expect("set overlay alpha");
+
+    wait_for("nothing but the source in the tiles", &|frame: &[u8]| {
+        tiles.iter().all(|&(x, y, w, h)| {
+            // Two pixels in: a subsampled blend format rounds odd positions.
+            (y + 2..y + h - 2).all(|py| {
+                (x + 2..x + w - 2).all(|px| rgb(frame, px, py).iter().all(|&c| c >= 245))
+            })
+        })
+    });
+
+    manager.stop().expect("stop");
+}
+
+/// CPU time the multiview compositor's thread spends per frame with three and
+/// eight 1280x720 inputs, printed for both layouts. A measurement, not a check:
+/// it has no bound and passes whatever the figures are.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(gl)]
@@ -288,8 +411,8 @@ async fn measure_multiview_cpu_per_frame() {
     const SKIP: usize = 15;
     const FRAMES: usize = 90;
 
-    for layout in ["standard", "fill"] {
-        let mut manager = build(&build_flow(3, 0, layout, 3, (1280, 720)));
+    for (inputs, layout) in [(3, "standard"), (3, "fill"), (8, "standard"), (8, "fill")] {
+        let mut manager = build(&build_flow(inputs, 0, layout, inputs, (1280, 720)));
         let compositor = manager
             .pipeline()
             .by_name(&format!("{BLOCK}:mv_comp"))
@@ -333,7 +456,7 @@ async fn measure_multiview_cpu_per_frame() {
         let per_frame = (times[SKIP + FRAMES - 1] - times[SKIP]) / (FRAMES - 1) as f64;
         writeln!(
             std::io::stderr(),
-            "multiview CPU, 3 inputs, {layout}: {per_frame:.2} ms per frame"
+            "multiview CPU, {inputs} inputs, {layout}: {per_frame:.2} ms per frame"
         )
         .unwrap();
     }
