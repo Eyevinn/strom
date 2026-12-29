@@ -13,8 +13,8 @@ use super::*;
 use crate::blocks::builtin::mediaplayer::replay::decode::started::{self, Counts};
 use crate::blocks::builtin::mediaplayer::replay::decode::tests::av_tracks_on;
 use crate::blocks::builtin::mediaplayer::replay::decode::{
-    decode_audio, demux_audio, demux_bytes, pick_decoder, PipelineThreads, SegmentDecoder,
-    AUDIO_PREROLL,
+    decode_audio, demux_audio, demux_av, demux_bytes, pick_decoder, preroll_tail, PipelineThreads,
+    SegmentDecoder,
 };
 use crate::blocks::builtin::mediaplayer::replay::source::{
     Location, Segment, SourceIndex, SourceInfo,
@@ -237,8 +237,8 @@ fn cpu_ms_per_run(mut run: impl FnMut()) -> f64 {
     process_cpu().saturating_sub(before).as_secs_f64() * 1000.0 / f64::from(RUNS)
 }
 
-/// Run the four short-lived pipelines of one segment with sound, as
-/// `decode_audio_clips` and the video decode do, and report their CPU.
+/// Run the two short-lived pipelines of one segment with sound, as a player's
+/// decode does, and report their CPU.
 fn measure_segment() {
     gst::init().unwrap();
     let tracks = [(2, 440, 0.5), (2, 610, 0.5), (2, 780, 0.5), (2, 950, 0.5)];
@@ -256,51 +256,43 @@ fn measure_segment() {
         .field("stream-format", "byte-stream")
         .field("alignment", "au")
         .build();
-    let audio = || {
-        let demuxed = demux_audio(bytes.clone(), container, timeout, &threads, None);
-        demuxed.unwrap()
-    };
-    let frames = audio().tracks;
+    let demuxed = demux_audio(bytes.clone(), container, timeout, &threads, None);
+    let frames = demuxed.unwrap().tracks;
     assert_eq!(frames.len(), 4, "audio tracks");
-    let preroll: Vec<Vec<_>> = frames
-        .iter()
-        .map(|f| f[f.len().saturating_sub(AUDIO_PREROLL)..].to_vec())
-        .collect();
+    let preroll = preroll_tail(&frames);
     let session = SegmentDecoder::new(pick_decoder());
     let mut decoder = session.with_threads(threads.clone());
     // The session is made by the first decode and kept: not part of the figure.
     decoder.decode(bytes.clone(), container, timeout).unwrap();
 
     let started_before = started::of(block);
-    let video_demux = cpu_ms_per_run(|| {
-        let demuxed = demux_bytes(bytes.clone(), container, &caps, timeout, &threads);
+    let demux = cpu_ms_per_run(|| {
+        let demuxed = demux_av(bytes.clone(), container, &caps, timeout, &threads, None);
         demuxed.unwrap();
-    });
-    // The segment's own bytes and those of the one before it, for the preroll.
-    let audio_demux = cpu_ms_per_run(|| {
-        audio();
-        audio();
     });
     let audio_decode = cpu_ms_per_run(|| {
         decode_audio(&preroll, &frames, timeout, &threads).unwrap();
     });
     let started_after = started::of(block);
     let runs = RUNS as usize;
+    // The pipeline that demuxes both is counted with the video's.
     assert_eq!(started_after.video_demux - started_before.video_demux, runs);
-    assert_eq!(
-        started_after.audio_demux - started_before.audio_demux,
-        2 * runs
-    );
+    assert_eq!(started_after.audio_demux, started_before.audio_demux);
     assert_eq!(
         started_after.audio_decode - started_before.audio_decode,
         runs
     );
-    // Demux (a short-lived pipeline, counted above) and decode in the session.
+    // For the video decode alone: the demux of the video by itself.
+    let video_demux = cpu_ms_per_run(|| {
+        let demuxed = demux_bytes(bytes.clone(), container, &caps, timeout, &threads);
+        demuxed.unwrap();
+    });
+    // Demux (a short-lived pipeline) and decode in the session.
     let video = cpu_ms_per_run(|| {
         decoder.decode(bytes.clone(), container, timeout).unwrap();
     });
 
-    let four = video_demux + audio_demux + audio_decode;
+    let both = demux + audio_decode;
     let build = if cfg!(debug_assertions) {
         "debug"
     } else {
@@ -309,22 +301,22 @@ fn measure_segment() {
     writeln!(
         std::io::stderr(),
         "{REPORT} one segment of {size} bytes (320x240, 4 AAC tracks), {RUNS} runs, {build} \
-         test build: video demux {video_demux:.2} ms CPU, 2 audio demuxes {audio_demux:.2} ms, \
-         audio decode {audio_decode:.2} ms, the four pipelines {four:.2} ms per segment"
+         test build: video and audio demux {demux:.2} ms CPU, audio decode {audio_decode:.2} ms, \
+         the two pipelines {both:.2} ms per segment (video demux alone {video_demux:.2} ms)"
     )
     .unwrap();
     writeln!(
         std::io::stderr(),
-        "{REPORT} video decode alone (demux and session decode {video:.2} ms, less the demux): \
-         {:.2} ms per segment",
+        "{REPORT} video decode alone (demux and session decode {video:.2} ms, less the video \
+         demux alone): {:.2} ms per segment",
         video - video_demux
     )
     .unwrap();
     writeln!(
         std::io::stderr(),
-        "{REPORT} at the beta's {BETA_SEGMENTS_PER_S:.1} segments a second the four pipelines \
+        "{REPORT} at the beta's {BETA_SEGMENTS_PER_S:.1} segments a second the two pipelines \
          are {:.1} % of one core of this machine (segments of this size)",
-        four * BETA_SEGMENTS_PER_S / 10.0
+        both * BETA_SEGMENTS_PER_S / 10.0
     )
     .unwrap();
 }
@@ -515,6 +507,14 @@ fn measure_following() {
             video as u64 >= FOLLOWED.as_secs() / 2,
             "{block} did not follow live: {video} segments in {seconds:.1} s"
         );
+        // At most two short-lived pipelines per segment with sound (#1976):
+        // one demux of video and audio, one audio decode. One more for a
+        // segment half done at an end of the window.
+        let started = video + (a.audio_demux - b.audio_demux) + (a.audio_decode - b.audio_decode);
+        assert!(
+            started <= 2 * video + 1,
+            "{block}: {started} short-lived pipelines for {video} segments"
+        );
         // The sizes tell the segments apart: none demuxed while following may
         // have been demuxed before, then or earlier.
         let sizes = started::objects_of(block);
@@ -539,9 +539,7 @@ fn measure_following() {
 }
 
 /// A player that follows a growing source with nothing played demuxes each
-/// segment's video once.
-///
-/// A measurement and a pin of what the player does, not a guard of a fix.
+/// segment once, and starts at most two short-lived pipelines for it (#1976).
 #[test]
 #[serial_test::serial(replay_real_time)]
 fn a_following_player_decodes_each_new_segment_once() {

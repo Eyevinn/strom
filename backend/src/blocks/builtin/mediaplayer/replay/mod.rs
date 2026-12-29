@@ -2816,6 +2816,82 @@ pub(crate) mod tests {
         assert!(audio.iter().map(|a| a.2).sum::<f64>() > 100.0);
     }
 
+    /// A sine goes on unbroken from one segment to the next through the
+    /// player's decode: each segment's sound is decoded from a preroll of the
+    /// one before it, without which its first AAC frame is a ramp from
+    /// silence (#1976).
+    #[test]
+    fn the_sine_goes_on_across_segment_joins() {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        if write_av_segments(root.path(), "av").is_none() {
+            skip_for_missing_elements("the AAC elements");
+            return;
+        }
+        let clip = [(
+            CLIPS_PROPERTY,
+            st(r#"[{"in": "1800000000:0", "out": "1800000004:0"}]"#),
+        )];
+        let OfflineRig {
+            pipeline,
+            video_sink,
+            audio_sink,
+            bus,
+            handler,
+        } = offline_rig("sine_joins", Uuid::new_v4(), root.path(), "av", &clip);
+        pipeline.set_state(gst::State::Playing).unwrap();
+        // Both outputs are drained at once: each blocks when its queue is full.
+        let audio_reader = std::thread::spawn(move || {
+            // The left channel.
+            let mut out: Vec<f32> = Vec::new();
+            while let Some(s) = audio_sink.try_pull_sample(gst::ClockTime::from_seconds(20)) {
+                let b = s.buffer().unwrap();
+                let map = b.map_readable().unwrap();
+                out.extend(
+                    map.as_slice()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .step_by(2)
+                        .map(|c| f32::from_le_bytes(*c)),
+                );
+            }
+            assert!(audio_sink.is_eos(), "the audio ended without end of stream");
+            out
+        });
+        while video_sink
+            .try_pull_sample(gst::ClockTime::from_seconds(20))
+            .is_some()
+        {}
+        assert!(
+            video_sink.is_eos(),
+            "the export ended without end of stream"
+        );
+        let left = audio_reader.join().unwrap();
+        pipeline.set_state(gst::State::Null).unwrap();
+        bus.disconnect(handler);
+
+        assert!(left.len() >= 4 * 48_000 - 480, "{} samples", left.len());
+        // The joins are at 1, 2 and 3 s; the ends of the export are left out.
+        let body = &left[4800..4 * 48_000 - 4800];
+        // A sine at 0.5: every 5 ms (over two cycles) reaches near its peak.
+        for (i, win) in body.chunks_exact(240).enumerate() {
+            let peak = win.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(
+                (0.4..0.6).contains(&peak),
+                "peak {} in the 5 ms at sample {}",
+                peak,
+                4800 + i * 240
+            );
+        }
+        // It moves by at most 2*pi*440/48000*0.5 = 0.029 a sample.
+        let max_step = body
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_step < 0.06, "click: a step of {}", max_step);
+    }
+
     /// The block's own elements added to `pipeline` and linked as the
     /// pipeline manager does, by id.
     fn install_block(
