@@ -401,7 +401,8 @@ fn check_pgm(case: &str, pgm: &Seen, rest: &str) {
     // 7 in job 162630938428, 10 in 162640804371 and 162749543475, and 22, 30
     // and 20 for the case that got 7, in jobs 162575819357, 162635125532 and
     // 162640804371. Off Linux, any mixed frame counts.
-    let floor = if cfg!(target_os = "linux") { 10 } else { 1 };
+    // TEMPORARY revert check for #2091: the floor back at 10 everywhere.
+    let floor = 10;
     assert!(pgm.mixed >= floor, "no transitions: {case}{rest}");
 }
 
