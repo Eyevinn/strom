@@ -598,6 +598,16 @@ impl Lag {
     }
 }
 
+/// Whether releasing `track`, which has delivered nothing, would end the muxer:
+/// no other connected track is still recording or may yet. Ending the muxer
+/// ends the pipeline while the sources still run (#2044), so such a track is
+/// kept, and the stop finishes the file.
+fn release_would_end_muxer(track: &Arc<Track>, tracks: &[Arc<Track>]) -> bool {
+    !tracks
+        .iter()
+        .any(|other| !Arc::ptr_eq(other, track) && other.is_open())
+}
+
 fn error_no_pad(block_id: &str, label: &str) {
     tracing::error!(
         "Live Recorder {}: the muxer refused a pad for {} — it will not be recorded",
@@ -649,7 +659,9 @@ fn run(block_id: &str, mux: gst::glib::WeakRef<gst::Element>, tracks: &[Arc<Trac
             }
 
             if !track.has_caps.load(Ordering::SeqCst) {
-                if first_data.is_some_and(|t| t.elapsed() >= NO_DATA_TIMEOUT) {
+                let waited_out = first_data.is_some_and(|t| t.elapsed() >= NO_DATA_TIMEOUT);
+                // Otherwise kept: it may still arrive, and the stop drain ends it.
+                if waited_out && !release_would_end_muxer(track, tracks) {
                     warn!(
                         "Live Recorder {}: {} has carried nothing for {}s while other tracks record — recording without it",
                         block_id,
@@ -742,6 +754,49 @@ mod tests {
             Ordering::Relaxed,
         );
         (pipeline, pad, track)
+    }
+
+    /// Give `track` a muxer pad, as `connect_to_muxer` does. Any pad serves:
+    /// these tests have no muxer.
+    fn connect(track: &Track, pad: &gst::Pad) {
+        *track.mux_pad.lock().unwrap() = Some(pad.downgrade());
+    }
+
+    /// A connected video track with caps, as `video_track` builds it, beside a
+    /// connected audio track that has had none.
+    fn video_and_silent_audio() -> (gst::Pipeline, Vec<Arc<Track>>) {
+        let (pipeline, pad, video) = video_track();
+        connect(&video, &pad);
+        video.mark_caps();
+        let input = gst::ElementFactory::make("identity").build().unwrap();
+        let queue = gst::ElementFactory::make("queue").build().unwrap();
+        let audio = Track::new("audio".into(), TrackKind::Audio, &input, &queue);
+        connect(&audio, &queue.static_pad("sink").unwrap());
+        (pipeline, vec![video, audio])
+    }
+
+    /// The video is refused and ended in the muxer while the audio has had
+    /// nothing: releasing the audio then would end the muxer (#2044).
+    #[test]
+    fn a_silent_track_is_kept_when_its_release_would_end_the_muxer() {
+        let (pipeline, tracks) = video_and_silent_audio();
+        let (video, audio) = (&tracks[0], &tracks[1]);
+        video.end_refused(&tracks);
+        assert!(video.is_retired());
+
+        assert!(
+            release_would_end_muxer(audio, &tracks),
+            "the silent audio would be released, which ends the muxer"
+        );
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    #[test]
+    fn a_silent_track_is_released_while_another_track_records() {
+        let (pipeline, tracks) = video_and_silent_audio();
+
+        assert!(!release_would_end_muxer(&tracks[1], &tracks));
+        pipeline.set_state(gst::State::Null).unwrap();
     }
 
     fn send_segment(pad: &gst::Pad, base: gst::ClockTime) {
