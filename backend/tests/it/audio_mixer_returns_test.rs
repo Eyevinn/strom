@@ -19,6 +19,7 @@ use crate::common::bounded::run_bounded;
 use crate::vision_mixer_input_format::{elem, link};
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -502,8 +503,10 @@ const STEP_TONES: [(f64, f64); 3] = [(0.05, 300.0), (0.25, 200.0), (0.35, 100.0)
 /// 0.0005, and the corner of a 20 ms ramp of the loudest one about 0.0004.
 const MAX_SECOND_DIFFERENCE: f32 = 0.01;
 
-/// The left channel of everything a consumer got.
-type Recording = Arc<Mutex<Vec<f32>>>;
+/// The left channel of everything a consumer got, and where in it the buffers
+/// flagged `GAP` are.
+type Recorded = (Vec<f32>, Vec<Range<usize>>);
+type Recording = Arc<Mutex<Recorded>>;
 
 fn record(pipeline: &gst::Pipeline, name: &str) -> Recording {
     let recording = Recording::default();
@@ -526,8 +529,13 @@ fn record(pipeline: &gst::Pipeline, name: &str) -> Recording {
                     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                     let mut seen = seen.lock().unwrap();
+                    let (samples, gaps) = &mut *seen;
+                    let start = samples.len();
                     for frame in map.as_slice().as_chunks::<8>().0 {
-                        seen.push(f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]));
+                        samples.push(f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]));
+                    }
+                    if buffer.flags().contains(gst::BufferFlags::GAP) {
+                        gaps.push(start..samples.len());
                     }
                     Ok(gst::FlowSuccess::Ok)
                 })
@@ -550,6 +558,43 @@ fn rms_db(samples: &[f32]) -> f32 {
 
 /// The consumers a step measurement records, in the order of its results.
 const OUTPUTS: [&str; 2] = ["Main", "return 1"];
+
+/// Write what the two level windows of one write hold in each of `OUTPUTS`,
+/// counted as `Meter` counts, on the recorded left channel.
+fn report_write(name: &str, value: &PV, offset: Duration, recorded: &[Recorded; 2]) {
+    use std::io::Write;
+
+    let mut line = format!(
+        "mixer returns step diag: {name} {value:?}, offset {} us",
+        offset.as_micros()
+    );
+    for (output, (samples, gaps)) in OUTPUTS.iter().zip(recorded) {
+        let measured = |window: Range<usize>| {
+            let mut counts = Counts::default();
+            for sample in &samples[window.clone()] {
+                counts.add(f64::from(*sample));
+            }
+            counts.gaps = gaps
+                .iter()
+                .filter(|gap| gap.start < window.end && window.start < gap.end)
+                .count() as u64;
+            format!(
+                "{:.2} dB, {} samples, {} zero, {} GAP buffers",
+                counts.db(),
+                counts.samples,
+                counts.zeros,
+                counts.gaps
+            )
+        };
+        let length = samples.len();
+        line += &format!(
+            "; {output}: before {}; after {}",
+            measured(0..length.min(9600)),
+            measured(length.saturating_sub(9600)..length)
+        );
+    }
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
 
 /// Start a fresh flow, make `writes` on it and return, for each write, the
 /// largest second difference in each of `OUTPUTS`. Each write must change the
@@ -609,15 +654,21 @@ fn steps_of_writes(writes: &[(&str, PV)], in_return: bool, offset: Duration) -> 
         .iter()
         .map(|(name, value)| {
             for recording in &recordings {
-                recording.lock().unwrap().clear();
+                let (samples, gaps) = &mut *recording.lock().unwrap();
+                samples.clear();
+                gaps.clear();
             }
             std::thread::sleep(Duration::from_millis(300));
             write_property(&started.manager, name, value.clone());
             std::thread::sleep(Duration::from_millis(500));
+            let recorded = recordings
+                .each_ref()
+                .map(|recording| recording.lock().unwrap().clone());
+            // Before the assertions, so that a failing run shows the line.
+            report_write(name, value, offset, &recorded);
             let mut largest = [0.0_f32; 2];
-            for (index, recording) in recordings.iter().enumerate() {
+            for (index, (samples, _)) in recorded.into_iter().enumerate() {
                 let output = OUTPUTS[index];
-                let samples = recording.lock().unwrap().clone();
                 assert!(samples.len() > 24_000, "{name}, {output}: too short");
                 // A write that did nothing would show no step either. A group
                 // control does not reach a return, so only Main changes then.
