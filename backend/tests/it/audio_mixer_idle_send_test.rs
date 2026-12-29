@@ -1,6 +1,6 @@
-//! The audio mixer passes no buffers into a group or aux send that is closed,
-//! and a send opened or closed on a running flow does so without a click
-//! (#1977).
+//! The audio mixer passes no buffers into a group, aux or solo send that is
+//! closed, and a send opened or closed on a running flow does so without a
+//! click (#1977, #2023).
 //!
 //! The mixer is built by the real `MixerBuilder` in a flow run by a real
 //! `PipelineManager`, so live writes take the volume ramp. The send queues and
@@ -40,7 +40,7 @@ const DEADLINE: Duration = Duration::from_secs(30);
 /// A send must be heard this soon after it is opened, in stream time.
 const HEARD_WITHIN: u64 = 100_000_000;
 
-/// How often the group and the aux send are opened again.
+/// How often each send is opened again.
 const REOPENS: usize = 8;
 
 /// -40 dBFS.
@@ -210,7 +210,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// The queue of every send of a 12 channel, 2 group, 2 aux mixer to a group
-/// or an aux bus. The solo sends are not gated.
+/// or an aux bus.
 fn send_queues() -> Vec<String> {
     let mut ids = Vec::new();
     for ch in 0..12 {
@@ -218,6 +218,20 @@ fn send_queues() -> Vec<String> {
             ids.push(format!("mix:to_grp{bus}_queue_{ch}"));
             ids.push(format!("mix:aux_queue_{ch}_{bus}"));
         }
+    }
+    ids
+}
+
+/// The queue of every PFL and AFL send of the same mixer into the solo bus.
+fn solo_queues() -> Vec<String> {
+    let mut ids = Vec::new();
+    for ch in 0..12 {
+        ids.push(format!("mix:pfl_queue_{ch}"));
+        ids.push(format!("mix:afl_queue_{ch}"));
+    }
+    for bus in 0..2 {
+        ids.push(format!("mix:group{bus}_afl_queue"));
+        ids.push(format!("mix:aux{bus}_afl_queue"));
     }
     ids
 }
@@ -254,13 +268,17 @@ async fn closed_sends_pass_no_buffers_and_unused_buses_meter_silence() {
     let events = EventBroadcaster::with_capacity(8192);
     let mut rx = events.subscribe();
     let mut started = Started::build(&flow, events);
+    // A solo queue is read at its src pad: what reaches the solo bus.
     let queues: Vec<_> = send_queues()
         .into_iter()
-        .map(|id| {
-            let buffers = count(&started.pad(&id, "sink"));
+        .map(|id| (id, "sink"))
+        .chain(solo_queues().into_iter().map(|id| (id, "src")))
+        .map(|(id, pad)| {
+            let buffers = count(&started.pad(&id, pad));
             (id, buffers)
         })
         .collect();
+    let solo = tap(&started.pad("mix:solo_to_mon", "sink"));
     let main = count(&started.pad("main", "sink"));
     started.manager.start().expect("start the flow");
     wait_until("Main to run", || main.load(Ordering::Relaxed) > 50);
@@ -300,7 +318,17 @@ async fn closed_sends_pass_no_buffers_and_unused_buses_meter_silence() {
     }
 
     let window = Duration::from_secs(2);
+    let from = started.running_time();
     assert_eq!(busy(&queues, window), Vec::<String>::new());
+
+    // The solo bus has no meter. It still produces, and what it produces is
+    // silence.
+    wait_for_stream_time(&solo, from + 1_100_000_000);
+    let idle = samples(&solo, "solo", from, from + 1_000_000_000);
+    assert!(
+        idle.iter().all(|(_, s)| s.abs() < 0.001),
+        "the solo bus is not silent"
+    );
 
     // Channel 1 to group 1: that send only.
     started.set_volume("mix:to_grp0_vol_0", 1.0);
@@ -459,13 +487,18 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
         return;
     }
     // Group 1 is muted after the point it is heard at, so that routing the
-    // channel to it does not add to Main.
+    // channel to it does not add to Main. Group 2 and aux 2 carry the channel
+    // all along, for their AFL taps to have something to hear; group 2 is low,
+    // as it does add to Main.
     let flow = mixer_flow(
         properties(&[
             ("num_channels", PV::UInt(1)),
-            ("num_groups", PV::UInt(1)),
-            ("num_aux_buses", PV::UInt(1)),
+            ("num_groups", PV::UInt(2)),
+            ("num_aux_buses", PV::UInt(2)),
             ("group1_mute", PV::Bool(true)),
+            ("ch1_to_grp2", PV::Bool(true)),
+            ("group2_fader", PV::Float(0.1)),
+            ("ch1_aux2_level", PV::Float(1.0)),
             ("dsp_backend", PV::String("stromdsp".to_string())),
         ]),
         1,
@@ -481,20 +514,34 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
     let latency = started.min_latency("main");
     // A gate must not make the channel renegotiate: that stalls it, and the
     // bus then cuts off the start of the send, only on some runs.
-    let reconfigures: Vec<_> = ["mix:to_grp0_vol_0", "mix:aux_send_0_0"]
-        .into_iter()
-        .map(|send| (send, count_reconfigures(&started.pad(send, "sink"))))
-        .collect();
+    let reconfigures: Vec<_> = [
+        "mix:to_grp0_vol_0",
+        "mix:aux_send_0_0",
+        "mix:pfl_volume_0",
+        "mix:afl_volume_0",
+        "mix:group1_afl_volume",
+        "mix:aux1_afl_volume",
+    ]
+    .into_iter()
+    .map(|send| (send, count_reconfigures(&started.pad(send, "sink"))))
+    .collect();
 
-    // The group and the aux bus again and again: a bus pad that has been closed
+    // Every send again and again: a bus pad that has been closed
     // resumes differently from one that never had data, and a ramp lost at the
     // gate does not show on every opening.
     let group_send = ("mix:to_grp0_vol_0", &group, "group");
     let aux_send = ("mix:aux_send_0_0", &aux, "aux");
-    let mut steps = vec![group_send, aux_send, ("mix:pfl_volume_0", &solo, "solo")];
-    for _ in 0..REOPENS {
-        steps.push(group_send);
-        steps.push(aux_send);
+    let sends = [
+        group_send,
+        aux_send,
+        ("mix:pfl_volume_0", &solo, "PFL"),
+        ("mix:afl_volume_0", &solo, "AFL"),
+        ("mix:group1_afl_volume", &solo, "group AFL"),
+        ("mix:aux1_afl_volume", &solo, "aux AFL"),
+    ];
+    let mut steps = Vec::new();
+    for _ in 0..=REOPENS {
+        steps.extend(sends);
     }
     for (round, (send, bus, what)) in steps.into_iter().enumerate() {
         let what = &format!("{what}, step {round}");

@@ -37,9 +37,8 @@ fn push_rate_pin(
 /// Link a send branch's `volume` to its `queue`, through a gate that starts
 /// closed when the send does.
 ///
-/// For sends to a group or an aux bus. The solo (PFL and AFL) sends have no
-/// gate: with them gated, a Monitor consumer that waits starved the other
-/// buses of the channel (#1977, #1798).
+/// For sends to a group or an aux bus, and for the solo (PFL and AFL) sends
+/// (#2023).
 ///
 /// Only a `force_live` mixer gets gates. A bus of a mixer that is not live
 /// waits for data on every pad, so a send with no buffers would stop it.
@@ -619,10 +618,14 @@ impl BlockBuilder for MixerBuilder {
                 ElementPadRef::element(&aux_out_tee_id),
                 ElementPadRef::pad(&aux_afl_volume_id, "sink"),
             ));
-            internal_links.push((
-                ElementPadRef::pad(&aux_afl_volume_id, "src"),
-                ElementPadRef::pad(&aux_afl_queue_id, "sink"),
-            ));
+            link_send(
+                &aux_afl_volume_id,
+                &aux_afl_queue_id,
+                aux_afl_enabled,
+                force_live,
+                &mut elements,
+                &mut internal_links,
+            )?;
             internal_links.push((
                 ElementPadRef::pad(&aux_afl_queue_id, "src"),
                 ElementPadRef::element(&solo_mixer_id),
@@ -748,10 +751,14 @@ impl BlockBuilder for MixerBuilder {
                 ElementPadRef::element(&sg_out_tee_id),
                 ElementPadRef::pad(&sg_afl_volume_id, "sink"),
             ));
-            internal_links.push((
-                ElementPadRef::pad(&sg_afl_volume_id, "src"),
-                ElementPadRef::pad(&sg_afl_queue_id, "sink"),
-            ));
+            link_send(
+                &sg_afl_volume_id,
+                &sg_afl_queue_id,
+                sg_afl_enabled,
+                force_live,
+                &mut elements,
+                &mut internal_links,
+            )?;
             internal_links.push((
                 ElementPadRef::pad(&sg_afl_queue_id, "src"),
                 ElementPadRef::element(&solo_mixer_id),
@@ -1205,10 +1212,14 @@ impl BlockBuilder for MixerBuilder {
                 ElementPadRef::element(&pre_fader_tee_id),
                 ElementPadRef::pad(&pfl_volume_id, "sink"),
             ));
-            internal_links.push((
-                ElementPadRef::pad(&pfl_volume_id, "src"),
-                ElementPadRef::pad(&pfl_queue_id, "sink"),
-            ));
+            link_send(
+                &pfl_volume_id,
+                &pfl_queue_id,
+                pfl_enabled,
+                force_live,
+                &mut elements,
+                &mut internal_links,
+            )?;
             internal_links.push((
                 ElementPadRef::pad(&pfl_queue_id, "src"),
                 ElementPadRef::element(&solo_mixer_id),
@@ -1219,10 +1230,14 @@ impl BlockBuilder for MixerBuilder {
                 ElementPadRef::element(&post_fader_tee_id),
                 ElementPadRef::pad(&afl_volume_id, "sink"),
             ));
-            internal_links.push((
-                ElementPadRef::pad(&afl_volume_id, "src"),
-                ElementPadRef::pad(&afl_queue_id, "sink"),
-            ));
+            link_send(
+                &afl_volume_id,
+                &afl_queue_id,
+                afl_enabled,
+                force_live,
+                &mut elements,
+                &mut internal_links,
+            )?;
             internal_links.push((
                 ElementPadRef::pad(&afl_queue_id, "src"),
                 ElementPadRef::element(&solo_mixer_id),

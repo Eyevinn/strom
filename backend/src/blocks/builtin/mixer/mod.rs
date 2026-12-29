@@ -43,8 +43,8 @@
 //! The queues in front of the aux and return mixers are leaky, so a bus whose
 //! consumer stalls drops only its own sound (#1992).
 //!
-//! In a `force_live` mixer each send to a group or an aux bus has a
-//! `valve` between its `volume` and its queue, closed while the send is at 0.
+//! In a `force_live` mixer each send to a group, an aux or the solo bus has
+//! a `valve` between its `volume` and its queue, closed while the send is at 0.
 //!
 //! Every bus mixer (main, monitor, solo, aux, group) is followed by a
 //! `<mixer>_rate` capsfilter that pins it to the block's `sample_rate`
