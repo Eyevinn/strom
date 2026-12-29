@@ -572,6 +572,35 @@ impl SegmentDecoder {
         container: Option<&str>,
         timeout: Duration,
     ) -> Result<Decoded, DecodeError> {
+        self.decode_segment(bytes, container, timeout, None, &mut None)
+    }
+
+    /// [`SegmentDecoder::decode`] that also gives the segment's AAC frames,
+    /// demuxed in the same pass as the video (see [`demux_av`], and there
+    /// for `ids`). No audio comes back when that pass did not make it: the
+    /// caller then demuxes the audio by itself, so audio that cannot be
+    /// demuxed never costs a picture.
+    pub fn decode_with_audio(
+        &mut self,
+        bytes: Arc<Vec<u8>>,
+        container: Option<&str>,
+        timeout: Duration,
+        ids: Option<Arc<TrackIds>>,
+    ) -> (Result<Decoded, DecodeError>, Option<DemuxedAudio>) {
+        let mut audio = None;
+        let decoded = self.decode_segment(bytes, container, timeout, Some(ids), &mut audio);
+        (decoded, audio)
+    }
+
+    /// `want_audio` (the audio's track ids) asks for the audio in `audio`.
+    fn decode_segment(
+        &mut self,
+        bytes: Arc<Vec<u8>>,
+        container: Option<&str>,
+        timeout: Duration,
+        want_audio: Option<Option<Arc<TrackIds>>>,
+        audio: &mut Option<DemuxedAudio>,
+    ) -> Result<Decoded, DecodeError> {
         // decodebin has no sink pad to feed: one pipeline per segment.
         if self.decoder == "decodebin" {
             refuse_while_wedged()?;
@@ -610,7 +639,25 @@ impl SegmentDecoder {
         }
         let session = self.session.as_mut().expect("made above");
         let started = Instant::now();
-        let units = demux_bytes(bytes, container, &session.sink_caps, timeout, &self.threads)?;
+        let both = want_audio.and_then(|ids| {
+            demux_av(
+                Arc::clone(&bytes),
+                container,
+                &session.sink_caps,
+                timeout,
+                &self.threads,
+                ids,
+            )
+            .map_err(|e| debug!("Replay: video and audio not demuxed in one pass: {}", e))
+            .ok()
+        });
+        let units = match both {
+            Some((units, demuxed)) => {
+                *audio = Some(demuxed);
+                units
+            }
+            None => demux_bytes(bytes, container, &session.sink_caps, timeout, &self.threads)?,
+        };
         let demux_ms = started.elapsed().as_millis();
         // A slow demux must not leave the decoder no time and get a healthy
         // session given up as wedged: it gets at least a share of its own.
@@ -1356,18 +1403,20 @@ pub fn origin_pts<T>(frames: &[(u64, T)], first_pts: Option<u64>) -> Option<u64>
 // ---------------------------------------------------------------------------
 // Audio
 //
-// The camera's own AAC, from the same segment bytes as the video. Two short
-// pipelines, apart from the video's so that audio that cannot be decoded
-// never costs a picture:
-// - demux: `appsrc ! demux ! aacparse ! appsink`, the object's AAC frames as
-//   ADTS with their PTS;
+// The camera's own AAC, from the same segment bytes as the video:
+// - demux: `aacparse ! appsink` branches on the demuxer, the object's AAC
+//   frames as ADTS with their PTS. In the video's demux pipeline where
+//   possible ([`demux_av`]), in one of its own when that pass fails
+//   ([`demux_audio`]), so that audio that cannot be demuxed never costs a
+//   picture;
 // - decode: `appsrc ! avdec_aac ! audioconvert ! audioresample ! appsink`, to
 //   interleaved F32, 48 kHz, stereo. A decoder that starts on a segment has
 //   no previous frame to overlap with, so its first output is a ramp (the
 //   MDCT overlap is missing) and the previous segment's last output is a
 //   frame short. The decode therefore starts [`AUDIO_PREROLL`] frames before
-//   the segment, taken from the end of the segment before it when its bytes
-//   are at hand, and drops what the preroll decodes to.
+//   the segment, taken from the end of the segment before it (the frames
+//   kept from its demux, see [`preroll_tail`], or else its bytes when they
+//   are at hand), and drops what the preroll decodes to.
 
 /// AAC frames decoded before a segment's own and thrown away, to give the
 /// decoder the overlap its first frame needs.
@@ -1498,6 +1547,25 @@ fn link_extra_audio(
     Ok(())
 }
 
+/// The last [`AUDIO_PREROLL`] frames of each track: the preroll of the
+/// segment after the one `tracks` are of. Copies, so that keeping them keeps
+/// nothing else of the object alive.
+pub fn preroll_tail(tracks: &[Vec<CodedFrame>]) -> Vec<Vec<CodedFrame>> {
+    tracks
+        .iter()
+        .map(|frames| {
+            frames[frames.len().saturating_sub(AUDIO_PREROLL)..]
+                .iter()
+                .map(|f| CodedFrame {
+                    pts: f.pts,
+                    duration: f.duration,
+                    buffer: f.buffer.copy_deep().unwrap_or_else(|_| f.buffer.clone()),
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// The AAC frames of an object, a list per audio track; no tracks if it has
 /// no AAC audio.
 ///
@@ -1519,19 +1587,58 @@ pub fn demux_audio(
     threads: &PipelineThreads,
     ids: Option<Arc<TrackIds>>,
 ) -> Result<DemuxedAudio, DecodeError> {
+    demux_object(bytes, container, None, timeout, threads, ids)
+        .map(|(_, audio)| audio)
+}
+
+/// [`demux_bytes`] and [`demux_audio`] in one pipeline. Fails when the
+/// video does, and also on an error from an audio branch.
+pub fn demux_av(
+    bytes: Arc<Vec<u8>>,
+    container: Option<&str>,
+    sink_caps: &gst::Caps,
+    timeout: Duration,
+    threads: &PipelineThreads,
+    ids: Option<Arc<TrackIds>>,
+) -> Result<(Demuxed, DemuxedAudio), DecodeError> {
+    #[cfg(test)]
+    if let PipelineThreads::Block { block_id, .. } = threads {
+        started::note_object(block_id, bytes.len());
+    }
+    let (video, audio) = demux_object(bytes, container, Some(sink_caps), timeout, threads, ids)?;
+    Ok((video.ok_or("no access units demuxed")?, audio))
+}
+
+/// The audio tracks of an object ([`demux_audio`]) and, with `video_caps`,
+/// its video access units in those caps (`Some` then).
+fn demux_object(
+    bytes: Arc<Vec<u8>>,
+    container: Option<&str>,
+    video_caps: Option<&gst::Caps>,
+    timeout: Duration,
+    threads: &PipelineThreads,
+    ids: Option<Arc<TrackIds>>,
+) -> Result<(Option<Demuxed>, DemuxedAudio), DecodeError> {
     let (demux, src_caps) = demux_for(container).map_err(DecodeError::Unsupported)?;
     let bytes = bridged(demux, bytes);
+    // `async=false` on every appsink: one thread feeds them all, and a sink
+    // that waits for its preroll would hold the others back.
+    let video_branch = if video_caps.is_some() {
+        " demux. ! h264parse name=parse ! appsink name=video sync=false async=false"
+    } else {
+        ""
+    };
     let desc = format!(
         "appsrc name=src format=bytes is-live=false caps=\"{}\" ! {} name=demux \
          demux. ! aacparse ! audio/mpeg,mpegversion=(int)4,stream-format=(string)adts ! \
-         appsink name=sink sync=false async=false",
-        src_caps, demux
+         appsink name=sink sync=false async=false{}",
+        src_caps, demux, video_branch
     );
     let pipeline = gst::parse::launch(&desc)
         .map_err(|e| e.to_string())?
         .downcast::<gst::Pipeline>()
         .map_err(|_| "not a pipeline".to_string())?;
-    let result = (|| -> Result<DemuxedAudio, DecodeError> {
+    let result = (|| -> Result<(Option<Demuxed>, DemuxedAudio), DecodeError> {
         let sink = pipeline
             .by_name("sink")
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
@@ -1539,6 +1646,19 @@ pub fn demux_audio(
         let errors = ErrorSlot::install(&pipeline, None)?;
         let out: SharedOut = Arc::default();
         collect_into(&sink, &out, false);
+        let video_out = match video_caps {
+            Some(caps) => {
+                let sink = pipeline
+                    .by_name("video")
+                    .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+                    .ok_or("no appsink")?;
+                sink.set_caps(Some(caps));
+                let out: SharedOut = Arc::default();
+                collect_into(&sink, &out, false);
+                Some((out, probe_first_pts(&pipeline)))
+            }
+            None => None,
+        };
         // A stream with no audio never reaches the appsink's end of stream:
         // once the demuxer has exposed all its pads and none was audio, the
         // answer is "none".
@@ -1614,30 +1734,70 @@ pub fn demux_audio(
             .set_state(gst::State::Playing)
             .map_err(|e| e.to_string())?;
         let extras_done = || lock(&pads).extra.iter().all(|(_, o)| lock(&o.0).eos);
-        let got = {
-            let mut o = lock(&out.0);
-            loop {
-                if o.eos && extras_done() {
+        let video_linked = || {
+            pipeline
+                .by_name("parse")
+                .and_then(|p| p.static_pad("sink"))
+                .is_some_and(|p| p.is_linked())
+        };
+        // Woken by the end of the video when there is one, else of the audio.
+        let waker = video_out.as_ref().map_or(&out, |(v, _)| v);
+        let got = loop {
+            let video_eos = video_out.as_ref().is_some_and(|(v, _)| lock(&v.0).eos);
+            let exposed = no_more_pads.load(Ordering::SeqCst);
+            // Not held over `extras_done`, which takes the same lock.
+            let first_linked = lock(&pads).first.is_some();
+            {
+                let mut o = lock(&out.0);
+                if video_out.is_none() {
+                    if o.eos && extras_done() {
+                        break std::mem::take(&mut *o);
+                    }
+                    // Before the error check: an object with no audio leaves
+                    // every pad of the demuxer unlinked, and the demuxer may
+                    // report that as an error before or after it announces its
+                    // last pad.
+                    if exposed && !has_audio.load(Ordering::SeqCst) {
+                        break SinkOut::default();
+                    }
+                } else if video_eos && exposed && (!first_linked || o.eos) && extras_done() {
+                    // Only linked audio is waited for: audio that is not AAC
+                    // never reaches the end of its appsink.
                     break std::mem::take(&mut *o);
                 }
-                // Before the error check: an object with no audio leaves every
-                // pad of the demuxer unlinked, and the demuxer may report that
-                // as an error before or after it announces its last pad.
-                if no_more_pads.load(Ordering::SeqCst) && !has_audio.load(Ordering::SeqCst) {
-                    break SinkOut::default();
-                }
+            }
+            // No H.264 (no end of stream would ever come): fail now.
+            if video_out.is_some() && exposed && !video_linked() {
+                return Err("no H.264 video in the object".into());
+            }
+            if let Some(e) = errors.take() {
+                return Err(e.into());
+            }
+            if Instant::now() >= deadline {
+                return Err("no end of audio or video stream in time".into());
+            }
+            let guard = lock(&waker.0);
+            drop(
+                waker
+                    .1
+                    .wait_timeout(guard, Duration::from_millis(5))
+                    .unwrap_or_else(|p| p.into_inner()),
+            );
+        };
+        let video = match &video_out {
+            Some((v, first_pts)) => {
                 if let Some(e) = errors.take() {
                     return Err(e.into());
                 }
-                if Instant::now() >= deadline {
-                    return Err("no end of audio stream in time".into());
-                }
-                o = out
-                    .1
-                    .wait_timeout(o, Duration::from_millis(5))
-                    .unwrap_or_else(|p| p.into_inner())
-                    .0;
+                let got = std::mem::take(&mut *lock(&v.0));
+                Some(Demuxed {
+                    caps: got.caps.ok_or("no access units demuxed")?,
+                    units: got.frames.into_iter().map(|(_, b)| b).collect(),
+                    first_pts: Some(first_pts.load(Ordering::Relaxed))
+                        .filter(|p| *p != u64::MAX),
+                })
             }
+            None => None,
         };
         let to_frames = |s: SinkOut| -> Vec<CodedFrame> {
             s.frames
@@ -1675,12 +1835,13 @@ pub fn demux_audio(
         while tracks.last().is_some_and(|t| t.is_empty()) {
             tracks.pop();
         }
-        Ok(DemuxedAudio {
+        let audio = DemuxedAudio {
             tracks,
             discarded,
             extra_branches,
             unmatched,
-        })
+        };
+        Ok((video, audio))
     })();
     if result.is_ok() {
         let _ = pipeline.set_state(gst::State::Null);
