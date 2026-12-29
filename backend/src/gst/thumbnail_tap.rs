@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
 use crate::gst::thumbnail::ThumbnailError;
-use crate::gst::video_adapt::{self, Consumer, Refusal, DMABUF_MEMORY_FEATURE};
+use crate::gst::video_adapt::{self, Consumer};
 
 /// Configuration for a thumbnail tap.
 #[derive(Debug, Clone)]
@@ -258,25 +258,11 @@ impl ThumbnailTap {
         // the CPU. What the CPU cannot read is refused here, before anything
         // is attached. A branch that cannot take the tee's caps would only
         // have its link refused.
-        //
-        // DMABuf is refused without asking `decide`: attaching its chain to
-        // the running tee made `vah264dec` fail its allocation and stop the
-        // source, programme output with it (#1972, #2036).
-        let dmabuf = tee_caps
-            .features(0)
-            .is_some_and(|features| features.contains(DMABUF_MEMORY_FEATURE));
-        let decided = if dmabuf {
-            Err(Refusal::UnsupportedMemory {
-                feature: DMABUF_MEMORY_FEATURE.to_string(),
-            })
-        } else {
-            video_adapt::decide(
-                &tee_caps,
-                Consumer::ScaleConvert(&caps),
-                video_adapt::factory_available,
-            )
-        };
-        let adapters = match decided {
+        let adapters = match video_adapt::decide(
+            &tee_caps,
+            Consumer::ScaleConvert(&caps),
+            video_adapt::factory_available,
+        ) {
             Ok(adapters) => {
                 state.refused_caps = None;
                 adapters
