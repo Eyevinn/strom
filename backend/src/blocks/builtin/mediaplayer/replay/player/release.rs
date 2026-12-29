@@ -67,12 +67,11 @@ impl ReplayPlayer {
                 }
             }
             match releaser.as_ref() {
-                Some(r) => r.release(batch).map_err(|batch| {
+                Some(r) => r.release(batch).inspect_err(|_| {
                     warn!(
                         "Replay {}: the release thread is behind: freeing on the output tick",
                         self.block_id
                     );
-                    batch
                 }),
                 None => Err(batch),
             }
