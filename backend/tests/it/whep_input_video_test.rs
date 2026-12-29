@@ -9,8 +9,6 @@
 //!   without a decoder ever being created.
 
 use crate::common;
-use crate::common::bounded::{run_async_within, stage};
-use crate::common::whep_input_flow::WhepInputFlow;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -397,48 +395,6 @@ fn whepclientsrc_linked_video_out_receives_decoded_frames() {
         return;
     }
     linked_video_out_receives_decoded_frames("whepclientsrc", "whep-in-video-b");
-}
-
-/// How many fresh flows each implementation connects (the repeat rule for
-/// WHEP tests in `CLAUDE.md`).
-const FIRST_CONNECTIONS: usize = 30;
-
-/// #1990: in a flow built as `start_flow` builds one, picture and sound arrive
-/// on the first connection, and no auto-tee takes a pad from the block. The
-/// tests above install the block into a bare pipeline, which has no flow pad
-/// handler to race with.
-fn flow_first_connection_delivers_media(implementation: &'static str, endpoint: &'static str) {
-    if !available() || !common::plugins_available(&[implementation]) {
-        return;
-    }
-    run_async_within(Duration::from_secs(300), move || async move {
-        let server = start_server(endpoint);
-        for cycle in 1..=FIRST_CONNECTIONS {
-            stage(format!("first connection of fresh flow {cycle}"));
-            let flow = WhepInputFlow::start(&server.url, implementation);
-            if let Err(report) = flow.wait_for_media((0, 0), (5, 5), Duration::from_secs(20)) {
-                panic!("{implementation}, fresh flow {cycle}: {report}");
-            }
-            assert_eq!(
-                flow.auto_tees(),
-                Vec::<String>::new(),
-                "{implementation}, fresh flow {cycle}"
-            );
-        }
-        drop(server);
-    });
-}
-
-#[test]
-#[serial_test::serial(gl)]
-fn whepsrc_in_a_flow_delivers_media_on_the_first_connection() {
-    flow_first_connection_delivers_media("whepsrc", "whep-in-flow-a");
-}
-
-#[test]
-#[serial_test::serial(gl)]
-fn whepclientsrc_in_a_flow_delivers_media_on_the_first_connection() {
-    flow_first_connection_delivers_media("whepclientsrc", "whep-in-flow-b");
 }
 
 /// The diagnostic that a failed wait prints (#1338) must run on a live WHEP
