@@ -261,12 +261,73 @@ fn adapters_for_deinterlace(
     Ok(adapters)
 }
 
+/// Whether the caps a video decoder is fed say the stream is interlaced.
+/// `None` when they say neither, as before `h264parse` has seen enough of the
+/// stream; see [`decoder_stream_is_progressive`] for the fields.
+fn decoder_input_is_interlaced(caps: &gst::CapsRef) -> Option<bool> {
+    let structure = caps.structure(0)?;
+    if let Ok(mode) = structure.get::<&str>("interlace-mode") {
+        return Some(mode != "progressive");
+    }
+    match structure.get::<&str>("coded-picture-structure") {
+        Ok("field") => Some(true),
+        Ok("frame") => Some(false),
+        _ => None,
+    }
+}
+
+/// Set `deinterlace` to `mode=interlaced` from the input caps of the decoder
+/// that owns `raw_src`, when they say the stream is interlaced (#1971).
+///
+/// For a decoder linked before its caps are known. It picks its output memory
+/// by asking `deinterlace`, which in `mode=auto` passes on what its consumer
+/// takes, GPU memory included, and `nvh264dec` then chooses CUDA memory. In
+/// `mode=interlaced` `deinterlace` offers system memory only. A decoder gets
+/// its input caps before it picks its output, so the mode is set in time. A
+/// progressive stream stays on `mode=auto` and keeps its GPU memory (#952).
+fn set_deinterlace_mode_from_decoder_input(raw_src: &gst::Pad, deinterlace: &gst::Element) {
+    let Some(decoder_sink) = raw_src
+        .parent_element()
+        .and_then(|decoder| decoder.static_pad("sink"))
+    else {
+        return;
+    };
+    // Weak: the closure lives on the decoder's pad (see CLAUDE.md).
+    let deinterlace = deinterlace.downgrade();
+    // EVENT probe: fires per event, never per buffer. Removed at the first CAPS
+    // event that answers.
+    decoder_sink.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        let Some(gst::PadProbeData::Event(event)) = &info.data else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let gst::EventView::Caps(caps_event) = event.view() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let Some(interlaced) = decoder_input_is_interlaced(caps_event.caps()) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        if interlaced {
+            if let Some(deinterlace) = deinterlace.upgrade() {
+                deinterlace.set_property_from_str("mode", "interlaced");
+                debug!(
+                    "{}: deinterlace mode=interlaced from the decoder's input caps, before the \
+                     decoder picks its output memory",
+                    deinterlace.name()
+                );
+            }
+        }
+        gst::PadProbeReturn::Remove
+    });
+}
+
 /// Link a decoded raw-video source pad into the block's video output `identity`
 /// through a `deinterlace` element.
 ///
 /// When `raw_src` already has caps in GPU memory, its download goes in front of
 /// `deinterlace` ([`adapters_for_deinterlace`]); memory that cannot be
-/// downloaded is an error, and nothing is linked.
+/// downloaded is an error, and nothing is linked. When it has no caps yet (an
+/// explicit decoder), the decoder's input caps set the mode before it picks its
+/// memory ([`set_deinterlace_mode_from_decoder_input`]).
 ///
 /// A one-shot CAPS-event probe pins the deinterlace mode from the negotiated
 /// `interlace-mode`: `interleaved`/`mixed` -> `mode=interlaced` (force),
@@ -297,8 +358,16 @@ pub(crate) fn link_raw_video_through_deinterlace(
     let name = format!("{}:deinterlace_{}", instance_id, pad_label);
     // Decided before anything is added, so a refusal leaves the bin as it was.
     // A pad with no caps yet (an explicit decoder) gets no adapter.
-    let adapters = match raw_src.current_caps() {
-        Some(caps) => adapters_for_deinterlace(&caps, video_adapt::factory_available)?,
+    let raw_caps = raw_src.current_caps();
+    let adapters = match &raw_caps {
+        Some(caps) => {
+            let adapters = adapters_for_deinterlace(caps, video_adapt::factory_available)?;
+            debug!(
+                "{}: adapters in front of deinterlace: {:?} (empty: none needed)",
+                name, adapters
+            );
+            adapters
+        }
         None => Vec::new(),
     };
     let mut chain = video_adapt::build_elements(&adapters, &name)?;
@@ -382,6 +451,11 @@ pub(crate) fn link_raw_video_through_deinterlace(
     raw_src
         .link(&first_sink)
         .map_err(|e| format!("link pad -> deinterlace chain: {:?}", e))?;
+
+    // No data has flowed yet, so the probe is in place before the first caps.
+    if raw_caps.is_none() {
+        set_deinterlace_mode_from_decoder_input(raw_src, &deinterlace);
+    }
 
     Ok(())
 }
