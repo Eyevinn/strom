@@ -499,7 +499,10 @@ async fn mute_waits_for_a_late_fade_out() {
         !gap && peak > 0.3,
         "the first buffer of the fade came out silent: GAP {gap}, peak {peak}"
     );
-    assert!(!muted_early, "mute=true was set before the fade was processed");
+    assert!(
+        !muted_early,
+        "mute=true was set before the fade was processed"
+    );
     poll_until(
         || p.pipe.mute(),
         Duration::from_secs(3),

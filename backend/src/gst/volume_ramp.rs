@@ -271,8 +271,7 @@ impl VolumeRampManager {
             }
 
             // Ramp to silence first.
-            let Some(end) =
-                self.apply_volume_ramp_inner(element, element_id, None, 0.0, ramp_ms)
+            let Some(end) = self.apply_volume_ramp_inner(element, element_id, None, 0.0, ramp_ms)
             else {
                 element.set_property("mute", true);
                 return true;
