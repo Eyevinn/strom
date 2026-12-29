@@ -16,7 +16,7 @@
 //! outgoing clip's layout for the whole transition and the incoming pictures
 //! are fitted into it, as in an export.
 
-use super::release::{Releaser, Retired};
+use super::release::Retired;
 use super::tick_times::PictureTimes;
 use super::transitions::clip_ticks;
 use super::video::{blend_pictures, caps_memory, fit_picture, fits_into, Pictures};
@@ -753,8 +753,6 @@ pub(super) struct LiveVideo {
     /// What this tick is done with, to be freed off it (see
     /// [`super::release`]).
     retired: Vec<Retired>,
-    /// Made when there is first something to free.
-    releaser: Option<Releaser>,
     /// What the steps of the latest tick took.
     times: PictureTimes,
 }
@@ -832,34 +830,13 @@ impl LiveVideo {
         }
     }
 
-    /// Hand what is done with to the release thread. It is freed here only
-    /// when there is no such thread or it is too far behind.
+    /// Hand what is done with to the release thread.
     fn hand_over(&mut self, player: &ReplayPlayer) {
         for join in self.shaper.retired.drain(..) {
             self.retired.push(Box::new(join));
         }
-        if self.retired.is_empty() {
-            return;
-        }
-        let batch = std::mem::take(&mut self.retired);
-        if self.releaser.is_none() {
-            let waiting = &player.holding.release_waiting;
-            match Releaser::new(&player.block_id, &player.threads, waiting) {
-                Ok(r) => self.releaser = Some(r),
-                Err(e) => warn!(
-                    "Replay {}: no thread to free a transition's pictures: {}",
-                    player.block_id, e
-                ),
-            }
-        }
-        if let Some(releaser) = &self.releaser {
-            if let Err(batch) = releaser.release(batch) {
-                warn!(
-                    "Replay {}: the release thread is behind: freeing on the output tick",
-                    player.block_id
-                );
-                drop(batch);
-            }
+        if !self.retired.is_empty() {
+            player.hand_over(std::mem::take(&mut self.retired));
         }
     }
 

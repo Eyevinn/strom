@@ -4,8 +4,9 @@
 //! host the freeze was seen on.
 //!
 //! The two tests with a load guard no fix: they print how long the PGM picture
-//! stood still, and the players' log lines. The one with pictures that are
-//! slow to free guards that the output tick does not free them.
+//! stood still, and the players' log lines. Those with pictures that are slow
+//! to free guard that the output tick does not free them: a transition's
+//! pictures, and an old lane's decoded ones at a clip change.
 
 use super::video_transitions::play;
 use super::*;
@@ -40,7 +41,9 @@ const LIMIT: u64 = if cfg!(target_os = "linux") {
 /// A log line with one of these is written out: what the players here log,
 /// what a decoder logs without a block id, and the teardown line of the
 /// export's block.
-const KEPT: [&str; 5] = [
+const KEPT: [&str; 7] = [
+    "Replay slow_cut: ",
+    "Replay slow_mix: ",
     "Replay pgm: ",
     "Replay prv: ",
     "Replay slow: ",
@@ -263,8 +266,21 @@ fn measure(samples: &[Sample], play_rt: u64, (late_ticks, misses): (u64, u64)) -
 }
 
 /// Cue the clips in one player for each of `ids`, all in one flow, and play
-/// them together. `load` runs beside the reading until the window is over.
+/// them together, with a 1000 ms mix at every clip change. `load` runs beside
+/// the reading until the window is over.
 fn play_live(root: &std::path::Path, ids: &[&str], load: Option<&(dyn Fn() + Sync)>) -> Vec<Seen> {
+    play_queue(root, ids, Some(mix()), load, &|| {})
+}
+
+/// [`play_live`] with `transition` at every clip change (`None`: cuts).
+/// `at_end` runs after the window, with the players still playing.
+fn play_queue(
+    root: &std::path::Path,
+    ids: &[&str],
+    transition: Option<serde_json::Value>,
+    load: Option<&(dyn Fn() + Sync)>,
+    at_end: &dyn Fn(),
+) -> Vec<Seen> {
     log_players();
     let flow_id = Uuid::new_v4();
     let pipeline = gst::Pipeline::new();
@@ -310,9 +326,12 @@ fn play_live(root: &std::path::Path, ids: &[&str], load: Option<&(dyn Fn() + Syn
         };
         cmd(serde_json::json!({"cmd": "cue", "in": {"t": at(1000)}, "out": {"t": at(2500)}}));
         for n in 1..CLIPS {
-            cmd(serde_json::json!({"cmd": "cue_next", "in": {"t": at(1000)},
-                "out": {"t": at(2500)}, "source": source_of(n),
-                "video_transition": mix()}));
+            let mut next = serde_json::json!({"cmd": "cue_next", "in": {"t": at(1000)},
+                "out": {"t": at(2500)}, "source": source_of(n)});
+            if let Some(transition) = &transition {
+                next["video_transition"] = transition.clone();
+            }
+            cmd(next);
         }
     }
     std::thread::sleep(std::time::Duration::from_secs(1));
@@ -356,6 +375,7 @@ fn play_live(root: &std::path::Path, ids: &[&str], load: Option<&(dyn Fn() + Syn
             measure(samples, play_rt, behind)
         })
         .collect();
+    at_end();
     pipeline.set_state(gst::State::Null).unwrap();
     for handler in handlers {
         bus.disconnect(handler);
@@ -365,13 +385,18 @@ fn play_live(root: &std::path::Path, ids: &[&str], load: Option<&(dyn Fn() + Syn
 
 /// Print what was seen, then hold PGM to the limit.
 fn check_pgm(case: &str, pgm: &Seen, rest: &str) {
+    check_still(case, pgm, rest);
+    assert!(pgm.mixed >= 10, "no transitions: {case}{rest}");
+}
+
+/// [`check_pgm`] without asking for transitions.
+fn check_still(case: &str, pgm: &Seen, rest: &str) {
     let report = format!("{case}: {}{rest}", pgm.line("PGM"));
     // Not `eprintln!`: the log of a passing test must show it (#1715).
     writeln!(std::io::stderr(), "{report}").unwrap();
     // The macOS runner skips ticks on a late wake-up (#1775).
     let floor = if cfg!(target_os = "linux") { 150 } else { 20 };
     assert!(pgm.ticks >= floor, "{report}");
-    assert!(pgm.mixed >= 10, "no transitions: {report}");
     assert!(pgm.still <= LIMIT, "PGM stood still: {report}");
     assert!(pgm.still_wall <= LIMIT, "PGM stood still: {report}");
 }
@@ -424,6 +449,30 @@ fn pgm_keeps_playing_while_an_export_mixes() {
     );
 }
 
+/// Wait until `at_least` pictures are freed and no more are, and give the
+/// counts. The release thread may still be freeing when the play window ends:
+/// a batch took 4.6 to 6.0 s on the macOS runner against about 1.3 s on Linux
+/// and Windows (job 161272394590, PR #1893).
+fn wait_freed(freed: &slow_release::Freed, at_least: usize, name: &str) -> (usize, usize) {
+    let started = Instant::now();
+    let mut changed = started;
+    let (mut all, mut on_tick) = freed.counts();
+    while all < at_least || changed.elapsed() < std::time::Duration::from_secs(1) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "{name}: timed out waiting for the pictures to be freed \
+             ({all} freed, {on_tick} on the tick)"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let now = freed.counts();
+        if now.0 != all {
+            changed = Instant::now();
+        }
+        (all, on_tick) = now;
+    }
+    (all, on_tick)
+}
+
 /// A stand-in for GPU pictures, which take long to free in numbers: each
 /// picture read for a transition takes 25 ms. One 1000 ms mix holds 40 or
 /// more: 1000 ms or more on the output tick, if it frees them. That is over
@@ -434,29 +483,49 @@ fn pictures_slow_to_free_do_not_hold_back_the_output() {
     let root = sources();
     let freed = slow_release::slow("slow", std::time::Duration::from_millis(25));
     let seen = play_live(root.path(), &["slow"], None);
-    // The release thread may still be freeing when the play window ends: a
-    // batch took 4.6 to 6.0 s on the macOS runner against about 1.3 s on Linux
-    // and Windows (job 161272394590, PR #1893). Wait until it has gone quiet.
-    let started = Instant::now();
-    let mut changed = started;
-    let (mut all, mut on_tick) = freed.counts();
-    while all < 100 || changed.elapsed() < std::time::Duration::from_secs(1) {
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(60),
-            "pictures_slow_to_free_do_not_hold_back_the_output: timed out waiting \
-             for the pictures to be freed ({all} freed, {on_tick} on the tick)"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let now = freed.counts();
-        if now.0 != all {
-            changed = Instant::now();
-        }
-        (all, on_tick) = now;
-    }
+    let name = "pictures_slow_to_free_do_not_hold_back_the_output";
+    let (all, on_tick) = wait_freed(&freed, 100, name);
     let case = format!("slow to free ({all} freed, {on_tick} on the tick)");
     check_pgm(&case, &seen[0], "");
     assert!(seen[0].tick_gap <= LIMIT, "ticks missing: {case}");
     // Three of the four mixes, at the least: the stand-in was in use.
     assert!(all >= 100, "{case}");
     assert_eq!(on_tick, 0, "{case}");
+}
+
+/// The same stand-in for the pictures the lanes decode. At a clip change the
+/// old lane is let go with all it decoded, here about 100 pictures of 8 ms
+/// each: 800 ms or more on the output tick, if it frees them. That is over
+/// [`LIMIT`] on Linux only; elsewhere `on_tick` is what catches it.
+fn clip_change(id: &'static str, transition: Option<serde_json::Value>) {
+    let root = sources();
+    let freed = slow_release::slow_decoded(id, std::time::Duration::from_millis(8));
+    let mixes = transition.is_some();
+    // Read while the player runs: ending it frees the lane shown.
+    let counted = std::cell::Cell::new((0, 0));
+    // Three of the four clip changes, at the least.
+    let seen = play_queue(root.path(), &[id], transition, None, &|| {
+        counted.set(wait_freed(&freed, 300, id));
+    });
+    let (all, on_tick) = counted.get();
+    let case = format!("{id}, slow to free ({all} freed, {on_tick} on the tick)");
+    if mixes {
+        check_pgm(&case, &seen[0], "");
+    } else {
+        check_still(&case, &seen[0], "");
+    }
+    assert!(seen[0].tick_gap <= LIMIT, "ticks missing: {case}");
+    assert_eq!(on_tick, 0, "{case}");
+}
+
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn an_old_lane_slow_to_free_does_not_hold_back_a_cut() {
+    clip_change("slow_cut", None);
+}
+
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn an_old_lane_slow_to_free_does_not_hold_back_a_mix() {
+    clip_change("slow_mix", Some(mix()));
 }

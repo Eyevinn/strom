@@ -378,10 +378,14 @@ pub struct ReplayPlayer {
     decode_ahead_ns: i64,
     /// Most bytes of decoded frames to hold.
     decoded_budget: u64,
-    /// Bytes of decoded pictures held for transitions, part of the budget.
+    /// Bytes of decoded pictures held for transitions, or of an old lane
+    /// waiting to be freed, part of the budget.
     transition_bytes: Arc<AtomicU64>,
     /// What the player holds, for the log (see [`holding`]).
     holding: Holding,
+    /// The one release thread, made when there is first something to free
+    /// (see [`release`]).
+    releaser: Mutex<Option<release::Releaser>>,
     /// Output frame rate; `None` = the source's own rate.
     output_rate: Option<(u32, u32)>,
     /// Offline: the clips to play back to back, once, on the frame counter.
@@ -479,6 +483,7 @@ impl ReplayPlayer {
                 .saturating_mul(1 << 20),
             transition_bytes: Arc::default(),
             holding: Holding::default(),
+            releaser: Mutex::default(),
             output_rate,
             clips,
             read_strip: strom_types::env::var_opt("STROM_REPLAY_BITSTRIP")
@@ -552,7 +557,9 @@ impl ReplayPlayer {
             .name(format!("replay-tick-{}", self.block_id))
             .spawn(move || {
                 if me.clips.is_empty() {
-                    me.tick_loop()
+                    Arc::clone(&me).tick_loop();
+                    // However the loop ended.
+                    me.end_release();
                 } else {
                     me.offline_loop()
                 }
@@ -810,6 +817,13 @@ impl ReplayPlayer {
                 None => *caps = Some(decoded.caps.clone()),
             }
         }
+        #[cfg(test)]
+        let frames = {
+            let mut frames = frames;
+            let pictures = frames.iter_mut().map(|f| &mut f.1);
+            slow_release::apply_decoded(&self.block_id, pictures);
+            frames
+        };
         // The picture first: it is stored and announced before any audio is
         // decoded, so audio that is slow or hangs in its decode (up to the
         // decode timeout) delays no picture. Its demux is in the video's
@@ -1321,7 +1335,8 @@ impl ReplayPlayer {
             // with its own grid and trim.
             let switching = match self.settle_switch(want_group, item) {
                 Settle::Waiting => true,
-                Settle::Committed => {
+                Settle::Committed(handed_over) => {
+                    times.commit = Some(handed_over);
                     if let Some(g) = self.stats.grid() {
                         grid = g;
                         period_ns = grid.frame_ns().ceil() as i64;
@@ -1522,13 +1537,12 @@ impl ReplayPlayer {
             times.report(&self.block_id, fd, &mut slow_tick_logged);
             k += 1;
         }
-        // Hands over what is left; dropping `picture` then ends the release
-        // thread, with a deadline. The player's other threads are told to stop
-        // first: they do not wait for that.
+        // Hands over what is left. The release thread is ended after this
+        // returns, with a deadline; the player's other threads are told to
+        // stop first: they do not wait for that.
         self.log_holding("at output stop");
         picture.reset(&self);
         self.halt();
-        drop(picture);
         info!("Replay {}: output stopped", self.block_id);
     }
 

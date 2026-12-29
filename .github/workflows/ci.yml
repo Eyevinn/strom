@@ -1236,8 +1236,9 @@ jobs:
     # release build each compile the tree from scratch — 27 minutes observed.
     # A fork's pull request has no sccache credentials at all, so it is always
     # that number. 45 was not enough either: on 2026-12-27 several runs were
-    # stopped there while the tests were still running.
-    timeout-minutes: 60
+    # stopped there while the tests were still running. Nor was 60, for the same
+    # reason: three runs were stopped there on 2026-12-29.
+    timeout-minutes: 90
     env:
       RUSTC_WRAPPER: ${{ needs.preflight.outputs.cache_ok == 'true' && 'sccache' || '' }}
     steps:
