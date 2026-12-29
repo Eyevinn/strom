@@ -520,6 +520,24 @@ workaround can go once we move past that version.
 - **Upstream:** not searched. Not reported.
 - **Found in:** [#1279](https://github.com/Eyevinn/strom/issues/1279).
 
+### `Xvfb` crashes at start on an NVIDIA GPU server when libglvnd picks NVIDIA's EGL
+- **Seen on:** the `strom-full` image (Ubuntu 26.04), NVIDIA L4, driver 580.196.11. Xvfb, Mesa
+  and `libnvidia-egl-gbm` versions not recorded.
+- **Symptom:** measured: `Xvfb :99 -screen 0 1920x1080x24` crashes at container start, with
+  `libnvidia-egl-gbm.so.1` frames under Mesa's `swrast_dri.so` in the backtrace, and `cefsrc`
+  cannot start. Without a GPU the same image runs Xvfb.
+- **Repro:** start the image with `--gpus all` on such a server and look for `Xvfb` in `ps`. Not
+  reproduced outside that server.
+- **Hint:** guess, read from the backtrace: the image has an NVIDIA EGL vendor file for
+  libglvnd (`10_nvidia.json`), so once the driver is mounted, the EGL that Xvfb's software GLX
+  loads is NVIDIA's, which crashes in its GBM platform library. Not confirmed, and it is not
+  known which of Mesa, libglvnd and the driver is at fault. The workaround, Mesa's vendor file
+  in `__EGL_VENDOR_LIBRARY_FILENAMES` for Xvfb only, is not yet verified on a GPU.
+- **Tests:** `xvfb_start_test` checks how Xvfb is started, with stand-ins; it cannot reproduce
+  the crash.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#2059](https://github.com/Eyevinn/strom/issues/2059).
+
 ## HTTP
 
 ### libsoup HTTP/2: a paused download reads the whole file into memory

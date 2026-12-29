@@ -26,7 +26,7 @@ jobs:
     name: Build AMD64
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && contains(fromJSON('["push","workflow_dispatch"]'), github.event.workflow_run.event) && github.event.workflow_run.head_repository.full_name == github.repository) }}
     permissions:
       contents: read
       packages: write
@@ -47,15 +47,24 @@ jobs:
 
       - name: Determine version
         id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "version=${{ inputs.version }}" >> $GITHUB_OUTPUT
-          elif [[ "${{ github.event.workflow_run.head_branch }}" == v* ]]; then
+          # Defence in depth: the ref name of a fork PR is attacker-controlled; accept only plain ref characters.
+          if [[ "$EVENT_NAME" != "workflow_dispatch" && ! "$HEAD_BRANCH" =~ ^[A-Za-z0-9._/+-]*$ ]]; then
+            echo "Refusing unexpected ref name" >&2; exit 1
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "version=$INPUT_VERSION" >> $GITHUB_OUTPUT
+          elif [[ "$HEAD_BRANCH" == v* ]]; then
             # Extract version from tag (remove 'v' prefix)
-            VERSION="${{ github.event.workflow_run.head_branch }}"
+            VERSION="$HEAD_BRANCH"
             echo "version=${VERSION#v}" >> $GITHUB_OUTPUT
           else
-            echo "version=dev-$(echo ${{ github.event.workflow_run.head_sha }} | head -c7)" >> $GITHUB_OUTPUT
+            echo "version=dev-$(echo $HEAD_SHA | head -c7)" >> $GITHUB_OUTPUT
           fi
 
       - name: Build and push AMD64 image
@@ -81,7 +90,7 @@ jobs:
     name: Build ARM64
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
-    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && contains(fromJSON('["push","workflow_dispatch"]'), github.event.workflow_run.event) && github.event.workflow_run.head_repository.full_name == github.repository) }}
     permissions:
       contents: read
       packages: write
@@ -100,14 +109,23 @@ jobs:
 
       - name: Determine version
         id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "version=${{ inputs.version }}" >> $GITHUB_OUTPUT
-          elif [[ "${{ github.event.workflow_run.head_branch }}" == v* ]]; then
-            VERSION="${{ github.event.workflow_run.head_branch }}"
+          # Defence in depth: the ref name of a fork PR is attacker-controlled; accept only plain ref characters.
+          if [[ "$EVENT_NAME" != "workflow_dispatch" && ! "$HEAD_BRANCH" =~ ^[A-Za-z0-9._/+-]*$ ]]; then
+            echo "Refusing unexpected ref name" >&2; exit 1
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "version=$INPUT_VERSION" >> $GITHUB_OUTPUT
+          elif [[ "$HEAD_BRANCH" == v* ]]; then
+            VERSION="$HEAD_BRANCH"
             echo "version=${VERSION#v}" >> $GITHUB_OUTPUT
           else
-            echo "version=dev-$(echo ${{ github.event.workflow_run.head_sha }} | head -c7)" >> $GITHUB_OUTPUT
+            echo "version=dev-$(echo $HEAD_SHA | head -c7)" >> $GITHUB_OUTPUT
           fi
 
       - name: Build and push ARM64 image
@@ -145,14 +163,23 @@ jobs:
 
       - name: Determine version and tags
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            VERSION="${{ inputs.version }}"
-          elif [[ "${{ github.event.workflow_run.head_branch }}" == v* ]]; then
-            VERSION="${{ github.event.workflow_run.head_branch }}"
+          # Defence in depth: the ref name of a fork PR is attacker-controlled; accept only plain ref characters.
+          if [[ "$EVENT_NAME" != "workflow_dispatch" && ! "$HEAD_BRANCH" =~ ^[A-Za-z0-9._/+-]*$ ]]; then
+            echo "Refusing unexpected ref name" >&2; exit 1
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            VERSION="$INPUT_VERSION"
+          elif [[ "$HEAD_BRANCH" == v* ]]; then
+            VERSION="$HEAD_BRANCH"
             VERSION="${VERSION#v}"
           else
-            VERSION="dev-$(echo ${{ github.event.workflow_run.head_sha }} | head -c7)"
+            VERSION="dev-$(echo $HEAD_SHA | head -c7)"
           fi
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
