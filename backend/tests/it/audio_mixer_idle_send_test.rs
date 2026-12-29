@@ -10,6 +10,7 @@ use crate::common;
 use crate::vision_mixer_input_format::{elem, link};
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -312,10 +313,11 @@ async fn closed_sends_pass_no_buffers_and_unused_buses_meter_silence() {
     assert_eq!(busy(&queues, window), Vec::<String>::new());
 }
 
-/// What a bus has sent: the stream time and the first channel of each buffer.
+/// What has passed a pad: the stream time, the first channel and the GAP flag
+/// of each buffer.
 #[derive(Default)]
 struct Heard {
-    buffers: Vec<(u64, Vec<f32>)>,
+    buffers: Vec<(u64, Vec<f32>, bool)>,
     unread: Option<String>,
 }
 
@@ -376,7 +378,8 @@ fn tap(pad: &gst::Pad) -> Tap {
                 Vec::new()
             }
         };
-        heard.buffers.push((pts.nseconds(), samples));
+        let gap = buffer.flags().contains(gst::BufferFlags::GAP);
+        heard.buffers.push((pts.nseconds(), samples, gap));
         gst::PadProbeReturn::Ok
     });
     heard
@@ -392,7 +395,7 @@ fn samples(tap: &Tap, what: &str, from: u64, to: u64) -> Vec<(u64, f32)> {
     );
     let mut out = Vec::new();
     let mut next: Option<u64> = None;
-    for (pts, buffer) in &heard.buffers {
+    for (pts, buffer, _) in &heard.buffers {
         let end = pts + buffer.len() as u64 * 1_000_000_000 / 48_000;
         if end > from && *pts < to {
             if let Some(next) = next {
@@ -420,8 +423,76 @@ fn wait_for_stream_time(tap: &Tap, time: u64) {
             .unwrap()
             .buffers
             .last()
-            .is_some_and(|(pts, _)| *pts > time)
+            .is_some_and(|(pts, _, _)| *pts > time)
     });
+}
+
+/// What `tap` holds in the buffers from `from` to `to`, to tell a hole in a
+/// sounding send from a missing ramp. Zeros are exact, and are counted after
+/// the first audible sample. Never fails.
+fn holes(tap: &Tap, write: u64, from: u64, to: u64) -> String {
+    let heard = tap.lock().unwrap();
+    let (mut count, mut buffers, mut gaps, mut gaps_after) = (0u64, 0u32, 0u32, 0u32);
+    let (mut zeros, mut run, mut run_at) = (0u64, 0u64, 0u64);
+    let (mut longest, mut longest_at) = (0u64, 0u64);
+    let mut audible = false;
+    let mut last: Option<f32> = None;
+    let mut step = 0.0_f32;
+    for (pts, buffer, gap) in &heard.buffers {
+        let end = pts + buffer.len() as u64 * 1_000_000_000 / 48_000;
+        if end <= from || *pts >= to {
+            continue;
+        }
+        buffers += 1;
+        if *gap {
+            gaps += 1;
+            gaps_after += u32::from(audible);
+        }
+        for (i, &sample) in buffer.iter().enumerate() {
+            count += 1;
+            if let Some(last) = last.replace(sample) {
+                step = step.max((sample - last).abs());
+            }
+            if audible && sample == 0.0 {
+                if run == 0 {
+                    run_at = pts + i as u64 * 1_000_000_000 / 48_000;
+                }
+                zeros += 1;
+                run += 1;
+                if run > longest {
+                    (longest, longest_at) = (run, run_at);
+                }
+            } else {
+                run = 0;
+            }
+            audible |= sample.abs() > AUDIBLE;
+        }
+    }
+    let longest = match longest {
+        0 => "no run of zeros".to_string(),
+        n => format!(
+            "longest run of zeros {n} at {} us after the write",
+            (longest_at as i64 - write as i64) / 1000
+        ),
+    };
+    format!(
+        "{count} samples, {zeros} zeros after the first audible one, {longest}, \
+         {gaps} of {buffers} buffers GAP ({gaps_after} after the first audible sample), \
+         largest step {step}"
+    )
+}
+
+/// Writes the line of one opening or closing step to the CI log, also of a
+/// passing test, and returns the counts for the message of a failed assertion.
+fn report_step(what: &str, edge: &str, bus: &Tap, sent: &Tap, write: u64) -> String {
+    let (from, to) = (write - 100_000_000, write + 600_000_000);
+    let counts = format!(
+        "bus: {}; send: {}",
+        holes(bus, write, from, to),
+        holes(sent, write, from, to)
+    );
+    let _ = writeln!(std::io::stderr(), "idle send {what}, {edge}: {counts}");
+    counts
 }
 
 /// Where the largest step is, for the message of a failed assertion: its
@@ -475,6 +546,10 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
     let group = tap(&started.pad("mix:group0_volume", "sink"));
     let aux = tap(&started.pad("mix:aux0_volume", "sink"));
     let solo = tap(&started.pad("mix:solo_to_mon", "sink"));
+    // What each send's `volume` passes on, ahead of its queue and its bus.
+    let group_sent = tap(&started.pad("mix:to_grp0_vol_0", "src"));
+    let aux_sent = tap(&started.pad("mix:aux_send_0_0", "src"));
+    let solo_sent = tap(&started.pad("mix:pfl_volume_0", "src"));
     started.manager.start().expect("start the flow");
     wait_for_stream_time(&main, 1_500_000_000);
     let start = started.running_time();
@@ -489,18 +564,20 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
     // The group and the aux bus again and again: a bus pad that has been closed
     // resumes differently from one that never had data, and a ramp lost at the
     // gate does not show on every opening.
-    let group_send = ("mix:to_grp0_vol_0", &group, "group");
-    let aux_send = ("mix:aux_send_0_0", &aux, "aux");
-    let mut steps = vec![group_send, aux_send, ("mix:pfl_volume_0", &solo, "solo")];
+    let group_send = ("mix:to_grp0_vol_0", &group, &group_sent, "group");
+    let aux_send = ("mix:aux_send_0_0", &aux, &aux_sent, "aux");
+    let solo_send = ("mix:pfl_volume_0", &solo, &solo_sent, "solo");
+    let mut steps = vec![group_send, aux_send, solo_send];
     for _ in 0..REOPENS {
         steps.push(group_send);
         steps.push(aux_send);
     }
-    for (round, (send, bus, what)) in steps.into_iter().enumerate() {
+    for (round, (send, bus, sent, what)) in steps.into_iter().enumerate() {
         let what = &format!("{what}, step {round}");
         let opened = started.running_time();
         started.set_volume(send, 1.0);
         wait_for_stream_time(bus, opened + 700_000_000);
+        let counts = report_step(what, "opening", bus, sent, opened);
         let around = samples(bus, what, opened - 100_000_000, opened + 600_000_000);
         let first = around
             .iter()
@@ -514,7 +591,7 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
         );
         assert!(
             largest_step(&around) <= MAX_STEP,
-            "{what}: opening stepped by {}",
+            "{what}: opening stepped by {}; {counts}",
             step_report(&around, opened)
         );
 
@@ -524,10 +601,11 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
         let closed = started.running_time();
         started.set_volume(send, 0.0);
         wait_for_stream_time(bus, closed + 700_000_000);
+        let counts = report_step(what, "closing", bus, sent, closed);
         let around = samples(bus, what, closed - 100_000_000, closed + 600_000_000);
         assert!(
             largest_step(&around) <= MAX_STEP,
-            "{what}: closing stepped by {}",
+            "{what}: closing stepped by {}; {counts}",
             step_report(&around, closed)
         );
         assert!(
@@ -652,8 +730,6 @@ fn streaming_thread_ticks(buses: u64) -> u64 {
 #[cfg(target_os = "linux")]
 #[test]
 fn cpu_time_of_idle_buses_is_reported() {
-    use std::io::Write;
-
     gst::init().unwrap();
     common::init_static_plugins();
     if !common::plugins_available(ELEMENTS) {
