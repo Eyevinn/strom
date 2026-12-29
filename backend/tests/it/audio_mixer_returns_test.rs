@@ -29,6 +29,7 @@ use strom::blocks::BlockBuilder;
 use strom::events::EventBroadcaster;
 use strom::gst::pipeline::PipelineManager;
 use strom_types::block::{BlockInstance, Position};
+use strom_types::mixer::DEFAULT_LIMITER_LOOKAHEAD;
 use strom_types::{Flow, PropertyValue as PV};
 
 /// Amplitude and frequency of the tone on each channel.
@@ -503,9 +504,9 @@ const STEP_TONES: [(f64, f64); 3] = [(0.05, 300.0), (0.25, 200.0), (0.35, 100.0)
 /// 0.0005, and the corner of a 20 ms ramp of the loudest one about 0.0004.
 const MAX_SECOND_DIFFERENCE: f32 = 0.01;
 
-/// The left channel of everything a consumer got, and where in it the buffers
-/// flagged `GAP` are.
-type Recorded = (Vec<f32>, Vec<Range<usize>>);
+/// The left channel of everything a consumer got, where in it the buffers
+/// flagged `GAP` are, and the sample each buffer starts at with its stream time.
+type Recorded = (Vec<f32>, Vec<Range<usize>>, Vec<(usize, gst::ClockTime)>);
 type Recording = Arc<Mutex<Recorded>>;
 
 fn record(pipeline: &gst::Pipeline, name: &str) -> Recording {
@@ -528,9 +529,16 @@ fn record(pipeline: &gst::Pipeline, name: &str) -> Recording {
                     }
                     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+                    let time = sample
+                        .segment()
+                        .and_then(|segment| segment.downcast_ref::<gst::ClockTime>())
+                        .and_then(|segment| segment.to_stream_time(buffer.pts()));
                     let mut seen = seen.lock().unwrap();
-                    let (samples, gaps) = &mut *seen;
+                    let (samples, gaps, times) = &mut *seen;
                     let start = samples.len();
+                    if let Some(time) = time {
+                        times.push((start, time));
+                    }
                     for frame in map.as_slice().as_chunks::<8>().0 {
                         samples.push(f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]));
                     }
@@ -571,10 +579,23 @@ fn longest_zero_run(samples: &[f32]) -> Option<(usize, usize)> {
     longest
 }
 
+/// The stream time of the sample at `index`, in ms, counted from the start of
+/// the buffer that holds it.
+fn stream_ms(times: &[(usize, gst::ClockTime)], index: usize) -> Option<f64> {
+    let (start, time) = times.iter().rev().find(|(start, _)| *start <= index)?;
+    Some(time.nseconds() as f64 / 1e6 + (index - start) as f64 / 48.0)
+}
+
 /// Where in the whole recording of one write the largest second difference and
 /// the longest run of zeros are (#2015). `written` is how many samples the
-/// recording held when the write was made; times are counted from there.
-fn describe_recording((samples, gaps): &Recorded, written: usize) -> String {
+/// recording held when the write was made; times "from the write" are counted
+/// from there. The stream time of the largest second difference has `delay`
+/// subtracted, for an output that holds its audio back and keeps the timestamps.
+fn describe_recording(
+    (samples, gaps, times): &Recorded,
+    written: usize,
+    delay: gst::ClockTime,
+) -> String {
     let ms = |index: usize| (index as f64 - written as f64) / 48.0;
     let largest = largest_second_difference(samples);
     let at = samples
@@ -588,9 +609,14 @@ fn describe_recording((samples, gaps): &Recorded, written: usize) -> String {
         ),
         None => "no zero samples".to_string(),
     };
+    let stream_time = match stream_ms(times, at) {
+        Some(time) => format!("{:.2} ms", time - delay.nseconds() as f64 / 1e6),
+        None => "unknown".to_string(),
+    };
     format!(
         "{} samples, written at sample {written}, \
-         largest second difference {largest:.4} at sample {at} ({:.1} ms from the write), \
+         largest second difference {largest:.4} at sample {at} \
+         ({:.1} ms from the write, stream time {stream_time}), \
          {zeros}, {} GAP buffers",
         samples.len(),
         ms(at),
@@ -608,13 +634,17 @@ const OUTPUTS: [&str; 2] = ["Main", "return 1"];
 
 /// Write what the two level windows of one write hold in each of `OUTPUTS`,
 /// counted as `Meter` counts, on the recorded left channel, and what
-/// `describe_recording` finds in the whole of Main's.
+/// `describe_recording` finds in the whole of Main's and of the group 1 bus's.
+/// `written` is for Main and the group bus, and `position` is that of the group
+/// 1 `volume` just before the write.
 fn report_write(
     name: &str,
     value: &PV,
     offset: Duration,
     recorded: &[Recorded; 2],
-    written: usize,
+    group: &Recorded,
+    written: [usize; 2],
+    position: Option<gst::ClockTime>,
 ) {
     use std::io::Write;
 
@@ -622,7 +652,7 @@ fn report_write(
         "mixer returns step diag: {name} {value:?}, offset {} us",
         offset.as_micros()
     );
-    for (output, (samples, gaps)) in OUTPUTS.iter().zip(recorded) {
+    for (output, (samples, gaps, _)) in OUTPUTS.iter().zip(recorded) {
         let measured = |window: Range<usize>| {
             let mut counts = Counts::default();
             for sample in &samples[window.clone()] {
@@ -647,9 +677,22 @@ fn report_write(
             measured(length.saturating_sub(9600)..length)
         );
     }
+    // The limiter on Main delays the audio by its lookahead and passes the
+    // timestamps through.
+    let lookahead = gst::ClockTime::from_useconds((DEFAULT_LIMITER_LOOKAHEAD * 1000.0) as u64);
     line += &format!(
         "; Main, whole recording: {}",
-        describe_recording(&recorded[0], written)
+        describe_recording(&recorded[0], written[0], lookahead)
+    );
+    let position = match position {
+        Some(time) => format!("{:.2} ms", time.nseconds() as f64 / 1e6),
+        None => "unknown".to_string(),
+    };
+    line += "; group0_volume position before the write: stream time ";
+    line += &position;
+    line += &format!(
+        "; group 1 bus, whole recording: {}",
+        describe_recording(group, written[1], gst::ClockTime::ZERO)
     );
     let _ = writeln!(std::io::stderr(), "{line}");
 }
@@ -680,6 +723,16 @@ fn steps_of_writes(writes: &[(&str, PV)], in_return: bool, offset: Duration) -> 
         vec![("sync", PV::Bool(false)), ("async", PV::Bool(false))],
     ));
     link(&mut flow, "mix:main_out", "main:sink");
+    // The group 1 bus, recorded for the diagnostic only (#2015). The queue keeps
+    // the recording off the group's thread.
+    flow.elements.push(elem("group_queue", "queue", vec![]));
+    flow.elements.push(elem(
+        "group",
+        "appsink",
+        vec![("sync", PV::Bool(false)), ("async", PV::Bool(false))],
+    ));
+    link(&mut flow, "mix:group_out_1", "group_queue:sink");
+    link(&mut flow, "group_queue:src", "group:sink");
 
     let main_loop = gst::glib::MainLoop::new(None, false);
     let thread = {
@@ -699,6 +752,10 @@ fn steps_of_writes(writes: &[(&str, PV)], in_return: bool, offset: Duration) -> 
     };
     let pipeline = started.manager.pipeline().clone();
     let recordings = [record(&pipeline, "main"), record(&pipeline, "ret1")];
+    let group = record(&pipeline, "group");
+    let group_volume = pipeline
+        .by_name("mix:group0_volume")
+        .expect("the group 1 volume");
     let runtime = tokio::runtime::Handle::current();
     let started = run_bounded(move |progress| {
         let _runtime = runtime.enter();
@@ -711,22 +768,25 @@ fn steps_of_writes(writes: &[(&str, PV)], in_return: bool, offset: Duration) -> 
     writes
         .iter()
         .map(|(name, value)| {
-            for recording in &recordings {
-                let (samples, gaps) = &mut *recording.lock().unwrap();
+            for recording in recordings.iter().chain([&group]) {
+                let (samples, gaps, times) = &mut *recording.lock().unwrap();
                 samples.clear();
                 gaps.clear();
+                times.clear();
             }
             std::thread::sleep(Duration::from_millis(300));
-            let written = recordings[0].lock().unwrap().0.len();
+            let written = [&recordings[0], &group].map(|r| r.lock().unwrap().0.len());
+            let position = group_volume.query_position::<gst::ClockTime>();
             write_property(&started.manager, name, value.clone());
             std::thread::sleep(Duration::from_millis(500));
             let recorded = recordings
                 .each_ref()
                 .map(|recording| recording.lock().unwrap().clone());
+            let group = group.lock().unwrap().clone();
             // Before the assertions, so that a failing run shows the line.
-            report_write(name, value, offset, &recorded, written);
+            report_write(name, value, offset, &recorded, &group, written, position);
             let mut largest = [0.0_f32; 2];
-            for (index, (samples, _)) in recorded.into_iter().enumerate() {
+            for (index, (samples, _, _)) in recorded.into_iter().enumerate() {
                 let output = OUTPUTS[index];
                 assert!(samples.len() > 24_000, "{name}, {output}: too short");
                 // A write that did nothing would show no step either. A group
@@ -795,6 +855,8 @@ async fn the_first_change_after_a_start_makes_no_step() {
 /// `describe_recording` on a tone with 10 ms of zeros, one mixer buffer, at a
 /// known place. The hole starts on a peak of the tone and ends on a zero
 /// crossing, so the largest second difference is at the last sample before it.
+/// That sample is in the second buffer, so its stream time is counted from that
+/// buffer's, less the delay.
 #[test]
 fn a_step_diagnostic_places_a_hole_in_a_tone() {
     gst::init().unwrap();
@@ -809,11 +871,17 @@ fn a_step_diagnostic_places_a_hole_in_a_tone() {
     // A shorter run, later, which is not the one to report.
     samples[6000..6100].fill(0.0);
 
-    let recorded = (samples, vec![4704..4944, 4944..5184]);
+    // Buffers from samples 0 and 4320, with a jump in time between them.
+    let times = vec![
+        (0, gst::ClockTime::from_mseconds(1000)),
+        (4320, gst::ClockTime::from_mseconds(2000)),
+    ];
+    let recorded = (samples, vec![4704..4944, 4944..5184], times);
     assert_eq!(
-        describe_recording(&recorded, 2400),
+        describe_recording(&recorded, 2400, gst::ClockTime::from_mseconds(5)),
         "9600 samples, written at sample 2400, \
-         largest second difference 0.5001 at sample 4703 (48.0 ms from the write), \
+         largest second difference 0.5001 at sample 4703 \
+         (48.0 ms from the write, stream time 2002.98 ms), \
          longest zero run 480 samples from sample 4704 (48.0 ms from the write), \
          2 GAP buffers"
     );
