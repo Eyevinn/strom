@@ -12,7 +12,8 @@ use crate::common;
 use crate::common::bounded::run_async_within;
 use crate::vision_mixer_input_format::{elem, link};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -349,6 +350,49 @@ struct Heard {
 
 type Tap = Arc<Mutex<Heard>>;
 
+/// The first channel of a buffer on `pad`, or the format that is not read.
+fn first_channel(pad: &gst::Pad, data: &[u8]) -> Result<Vec<f32>, String> {
+    let caps = pad.current_caps();
+    let structure = caps.as_ref().and_then(|caps| caps.structure(0));
+    let format = structure.and_then(|s| s.get::<&str>("format").ok());
+    let channels = structure
+        .and_then(|s| s.get::<i32>("channels").ok())
+        .and_then(|c| usize::try_from(c).ok())
+        .unwrap_or(1)
+        .max(1);
+    Ok(match format {
+        Some("S16LE") => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .step_by(channels)
+            .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
+            .collect(),
+        Some("S32LE") => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .step_by(channels)
+            .map(|b| (f64::from(i32::from_le_bytes(*b)) / 2_147_483_648.0) as f32)
+            .collect(),
+        Some("F32LE") => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .step_by(channels)
+            .map(|b| f32::from_le_bytes(*b))
+            .collect(),
+        Some("F64LE") => data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .step_by(channels)
+            .map(|b| f64::from_le_bytes(*b) as f32)
+            .collect(),
+        other => return Err(format!("{other:?}")),
+    })
+}
+
 fn tap(pad: &gst::Pad) -> Tap {
     let heard = Tap::default();
     let seen = Arc::clone(&heard);
@@ -361,49 +405,10 @@ fn tap(pad: &gst::Pad) -> Tap {
         else {
             return gst::PadProbeReturn::Ok;
         };
-        let caps = pad.current_caps();
-        let structure = caps.as_ref().and_then(|caps| caps.structure(0));
-        let format = structure.and_then(|s| s.get::<&str>("format").ok());
-        let channels = structure
-            .and_then(|s| s.get::<i32>("channels").ok())
-            .and_then(|c| usize::try_from(c).ok())
-            .unwrap_or(1)
-            .max(1);
-        let data = map.as_slice();
-        let samples: Vec<f32> = match format {
-            Some("S16LE") => data
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .step_by(channels)
-                .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
-                .collect(),
-            Some("S32LE") => data
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .step_by(channels)
-                .map(|b| (f64::from(i32::from_le_bytes(*b)) / 2_147_483_648.0) as f32)
-                .collect(),
-            Some("F32LE") => data
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .step_by(channels)
-                .map(|b| f32::from_le_bytes(*b))
-                .collect(),
-            Some("F64LE") => data
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .step_by(channels)
-                .map(|b| f64::from_le_bytes(*b) as f32)
-                .collect(),
-            other => {
-                heard.unread = Some(format!("{other:?}"));
-                Vec::new()
-            }
-        };
+        let samples = first_channel(pad, map.as_slice()).unwrap_or_else(|format| {
+            heard.unread = Some(format);
+            Vec::new()
+        });
         heard.buffers.push((pts.nseconds(), samples));
         gst::PadProbeReturn::Ok
     });
@@ -479,16 +484,207 @@ fn largest_step(samples: &[(u64, f32)]) -> f32 {
         .fold(0.0, f32::max)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_send_opened_live_is_heard_at_once_without_a_click() {
-    gst::init().unwrap();
-    common::init_static_plugins();
-    if !common::plugins_available(ELEMENTS) {
-        return;
+/// One thing [`Trace`] saw.
+enum Seen {
+    Write {
+        send: String,
+        volume: f64,
+        position: Option<u64>,
+    },
+    Gate {
+        send: &'static str,
+        drop: Option<bool>,
+        position: Option<u64>,
+    },
+    Buffer {
+        point: &'static str,
+        pts: Option<u64>,
+        frames: usize,
+        first: f32,
+        peak: f32,
+        last: f32,
+        gap: bool,
+    },
+}
+
+/// Entries of a [`Trace`], each with the time since it was attached.
+type TraceLog = Arc<Mutex<VecDeque<(Duration, Seen)>>>;
+
+/// How much of the step before is kept when a new one starts.
+const TRACE_KEPT: Duration = Duration::from_millis(500);
+
+/// What passes the PFL and AFL sends on the way to the solo bus, and when
+/// their gates change. Printed if the test fails while this is alive, to tell
+/// a gate that closed early from a ramp that `volume` did not apply and from a
+/// hole made by the solo bus.
+struct Trace {
+    label: String,
+    since: Instant,
+    log: TraceLog,
+}
+
+impl Trace {
+    fn attach(started: &Started, label: String) -> Self {
+        let trace = Trace {
+            label,
+            since: Instant::now(),
+            log: TraceLog::default(),
+        };
+        for (point, element, pad) in [
+            ("PFL volume src", "mix:pfl_volume_0", "src"),
+            ("PFL queue sink", "mix:pfl_queue_0", "sink"),
+            ("PFL queue src", "mix:pfl_queue_0", "src"),
+            ("AFL volume src", "mix:afl_volume_0", "src"),
+            ("AFL queue sink", "mix:afl_queue_0", "sink"),
+            ("AFL queue src", "mix:afl_queue_0", "src"),
+            ("solo_to_mon sink", "mix:solo_to_mon", "sink"),
+        ] {
+            let (log, since) = (Arc::clone(&trace.log), trace.since);
+            let tapped = started.pad(element, pad);
+            tapped.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                let Some(gst::PadProbeData::Buffer(ref buffer)) = info.data else {
+                    return gst::PadProbeReturn::Ok;
+                };
+                let Ok(map) = buffer.map_readable() else {
+                    return gst::PadProbeReturn::Ok;
+                };
+                let samples = first_channel(pad, map.as_slice()).unwrap_or_default();
+                let seen = Seen::Buffer {
+                    point,
+                    pts: buffer.pts().map(|pts| pts.nseconds()),
+                    frames: samples.len(),
+                    first: samples.first().copied().unwrap_or(f32::NAN),
+                    peak: samples.iter().fold(0.0, |peak, s| peak.max(s.abs())),
+                    last: samples.last().copied().unwrap_or(f32::NAN),
+                    gap: buffer.flags().contains(gst::BufferFlags::GAP),
+                };
+                if let Ok(mut log) = log.lock() {
+                    log.push_back((since.elapsed(), seen));
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+        for (send, element) in [("PFL", "mix:pfl_volume_0"), ("AFL", "mix:afl_volume_0")] {
+            let by_name = |name: &str| {
+                started
+                    .manager
+                    .pipeline()
+                    .by_name(name)
+                    .unwrap_or_else(|| panic!("no element {name}"))
+            };
+            let volume = by_name(element).downgrade();
+            let (log, since) = (Arc::clone(&trace.log), trace.since);
+            let gate = by_name(&format!("{element}_sendgate"));
+            gate.connect_notify(Some("drop"), move |gate, _| {
+                let seen = Seen::Gate {
+                    send,
+                    drop: gate.property_value("drop").get::<bool>().ok(),
+                    position: volume
+                        .upgrade()
+                        .and_then(|volume| volume.query_position::<gst::ClockTime>())
+                        .map(|position| position.nseconds()),
+                };
+                if let Ok(mut log) = log.lock() {
+                    log.push_back((since.elapsed(), seen));
+                }
+            });
+        }
+        trace
     }
-    // Group 1 is muted after the point it is heard at, so that routing the
-    // channel to it does not add to Main.
-    let flow = mixer_flow(
+
+    /// Forget all but the last [`TRACE_KEPT`].
+    fn new_step(&self) {
+        let from = self.since.elapsed().saturating_sub(TRACE_KEPT);
+        let mut log = self.log.lock().unwrap();
+        while log.front().is_some_and(|(at, _)| *at < from) {
+            log.pop_front();
+        }
+    }
+
+    /// Note a volume write, before it is made.
+    fn write(&self, started: &Started, send: &str, volume: f64) {
+        let position = started
+            .manager
+            .pipeline()
+            .by_name(send)
+            .and_then(|element| element.query_position::<gst::ClockTime>())
+            .map(|position| position.nseconds());
+        let seen = Seen::Write {
+            send: send.to_string(),
+            volume,
+            position,
+        };
+        self.log
+            .lock()
+            .unwrap()
+            .push_back((self.since.elapsed(), seen));
+    }
+}
+
+impl Drop for Trace {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let Ok(log) = self.log.lock() else {
+            return;
+        };
+        let ms = |time: &Option<u64>| {
+            time.map_or("none".to_string(), |t| format!("{:.3}", t as f64 / 1e6))
+        };
+        let mut out = String::new();
+        for (at, seen) in log.iter() {
+            let _ = write!(
+                out,
+                "TRACE #2023 {} at {:.3} ms: ",
+                self.label,
+                at.as_secs_f64() * 1e3
+            );
+            let _ = match seen {
+                Seen::Write {
+                    send,
+                    volume,
+                    position,
+                } => writeln!(
+                    out,
+                    "write {send} volume={volume}, position {} ms",
+                    ms(position)
+                ),
+                Seen::Gate {
+                    send,
+                    drop,
+                    position,
+                } => writeln!(
+                    out,
+                    "{send} valve drop={drop:?}, volume position {} ms",
+                    ms(position)
+                ),
+                Seen::Buffer {
+                    point,
+                    pts,
+                    frames,
+                    first,
+                    peak,
+                    last,
+                    gap,
+                } => writeln!(
+                    out,
+                    "{point}: pts {} ms, {frames} frames, first {first:.6}, peak {peak:.6}, \
+                     last {last:.6}, gap {gap}",
+                    ms(pts)
+                ),
+            };
+        }
+        // Straight to stderr, so that it is in the log also if the test hangs
+        // on its way out.
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), out.as_bytes());
+    }
+}
+
+/// One channel, one group and one aux bus. Group 1 is muted after the point it
+/// is heard at, so that routing the channel to it does not add to Main.
+fn click_flow() -> Flow {
+    mixer_flow(
         properties(&[
             ("num_channels", PV::UInt(1)),
             ("num_groups", PV::UInt(1)),
@@ -497,12 +693,69 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
             ("dsp_backend", PV::String("stromdsp".to_string())),
         ]),
         1,
+    )
+}
+
+/// Open `send`, hear it on `bus`, and close it again.
+fn open_and_close(started: &Started, trace: &Trace, send: &str, bus: &Tap, what: &str) {
+    trace.new_step();
+    let opened = started.running_time();
+    trace.write(started, send, 1.0);
+    started.set_volume(send, 1.0);
+    wait_for_stream_time(bus, opened + 700_000_000);
+    let around = samples(bus, what, opened - 100_000_000, opened + 600_000_000);
+    let first = around
+        .iter()
+        .find(|(_, s)| s.abs() > AUDIBLE)
+        .unwrap_or_else(|| panic!("{what}: the send was never heard"))
+        .0;
+    assert!(
+        first <= opened + HEARD_WITHIN,
+        "{what}: heard {} ms after it was opened",
+        (first - opened) / 1_000_000
     );
+    assert!(
+        largest_step(&around) <= MAX_STEP,
+        "{what}: opening stepped by {}",
+        step_report(&around, opened)
+    );
+
+    // Longer than `discont-wait`, so a late resync would show.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let closed = started.running_time();
+    trace.write(started, send, 0.0);
+    started.set_volume(send, 0.0);
+    wait_for_stream_time(bus, closed + 700_000_000);
+    let around = samples(bus, what, closed - 100_000_000, closed + 600_000_000);
+    assert!(
+        largest_step(&around) <= MAX_STEP,
+        "{what}: closing stepped by {}",
+        step_report(&around, closed)
+    );
+    assert!(
+        around
+            .iter()
+            .filter(|(t, _)| *t > closed + HEARD_WITHIN)
+            .all(|(_, s)| s.abs() < 0.001),
+        "{what}: still heard after it was closed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_opened_live_is_heard_at_once_without_a_click() {
+    gst::init().unwrap();
+    common::init_static_plugins();
+    if !common::plugins_available(ELEMENTS) {
+        return;
+    }
+    let flow = click_flow();
     let mut started = Started::build(&flow, EventBroadcaster::with_capacity(16));
     let main = tap(&started.pad("mix:main_level", "sink"));
     let group = tap(&started.pad("mix:group0_volume", "sink"));
     let aux = tap(&started.pad("mix:aux0_volume", "sink"));
     let solo = tap(&started.pad("mix:solo_to_mon", "sink"));
+    let trace = Trace::attach(&started, "click".to_string());
     started.manager.start().expect("start the flow");
     wait_for_stream_time(&main, 1_500_000_000);
     let start = started.running_time();
@@ -536,45 +789,7 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
     }
     for (round, (send, bus, what)) in steps.into_iter().enumerate() {
         let what = &format!("{what}, step {round}");
-        let opened = started.running_time();
-        started.set_volume(send, 1.0);
-        wait_for_stream_time(bus, opened + 700_000_000);
-        let around = samples(bus, what, opened - 100_000_000, opened + 600_000_000);
-        let first = around
-            .iter()
-            .find(|(_, s)| s.abs() > AUDIBLE)
-            .unwrap_or_else(|| panic!("{what}: the send was never heard"))
-            .0;
-        assert!(
-            first <= opened + HEARD_WITHIN,
-            "{what}: heard {} ms after it was opened",
-            (first - opened) / 1_000_000
-        );
-        assert!(
-            largest_step(&around) <= MAX_STEP,
-            "{what}: opening stepped by {}",
-            step_report(&around, opened)
-        );
-
-        // Longer than `discont-wait`, so a late resync would show.
-        std::thread::sleep(Duration::from_millis(500));
-
-        let closed = started.running_time();
-        started.set_volume(send, 0.0);
-        wait_for_stream_time(bus, closed + 700_000_000);
-        let around = samples(bus, what, closed - 100_000_000, closed + 600_000_000);
-        assert!(
-            largest_step(&around) <= MAX_STEP,
-            "{what}: closing stepped by {}",
-            step_report(&around, closed)
-        );
-        assert!(
-            around
-                .iter()
-                .filter(|(t, _)| *t > closed + HEARD_WITHIN)
-                .all(|(_, s)| s.abs() < 0.001),
-            "{what}: still heard after it was closed"
-        );
+        open_and_close(&started, &trace, send, bus, what);
     }
 
     for (send, events) in &reconfigures {
@@ -604,6 +819,72 @@ async fn a_send_opened_live_is_heard_at_once_without_a_click() {
     );
     assert!(largest_step(&programme) <= MAX_STEP, "Main stepped");
     assert_eq!(started.min_latency("main"), latency, "Main's latency moved");
+}
+
+/// How many flows the PFL and AFL sends are opened and closed on, and how many
+/// of them run at once.
+const FRESH_FLOWS: usize = 30;
+const FRESH_AT_ONCE: usize = 3;
+
+/// PFL and then AFL, three times over, on a flow of its own.
+async fn solo_sends_on_a_fresh_flow(label: String) {
+    let flow = click_flow();
+    let mut started = Started::build(&flow, EventBroadcaster::with_capacity(16));
+    let main = tap(&started.pad("mix:main_level", "sink"));
+    let solo = tap(&started.pad("mix:solo_to_mon", "sink"));
+    let trace = Trace::attach(&started, label.clone());
+    started.manager.start().expect("start the flow");
+    wait_for_stream_time(&main, 1_500_000_000);
+    for round in 0..3 {
+        for (send, what) in [("mix:pfl_volume_0", "PFL"), ("mix:afl_volume_0", "AFL")] {
+            let what = format!("{label}: {what}, round {round}");
+            open_and_close(&started, &trace, send, &solo, &what);
+        }
+    }
+}
+
+/// The open and close of `a_send_opened_live_is_heard_at_once_without_a_click`
+/// for the solo sends, on many fresh flows: that test failed once, closing AFL.
+#[test]
+fn solo_sends_opened_and_closed_on_fresh_flows_make_no_click() {
+    gst::init().unwrap();
+    common::init_static_plugins();
+    if !common::plugins_available(ELEMENTS) {
+        return;
+    }
+    let mut failures = Vec::new();
+    let flows: Vec<usize> = (1..=FRESH_FLOWS).collect();
+    for batch in flows.chunks(FRESH_AT_ONCE) {
+        std::thread::scope(|scope| {
+            let runs: Vec<_> = batch
+                .iter()
+                .map(|flow| {
+                    let label = format!("flow {flow}/{FRESH_FLOWS}");
+                    scope.spawn(move || {
+                        run_async_within(Duration::from_secs(60), move || {
+                            solo_sends_on_a_fresh_flow(label)
+                        })
+                    })
+                })
+                .collect();
+            for (flow, run) in batch.iter().zip(runs) {
+                if let Err(panic) = run.join() {
+                    let message = panic
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| panic.downcast_ref::<&str>().copied())
+                        .unwrap_or("a panic with no message");
+                    failures.push(format!("flow {flow}: {message}"));
+                }
+            }
+        });
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {FRESH_FLOWS} flows failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 /// How often each run with a waiting Monitor is repeated, each time on a flow
