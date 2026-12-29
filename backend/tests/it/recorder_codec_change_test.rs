@@ -23,9 +23,10 @@
 //! A refusal must not end the flow either: a pipeline EOS from the block's only
 //! sink is reported as `PipelineEos`. The Live Recorder posted one when it ended
 //! its only track, and the video-only Live Recorder case guards that. The
-//! silent-audio case pins behaviour that already held. Both record video only
-//! (or with an audio input that never carries anything), and have no other
-//! sink: an `appsink` that never ends would hide a pipeline EOS.
+//! silent-audio case covers the release of the silent track after the refusal
+//! (#2044). Both record video only (or with an audio input that never carries
+//! anything), and have no other sink: an `appsink` that never ends would hide a
+//! pipeline EOS.
 //!
 //! The tests need `x264enc` (gst-plugins-ugly) and `x265enc` (gst-plugins-bad).
 //! They fail when an element is missing instead of skipping, so a CI image that
@@ -753,9 +754,12 @@ fn a_video_only_live_recorder_that_refuses_a_codec_change_does_not_end_the_flow(
     );
 }
 
-/// The audio track has a muxer pad but never carries anything, so it is given
-/// up on after `NO_DATA_TIMEOUT`. Releasing it after the video was refused does
-/// not end the flow either. A pin: it passes without the #931 change too.
+/// The audio track has a muxer pad but never carries anything. After the video
+/// was refused, releasing it at `NO_DATA_TIMEOUT` would leave the muxer with only
+/// the ended video, so it is kept and the flow runs on (#2044). Without the guard
+/// the flow posted EOS on Windows while this passed on Linux; the unit test
+/// `a_silent_track_is_kept_when_its_release_would_end_the_muxer` in the block's
+/// `keepalive` module fails without it on every platform.
 #[test]
 fn a_live_recorder_that_refuses_video_while_audio_is_silent_does_not_end_the_flow() {
     // As above: isofmp4mux on the macOS runner, #1571.
