@@ -22,8 +22,8 @@ use gstreamer_app as gst_app;
 use serial_test::serial;
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use strom_types::stinger::{
     STINGER_MODE_PROPERTY, WEB_STINGER_CUT_POINT_PROPERTY, WEB_STINGER_DURATION_PROPERTY,
@@ -988,6 +988,49 @@ fn page_stamps(
     )
 }
 
+/// The wall-clock ms at which the page's `cefsrc` last had its `url` set, 0
+/// before it has. A take triggers the page that way, so this splits the time
+/// from the take call to the page's `popstate` into Strom's part and
+/// Chromium's (#1856).
+async fn watch_url_sets(r: &Running) -> Arc<AtomicU64> {
+    let pipelines = bounded("pipelines_read", r.state.pipelines_read()).await;
+    let cefsrc = pipelines
+        .get(&r.flow_id)
+        .and_then(|m| m.find_gst_element("web:cefsrc"))
+        .expect("the page's cefsrc");
+    let set_at = Arc::new(AtomicU64::new(0));
+    let stamp = Arc::clone(&set_at);
+    cefsrc.connect_notify(Some("url"), move |_, _| {
+        stamp.store(wall_ms(), Ordering::Relaxed);
+    });
+    set_at
+}
+
+/// The page ms the marker of [`late_painting_page`] shows, if it shows one.
+fn late_page_ms(marker: [u8; 4]) -> Option<i64> {
+    let [red, g, b, _] = marker;
+    (b == 255 && g % 16 == 0).then(|| ((red as i64) << 4) + (g as i64) / 16)
+}
+
+/// Take the late page once, print its timing and its stamps under `label`, and
+/// return the page ms the cut landed on.
+async fn late_take(r: &Running, url_set: &AtomicU64, label: &str) -> Option<i64> {
+    url_set.store(0, Ordering::Relaxed);
+    let called_ns = running_time_ns(r).await;
+    let called_wall_ms = wall_ms();
+    let (frames, report) = take(r).await;
+    let timing = late_take_timing(called_ns, report.take_to_air_ms, &frames, late_page_ms);
+    let _ = writeln!(std::io::stderr(), "late page {label}: {timing}");
+    let stamps = page_stamps(r, called_wall_ms, late_page_ms);
+    let set_at = url_set.load(Ordering::Relaxed);
+    let set_after = (set_at != 0).then(|| set_at as i64 - called_wall_ms as i64);
+    let _ = writeln!(
+        std::io::stderr(),
+        "late page {label} stamps: {stamps}; url set on cefsrc {set_after:?} ms after the take call"
+    );
+    frames.last().and_then(|f| late_page_ms(f.marker))
+}
+
 /// A page whose animation opens without changing a pixel paints its first
 /// frame 300 ms in. Anchored on that frame the cut would land 300 ms late,
 /// so the take is timed from the trigger instead. The page stamps its own
@@ -1006,21 +1049,17 @@ async fn a_late_painting_page_is_timed_from_the_take_body() {
     }
     const TOLERANCE_MS: i64 = 67;
     let r = start("web_stinger_late", "cpu", &late_painting_page(), 1300, 30).await;
-    let page_ms = |p: [u8; 4]| {
-        let [red, g, b, _] = p;
-        (b == 255 && g % 16 == 0).then(|| ((red as i64) << 4) + (g as i64) / 16)
-    };
+    let url_set = watch_url_sets(&r).await;
     let mut landed = Vec::new();
     for n in 1..=takes() {
-        let called_ns = running_time_ns(&r).await;
-        let called_wall_ms = wall_ms();
-        let (frames, report) = take(&r).await;
-        landed.push(frames.last().and_then(|f| page_ms(f.marker)));
-        let timing = late_take_timing(called_ns, report.take_to_air_ms, &frames, page_ms);
-        let _ = writeln!(std::io::stderr(), "late page take {n}: {timing}");
-        let stamps = page_stamps(&r, called_wall_ms, page_ms);
-        let _ = writeln!(std::io::stderr(), "late page take {n} stamps: {stamps}");
+        landed.push(late_take(&r, &url_set, &format!("take {n}")).await);
     }
+    // Printed only, not asserted (#1856). Take 1 is late where later takes are
+    // not, and it differs from them in two ways: it is the page's first
+    // animation, and the page has rested about 2 s before it. This take has
+    // the rest without being the first.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    late_take(&r, &url_set, "take after a 2 s rest").await;
     bounded("stop_flow", r.state.stop_flow(&r.flow_id))
         .await
         .expect("stop_flow");

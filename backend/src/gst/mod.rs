@@ -12,6 +12,7 @@ pub mod download_front;
 pub(crate) mod error_text;
 pub mod flow_error;
 pub mod frame_rate;
+pub mod gl_context_threads;
 pub mod gl_input_front;
 pub mod gl_link;
 pub mod ice_preflight;
@@ -84,6 +85,17 @@ pub fn register_dsp_plugins() {
     ONCE.call_once(|| {
         gst_plugin_stromdsp::plugin_register_static()
             .expect("Could not register strom-dsp plugins");
+    });
+}
+
+/// Register the linked-in RTP plugin, once per process, for tests of this crate:
+/// they run in parallel, see [`register_dsp_plugins`]. The result is ignored,
+/// as a system copy of the plugin may already be loaded.
+#[cfg(test)]
+pub(crate) fn register_rtp_plugin() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = gstrsrtp::plugin_register_static();
     });
 }
 

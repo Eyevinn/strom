@@ -44,7 +44,7 @@ use strom_types::events::TamsWriteResult;
 use strom_types::{Flow, Link, PropertyValue, StromEvent};
 use tokio::sync::broadcast::error::TryRecvError;
 
-const REQUIRED: &[&str] = &[
+pub(crate) const REQUIRED: &[&str] = &[
     "appsrc",
     "appsink",
     "filesrc",
@@ -67,20 +67,20 @@ const REQUIRED: &[&str] = &[
 
 const WIDTH: usize = 320;
 const HEIGHT: usize = 180;
-const FPS: u64 = 50;
+pub(crate) const FPS: u64 = 50;
 /// 12 s.
-const FRAMES: u64 = 600;
+pub(crate) const FRAMES: u64 = 600;
 /// A flash and a beep last 100 ms.
 const FLASH_FRAMES: u64 = 5;
 const RATE: u64 = 48_000;
 const BEEP_LEN: u64 = RATE / 10;
 /// The frames left out in the gap cases: 25 in each place, clear of a flash.
 const GAPS: [Range<u64>; 2] = [110..135, 360..385];
-const VIDEO_PID: u16 = 0x41;
-const AUDIO_PID: u16 = 0x42;
+pub(crate) const VIDEO_PID: u16 = 0x41;
+pub(crate) const AUDIO_PID: u16 = 0x42;
 /// Where TAMS Output puts the PCR: a PID that carries nothing else.
 const PCR_PID: u16 = 0x100;
-const TOLERANCE_NS: i64 = 10_000_000;
+pub(crate) const TOLERANCE_NS: i64 = 10_000_000;
 /// A sample louder than this is part of a beep.
 const LOUD: u16 = 8_000;
 /// The quiet that comes before a beep's start: 20 ms.
@@ -98,7 +98,7 @@ fn samples_ns(samples: u64) -> u64 {
 /// Write the MPEG-TS file: `FRAMES` frames of video less those in `gaps`, and
 /// unbroken audio of the same length. With `pcr_on_video` the PCR is where
 /// `mpegtsmux` puts it by default, else on a PID of its own.
-fn write_source(path: &Path, gaps: &[Range<u64>], pcr_on_video: bool) {
+pub(crate) fn write_source(path: &Path, gaps: &[Range<u64>], pcr_on_video: bool) {
     let video_caps = gst::Caps::builder("video/x-raw")
         .field("format", "I420")
         .field("width", WIDTH as i32)
@@ -243,9 +243,9 @@ fn write_source(path: &Path, gaps: &[Range<u64>], pcr_on_video: bool) {
 
 /// The picture and sound of one stretch of media, on one timeline.
 #[derive(Default)]
-struct Heard {
+pub(crate) struct Heard {
     /// Each frame's time and whether it is white.
-    frames: Vec<(i64, bool)>,
+    pub(crate) frames: Vec<(i64, bool)>,
     /// The first channel of the audio, all buffers one after another.
     samples: Vec<i16>,
     /// Where each audio buffer starts in `samples`, and its time.
@@ -287,7 +287,7 @@ impl Heard {
     }
 
     /// Each flash with the beep nearest to it.
-    fn pairs(&mut self) -> Vec<Pair> {
+    pub(crate) fn pairs(&mut self) -> Vec<Pair> {
         let flashes = self.flashes();
         let beeps = self.beeps();
         flashes
@@ -306,14 +306,14 @@ impl Heard {
 
 /// How long after a flash its beep starts.
 #[derive(Clone, Copy, Debug)]
-struct Pair {
+pub(crate) struct Pair {
     /// The flash's time.
-    at: i64,
+    pub(crate) at: i64,
     /// By counting samples from the start of the audio, as `decodeAudioData`
     /// places them.
-    counted: i64,
+    pub(crate) counted: i64,
     /// By the audio timestamps.
-    stamped: i64,
+    pub(crate) stamped: i64,
 }
 
 fn running_ns(sample: &gst::Sample) -> i64 {
@@ -327,14 +327,19 @@ fn running_ns(sample: &gst::Sample) -> i64 {
 }
 
 /// Demux and decode the MPEG-TS file at `path`.
-fn decode(path: &Path) -> Heard {
-    let pipeline = gst::parse::launch(
-        "filesrc name=src ! tsdemux name=d \
+pub(crate) fn decode(path: &Path) -> Heard {
+    decode_with(path, "tsdemux")
+}
+
+/// [`decode`] through the demuxer `demux`.
+pub(crate) fn decode_with(path: &Path, demux: &str) -> Heard {
+    let pipeline = gst::parse::launch(&format!(
+        "filesrc name=src ! {demux} name=d \
          d. ! video/x-h264 ! queue ! h264parse ! avdec_h264 ! videoconvert \
          ! video/x-raw,format=GRAY8 ! appsink name=v sync=false \
          d. ! audio/mpeg ! queue ! aacparse ! avdec_aac ! audioconvert \
-         ! audio/x-raw,format=S16LE,layout=interleaved,channels=2 ! appsink name=a sync=false",
-    )
+         ! audio/x-raw,format=S16LE,layout=interleaved,channels=2 ! appsink name=a sync=false"
+    ))
     .unwrap()
     .downcast::<gst::Pipeline>()
     .unwrap();
@@ -495,7 +500,7 @@ fn watch_first_buffers(player: &MediaPlayerState, since: Instant) -> Vec<Arrival
         .collect()
 }
 
-fn block(
+pub(crate) fn block(
     id: &str,
     definition: &str,
     properties: Vec<(&str, PropertyValue)>,
@@ -515,7 +520,7 @@ fn block(
 }
 
 /// The import flow. `offline`: the player unpaced and TAMS Output offline.
-fn import_flow(gateway: &str, offline: bool) -> Flow {
+pub(crate) fn import_flow(gateway: &str, offline: bool) -> Flow {
     let mut flow = Flow::new("tams_import_gap");
     let mut tams = vec![
         ("gateway_url", PropertyValue::String(gateway.to_string())),
@@ -648,14 +653,14 @@ fn failure_report(source: Option<&str>, player: &MediaPlayerState) -> String {
 }
 
 /// The start of a TAMS timerange `[s:ns_s:ns)`, in nanoseconds.
-fn start_ns(timerange: &str) -> i64 {
+pub(crate) fn start_ns(timerange: &str) -> i64 {
     let start = timerange.trim_start_matches(['[', '(']);
     let start = start.split('_').next().unwrap();
     let (s, ns) = start.split_once(':').expect("a start in the timerange");
     s.parse::<i64>().unwrap() * 1_000_000_000 + ns.parse::<i64>().unwrap()
 }
 
-fn ms(ns: i64) -> f64 {
+pub(crate) fn ms(ns: i64) -> f64 {
     ns as f64 / 1e6
 }
 

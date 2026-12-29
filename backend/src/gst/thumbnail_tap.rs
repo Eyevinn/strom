@@ -24,7 +24,8 @@
 //! or texture target, `glcolorconvert ! glcolorscale ! glcolorconvert`, then
 //! the download, so only the small frame crosses the bus; for GPU memory
 //! whose scaler is missing, its download, then `videoscale ! videoconvert`;
-//! for system memory, `videoscale ! videoconvert`. What it cannot read (GPU
+//! for system memory, `videoscale ! videoconvert`. DMABuf goes through
+//! `glupload` and then as GL memory does. What it cannot read (GPU
 //! memory nothing here downloads, anything but raw video) is refused before
 //! anything is attached to the tee.
 //!
