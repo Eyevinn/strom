@@ -2249,9 +2249,8 @@ pub(crate) mod tests {
                 let first = (1000 * MS / step) as usize;
                 let second = (720 * MS / step) as usize;
                 let third = (400 * MS / step) as usize;
-                let a_times = |from: u64, n: usize| {
-                    (0..n as u64).map(move |k| BASE + from * MS + k * step)
-                };
+                let a_times =
+                    |from: u64, n: usize| (0..n as u64).map(move |k| BASE + from * MS + k * step);
                 // "b" has nothing before 3.0 s: that picture stands in.
                 let b_times = (0..second as u64).map(|k| {
                     let t = 2480 * MS + k * step;
