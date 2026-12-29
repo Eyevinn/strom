@@ -45,7 +45,6 @@
 //!
 //! In a `force_live` mixer each send to a group or an aux bus has a
 //! `valve` between its `volume` and its queue, closed while the send is at 0.
-//! So has each channel's PFL and AFL send, if the mixer has a group or aux bus.
 //!
 //! Every bus mixer (main, monitor, solo, aux, group) is followed by a
 //! `<mixer>_rate` capsfilter that pins it to the block's `sample_rate`
