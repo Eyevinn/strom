@@ -342,12 +342,46 @@ fn answer_video_meta(pad: &gst::Pad) {
     });
 }
 
+/// Make each `glupload` added to `pipeline` answer CAPS queries on its sink pad
+/// with `caps`, as one on a display that imports them does. CI's surfaceless
+/// EGL (llvmpipe) does not import an Intel tiled modifier, so without this the
+/// tee cannot link to the branch at all. Only the caps answer is stood in for.
+#[cfg(target_os = "linux")]
+fn stand_in_dmabuf_import(pipeline: &gst::Pipeline, caps: gst::Caps) {
+    pipeline.connect_element_added(move |_, element| {
+        if element
+            .factory()
+            .is_none_or(|factory| factory.name() != "glupload")
+        {
+            return;
+        }
+        let Some(sink) = element.static_pad("sink") else {
+            return;
+        };
+        let caps = caps.clone();
+        sink.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, move |_, info| {
+            if info.mask.contains(gst::PadProbeType::PULL) {
+                return gst::PadProbeReturn::Ok;
+            }
+            let Some(gst::PadProbeData::Query(ref mut query)) = info.data else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let gst::QueryViewMut::Caps(caps_query) = query.view_mut() else {
+                return gst::PadProbeReturn::Ok;
+            };
+            caps_query.set_result(&caps);
+            gst::PadProbeReturn::Handled
+        });
+    });
+}
+
 /// With the thumbnail branch attached to a tee that carries DMABuf, an
 /// ALLOCATION query through the tee still says `GstVideoMeta`: without it
 /// `vah264dec` stops its source (#1972, #2036). CI has no real DMABuf: one
 /// system-memory buffer under DMABuf caps gives the tee its caps, before the
-/// branch is attached, and nothing is pushed after, so the branch is asked
-/// while it has no caps, as on the running flow.
+/// branch is attached, and nothing is pushed after. The branch's `glupload`
+/// cannot import those caps here, so it never negotiates and cannot answer
+/// ALLOCATION itself.
 #[cfg(target_os = "linux")]
 #[test]
 #[serial_test::serial(gl)]
@@ -383,6 +417,7 @@ fn a_dmabuf_tee_keeps_video_meta_with_the_thumbnail_attached() {
     src.set_caps(Some(&caps));
     let programme = pipeline.by_name("out").unwrap();
     answer_video_meta(&programme.static_pad("sink").unwrap());
+    stand_in_dmabuf_import(&pipeline, caps.clone());
     let tee = pipeline.by_name("t").unwrap();
     let tee_sink = tee.static_pad("sink").unwrap();
     let tap = ThumbnailTap::new_with_tee(&pipeline, "dmabuf", tee.clone(), Default::default());
