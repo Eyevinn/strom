@@ -264,10 +264,6 @@ fn adapters_for_deinterlace(
 /// Link a decoded raw-video source pad into the block's video output `identity`
 /// through a `deinterlace` element.
 ///
-/// When `raw_src` already has caps in GPU memory, its download goes in front of
-/// `deinterlace` ([`adapters_for_deinterlace`]); memory that cannot be
-/// downloaded is an error, and nothing is linked.
-///
 /// A one-shot CAPS-event probe pins the deinterlace mode from the negotiated
 /// `interlace-mode`: `interleaved`/`mixed` -> `mode=interlaced` (force),
 /// everything else -> `mode=disabled` (explicit passthrough). Forcing is
@@ -283,8 +279,8 @@ fn adapters_for_deinterlace(
 /// than caps-at-link-time, this works for both decodebin pads (caps known at
 /// pad-added) and explicit decoder pads (caps known only once data flows).
 ///
-/// Links downstream first (up to `identity`), syncs state, then links `raw_src`
-/// last so data only flows once the chain is fully connected.
+/// Links downstream first (`deinterlace -> identity`), syncs state, then links
+/// `raw_src` last so data only flows once the chain is fully connected.
 ///
 /// `pad_label` is used only to build a unique element name.
 pub(crate) fn link_raw_video_through_deinterlace(
@@ -295,13 +291,6 @@ pub(crate) fn link_raw_video_through_deinterlace(
     pad_label: &str,
 ) -> Result<(), String> {
     let name = format!("{}:deinterlace_{}", instance_id, pad_label);
-    // Decided before anything is added, so a refusal leaves the bin as it was.
-    // A pad with no caps yet (an explicit decoder) gets no adapter.
-    let adapters = match raw_src.current_caps() {
-        Some(caps) => adapters_for_deinterlace(&caps, video_adapt::factory_available)?,
-        None => Vec::new(),
-    };
-    let mut chain = video_adapt::build_elements(&adapters, &name)?;
     let deinterlace = gst::ElementFactory::make("deinterlace")
         .name(&name)
         .property_from_str("mode", "auto")
@@ -311,11 +300,8 @@ pub(crate) fn link_raw_video_through_deinterlace(
         .build()
         .map_err(|e| format!("deinterlace: {}", e))?;
 
-    chain.push(deinterlace.clone());
-    for element in &chain {
-        bin.add(element)
-            .map_err(|e| format!("add {}: {}", element.name(), e))?;
-    }
+    bin.add(&deinterlace)
+        .map_err(|e| format!("add deinterlace: {}", e))?;
 
     let deinterlace_sink = deinterlace
         .static_pad("sink")
@@ -358,30 +344,19 @@ pub(crate) fn link_raw_video_through_deinterlace(
         gst::PadProbeReturn::Remove
     });
 
-    // Link downstream first: adapters -> deinterlace -> identity
+    // Link downstream first: deinterlace -> identity
     deinterlace_src
         .link(&identity_sink)
         .map_err(|e| format!("link deinterlace -> identity: {:?}", e))?;
-    for pair in chain.windows(2) {
-        pair[0]
-            .link(&pair[1])
-            .map_err(|e| format!("link {}: {}", pair[1].name(), e))?;
-    }
 
-    for element in chain.iter().rev() {
-        element
-            .sync_state_with_parent()
-            .map_err(|e| format!("sync {}: {}", element.name(), e))?;
-    }
+    deinterlace
+        .sync_state_with_parent()
+        .map_err(|e| format!("sync deinterlace: {}", e))?;
 
     // Link source pad last to start data flow only when the chain is ready
-    let first_sink = chain
-        .first()
-        .and_then(|element| element.static_pad("sink"))
-        .ok_or("deinterlace chain has no sink pad")?;
     raw_src
-        .link(&first_sink)
-        .map_err(|e| format!("link pad -> deinterlace chain: {:?}", e))?;
+        .link(&deinterlace_sink)
+        .map_err(|e| format!("link pad -> deinterlace: {:?}", e))?;
 
     Ok(())
 }
