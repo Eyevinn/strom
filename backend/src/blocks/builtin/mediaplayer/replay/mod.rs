@@ -1624,6 +1624,19 @@ pub(crate) mod tests {
                 return Default::default();
             }
         }
+        let (out, report, _) = run_export_av(id, root.path(), dirs[0].0, extra);
+        (out, report)
+    }
+
+    /// Run an offline player with audio over the sources in `root` to end of
+    /// stream: what came out, the `held_frames` the group's state reports,
+    /// and each picture's first luma byte.
+    fn run_export_av(
+        id: &str,
+        root: &std::path::Path,
+        source: &str,
+        extra: &[(&str, PropertyValue)],
+    ) -> (AvOut, Vec<(String, u64)>, Vec<u8>) {
         let flow_uuid = Uuid::new_v4();
         let OfflineRig {
             pipeline,
@@ -1631,7 +1644,7 @@ pub(crate) mod tests {
             audio_sink,
             bus,
             handler,
-        } = offline_rig(id, flow_uuid, root.path(), dirs[0].0, extra);
+        } = offline_rig(id, flow_uuid, root, source, extra);
         pipeline.set_state(gst::State::Playing).unwrap();
         // Both outputs are drained at once: each blocks when its queue is full.
         let audio_reader = std::thread::spawn(move || {
@@ -1664,6 +1677,7 @@ pub(crate) mod tests {
         });
         let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
         let mut frames = Vec::new();
+        let mut lumas = Vec::new();
         while let Some(s) = video_sink.try_pull_sample(gst::ClockTime::from_seconds(20)) {
             let b = s.buffer().unwrap();
             let tai = b
@@ -1672,10 +1686,16 @@ pub(crate) mod tests {
                 .map(|m| m.timestamp().nseconds())
                 .unwrap();
             frames.push((b.pts().unwrap().nseconds(), tai));
+            lumas.push(b.map_readable().unwrap()[0]);
         }
         assert!(
             video_sink.is_eos(),
-            "the export ended without end of stream"
+            "the export ended without end of stream: {:?}",
+            bus.pop_filtered(&[gst::MessageType::Error])
+                .and_then(|m| match m.view() {
+                    gst::MessageView::Error(e) => e.debug().map(|d| d.to_string()),
+                    _ => None,
+                })
         );
         let audio = audio_reader.join().unwrap();
         // An offline player has a group of its own, there while it is.
@@ -1689,7 +1709,7 @@ pub(crate) mod tests {
             .collect();
         pipeline.set_state(gst::State::Null).unwrap();
         bus.disconnect(handler);
-        ((frames, audio), report)
+        ((frames, audio), report, lumas)
     }
 
     /// Frames missing in the middle of one segment and at the end of the
@@ -2155,6 +2175,180 @@ pub(crate) mod tests {
         );
         assert!(
             waited < std::time::Duration::from_secs(15),
+            "failed only after {:?}",
+            waited
+        );
+    }
+
+    /// Sources "a" (red, 440 Hz, at `a_fps`) and "b" (blue, 880 Hz, 25 fps,
+    /// lacking the pictures `missing`), four one-second segments of B-frame
+    /// H.264 and AAC each. `None` without the elements.
+    fn red_and_blue_sources(
+        a_fps: u32,
+        missing: &[(usize, std::ops::Range<u64>)],
+    ) -> Option<tempfile::TempDir> {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let size = (320, 240);
+        for (dir, hz, fps, gone, pattern) in [
+            ("a", 440, a_fps, &[][..], "red"),
+            ("b", 880, 25, missing, "blue"),
+        ] {
+            let shape = (fps, 1);
+            write_av_segments_pattern(root.path(), dir, hz, size, shape, gone, 0.5, pattern)?;
+        }
+        Some(root)
+    }
+
+    /// A clip of another source that starts on missing pictures (#2070), after
+    /// a cut and after a video transition, at the player's frame rate and at
+    /// half of it: the export finishes at its full length with the first
+    /// picture there is held, the sound stays in step, the held pictures are
+    /// reported, and nothing waits for the 10 s a source switch is given.
+    #[test]
+    fn an_offline_clip_of_another_source_may_start_on_missing_frames() {
+        const MS: u64 = 1_000_000;
+        const BASE: u64 = 1_800_000_000_000_000_000;
+        for a_fps in [25u32, 50] {
+            // "b" lacks its picture from 2.4 s to 3.0 s.
+            let Some(root) = red_and_blue_sources(a_fps, &[(2, 10..25)]) else {
+                skip_for_missing_elements("the AAC elements");
+                return;
+            };
+            let step = 1000 * MS / u64::from(a_fps);
+            for (name, transition) in [
+                ("cut", ""),
+                (
+                    "mix",
+                    r#", "video_transition": {"type": "mix", "duration_ms": 400}"#,
+                ),
+            ] {
+                let case = format!("{} at {} fps", name, a_fps);
+                let clips = format!(
+                    r#"[{{"in": "1800000001:0", "out": "1800000002:0"}},
+                        {{"in": "1800000002:480000000", "out": "1800000003:200000000",
+                          "source": "b"{}}},
+                        {{"in": "1800000003:200000000", "out": "1800000003:600000000"}}]"#,
+                    transition
+                );
+                let started = std::time::Instant::now();
+                let ((frames, audio), report, lumas) = run_export_av(
+                    &format!("other_missing_{}_{}", name, a_fps),
+                    root.path(),
+                    "a",
+                    &[(CLIPS_PROPERTY, st(&clips))],
+                );
+                let took = started.elapsed();
+                assert!(
+                    took < std::time::Duration::from_secs(8),
+                    "{}: took {:?}",
+                    case,
+                    took
+                );
+
+                let first = (1000 * MS / step) as usize;
+                let second = (720 * MS / step) as usize;
+                let third = (400 * MS / step) as usize;
+                let a_times = |from: u64, n: usize| {
+                    (0..n as u64).map(move |k| BASE + from * MS + k * step)
+                };
+                // "b" has nothing before 3.0 s: that picture stands in.
+                let b_times = (0..second as u64).map(|k| {
+                    let t = 2480 * MS + k * step;
+                    BASE + t.saturating_sub(3000 * MS) / (40 * MS) * (40 * MS) + 3000 * MS
+                });
+                let want: Vec<u64> = a_times(1000, first)
+                    .chain(b_times)
+                    .chain(a_times(3200, third))
+                    .collect();
+                let got: Vec<u64> = frames.iter().map(|f| f.1).collect();
+                assert_eq!(got, want, "{}", case);
+                for (k, (pts, _)) in frames.iter().enumerate() {
+                    assert_eq!(*pts, k as u64 * step, "{}: PTS of frame {}", case, k);
+                }
+                let held = 520 * MS / step;
+                assert_eq!(
+                    report,
+                    vec![("1800000002480000000".to_string(), held)],
+                    "{}",
+                    case
+                );
+
+                // The transition was made, not dropped for a cut: its last
+                // frame before the boundary is between the two pictures.
+                let (red, blue) = (lumas[0], lumas[first + second - 1]);
+                let before = lumas[first - 1];
+                assert!(red.abs_diff(blue) > 20, "{}: {} {}", case, red, blue);
+                if name == "cut" {
+                    assert!(before.abs_diff(red) <= 3, "{}: {}", case, before);
+                } else {
+                    assert!(
+                        before.abs_diff(red) > 5 && before.abs_diff(blue) > 5,
+                        "{}: {} between {} and {}",
+                        case,
+                        before,
+                        red,
+                        blue
+                    );
+                }
+
+                let (length, contiguous) = audio_span(&audio);
+                assert!(contiguous, "{}: the audio has a gap or an overlap", case);
+                assert_eq!(length, frames.len() as u64 * step, "{}", case);
+                // After the short clip the sound is that of "a" again, at the
+                // place its pictures are.
+                let from = (first + second) as u64 * step;
+                let tail: Vec<_> = audio.iter().filter(|a| a.0 > from).collect();
+                let (head, end) = (tail[0], tail[tail.len() - 1]);
+                let secs = (end.0 + end.1 - head.0 - head.1) as f64 / 1e9;
+                let hz = (end.3 - head.3) as f64 / 2.0 / secs;
+                assert!((400.0..480.0).contains(&hz), "{}: {} Hz", case, hz);
+            }
+        }
+    }
+
+    /// A clip of another source that starts in the missing tail of its last
+    /// segment has no picture to show: the export fails at once, naming the
+    /// clip and why.
+    #[test]
+    fn an_offline_clip_of_another_source_with_no_picture_fails_at_once() {
+        let Some(root) = red_and_blue_sources(25, &[(3, 15..25)]) else {
+            skip_for_missing_elements("the AAC elements");
+            return;
+        };
+        let clips = [(
+            CLIPS_PROPERTY,
+            st(r#"[{"in": "1800000001:0", "out": "1800000002:0"},
+                   {"in": "1800000003:720000000", "out": "1800000003:920000000",
+                    "source": "b"}]"#),
+        )];
+        let OfflineRig {
+            pipeline,
+            bus,
+            handler,
+            ..
+        } = offline_rig("b_no_picture", Uuid::new_v4(), root.path(), "a", &clips);
+        let started = std::time::Instant::now();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let timeout = gst::ClockTime::from_seconds(20);
+        let message = bus.timed_pop_filtered(timeout, &[gst::MessageType::Error]);
+        let waited = started.elapsed();
+        pipeline.set_state(gst::State::Null).unwrap();
+        bus.disconnect(handler);
+        let error = message
+            .as_ref()
+            .and_then(|m| match m.view() {
+                gst::MessageView::Error(e) => e.debug().map(|d| d.to_string()),
+                _ => None,
+            })
+            .expect("the export did not fail within 20 s");
+        assert!(
+            error.contains("clip 1: source:") && error.contains("there is no picture to show"),
+            "{}",
+            error
+        );
+        assert!(
+            waited < std::time::Duration::from_secs(8),
             "failed only after {:?}",
             waited
         );
