@@ -469,6 +469,27 @@ pub(super) mod started {
     }
 
     static STARTED: Mutex<Vec<(String, Counts)>> = Mutex::new(Vec::new());
+    /// The size of each object whose video was demuxed, with its block: a rig
+    /// that gives every segment a size of its own tells them apart by it.
+    static OBJECTS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
+    pub fn note_object(block_id: &str, size: usize) {
+        OBJECTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((block_id.to_string(), size));
+    }
+
+    /// The sizes [`note_object`] got for `block_id`, in order.
+    pub fn objects_of(block_id: &str) -> Vec<usize> {
+        OBJECTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(id, _)| id == block_id)
+            .map(|(_, size)| *size)
+            .collect()
+    }
 
     /// Told apart by their elements: only the demuxing ones have `demux`, and
     /// of those only the video's has `parse`.
@@ -939,6 +960,10 @@ pub fn demux_bytes(
     timeout: Duration,
     threads: &PipelineThreads,
 ) -> Result<Demuxed, DecodeError> {
+    #[cfg(test)]
+    if let PipelineThreads::Block { block_id, .. } = threads {
+        started::note_object(block_id, bytes.len());
+    }
     let (demux, src_caps) = demux_for(container).map_err(DecodeError::Unsupported)?;
     let bytes = bridged(demux, bytes);
     let desc = format!(
