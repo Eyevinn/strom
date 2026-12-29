@@ -60,7 +60,7 @@
 
 ## GStreamer Queues
 - Leave `queue`, `queue2`, and `multiqueue` elements with default property values unless there is a documented latency requirement that justifies overriding them.
-- Exceptions, each said and linked where the queue is created: a leaky queue (`leaky=downstream`) behind an `input-selector` source pad, to keep the selector's push lock out of a deadlock cycle (`docs/UPSTREAM_NOTES.md`, Switching); a leaky queue in front of a selector sink pad, so an input that is not selected, and so not read, cannot hold back the tee that feeds the other branches (on video it is short, three buffers, because it is only there to be dropped from; on audio it keeps the queue's default size, since a drop on the active path would be heard); a leaky queue with a time bound taken from the pipeline latency in front of a clock-synced sink (`udpsink sync=true` in AES67 Output, the SRT callers), since the sink holds the pushing thread for the latency and the queue must hold that much without dropping (`docs/BLOCK_GUIDELINES.md`, "Sinks That Block"; #926); and `flush-on-eos` on an input queue, as the `compositor` block does. None is a latency tool: do not use one to hide a slow consumer.
+- Exceptions, each said and linked where the queue is created: a leaky queue (`leaky=downstream`) behind an `input-selector` source pad, to keep the selector's push lock out of a deadlock cycle (`docs/UPSTREAM_NOTES.md`, Switching); a leaky queue in front of a selector sink pad, so an input that is not selected, and so not read, cannot hold back the tee that feeds the other branches (on video it is short, three buffers, because it is only there to be dropped from; on audio it keeps the queue's default size, since a drop on the active path would be heard); a leaky queue with a time bound taken from the pipeline latency in front of a clock-synced sink (`udpsink sync=true` in AES67 Output, the SRT callers), since the sink holds the pushing thread for the latency and the queue must hold that much without dropping (`docs/BLOCK_GUIDELINES.md`, "Sinks That Block"; #926); a leaky queue at its default size on each audio mixer send to a return or aux bus, so a bus whose consumer stops taking sound drops only its own and does not silence Main (#1992); and `flush-on-eos` on an input queue, as the `compositor` block does. None is a latency tool: do not use one to hide a slow consumer.
 
 ## Block Guidelines
 @docs/BLOCK_GUIDELINES.md
@@ -133,6 +133,7 @@ The block contract (what a block emits and accepts, memory formats, output block
 - Static files (HTML/JS/CSS in `backend/static/`) are embedded at compile time via rust-embed
 - Editing static files requires `cargo build` + server restart to take effect
 - Bump the version number in the HTML after changes so the browser-loaded version can be verified
+- A page that loads `whep.js` or `whip.js` loads `/static/webrtc.js` before it: they call its globals, and the Replay page showed no video without it (#2035). Guarded by `backend/static/tests/page_scripts.test.js`.
 
 ## Process Management
 - Before starting the server or any test process, check if it is already running (`ps`, `curl`, log grep)

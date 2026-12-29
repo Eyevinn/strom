@@ -240,6 +240,32 @@ pub(crate) fn sink_queue(
     build_sink_queue(instance_id, kind, sink, queue_name).map(|(queue, _monitor)| queue)
 }
 
+/// The leaky queue on one channel's send to a return or aux bus of the audio
+/// mixer, so that a bus whose consumer stops taking sound drops only its own
+/// and holds nothing back from Main and the other buses (#1992). `bus` is the
+/// output pad that carries the bus, `channel` the 1-based sending channel.
+///
+/// The queue keeps its default size. It is not the time-bounded queue of
+/// [`sink_queue`], but its drops are counted and reported the same way, each
+/// report a warning that names the bus.
+pub(crate) fn bus_queue(
+    instance_id: &str,
+    bus: &str,
+    channel: usize,
+    queue_name: String,
+) -> Result<gst::Element, BlockBuildError> {
+    let queue = gst::ElementFactory::make("queue")
+        .name(&queue_name)
+        .property_from_str("leaky", "downstream")
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", queue_name, e)))?;
+    install_queue_monitor(
+        QueueDropMonitor::mixer_bus(instance_id, bus, channel),
+        &queue,
+    );
+    Ok(queue)
+}
+
 fn build_sink_queue(
     instance_id: &str,
     kind: &str,
@@ -312,6 +338,9 @@ struct QueueDropMonitor {
     /// The output as log lines name it ("SRT output 1") and its sink.
     output: String,
     sink: &'static str,
+    /// Set for a [`bus_queue`]: the 1-based channel whose send it carries. The
+    /// queue then keeps its size, and every drop is a warning.
+    bus_channel: Option<usize>,
 
     // Written by the buffer probes.
     in_buffers: AtomicU64,
@@ -376,10 +405,18 @@ impl QueueDropMonitor {
         Self::labelled(instance_id, "SRT output", "srtsink")
     }
 
+    fn mixer_bus(instance_id: &str, bus: &str, channel: usize) -> Self {
+        let mut monitor = Self::labelled(instance_id, "Audio mixer", "");
+        monitor.output = format!("Audio mixer {}: {}", instance_id, bus);
+        monitor.bus_channel = Some(channel);
+        monitor
+    }
+
     fn labelled(instance_id: &str, kind: &str, sink: &'static str) -> Self {
         Self {
             output: format!("{} {}", kind, instance_id),
             sink,
+            bus_channel: None,
             in_buffers: AtomicU64::new(0),
             out_buffers: AtomicU64::new(0),
             in_chain: AtomicU64::new(0),
@@ -575,6 +612,16 @@ impl QueueDropMonitor {
         };
         let id = &self.output;
         let sink = self.sink;
+        if let Some(channel) = self.bus_channel {
+            warn!(
+                "{} is not taking sound: dropped {} buffer(s) of channel {}, about {} of sound, on the way to it. Main and the other buses carry on; check what is connected to this output",
+                id,
+                report.on_time + report.late,
+                channel,
+                report.on_time_duration + report.late_duration
+            );
+            return;
+        }
         if report.untimestamped > 0 {
             warn!(
                 "{}: dropped {} buffer(s) from upstream that had no timestamp ({} in all); the queue in front of {sink} is bounded by time and cannot hold them",
@@ -616,7 +663,7 @@ impl Drop for QueueDropMonitor {
 
 /// Probes and signals on the queue in front of a sink: follow the pipeline
 /// latency, drop buffers without a timestamp, count drops; and a timer that
-/// logs them.
+/// logs them. A [`bus_queue`] only has its drops counted and logged.
 fn install_queue_monitor(monitor: QueueDropMonitor, queue: &gst::Element) -> Arc<QueueDropMonitor> {
     let monitor = Arc::new(monitor);
     let (Some(sink_pad), Some(src_pad)) = (queue.static_pad("sink"), queue.static_pad("src"))
@@ -626,35 +673,38 @@ fn install_queue_monitor(monitor: QueueDropMonitor, queue: &gst::Element) -> Arc
 
     // Follow the pipeline latency. The LATENCY event travels upstream from
     // srtsink through this pad; it fires per latency change, not per buffer.
-    let queue_weak = queue.downgrade();
-    let mon = monitor.clone();
-    let id = monitor.output.clone();
-    let sink_name = monitor.sink;
-    src_pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
-        if let Some(gst::PadProbeData::Event(ref event)) = info.data {
-            if let gst::EventView::Latency(latency) = event.view() {
-                if let Some(queue) = queue_weak.upgrade() {
-                    let latency = latency.latency();
-                    let size = queue_max_size_time(Some(latency));
-                    let old: u64 = queue.property("max-size-time");
-                    // Before the property: lowering it leaks at once.
-                    mon.set_latency(latency, size);
-                    if old != size.nseconds() {
-                        queue.set_property("max-size-time", size.nseconds());
-                        debug!(
-                            "{}: pipeline latency {}, {} queue max-size-time {} -> {}",
-                            id,
-                            latency,
-                            sink_name,
-                            gst::ClockTime::from_nseconds(old),
-                            size
-                        );
+    // Not for a mixer bus queue, which keeps its size.
+    if monitor.bus_channel.is_none() {
+        let queue_weak = queue.downgrade();
+        let mon = monitor.clone();
+        let id = monitor.output.clone();
+        let sink_name = monitor.sink;
+        src_pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
+            if let Some(gst::PadProbeData::Event(ref event)) = info.data {
+                if let gst::EventView::Latency(latency) = event.view() {
+                    if let Some(queue) = queue_weak.upgrade() {
+                        let latency = latency.latency();
+                        let size = queue_max_size_time(Some(latency));
+                        let old: u64 = queue.property("max-size-time");
+                        // Before the property: lowering it leaks at once.
+                        mon.set_latency(latency, size);
+                        if old != size.nseconds() {
+                            queue.set_property("max-size-time", size.nseconds());
+                            debug!(
+                                "{}: pipeline latency {}, {} queue max-size-time {} -> {}",
+                                id,
+                                latency,
+                                sink_name,
+                                gst::ClockTime::from_nseconds(old),
+                                size
+                            );
+                        }
                     }
                 }
             }
-        }
-        gst::PadProbeReturn::Ok
-    });
+            gst::PadProbeReturn::Ok
+        });
+    }
 
     // The segment of what goes out; per SEGMENT event.
     let mon = monitor.clone();
@@ -710,6 +760,11 @@ fn install_queue_monitor(monitor: QueueDropMonitor, queue: &gst::Element) -> Arc
     sink_pad.add_probe(BUFFERS, move |_, info| {
         let Some((count, ts)) = buffers_and_timestamp(info) else {
             return gst::PadProbeReturn::Ok;
+        };
+        // A mixer bus queue is not bounded by time only: it takes them all.
+        let ts = match ts {
+            None if mon.bus_channel.is_some() => Some(gst::ClockTime::ZERO),
+            ts => ts,
         };
         let Some(ts) = ts else {
             // Would not move the queue's time level: drop it, so time stays a

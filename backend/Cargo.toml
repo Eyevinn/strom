@@ -370,6 +370,12 @@ path = "tests/vision_mixer_input_format_test.rs"
 name = "vision_mixer_multiview_containment_test"
 path = "tests/vision_mixer_multiview_containment_test.rs"
 
+# Sets the process-wide tracing subscriber, to catch a warning logged from the
+# system clock's thread, and measures its own process's CPU use (#1992).
+[[test]]
+name = "audio_mixer_stalled_bus_test"
+path = "tests/audio_mixer_stalled_bus_test.rs"
+
 # Measures the CPU use of its own process and threads (#1876).
 [[test]]
 name = "srt_output_cpu_bench"
@@ -391,7 +397,8 @@ path = "tests/whep_input_failed_attempts_test.rs"
 # reconnect schedule of every WHEP Input in its process, and it has to report on its own:
 # the shared `it` binary was ended by its 300 s watchdog before this late-sorting test
 # printed a result (#1422). Maintainers decided on #1356 (2026-12-18) that it gets its own
-# target until #1422 is settled.
+# target until #1422 is settled. It also installs a process-wide tracing
+# subscriber, to read what a WHEP Input in a flow logs on any thread (#1990).
 [[test]]
 name = "whep_input_reconnect_test"
 path = "tests/whep_input_reconnect_test.rs"

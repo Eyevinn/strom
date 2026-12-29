@@ -15,6 +15,7 @@ pub mod manager;
 pub mod media_player;
 pub mod srt_debug;
 pub mod state;
+pub mod whep_input_flow;
 
 use gstreamer as gst;
 

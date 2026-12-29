@@ -1,3 +1,4 @@
+use crate::blocks::builtin::srt_sink::bus_queue;
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use crate::events::EventBroadcaster;
 use gstreamer as gst;
@@ -1101,17 +1102,14 @@ impl BlockBuilder for MixerBuilder {
                 elements.push((aux_send_id.clone(), aux_send));
 
                 let aux_queue_id = format!("{}:aux_queue_{}_{}", instance_id, ch, aux);
-                let aux_queue = gst::ElementFactory::make("queue")
-                    .name(&aux_queue_id)
-                    .build()
-                    .map_err(|e| {
-                        BlockBuildError::ElementCreation(format!(
-                            "aux_queue ch{} aux{}: {}",
-                            ch_num,
-                            aux + 1,
-                            e
-                        ))
-                    })?;
+                // Leaky: a stalled aux consumer must not hold the channel's
+                // thread, and with it Main (#1992).
+                let aux_queue = bus_queue(
+                    instance_id,
+                    &format!("aux_out_{}", aux + 1),
+                    ch_num,
+                    aux_queue_id.clone(),
+                )?;
                 elements.push((aux_queue_id.clone(), aux_queue));
 
                 // Source tee depends on pre/post setting

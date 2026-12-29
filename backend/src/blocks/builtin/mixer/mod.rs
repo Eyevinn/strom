@@ -40,6 +40,9 @@
 //! `monitor_level`, `auxN_level`, `groupN_level`) sit on the bus output,
 //! post-master.
 //!
+//! The queues in front of the aux and return mixers are leaky, so a bus whose
+//! consumer stalls drops only its own sound (#1992).
+//!
 //! In a `force_live` mixer each send to a group or an aux bus has a
 //! `valve` between its `volume` and its queue, closed while the send is at 0.
 //!
