@@ -32,7 +32,7 @@ rm -f /run/avahi-daemon/pid
 avahi-daemon -D 2>/dev/null
 
 # Chromium flag sets and the Xvfb/cache/shim setup, shared with CI
-. /usr/local/lib/strom/cef-env.sh
+. "${STROM_CEF_ENV_SH:-/usr/local/lib/strom/cef-env.sh}"
 
 cef_start_xvfb
 
@@ -112,8 +112,9 @@ export GST_CEF_LOG_SEVERITY="${GST_CEF_LOG_SEVERITY:-warning}"
 # See cef-env.sh for why
 cef_preload_mallinfo_shim
 
-# Wait briefly for Xvfb to initialize
-sleep 0.5
+# Wait for Xvfb. Without it only HTML rendering is lost, so say so and start
+# Strom anyway.
+cef_check_xvfb || true
 
 # Execute the command (defaults to /app/strom via CMD)
 exec "$@"
