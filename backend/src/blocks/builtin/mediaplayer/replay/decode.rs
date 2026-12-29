@@ -35,6 +35,7 @@ use crate::gst::SessionThreadConfig;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -529,6 +530,14 @@ pub struct SegmentDecoder {
     flow_anchor: Option<gst::glib::WeakRef<gst::Element>>,
     threads: PipelineThreads,
     session: Option<DecoderSession>,
+    /// Where the open session's pool is counted (#1939).
+    pool: WorkerPool,
+}
+
+impl Drop for SegmentDecoder {
+    fn drop(&mut self) {
+        self.pool.close();
+    }
 }
 
 impl SegmentDecoder {
@@ -550,12 +559,19 @@ impl SegmentDecoder {
             flow_anchor: flow_anchor.map(|e| e.downgrade()),
             threads: PipelineThreads::Outside,
             session: None,
+            pool: WorkerPool::default(),
         }
     }
 
     /// Run its pipelines' streaming threads as `threads`.
     pub fn with_threads(mut self, threads: PipelineThreads) -> Self {
         self.threads = threads;
+        self
+    }
+
+    /// Count its decoder's pool in `pool`.
+    pub fn with_pool_count(mut self, pool: WorkerPool) -> Self {
+        self.pool = pool;
         self
     }
 
@@ -620,6 +636,9 @@ impl SegmentDecoder {
                 anchor.as_ref(),
                 &self.threads,
             )?);
+            if let Some(s) = &self.session {
+                self.pool.open(&s.pool);
+            }
             let took = started.elapsed();
             if took >= SLOW_DECODER_STEP {
                 info!(
@@ -670,6 +689,7 @@ impl SegmentDecoder {
             // Torn down on a thread of its own: a wedged decoder can block
             // its teardown too, and the worker must not wait for it.
             if let Some(s) = self.session.take() {
+                self.pool.close();
                 retire(s);
             }
         }
@@ -744,9 +764,92 @@ fn must_copy(b: &gst::BufferRef, caps: Option<&gst::CapsRef>) -> bool {
     }
 }
 
+/// The buffers of one decoder's pool that the frame store got uncopied
+/// (#1939). The pool keeps them after the store lets them go, until the
+/// decoder closes. Addresses only: a reference would itself keep memory alive.
+#[derive(Default)]
+struct PoolBuffers {
+    /// The pool counted, to see it change.
+    pool: Option<gst::glib::WeakRef<gst::BufferPool>>,
+    buffers: HashSet<usize>,
+    bytes: u64,
+}
+
+impl PoolBuffers {
+    /// Count `b` once, however often its pool hands it out. A buffer of no
+    /// pool is not counted; one of another pool starts the count again.
+    fn note(&mut self, b: &gst::BufferRef) {
+        let Some(pool) = pool_of(b) else {
+            return;
+        };
+        let known = self.pool.as_ref().and_then(|w| w.upgrade());
+        if known.as_ref() != Some(&pool) {
+            *self = Self {
+                pool: Some(pool.downgrade()),
+                ..Self::default()
+            };
+        }
+        if self.buffers.insert(b.as_ptr() as usize) {
+            self.bytes += b.size() as u64;
+        }
+    }
+}
+
+/// One session's count, shared with its appsink callback.
+type PoolTally = Arc<Mutex<PoolBuffers>>;
+
+/// The count of the session a decode worker has open. Each session has a
+/// tally of its own: a late sample of a retired one is not counted.
+#[derive(Clone, Default)]
+pub struct WorkerPool(Arc<Mutex<PoolTally>>);
+
+impl WorkerPool {
+    fn open(&self, tally: &PoolTally) {
+        *lock(&self.0) = Arc::clone(tally);
+    }
+
+    fn close(&self) {
+        *lock(&self.0) = PoolTally::default();
+    }
+
+    /// Buffers and bytes of the open decoder's pool.
+    pub fn figures(&self) -> (usize, u64) {
+        let tally = Arc::clone(&lock(&self.0));
+        let counted = lock(&tally);
+        (counted.buffers.len(), counted.bytes)
+    }
+}
+
+/// The buffer to keep of an appsink's `b`: a copy when `own_pooled` and
+/// [`must_copy`] says so, else `b` itself, counted in `tally`.
+fn keep(
+    b: gst::Buffer,
+    caps: Option<&gst::CapsRef>,
+    own_pooled: bool,
+    tally: Option<&PoolTally>,
+) -> Result<gst::Buffer, gst::glib::BoolError> {
+    if own_pooled && must_copy(&b, caps) {
+        return b.copy_deep();
+    }
+    if let Some(tally) = tally {
+        lock(tally).note(&b);
+    }
+    Ok(b)
+}
+
 /// Appsink callbacks that collect samples (copying pooled buffers when
 /// `own_pooled` and [`must_copy`] says so) and note the end of stream.
 fn collect_into(sink: &gst_app::AppSink, out: &SharedOut, own_pooled: bool) {
+    collect_counted(sink, out, own_pooled, None);
+}
+
+/// [`collect_into`] that counts in `tally` the pooled buffers kept uncopied.
+fn collect_counted(
+    sink: &gst_app::AppSink,
+    out: &SharedOut,
+    own_pooled: bool,
+    tally: Option<PoolTally>,
+) {
     let on_sample = Arc::clone(out);
     let on_eos = Arc::clone(out);
     sink.set_callbacks(
@@ -758,11 +861,8 @@ fn collect_into(sink: &gst_app::AppSink, out: &SharedOut, own_pooled: bool) {
                     o.caps = sample.caps_owned();
                 }
                 if let Some(b) = sample.buffer_owned() {
-                    let b = if own_pooled && must_copy(&b, sample.caps()) {
-                        b.copy_deep().map_err(|_| gst::FlowError::Error)?
-                    } else {
-                        b
-                    };
+                    let b = keep(b, sample.caps(), own_pooled, tally.as_ref())
+                        .map_err(|_| gst::FlowError::Error)?;
                     let pts = b.pts().map(|p| p.nseconds());
                     o.frames.push((pts.unwrap_or(u64::MAX), b));
                 }
@@ -1070,6 +1170,8 @@ pub struct DecoderSession {
     feed: gst::Pad,
     errors: ErrorSlot,
     out: SharedOut,
+    /// What the frame store got of the decoder's pool.
+    pool: PoolTally,
     /// What the decoder's sink pad takes: the demux stage's output caps.
     pub sink_caps: gst::Caps,
     /// Caps last sent to the decoder.
@@ -1150,7 +1252,8 @@ impl DecoderSession {
         pipeline.add_many(&chain).map_err(|e| e.to_string())?;
         gst::Element::link_many(&chain).map_err(|e| e.to_string())?;
         let out: SharedOut = Arc::default();
-        collect_into(&sink, &out, true);
+        let pool = PoolTally::default();
+        collect_counted(&sink, &out, true, Some(Arc::clone(&pool)));
         let dec_sink = dec.static_pad("sink").ok_or("decoder has no sink pad")?;
         let sink_caps = dec_sink.query_caps(None);
         if sink_caps.is_empty() {
@@ -1170,6 +1273,7 @@ impl DecoderSession {
             feed,
             errors,
             out,
+            pool,
             sink_caps,
             caps: None,
             used: false,
@@ -2597,6 +2701,65 @@ pub(super) mod tests {
         assert_eq!(pick_memory(Some("system"), all, all), System);
         assert_eq!(pick_memory(Some("gl"), all, all), Gl);
         assert_eq!(pick_memory(Some("cuda"), only(Gl), all), System);
+    }
+
+    /// The pool count of #1939: each uncopied buffer once, however often its
+    /// pool hands it out; copied ones not at all.
+    #[test]
+    fn a_pool_buffer_the_store_keeps_uncopied_is_counted_once() {
+        gst::init().unwrap();
+        const SIZE: u32 = 4096;
+        const N: usize = 5;
+        // Device caps over system memory: the copy rule reads only the caps.
+        let caps = FrameMemory::Cuda.nv12();
+        let pool_of_size = |max: u32| {
+            let pool = gst::BufferPool::new();
+            let mut config = pool.config();
+            config.set_params(Some(&caps), SIZE, 0, max);
+            pool.set_config(config).unwrap();
+            pool.set_active(true).unwrap();
+            pool
+        };
+        // N buffers out at once, kept as the appsink keeps them, then let go.
+        let round = |pool: &gst::BufferPool, tally: &PoolTally| {
+            let out: Vec<_> = (0..N)
+                .map(|_| {
+                    let b = pool.acquire_buffer(None).unwrap();
+                    keep(b, Some(caps.as_ref()), true, Some(tally)).unwrap()
+                })
+                .collect();
+            drop(out);
+        };
+        let counted = WorkerPool::default();
+        let tally = PoolTally::default();
+        counted.open(&tally);
+        let unbounded = pool_of_size(0);
+        round(&unbounded, &tally);
+        round(&unbounded, &tally);
+        assert_eq!(counted.figures(), (N, N as u64 * u64::from(SIZE)));
+
+        // Another pool: the count starts again.
+        let next = pool_of_size(0);
+        let b = next.acquire_buffer(None).unwrap();
+        let kept = keep(b, Some(caps.as_ref()), true, Some(&tally)).unwrap();
+        assert_eq!(counted.figures(), (1, u64::from(SIZE)));
+        drop(kept);
+
+        // The decoder closes: nothing, whatever its callback still gets.
+        counted.close();
+        round(&next, &tally);
+        assert_eq!(counted.figures(), (0, 0));
+
+        // Out of a bounded pool every buffer is copied, so none is counted.
+        let tally = PoolTally::default();
+        counted.open(&tally);
+        let bounded = pool_of_size(N as u32);
+        round(&bounded, &tally);
+        assert_eq!(counted.figures(), (0, 0));
+
+        for pool in [unbounded, next, bounded] {
+            pool.set_active(false).unwrap();
+        }
     }
 
     #[test]

@@ -697,6 +697,119 @@ fn report_write(
     let _ = writeln!(std::io::stderr(), "{line}");
 }
 
+/// What one pad has seen since the last reset, for the diagnostic of #2019.
+#[derive(Clone, Copy, Default)]
+struct Arrived {
+    buffers: u64,
+    /// Buffers flagged `GAP`.
+    gaps: u64,
+    /// The largest age of a buffer's first sample when the buffer reached the
+    /// pad: the pipeline's running time less the buffer's.
+    oldest_ms: Option<f64>,
+    longest_ms: f64,
+}
+
+type Arrivals = Vec<(String, Arc<Mutex<Arrived>>)>;
+
+/// The mixers whose inputs are timed: Main, the group 1 bus and return 1.
+const TIMED_MIXERS: [&str; 3] = ["mix:audiomixer", "mix:group0_mixer", "mix:return_mixer_0"];
+
+/// Note how late each buffer is on `pad`. A probe, because nothing but the pad
+/// sees when a buffer reaches it.
+fn time_arrivals(pad: &gst::Pad) -> Arc<Mutex<Arrived>> {
+    let arrived = Arc::new(Mutex::new(Arrived::default()));
+    let seen = Arc::clone(&arrived);
+    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        let Some(gst::PadProbeData::Buffer(ref buffer)) = info.data else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let now = pad
+            .parent_element()
+            .and_then(|element| element.current_running_time());
+        let running_time = pad
+            .sticky_event::<gst::event::Segment>(0)
+            .and_then(|event| {
+                event
+                    .segment()
+                    .downcast_ref::<gst::ClockTime>()
+                    .and_then(|segment| segment.to_running_time(buffer.pts()))
+            });
+        let Ok(mut seen) = seen.lock() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        seen.buffers += 1;
+        seen.gaps += u64::from(buffer.flags().contains(gst::BufferFlags::GAP));
+        if let Some(duration) = buffer.duration() {
+            seen.longest_ms = seen.longest_ms.max(duration.nseconds() as f64 / 1e6);
+        }
+        if let (Some(now), Some(running_time)) = (now, running_time) {
+            let age = (now.nseconds() as f64 - running_time.nseconds() as f64) / 1e6;
+            seen.oldest_ms = Some(seen.oldest_ms.map_or(age, |oldest| oldest.max(age)));
+        }
+        gst::PadProbeReturn::Ok
+    });
+    arrived
+}
+
+/// The channels' sources as they leave `caps{n}`, and every input of
+/// `TIMED_MIXERS`.
+fn arrivals(pipeline: &gst::Pipeline) -> Arrivals {
+    let element = |name: &str| pipeline.by_name(name);
+    let mut pads = Vec::new();
+    for name in ["caps1", "caps2", "caps3"] {
+        if let Some(pad) = element(name).and_then(|element| element.static_pad("src")) {
+            pads.push((format!("{name}:src"), pad));
+        }
+    }
+    for name in TIMED_MIXERS {
+        let Some(mixer) = element(name) else {
+            continue;
+        };
+        for pad in mixer.sink_pads() {
+            let from = pad
+                .peer()
+                .and_then(|peer| peer.parent_element())
+                .map_or_else(String::new, |element| element.name().to_string());
+            pads.push((format!("{name}:{} from {from}", pad.name()), pad));
+        }
+    }
+    pads.into_iter()
+        .map(|(label, pad)| (label, time_arrivals(&pad)))
+        .collect()
+}
+
+/// Write what `arrivals` saw around one write, and the latency each of
+/// `TIMED_MIXERS` answers with.
+fn report_arrivals(name: &str, offset: Duration, pipeline: &gst::Pipeline, arrivals: &Arrivals) {
+    use std::io::Write;
+
+    let mut line = format!(
+        "mixer returns arrival diag: {name}, offset {} us",
+        offset.as_micros()
+    );
+    for mixer in TIMED_MIXERS {
+        let mut query = gst::query::Latency::new();
+        let answer = pipeline
+            .by_name(mixer)
+            .filter(|element| element.query(&mut query))
+            .map(|_| query.result());
+        line += &format!("; {mixer} latency (live, min, max) {answer:?}");
+    }
+    for (label, arrived) in arrivals {
+        let Ok(arrived) = arrived.lock().map(|arrived| *arrived) else {
+            continue;
+        };
+        let oldest = arrived
+            .oldest_ms
+            .map_or_else(|| "unknown".to_string(), |ms| format!("{ms:.1} ms"));
+        line += &format!(
+            "; {label}: {} buffers of up to {:.1} ms, {} GAP, oldest on arrival {oldest}",
+            arrived.buffers, arrived.longest_ms, arrived.gaps
+        );
+    }
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// Start a fresh flow, make `writes` on it and return, for each write, the
 /// largest second difference in each of `OUTPUTS`. Each write must change the
 /// level in Main, and in return 1 too if `in_return`.
@@ -756,6 +869,7 @@ fn steps_of_writes(writes: &[(&str, PV)], in_return: bool, offset: Duration) -> 
     let group_volume = pipeline
         .by_name("mix:group0_volume")
         .expect("the group 1 volume");
+    let arrivals = arrivals(&pipeline);
     let runtime = tokio::runtime::Handle::current();
     let started = run_bounded(move |progress| {
         let _runtime = runtime.enter();
@@ -774,6 +888,9 @@ fn steps_of_writes(writes: &[(&str, PV)], in_return: bool, offset: Duration) -> 
                 gaps.clear();
                 times.clear();
             }
+            for (_, arrived) in &arrivals {
+                *arrived.lock().unwrap() = Arrived::default();
+            }
             std::thread::sleep(Duration::from_millis(300));
             let written = [&recordings[0], &group].map(|r| r.lock().unwrap().0.len());
             let position = group_volume.query_position::<gst::ClockTime>();
@@ -785,6 +902,7 @@ fn steps_of_writes(writes: &[(&str, PV)], in_return: bool, offset: Duration) -> 
             let group = group.lock().unwrap().clone();
             // Before the assertions, so that a failing run shows the line.
             report_write(name, value, offset, &recorded, &group, written, position);
+            report_arrivals(name, offset, &pipeline, &arrivals);
             let mut largest = [0.0_f32; 2];
             for (index, (samples, _, _)) in recorded.into_iter().enumerate() {
                 let output = OUTPUTS[index];

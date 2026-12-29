@@ -6,7 +6,9 @@
 //! The two tests with a load guard no fix: they print how long the PGM picture
 //! stood still, and the players' log lines. Those with pictures that are slow
 //! to free guard that the output tick does not free them: a transition's
-//! pictures, and an old lane's decoded ones at a clip change.
+//! pictures, and an old lane's decoded ones at a clip change. One more has
+//! two players whose slow frees share one lock, as a device's context would,
+//! and guards that the tick does not wait for a lock in its `cursor` step.
 
 use super::video_transitions::play;
 use super::*;
@@ -41,11 +43,13 @@ const LIMIT: u64 = if cfg!(target_os = "linux") {
 /// A log line with one of these is written out: what the players here log,
 /// what a decoder logs without a block id, and the teardown line of the
 /// export's block.
-const KEPT: [&str; 7] = [
+const KEPT: [&str; 9] = [
     "Replay slow_cut: ",
     "Replay slow_mix: ",
     "Replay pgm: ",
     "Replay prv: ",
+    "Replay shared_pgm: ",
+    "Replay shared_prv: ",
     "Replay slow: ",
     "Replay: ",
     "Replay video: tearing down",
@@ -55,6 +59,8 @@ const KEPT: [&str; 7] = [
 static MIX_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The `held` lines of `idle_holds`, for [`take_held_lines`].
 static HELD_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The slow-tick lines of the players that share a lock to free.
+static SLOW_TICKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Set when [`log_players`] could not set its subscriber.
 static NO_PLAYER_LOG: AtomicBool = AtomicBool::new(false);
 
@@ -75,6 +81,10 @@ impl std::io::Write for PlayerLines {
         let held = text.contains("Replay held_rounds: ");
         if held {
             let mut lines = HELD_LINES.lock().unwrap_or_else(|p| p.into_inner());
+            lines.push(text.trim_end().to_string());
+        }
+        if text.contains("Replay shared_") && text.contains("a slow output tick") {
+            let mut lines = SLOW_TICKS.lock().unwrap_or_else(|p| p.into_inner());
             lines.push(text.trim_end().to_string());
         }
         if mix_test || held || KEPT.iter().any(|kept| text.contains(kept)) {
@@ -471,6 +481,54 @@ fn wait_freed(freed: &slow_release::Freed, at_least: usize, name: &str) -> (usiz
         (all, on_tick) = now;
     }
     (all, on_tick)
+}
+
+/// The longest of the lock waits of a slow-tick line, in ms.
+fn longest_lock_wait(line: &str) -> u64 {
+    let (_, waits) = line.split_once("lock waits: ").expect("no lock waits");
+    let (waits, _) = waits.split_once(';').expect("no end of the lock waits");
+    waits
+        .split(", ")
+        .map(|wait| {
+            let ms = wait.split_whitespace().nth(1).expect("no figure");
+            ms.parse::<u64>().expect("not a figure")
+        })
+        .max()
+        .expect("no lock")
+}
+
+/// Two players as in [`pgm_keeps_playing_while_a_second_player_mixes`], whose
+/// pictures are slow to free through one lock of the process (#1865): what
+/// one player's release thread frees can then hold back any other free.
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn pgm_keeps_playing_while_both_players_free_through_one_lock() {
+    let root = sources();
+    let ids = ["shared_pgm", "shared_prv"];
+    let delay = std::time::Duration::from_millis(10);
+    let decoded_delay = std::time::Duration::from_millis(2);
+    let freed = ids.map(|id| slow_release::slow_shared(id, delay, decoded_delay));
+    // Read while the players run: ending them frees the lanes shown.
+    let counted = std::cell::Cell::new([(0, 0); 2]);
+    let seen = play_queue(root.path(), &ids, Some(mix()), None, &|| {
+        let name = "pgm_keeps_playing_while_both_players_free_through_one_lock";
+        counted.set([0, 1].map(|n| {
+            let (mixes, mixes_on_tick) = wait_freed(&freed[n].0, 100, name);
+            let (lanes, lanes_on_tick) = wait_freed(&freed[n].1, 300, name);
+            (mixes + lanes, mixes_on_tick + lanes_on_tick)
+        }));
+    });
+    let rest = format!(
+        "; {}; (freed, on the tick): {:?}",
+        seen[1].line("PRV"),
+        counted.get()
+    );
+    check_pgm("two players, one lock to free", &seen[0], &rest);
+    let lines = SLOW_TICKS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let period_ms = FRAME / MS;
+    for line in &lines {
+        assert!(longest_lock_wait(line) <= period_ms, "{line}{rest}");
+    }
 }
 
 /// A stand-in for GPU pictures, which take long to free in numbers: each

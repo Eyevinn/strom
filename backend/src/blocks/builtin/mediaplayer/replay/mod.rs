@@ -63,6 +63,7 @@ pub mod backoff;
 pub mod cache;
 pub mod decode;
 pub mod grid;
+mod lock_waits;
 pub mod player;
 pub mod source;
 pub mod source_offsets;
