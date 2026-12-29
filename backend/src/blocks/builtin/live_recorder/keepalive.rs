@@ -156,25 +156,6 @@ impl Track {
         self.retired.store(true, Ordering::SeqCst);
     }
 
-    /// Connected to the muxer and not taken out of the recording.
-    fn is_open(&self) -> bool {
-        self.is_connected() && !self.is_retired()
-    }
-
-    /// Take a refused video track, which has been recorded, out of the
-    /// recording. It is ended in the muxer only while another of `tracks` is
-    /// recording or may yet: ending the last one would end the muxer, and with
-    /// it the pipeline, while the source still runs (#931). The last one is
-    /// left open, and the stop finishes the file.
-    pub fn end_refused(&self, tracks: &[Arc<Track>]) {
-        // Retired first, so that two tracks refused at the same time cannot
-        // each count on the other.
-        self.retire();
-        if tracks.iter().any(|t| t.is_open()) {
-            self.end_in_muxer();
-        }
-    }
-
     pub fn mark_caps(&self) {
         self.last_buffer_ms.store(
             self.epoch.elapsed().as_millis().max(1) as u64,
