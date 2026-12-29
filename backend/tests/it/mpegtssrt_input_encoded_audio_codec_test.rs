@@ -96,6 +96,8 @@ struct Seen {
     buffers: AtomicUsize,
     caps: Mutex<Vec<gst::Caps>>,
     stream_id: Mutex<String>,
+    /// Each stream-id announced, with the number of buffers seen before it.
+    starts: Mutex<Vec<(String, usize)>>,
 }
 
 impl Seen {
@@ -106,6 +108,28 @@ impl Seen {
     fn frames(&self) -> Vec<Frame> {
         self.frames.lock().unwrap().clone()
     }
+
+    /// The buffers seen before the stream of `pid` was first announced.
+    fn buffers_before(&self, pid: usize) -> Option<usize> {
+        let pid = format!("/{:08x}", pid);
+        let starts = self.starts.lock().unwrap();
+        starts
+            .iter()
+            .find(|(id, _)| id.contains(&pid))
+            .map(|(_, before)| *before)
+    }
+}
+
+fn bytes(frames: &[Frame]) -> Vec<u8> {
+    frames.iter().flat_map(|(_, b)| b.iter().copied()).collect()
+}
+
+/// Where `needle` first is in `haystack`.
+fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// Points inside the input on the way of a stream to `audio_enc_out_k`, by the
@@ -133,7 +157,10 @@ fn watch(pad: &gst::Pad) -> Arc<Seen> {
                     writer.caps.lock().unwrap().push(event.caps_owned());
                 }
                 Some(gst::EventView::StreamStart(start)) => {
-                    *writer.stream_id.lock().unwrap() = start.stream_id().to_string();
+                    let id = start.stream_id().to_string();
+                    let before = writer.frames.lock().unwrap().len();
+                    writer.starts.lock().unwrap().push((id.clone(), before));
+                    *writer.stream_id.lock().unwrap() = id;
                 }
                 _ => {}
             }
@@ -396,26 +423,40 @@ impl Input {
     /// `audio_enc_out_k` gave out the frames of the caller's stream `k`,
     /// byte for byte. If not, the error says at which point inside the input
     /// the stream stopped being a copy.
-    fn passed_through(&self, sender: &Sender, k: usize, what: &str) -> Result<(), String> {
-        self.copy_of(sender, k, 0x41 + k, 0, what)
+    ///
+    /// The copy starts with the first frame the block received on that PID.
+    /// In arrival order the demuxer may first announce a stream list without
+    /// all the streams, and the stream then takes another output until the
+    /// full list arrives. The frames from before that must be on that output.
+    fn passed_through(
+        &self,
+        sender: &Sender,
+        k: usize,
+        by_pid: bool,
+        what: &str,
+    ) -> Result<(), String> {
+        self.copy_of(sender, k, 0x41 + k, 0, !by_pid, what)
     }
 
     /// [`Self::passed_through`] for the caller's stream `k` on PID `pid`,
-    /// looking at what came out after the first `skip` buffers. The copy
-    /// starts with the first frame the block received on that PID, and no
-    /// parser or encoder is on the way to it.
+    /// looking at what came out after the first `skip` buffers. With
+    /// `may_move`, the first frames received may be on another encoded output.
+    /// No parser or encoder is on the way to the output.
     fn copy_of(
         &self,
         sender: &Sender,
         k: usize,
         pid: usize,
         skip: usize,
+        may_move: bool,
         what: &str,
     ) -> Result<(), String> {
         let chain = self.upstream_of_encoded(k);
         assert!(
             chain.last().is_some_and(|f| f == "decodebin")
-                && chain.iter().all(|f| ["queue", "tee", "decodebin"].contains(&f.as_str())),
+                && chain
+                    .iter()
+                    .all(|f| ["queue", "tee", "decodebin"].contains(&f.as_str())),
             "{what}: what feeds audio_enc_output_{k}: {chain:?}"
         );
         // What came out is read before what was sent: the caller keeps sending,
@@ -434,9 +475,6 @@ impl Input {
                 .collect()
         };
         let sent_frames = sender.sent[k].frames();
-        let bytes = |frames: &[Frame]| -> Vec<u8> {
-            frames.iter().flat_map(|(_, b)| b.iter().copied()).collect()
-        };
         let out = bytes(&out_frames);
         let sent = bytes(&sent_frames);
         // The oldest stream tee of the PID that was given anything.
@@ -446,7 +484,22 @@ impl Input {
             .filter(|(name, _)| name.starts_with(STAGES[0]))
             .find_map(|(_, frames)| frames.first());
         let from_the_start = first.is_some_and(|(_, frame)| out.starts_with(frame));
-        if from_the_start && sent.windows(out.len()).any(|w| w == out) {
+        let at = position(&sent, &out);
+        if from_the_start && at.is_some() {
+            return Ok(());
+        }
+        // The frames received before the output's first, on another output.
+        let moved = may_move
+            && first
+                .and_then(|(_, frame)| position(&sent, frame))
+                .zip(at)
+                .is_some_and(|(from, at)| {
+                    from < at
+                        && self.encoded.iter().enumerate().any(|(j, other)| {
+                            j != k && position(&bytes(&other.frames()), &sent[from..at]).is_some()
+                        })
+                });
+        if moved {
             return Ok(());
         }
         let mut report = format!(
@@ -583,7 +636,7 @@ fn every_source_comes_out_as_aac_lc_48k() {
             input.assert_aac_lc_48k(&what);
             if source == Source::Aac(48_000) {
                 assert_eq!(input.encoders(), 0, "{what}: it was to pass through");
-                if let Err(e) = input.passed_through(&sender, 0, &what) {
+                if let Err(e) = input.passed_through(&sender, 0, by_pid, &what) {
                     panic!("{e}");
                 }
             } else {
@@ -623,7 +676,7 @@ fn each_output_carries_its_own_stream() {
                         assert!(id.contains(&pid), "{what}, track {k}: stream-id {id}");
                     }
                     if source == Source::Aac(48_000) {
-                        if let Err(e) = input.passed_through(&sender, k, &what) {
+                        if let Err(e) = input.passed_through(&sender, k, by_pid, &what) {
                             // At once too: a later assertion may panic first.
                             let _ = writeln!(std::io::stderr(), "{e}");
                             failures.push(e);
@@ -688,6 +741,7 @@ fn a_program_change_keeps_the_pass_through_whole() {
         let input = Input::start(port, by_pid, 1, true);
         let first = sender_on(port, 0x41, &[Source::Aac(48_000)]);
         input.assert_flow(&first, 50, &what);
+        let first_sent = first.sent[0].clone();
         drop(first);
         // Let the listener notice the caller is gone before the next dials.
         std::thread::sleep(Duration::from_millis(700));
@@ -701,7 +755,19 @@ fn a_program_change_keeps_the_pass_through_whole() {
             "{what}: the demuxer did not replace its pad, so nothing is shown"
         );
         input.assert_aac_lc_48k(&what);
-        if let Err(e) = input.copy_of(&second, 0, 0x42, skip, &what) {
+        // The demuxer holds the first caller's last frame until the second's
+        // data arrives, so it comes out ahead of the second's stream.
+        let start = input.encoded[0]
+            .buffers_before(0x42)
+            .unwrap_or_else(|| panic!("{what}: the second stream was not announced"));
+        assert!(start >= skip, "{what}: announced at {start} of {skip}");
+        let held = bytes(&input.encoded[0].frames()[skip..start]);
+        assert!(
+            position(&bytes(&first_sent.frames()), &held).is_some(),
+            "{what}: {} bytes ahead of the second stream are not the first caller's",
+            held.len()
+        );
+        if let Err(e) = input.copy_of(&second, 0, 0x42, start, false, &what) {
             panic!("{e}");
         }
     }
@@ -1068,7 +1134,8 @@ async fn the_blocks_api_lists_the_codec_property() {
         property.default_value
     );
     let condition = property.visible_when.as_ref().expect("a condition");
-    assert_eq!(condition.property, "encoded_audio_outputs");
+    // Conditions are flat, so it is the one `encoded_audio_outputs` itself has.
+    assert_eq!(condition.property, "decode");
     assert!(matches!(
         condition.one_of.as_slice(),
         [PropertyValue::Bool(true)]

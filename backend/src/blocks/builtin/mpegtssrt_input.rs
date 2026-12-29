@@ -1069,7 +1069,7 @@ fn mpegtssrt_input_definition() -> BlockDefinition {
             ExposedProperty {
                 name: encoded_audio::CODEC_PROPERTY.to_string(),
                 label: "Encoded Audio Codec".to_string(),
-                description: "What audio_enc_out_k carries. As arrived: the stream as it came in. AAC: always AAC-LC 48 kHz; a stream that already is one passes unchanged, any other is encoded from the decoded sound at 128 kbit/s. Known limitation: HE-AAC with a 48 kHz core (96 kHz output) reads as AAC-LC 48 kHz and passes unchanged.".to_string(),
+                description: "What audio_enc_out_k carries, so it is used only with Encoded Audio Outputs on. As arrived: the stream as it came in. AAC: always AAC-LC 48 kHz; a stream that already is one passes unchanged, any other is encoded from the decoded sound at 128 kbit/s. Known limitation: HE-AAC with a 48 kHz core (96 kHz output) reads as AAC-LC 48 kHz and passes unchanged.".to_string(),
                 property_type: PropertyType::Enum {
                     values: vec![
                         EnumValue {
@@ -1094,8 +1094,10 @@ fn mpegtssrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                // Conditions are flat: `encoded_audio_outputs` has its own,
+                // so this one cannot depend on it.
                 visible_when: Some(PropertyCondition {
-                    property: encoded_audio::PROPERTY.to_string(),
+                    property: "decode".to_string(),
                     one_of: vec![PropertyValue::Bool(true)],
                 }),
             },
