@@ -414,9 +414,6 @@ fn finish_held_tracks(held: &HeldTracks, splitmuxsink: &gst::Element) {
         });
     }
     drop(tx);
-    for input in &inputs {
-        push_track_eos(input);
-    }
     if rx.recv_timeout(HELD_TRACK_DRAIN_TIMEOUT).is_err() {
         warn!(
             "Recorder: the file was not finished within {:?}; it may end short",
