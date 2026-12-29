@@ -36,7 +36,7 @@ use super::cache::{by_urgency, within_budget, Fetcher, SegmentStore};
 use super::decode::{
     caps_frame_rate, choose_memory, decode_timeout, demux_av, demux_bytes, map_to_grid, origin_pts,
     pick_decoder, preroll_tail, CodedFrame, DecodeError, DemuxedAudio, FrameMemory,
-    PipelineThreads, SegmentDecoder,
+    PipelineThreads, SegmentDecoder, WorkerPool,
 };
 use super::source::{Segment, SourceIndex};
 use super::video_transition::ClipVideo;
@@ -540,11 +540,12 @@ impl ReplayPlayer {
         let (tx, rx) = mpsc::channel::<DecodeJob>();
         let rx = Arc::new(Mutex::new(rx));
         for w in 0..self.workers {
+            let pool = self.holding.worker_pool(w);
             let me = Arc::clone(self);
             let rx = Arc::clone(&rx);
             std::thread::Builder::new()
                 .name(format!("replay-dec-{}-{}", self.block_id, w))
-                .spawn(move || me.decode_worker(rx))
+                .spawn(move || me.decode_worker(rx, pool))
                 .ok();
         }
         let me = Arc::clone(self);
@@ -610,12 +611,17 @@ impl ReplayPlayer {
 
     // --- decoding -----------------------------------------------------------
 
-    fn decode_worker(self: Arc<Self>, rx: Arc<Mutex<mpsc::Receiver<DecodeJob>>>) {
+    fn decode_worker(
+        self: Arc<Self>,
+        rx: Arc<Mutex<mpsc::Receiver<DecodeJob>>>,
+        pool: WorkerPool,
+    ) {
         // One long-lived decoder per worker, kept across segments.
         let anchor = self.appsrc.upgrade().map(|a| a.upcast::<gst::Element>());
         let mut decoder =
             SegmentDecoder::with_memory(self.decoder, self.frame_memory(), anchor.as_ref())
-                .with_threads(self.threads.clone());
+                .with_threads(self.threads.clone())
+                .with_pool_count(pool);
         drop(anchor);
         // Counts this worker's decoder while it has one open.
         let mut open: Option<OpenDecoder> = None;
