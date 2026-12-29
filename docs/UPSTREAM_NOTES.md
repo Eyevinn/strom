@@ -167,6 +167,15 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** #1888.
 
+### `vah264dec` stops its source when a `glupload` branch is attached to a `tee` carrying its DMABuf
+- **Seen on:** GStreamer 1.28.2, iHD 1.24.0, Mesa 26.2.4, Intel Arc Pro B60 VF, Linux (reporter's measurement, not repeated by us).
+- **Symptom:** a branch with `glupload` is linked to a running `tee` that carries `memory:DMABuf` from `vah264dec`. The decoder logs "DMABuf caps negotiated without the mandatory support of VideoMeta", and the source stops with `not-negotiated`. The same chain built before the start runs (reporter's `gst-launch-1.0` control).
+- **Repro:** none without attaching at run time. In Strom before the fix: MPEG-TS/SRT Input (`decode=true`) → Video Thumbnail → GPU Vision Mixer, then request the thumbnail.
+- **Hint:** a guess, not traced: the new allocation query through the `tee` is answered without `GstVideoMeta` while the attached branch has not negotiated yet. It may be how Strom attaches rather than an upstream bug.
+- **Tests:** `test_dmabuf_is_refused_before_anything_is_attached` in `thumbnail_tap.rs` checks the refusal, not the decoder.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1972](https://github.com/Eyevinn/strom/issues/1972); a way to take DMABuf is [#2036](https://github.com/Eyevinn/strom/issues/2036).
+
 ### Replay transitions on CUDA frames fail with "Failed to convert video buffer" (NVIDIA L4)
 - **Seen on:** GStreamer 1.28.2, Linux, NVIDIA L4.
 - **Symptom:** replay transitions on CUDA frames (`cudadownload !
