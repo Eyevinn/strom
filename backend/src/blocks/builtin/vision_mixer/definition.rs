@@ -470,11 +470,8 @@ fn vision_mixer_definition() -> BlockDefinition {
             name: name.clone(),
             label: format!("DSK{} Alpha", i + 1),
             description: format!(
-                "How DSK{}'s source encodes alpha. HTML sources (cefsrc) emit premultiplied, \
-                 which composites too dark as straight. Leave straight if the source already \
-                 outputs straight alpha; converting twice comes out too bright. On the CPU \
-                 mixer, feed a premultiplied source at program resolution (e.g. through a \
-                 Video Format block), or its edges come out slightly dark",
+                "How DSK{}'s source encodes alpha. HTML (cefsrc) sources are premultiplied; on the \
+                 CPU mixer feed those at program resolution.",
                 i + 1
             ),
             property_type: PropertyType::Enum {
