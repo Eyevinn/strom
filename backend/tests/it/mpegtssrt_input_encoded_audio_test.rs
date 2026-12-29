@@ -223,8 +223,11 @@ fn check_outputs(receiver: &Receiver, encodes: bool) {
             Some("srtsrc"),
             "{chain:?}"
         );
+        // faac, the encoder on macOS, has no "enc" in its name.
         assert_eq!(
-            chain.iter().any(|f| f.contains("enc")),
+            chain
+                .iter()
+                .any(|f| f.contains("enc") || f.contains("faac")),
             encodes,
             "what feeds the recording of audio_enc_out_k: {chain:?}"
         );
@@ -1076,7 +1079,11 @@ fn as_arrived_builds_the_encoded_outputs_as_before() {
                 ),
                 ("map_audio_by_pid".to_string(), PropertyValue::Bool(by_pid)),
             ]);
-            assert_eq!(shape(&properties), expected, "codec absent, by_pid={by_pid}");
+            assert_eq!(
+                shape(&properties),
+                expected,
+                "codec absent, by_pid={by_pid}"
+            );
             properties.insert(
                 "encoded_audio_codec".to_string(),
                 PropertyValue::String("as_arrived".to_string()),

@@ -143,10 +143,7 @@ pub(crate) fn caller_with_audio(
             .add_many([src.upcast_ref(), &convert, &encoder, &parse])
             .unwrap();
         gst::Element::link_many([src.upcast_ref(), &convert, &encoder, &parse]).unwrap();
-        parse
-            .static_pad("src")
-            .unwrap()
-            .set_offset(-delay_ns);
+        parse.static_pad("src").unwrap().set_offset(-delay_ns);
         parse.link_pads(Some("src"), &mux, Some(mux_pad)).unwrap();
         src
     });

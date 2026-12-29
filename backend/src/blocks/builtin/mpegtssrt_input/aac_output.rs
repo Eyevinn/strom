@@ -124,7 +124,9 @@ impl AacSource {
             .property("allow-not-linked", true)
             .build()
             .map_err(|e| format!("tee: {}", e))?;
-        let sink = parser.static_pad("sink").ok_or("aacparse has no sink pad")?;
+        let sink = parser
+            .static_pad("sink")
+            .ok_or("aacparse has no sink pad")?;
         let parsed_sink = parsed.static_pad("sink").ok_or("tee has no sink pad")?;
         // Caps events only: no per-buffer work.
         let source = Arc::clone(self);
@@ -245,7 +247,9 @@ impl AacSource {
         state.branch = chain.iter().map(|e| (*e).downgrade()).collect();
         gst::Element::link_many(chain).map_err(|e| format!("link encoder: {}", e))?;
 
-        let src = output.static_pad("src").ok_or("capsfilter has no src pad")?;
+        let src = output
+            .static_pad("src")
+            .ok_or("capsfilter has no src pad")?;
         // Set before the pad has carried data, so nothing is sent again (#1701).
         src.set_offset(encoder_delay_offset_ns(&factory, AAC_SAMPLE_RATE));
         let sink = tee.static_pad("sink").ok_or("tee has no sink pad")?;
