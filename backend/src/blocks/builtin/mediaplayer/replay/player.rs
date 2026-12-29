@@ -109,6 +109,9 @@ pub const MAX_DECODE_AHEAD_S: u64 = 30;
 /// Offline: longest wait for the media, and then for one frame, before the
 /// export fails (a fetch or decode that never succeeds).
 const OFFLINE_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+/// Offline: longest wait for the bytes of a segment that only the edge fade of
+/// a tick's audio depends on (see `wait_audio`).
+const OFFLINE_FADE_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One decoded segment: the TAI of its first and last frame, and the bytes
 /// they hold.
@@ -1741,7 +1744,7 @@ impl ReplayPlayer {
                     // Silence is delivered too, so the audio stays in step
                     // with the pictures across a clip that is not heard.
                     if heard {
-                        self.wait_audio(ft, t);
+                        self.wait_audio(ft, t, duration);
                     }
                     let chunk = {
                         let cur = self.current();
@@ -1922,8 +1925,16 @@ impl ReplayPlayer {
     /// (the picture is stored first), so the audio cut for this tick is not
     /// silence only because it is late. Gives up after
     /// [`OFFLINE_FRAME_TIMEOUT`]: the audio then goes out silent.
-    fn wait_audio(&self, ft: i64, t: i64) {
-        let deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
+    ///
+    /// Also waits for a segment that starts before the tick of `period_ns` and
+    /// the fade after it end. The audio of the segment before runs a little
+    /// past that start (its last AAC frame), and without the next one it looks
+    /// like the end of the sound there, so it is faded out: a click. A segment
+    /// that failed to decode is not waited for, nor one whose bytes are still
+    /// missing after [`OFFLINE_FADE_FETCH_TIMEOUT`].
+    fn wait_audio(&self, ft: i64, t: i64, period_ns: i64) {
+        let started = Instant::now();
+        let deadline = started + OFFLINE_FRAME_TIMEOUT;
         let lane = self.current();
         let at_t: Vec<i64> = lane
             .store()
@@ -1931,12 +1942,30 @@ impl ReplayPlayer {
             .iter()
             .map(|s| s.start_ns)
             .collect();
+        let reach = t.saturating_add(period_ns + audio::ns_of(audio::FADE as i64));
+        let ahead: Vec<i64> = lane
+            .store()
+            .segments_in(t, reach)
+            .iter()
+            .map(|s| s.start_ns)
+            .filter(|k| *k > t)
+            .collect();
         let mut store = lock(&lane.decoded);
         loop {
-            let pending = store.segments.iter().any(|(k, d)| {
+            let mut pending = store.segments.iter().any(|(k, d)| {
                 ((d.first <= ft && ft <= d.last) || at_t.contains(k))
                     && !store.audio_done.contains(k)
             });
+            if !pending {
+                // Locked after `decoded`, as in `schedule`.
+                let failed = lock(&lane.failed);
+                let fetch_waited = started.elapsed() >= OFFLINE_FADE_FETCH_TIMEOUT;
+                pending = ahead.iter().any(|k| {
+                    !store.audio_done.contains(k)
+                        && failed.attempts(k) == 0
+                        && (!fetch_waited || lane.store().bytes(*k).is_some())
+                });
+            }
             if !pending || !self.alive() {
                 return;
             }

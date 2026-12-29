@@ -2819,7 +2819,9 @@ pub(crate) mod tests {
     /// A sine goes on unbroken from one segment to the next through the
     /// player's decode: each segment's sound is decoded from a preroll of the
     /// one before it, without which its first AAC frame is a ramp from
-    /// silence (#1976).
+    /// silence (#1976). The export also waits for the next segment's audio
+    /// before it cuts the last tick ahead of a join, or it fades that tick
+    /// out (see `wait_audio`).
     #[test]
     fn the_sine_goes_on_across_segment_joins() {
         gst::init().unwrap();
@@ -2875,7 +2877,7 @@ pub(crate) mod tests {
         // The joins are at 1, 2 and 3 s; the ends of the export are left out.
         let body = &left[4800..4 * 48_000 - 4800];
         // A sine at 0.5: every 5 ms (over two cycles) reaches near its peak.
-        for (i, win) in body.chunks_exact(240).enumerate() {
+        for (i, win) in body.as_chunks::<240>().0.iter().enumerate() {
             let peak = win.iter().fold(0.0f32, |m, x| m.max(x.abs()));
             assert!(
                 (0.4..0.6).contains(&peak),
