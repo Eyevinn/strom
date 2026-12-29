@@ -637,8 +637,10 @@ fn steps_of_writes(writes: &[(&str, PV)], in_return: bool, offset: Duration) -> 
 }
 
 /// The first live change of a gate or fader after a start makes no step in
-/// Main or in a return (#1993). A step's size depends on the phase of the tone
-/// when it lands, so each change is made on several fresh flows.
+/// Main or in a return (#1993), and neither does any mute or unmute of a group
+/// (#2015). A step's size depends on the phase of the tone when it lands, and
+/// on how far behind the mixer is then, so each change is made on several fresh
+/// flows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_change_after_a_start_makes_no_step() {
     use std::io::Write;
@@ -649,21 +651,20 @@ async fn the_first_change_after_a_start_makes_no_step() {
         return;
     }
     let mute = |on| ("group1_mute", PV::Bool(on));
-    // Each case: the writes, whether they reach return 1, and whether a step
-    // fails the test. Group mute is reported and not asserted: its `mute`
-    // toggle is timed by the wall clock, apart from the ramp.
+    // Each case: the writes, whether they reach return 1, and on how many
+    // flows they are made.
     let cases = [
-        (vec![("ch3_to_main", PV::Bool(false))], true, true),
-        (vec![("ch3_fader", PV::Float(0.25))], true, true),
+        (vec![("ch3_to_main", PV::Bool(false))], true, 4_u32),
+        (vec![("ch3_fader", PV::Float(0.25))], true, 4),
         (
             [true, false, true, false, true, false].map(mute).to_vec(),
             false,
-            false,
+            8,
         ),
     ];
     let mut failures = Vec::new();
-    for (writes, in_return, asserted) in cases {
-        for run in 0..4_u32 {
+    for (writes, in_return, runs) in cases {
+        for run in 0..runs {
             let offset = Duration::from_micros(2700) * run;
             let steps = steps_of_writes(&writes, in_return, offset);
             for (index, ((name, _), [main, ret])) in writes.iter().zip(steps).enumerate() {
@@ -672,7 +673,7 @@ async fn the_first_change_after_a_start_makes_no_step() {
                      second difference Main {main:.4}, return 1 {ret:.4}"
                 );
                 let _ = writeln!(std::io::stderr(), "{line}");
-                if asserted && main.max(ret) > MAX_SECOND_DIFFERENCE {
+                if main.max(ret) > MAX_SECOND_DIFFERENCE {
                     failures.push(line);
                 }
             }
