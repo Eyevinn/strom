@@ -964,6 +964,49 @@ fn a_transition_given_up_says_where_its_read_was() {
     assert_eq!(transitions_given_up(&group), 1);
 }
 
+/// A request given up while its read is still pending changes nothing of the
+/// picture: on every tick, before and after the give-up, the shaper asks for
+/// the clip's own picture, in its own layout (#2107).
+#[test]
+fn a_request_given_up_with_its_read_pending_leaves_the_picture_alone() {
+    let group = Group::new(25);
+    group.cue(json!({}));
+    group.cue_next(
+        10 * S,
+        2 * S,
+        json!({"video_transition": {"type": "mix", "duration_ms": 400}}),
+    );
+    group.cmd(10, json!({"cmd": "play"}));
+    let mut video = LiveVideo::default();
+    // Held, so that the read never answers.
+    let mut under_way = None;
+    let mut flag = None;
+    // The boundary is at tick 60.
+    for k in 10..=70 {
+        let t = group.video_tick(k);
+        video.plan_ahead(
+            &t,
+            &group.camera,
+            &AtomicUsize::new(0),
+            || Some("cam".into()),
+            |_, request| {
+                let (tx, rx) = mpsc::sync_channel(1);
+                under_way = Some(tx);
+                flag = Some(Arc::clone(&request.given_up));
+                request.reading = Some(rx);
+            },
+        );
+        let shape = video.shaper.tick(&t);
+        assert!(shape.op == Composite::default(), "tick {k}");
+        assert!(shape.other.is_none(), "tick {k}");
+        assert!(shape.held.is_none(), "tick {k}");
+    }
+    assert!(under_way.is_some(), "nothing asked");
+    assert!(video.request.is_none(), "the request is still held");
+    assert!(flag.expect("nothing asked").load(Ordering::Relaxed));
+    assert_eq!(transitions_given_up(&group), 1);
+}
+
 /// The pictures of the next transition are asked for on the same tick as a
 /// late one's boundary: the late one is still said and counted (#2107).
 #[test]
