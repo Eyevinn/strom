@@ -638,6 +638,7 @@ fn db_to_amp(db: f64) -> f64 {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+    use strom_types::mixer::MUTE_ANTICLICK_RAMP_MS;
 
     #[test]
     fn db_amp_round_trip() {
@@ -761,6 +762,38 @@ mod unit_tests {
             .map(|w| (w[1] - w[0]).abs())
             .fold(0.0, f32::max);
         assert!(step < 0.01, "a step of {step} at the first ramp");
+        let last = *heard.last().unwrap();
+        assert!(last.abs() < 0.001, "no fade-out, ends at {last}");
+    }
+
+    /// A group mute as the first change after a start, outrun like the fader
+    /// above: it writes `mute` and not `volume`, and its fade-out is the
+    /// element's first ramp (#2086).
+    #[test]
+    fn a_first_mute_that_buffers_outrun_makes_no_step() {
+        // `apply_mute(true)` spawns the `mute=true` toggle. Nothing drives this
+        // runtime, so what is heard is the fade-out alone.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+
+        let (pipeline, volume, process) = hand_fed(false);
+
+        let mut heard: Vec<f32> = (0..3).flat_map(&process).collect();
+        let manager = VolumeRampManager::new();
+        assert!(manager.apply_mute(&volume, "v", true, MUTE_ANTICLICK_RAMP_MS));
+        // Buffers 3 and 4 left at the old level.
+        heard.extend(std::iter::repeat_n(LEVEL, 2 * SAMPLES));
+        heard.extend((5..20).flat_map(&process));
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        let step = heard
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(step < 0.01, "a step of {step} at the first mute");
         let last = *heard.last().unwrap();
         assert!(last.abs() < 0.001, "no fade-out, ends at {last}");
     }
