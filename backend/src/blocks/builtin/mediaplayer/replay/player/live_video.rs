@@ -1318,7 +1318,14 @@ impl LiveVideo {
                 let (lo, hi) = (at - reach(step), at + reach(step));
                 progress.enter(index);
                 let listed = || progress.enter(decoding);
-                let room = |bytes| player.wait_for_room(bytes, &given_up, &progress.waited);
+                // TEMPORARY revert check: the live read does not wait for room.
+                let room = |bytes: u64| {
+                    if false {
+                        player.wait_for_room(bytes, &given_up, &progress.waited)
+                    } else {
+                        Ok(())
+                    }
+                };
                 let pictures =
                     player.read_pictures(&source, lo, hi, &times, rate, &listed, &room)?;
                 Ok(Edge { pictures, at })
