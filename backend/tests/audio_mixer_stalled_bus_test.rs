@@ -15,8 +15,8 @@ use crate::common::bounded::run_bounded;
 
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -43,6 +43,17 @@ const ELEMENTS: &[&str] = &[
 
 /// Amplitude and frequency of the tone on each channel.
 const TONES: [(f64, f64); 3] = [(0.2, 400.0), (0.14, 1100.0), (0.1, 2300.0)];
+
+/// The frames of one block of the per-tone measurement: 10 ms at 48 kHz, in
+/// which every tone of `TONES` makes a whole number of cycles.
+const BLOCK: u32 = 480;
+
+/// A tone is short in a block this far below its expected power.
+const SHORT_DB: f64 = 6.0;
+
+/// The bus latency of the mixer under test, which is its default: how long a bus
+/// waits for a late input.
+const BUS_LATENCY: Duration = Duration::from_millis(30);
 
 /// The outputs of the mixer under test, each with the channels it carries.
 const OUTPUTS: [(&str, &[usize]); 6] = [
@@ -244,6 +255,68 @@ impl Started {
     }
 }
 
+/// The power of each tone of `TONES` on the left channel, block by block. A
+/// block is projected onto the sine and cosine of the tone's frequency, so a
+/// jump of phase between two blocks changes nothing.
+#[derive(Clone, Copy, Default)]
+struct Tones {
+    /// Frames of the block in progress, carried over between buffers.
+    frame: u32,
+    sine: [f64; 3],
+    cosine: [f64; 3],
+    /// Whole blocks seen.
+    blocks: u32,
+    /// The sum of each tone's power over the whole blocks.
+    power: [f64; 3],
+    /// The blocks in which each tone is more than `SHORT_DB` below its power.
+    short: [u32; 3],
+}
+
+impl Tones {
+    fn push(&mut self, value: f64) {
+        let time = f64::from(self.frame) / 48_000.0;
+        for (tone, (_, frequency)) in TONES.iter().enumerate() {
+            let (sine, cosine) = (std::f64::consts::TAU * frequency * time).sin_cos();
+            self.sine[tone] += value * sine;
+            self.cosine[tone] += value * cosine;
+        }
+        self.frame += 1;
+        if self.frame < BLOCK {
+            return;
+        }
+        for (tone, (amplitude, _)) in TONES.iter().enumerate() {
+            let found = 2.0 * self.sine[tone].hypot(self.cosine[tone]) / f64::from(BLOCK);
+            let power = found.powi(2) / 2.0;
+            self.power[tone] += power;
+            let limit = amplitude.powi(2) / 2.0 * 10f64.powf(-SHORT_DB / 10.0);
+            self.short[tone] += u32::from(power < limit);
+        }
+        self.blocks += 1;
+        self.frame = 0;
+        self.sine = [0.0; 3];
+        self.cosine = [0.0; 3];
+    }
+
+    /// The level and the short blocks of the tone of each of `channels`
+    /// (1-based).
+    fn describe(&self, channels: &[usize]) -> String {
+        let tones: Vec<String> = channels
+            .iter()
+            .map(|channel| {
+                let power = self.power[channel - 1] / f64::from(self.blocks.max(1));
+                format!(
+                    "input_{channel} {:.2} dB (expected {:.2}), {} of {} blocks short",
+                    10.0 * power.log10(),
+                    sum_db(&[*channel]),
+                    self.short[channel - 1],
+                    self.blocks
+                )
+            })
+            .collect();
+        tones.join("; ")
+    }
+}
+
 /// What an appsink has seen since the last reset.
 #[derive(Clone, Copy, Default)]
 struct Counts {
@@ -253,6 +326,7 @@ struct Counts {
     zeros: u64,
     /// Buffers flagged as GAP.
     gap_buffers: u64,
+    tones: Tones,
 }
 
 impl Counts {
@@ -285,17 +359,120 @@ fn meter(started: &Started, name: &str) -> Meter {
                 if buffer.flags().contains(gst::BufferFlags::GAP) {
                     seen.gap_buffers += 1;
                 }
-                for bytes in map.as_slice().as_chunks::<4>().0 {
+                for (index, bytes) in map.as_slice().as_chunks::<4>().0.iter().enumerate() {
                     let value = f64::from(f32::from_le_bytes(*bytes));
                     seen.squares += value * value;
                     seen.samples += 1;
                     seen.zeros += u64::from(value == 0.0);
+                    // Interleaved stereo: the left channel.
+                    if index.is_multiple_of(2) {
+                        seen.tones.push(value);
+                    }
                 }
                 Ok(gst::FlowSuccess::Ok)
             })
             .build(),
     );
     meter
+}
+
+/// The pipeline's clock and base time, once it plays.
+type Timing = Arc<OnceLock<(gst::Clock, gst::ClockTime)>>;
+
+/// How late the buffers of one input have been since the last reset: the running
+/// time of the pipeline less the running time of the buffer's end. A live source
+/// that is on time pushes a buffer before its end, so this is then negative.
+struct Lateness {
+    /// Running time less PTS in the segment of the pad, in ns.
+    segment_shift: AtomicI64,
+    /// The largest lateness in ns, `i64::MIN` with no buffer.
+    largest: AtomicI64,
+    /// Buffers later than `BUS_LATENCY`.
+    late: AtomicU64,
+}
+
+impl Lateness {
+    fn reset(&self) {
+        self.largest.store(i64::MIN, Ordering::Relaxed);
+        self.late.store(0, Ordering::Relaxed);
+    }
+
+    /// Called from a buffer probe: atomics only.
+    fn record(&self, buffer: &gst::BufferRef, timing: &Timing) {
+        let shift = self.segment_shift.load(Ordering::Relaxed);
+        let (Some((clock, base_time)), Some(pts), Some(duration)) =
+            (timing.get(), buffer.pts(), buffer.duration())
+        else {
+            return;
+        };
+        if shift == i64::MIN {
+            return;
+        }
+        let now = clock.time().saturating_sub(*base_time);
+        let end = (pts + duration).nseconds() as i64 + shift;
+        let lateness = now.nseconds() as i64 - end;
+        self.largest.fetch_max(lateness, Ordering::Relaxed);
+        if lateness > BUS_LATENCY.as_nanos() as i64 {
+            self.late.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn describe(&self) -> String {
+        let largest = match self.largest.load(Ordering::Relaxed) {
+            i64::MIN => "no buffer measured".to_string(),
+            ns => format!("largest lateness {:.1} ms", ns as f64 / 1e6),
+        };
+        format!(
+            "{largest}, {} buffers later than {} ms",
+            self.late.load(Ordering::Relaxed),
+            BUS_LATENCY.as_millis()
+        )
+    }
+}
+
+/// What to add to a PTS in `segment` to get its running time, in ns.
+fn segment_shift(segment: &gst::Segment) -> Option<i64> {
+    let segment = segment.downcast_ref::<gst::ClockTime>()?;
+    let start = segment.start()?;
+    let running = match segment.to_running_time_full(start)? {
+        gst::Signed::Positive(time) => time.nseconds() as i64,
+        gst::Signed::Negative(time) => -(time.nseconds() as i64),
+    };
+    Some(running - start.nseconds() as i64)
+}
+
+/// Measure how late the buffers of `channel` leave its `capsfilter`, which feeds
+/// the mixer. Call before the start, so that the probe sees the segment. The
+/// buffer probe is the measurement itself, and only in this test.
+fn watch_input(started: &Started, channel: usize, timing: &Timing) -> Arc<Lateness> {
+    let lateness = Arc::new(Lateness {
+        segment_shift: AtomicI64::new(i64::MIN),
+        largest: AtomicI64::new(i64::MIN),
+        late: AtomicU64::new(0),
+    });
+    let seen = Arc::clone(&lateness);
+    let timing = Arc::clone(timing);
+    started
+        .element(&format!("caps{channel}"))
+        .static_pad("src")
+        .expect("capsfilter has a src pad")
+        .add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |_, info| {
+                let shift = match info.event().map(|event| event.view()) {
+                    Some(gst::EventView::Segment(event)) => segment_shift(event.segment()),
+                    _ => None,
+                };
+                if let Some(shift) = shift {
+                    seen.segment_shift.store(shift, Ordering::Relaxed);
+                }
+                if let Some(buffer) = info.buffer() {
+                    seen.record(buffer, &timing);
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+    lateness
 }
 
 /// The level of the sum of the tones of `channels` (1-based), in dB.
@@ -356,9 +533,20 @@ fn assert_only_the_stalled_bus_drops(block: &'static str, stalled: &'static str)
                 gst::PadProbeReturn::Ok
             });
 
+        let timing = Timing::default();
+        let inputs: Vec<Arc<Lateness>> = (1..=TONES.len())
+            .map(|channel| watch_input(&started, channel, &timing))
+            .collect();
+
         progress.at("start the flow");
         started.manager.start().expect("start the flow");
         std::thread::sleep(WARMUP);
+        let pipeline = started.manager.pipeline();
+        let clock = pipeline.clock().expect("a playing pipeline has a clock");
+        let base_time = pipeline
+            .base_time()
+            .expect("a playing pipeline has a base time");
+        timing.set((clock, base_time)).expect("set once");
 
         progress.at("measure the other outputs");
         let mut totals = vec![Counts::default(); measured.len()];
@@ -366,6 +554,9 @@ fn assert_only_the_stalled_bus_drops(block: &'static str, stalled: &'static str)
         for window in 0..WINDOWS {
             for (_, _, meter) in &measured {
                 *meter.lock().unwrap() = Counts::default();
+            }
+            for input in &inputs {
+                input.reset();
             }
             let window_start = Instant::now();
             std::thread::sleep(WINDOW);
@@ -376,6 +567,14 @@ fn assert_only_the_stalled_bus_drops(block: &'static str, stalled: &'static str)
                 .iter()
                 .map(|(_, _, meter)| *meter.lock().unwrap())
                 .collect();
+            let lateness: Vec<String> = inputs.iter().map(|input| input.describe()).collect();
+            for (index, input) in lateness.iter().enumerate() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "stalled {stalled}: window {window}: input_{}: {input}",
+                    index + 1
+                );
+            }
             let outputs = measured.iter().zip(&snapshot).zip(&mut totals);
             for (((output, channels, _), counts), total) in outputs {
                 let _ = writeln!(
@@ -387,6 +586,11 @@ fn assert_only_the_stalled_bus_drops(block: &'static str, stalled: &'static str)
                     counts.zeros,
                     counts.gap_buffers,
                     wall.as_secs_f64() * 1000.0
+                );
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "stalled {stalled}: window {window}: {output}: tones: {}",
+                    counts.tones.describe(channels)
                 );
                 total.squares += counts.squares;
                 total.samples += counts.samples;

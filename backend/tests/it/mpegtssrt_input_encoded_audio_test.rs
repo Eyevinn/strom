@@ -402,7 +402,7 @@ fn playing_input(
     tracks: u64,
     by_pid: bool,
     connect: &[String],
-) -> (gst::Pipeline, Vec<Output>) {
+) -> (gst::Pipeline, Vec<Output>, Trace) {
     let properties = HashMap::from([
         (
             "srt_uri".to_string(),
@@ -436,8 +436,15 @@ fn playing_input(
         })
         .collect();
     common::block::run_setups(&ctx);
+    let trace = Trace {
+        started: Instant::now(),
+        links: Arc::default(),
+        warnings: Arc::default(),
+    };
+    watch_links(&pipeline, &trace);
+    watch_warnings(&pipeline, "receiver", &trace);
     pipeline.set_state(gst::State::Playing).unwrap();
-    (pipeline, outputs)
+    (pipeline, outputs, trace)
 }
 
 /// Both outputs of each track, decoded first.
@@ -487,59 +494,86 @@ fn state_report(pipeline: &gst::Pipeline, outputs: &[Output]) -> String {
     report + &format!("  not PLAYING: {not_playing:?}")
 }
 
-/// One pad on the audio path and the buffers it saw.
-struct Watched {
-    pad: gst::Pad,
-    buffers: Arc<AtomicUsize>,
+/// What one pad saw since the window began.
+#[derive(Default)]
+struct Seen {
+    buffers: AtomicUsize,
+    discont: AtomicUsize,
+    segments: AtomicUsize,
 }
 
-impl Watched {
+impl Seen {
+    fn buffer(&self, buffer: &gst::BufferRef) {
+        self.buffers.fetch_add(1, Ordering::Relaxed);
+        if buffer.flags().contains(gst::BufferFlags::DISCONT) {
+            self.discont.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn buffers(&self) -> usize {
         self.buffers.load(Ordering::Relaxed)
     }
 }
 
-/// The elements of the audio path: those the block adds for each demuxer pad
-/// (`audio_tee_`, `audio_decodebin_`, `audio_raw_tee_`) and the decoded end
-/// of track 1.
+/// One watched pad.
+struct Watched {
+    pad: gst::Pad,
+    seen: Arc<Seen>,
+    /// The pad's offset when the window began.
+    offset: i64,
+}
+
+/// Count what passes `pad` (#2013). A buffer probe, in the test only: when an
+/// output stops, it is the one way to tell which link stopped. The callback
+/// only adds to atomics.
+fn watch(pad: gst::Pad) -> Watched {
+    let seen = Arc::new(Seen::default());
+    let writer = seen.clone();
+    let kinds = gst::PadProbeType::BUFFER
+        | gst::PadProbeType::BUFFER_LIST
+        | gst::PadProbeType::EVENT_DOWNSTREAM;
+    pad.add_probe(kinds, move |_, info| {
+        if let Some(buffer) = info.buffer() {
+            writer.buffer(buffer);
+        } else if let Some(list) = info.buffer_list() {
+            for buffer in list.iter() {
+                writer.buffer(buffer);
+            }
+        } else if let Some(gst::EventView::Segment(_)) = info.event().map(|e| e.view()) {
+            writer.segments.fetch_add(1, Ordering::Relaxed);
+        }
+        gst::PadProbeReturn::Ok
+    });
+    let offset = pad.offset();
+    Watched { pad, seen, offset }
+}
+
+fn inside_decodebin(element: &gst::Element) -> bool {
+    let mut parent = element.parent();
+    while let Some(object) = parent {
+        let Ok(element) = object.downcast::<gst::Element>() else {
+            return false;
+        };
+        if factory_name(&element) == "decodebin" {
+            return true;
+        }
+        parent = element.parent();
+    }
+    false
+}
+
+/// The elements of the audio path: those the block names for audio, the
+/// demuxer, and every `decodebin` with what is inside it (which includes the
+/// picture's chain).
 fn audio_path(pipeline: &gst::Pipeline) -> Vec<gst::Element> {
-    const PREFIXES: [&str; 3] = [
-        "tsin:audio_tee_",
-        "tsin:audio_decodebin_",
-        "tsin:audio_raw_tee_",
-    ];
-    const NAMES: [&str; 3] = [
-        "tsin:audioconvert_out_1",
-        "tsin:audioresample_out_1",
-        "tsin:audio_output_1",
-    ];
     pipeline
         .iterate_recurse()
         .into_iter()
         .flatten()
         .filter(|e| {
-            let name = e.name();
-            PREFIXES.iter().any(|p| name.starts_with(p)) || NAMES.contains(&name.as_str())
-        })
-        .collect()
-}
-
-/// Count the buffers at every pad of the audio path (#2013). A buffer probe,
-/// in the test only: when a decoded output stops, it is the one way to tell
-/// which link stopped. The callback only adds to an atomic.
-fn watch_audio_path(pipeline: &gst::Pipeline) -> Vec<Watched> {
-    let kinds = gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST;
-    audio_path(pipeline)
-        .iter()
-        .flat_map(|element| element.pads())
-        .map(|pad| {
-            let buffers = Arc::new(AtomicUsize::new(0));
-            let writer = buffers.clone();
-            pad.add_probe(kinds, move |_, _| {
-                writer.fetch_add(1, Ordering::Relaxed);
-                gst::PadProbeReturn::Ok
-            });
-            Watched { pad, buffers }
+            e.name().starts_with("tsin:audio")
+                || ["tsdemux", "decodebin"].contains(&factory_name(e).as_str())
+                || inside_decodebin(e)
         })
         .collect()
 }
@@ -553,19 +587,28 @@ fn pad_path(pad: &gst::Pad) -> String {
     )
 }
 
-/// Record every link and unlink, with its time, at the sink pads the block
-/// links a stream into: the re-links of `audio_by_pid`'s `feed`.
-fn watch_links(pipeline: &gst::Pipeline) -> Arc<Mutex<Vec<String>>> {
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let started = Instant::now();
-    for name in [
-        "tsin:audioconvert_out_0",
-        "tsin:audioconvert_out_1",
-        "tsin:audio_enc_output_0",
-        "tsin:audio_enc_output_1",
-    ] {
-        let pad = pipeline.by_name(name).unwrap().static_pad("sink").unwrap();
-        let writer = log.clone();
+/// What is recorded from before the pipeline plays.
+struct Trace {
+    started: Instant,
+    /// Every link and unlink at the sink pads the block links a stream into.
+    links: Arc<Mutex<Vec<String>>>,
+    /// Bus warnings, the caller's too. `assert_no_error` drops them.
+    warnings: Arc<Mutex<Vec<String>>>,
+}
+
+fn watch_links(pipeline: &gst::Pipeline, trace: &Trace) {
+    let names = (0..4).flat_map(|k| {
+        [
+            format!("tsin:audioconvert_out_{k}"),
+            format!("tsin:audio_enc_output_{k}"),
+            format!("tsin:audio_output_{k}"),
+        ]
+    });
+    for name in names {
+        let Some(pad) = pipeline.by_name(&name).and_then(|e| e.static_pad("sink")) else {
+            continue;
+        };
+        let (writer, started) = (trace.links.clone(), trace.started);
         pad.connect_linked(move |pad, peer| {
             writer.lock().unwrap().push(format!(
                 "{:?}: linked {} -> {}",
@@ -574,7 +617,7 @@ fn watch_links(pipeline: &gst::Pipeline) -> Arc<Mutex<Vec<String>>> {
                 pad_path(pad)
             ));
         });
-        let writer = log.clone();
+        let (writer, started) = (trace.links.clone(), trace.started);
         pad.connect_unlinked(move |pad, peer| {
             writer.lock().unwrap().push(format!(
                 "{:?}: unlinked {} -> {}",
@@ -584,58 +627,178 @@ fn watch_links(pipeline: &gst::Pipeline) -> Arc<Mutex<Vec<String>>> {
             ));
         });
     }
-    log
 }
 
-/// The buffers at each pad of the audio path, in all and since `before`, and
-/// the links made and broken.
-fn path_report(
-    pipeline: &gst::Pipeline,
-    watched: &[Watched],
-    before: &[usize],
-    links: &Mutex<Vec<String>>,
-) -> String {
-    let mut report = String::from("audio path:\n");
-    for (entry, before) in watched.iter().zip(before) {
-        let pad = &entry.pad;
-        let flags = pad.pad_flags();
-        report += &format!(
-            "  {}: {} buffers, {} in the window, peer {:?}, last flow {:?}, \
-             EOS {}, flushing {}, blocked {}\n",
-            pad_path(pad),
-            entry.buffers(),
-            entry.buffers() - before,
-            pad.peer().map(|p| pad_path(&p)),
-            pad.last_flow_result(),
-            flags.contains(gst::PadFlags::EOS),
-            flags.contains(gst::PadFlags::FLUSHING),
-            pad.is_blocked()
-        );
-    }
-    for pad in audio_path(pipeline).iter().flat_map(|e| e.pads()) {
-        if !watched.iter().any(|entry| entry.pad == pad) {
-            report += &format!(
-                "  {}: added after the count began, peer {:?}\n",
-                pad_path(&pad),
-                pad.peer().map(|p| pad_path(&p))
-            );
+fn watch_warnings(pipeline: &gst::Pipeline, what: &'static str, trace: &Trace) {
+    let bus = pipeline.bus().unwrap();
+    let (writer, started) = (trace.warnings.clone(), trace.started);
+    bus.enable_sync_message_emission();
+    bus.connect_sync_message(Some("warning"), move |_, message| {
+        if let gst::MessageView::Warning(warning) = message.view() {
+            writer.lock().unwrap().push(format!(
+                "{:?}: {what}, from {:?}: {} ({:?})",
+                started.elapsed(),
+                message.src().map(|s| s.name()),
+                warning.error(),
+                warning.debug()
+            ));
         }
+    });
+}
+
+/// `srtsrc`'s statistics, with those of each caller.
+fn srt_stats(pipeline: &gst::Pipeline) -> String {
+    let Some(src) = pipeline.by_name("tsin:srtsrc") else {
+        return "no srtsrc".to_string();
+    };
+    let value = src.property_value("stats");
+    let Ok(stats) = value.get::<gst::Structure>() else {
+        return format!("not a structure: {value:?}");
+    };
+    let mut report = format!("{stats:?}");
+    // The type of `callers` differs between GStreamer versions.
+    let mut callers = Vec::new();
+    if let Ok(array) = stats.get::<gst::glib::ValueArray>("callers") {
+        callers.extend(array.iter().filter_map(|v| v.get::<gst::Structure>().ok()));
+    } else if let Ok(array) = stats.get::<gst::Array>("callers") {
+        let values = array.as_slice().iter();
+        callers.extend(values.filter_map(|v| v.get::<gst::Structure>().ok()));
+    } else if let Ok(list) = stats.get::<gst::List>("callers") {
+        let values = list.as_slice().iter();
+        callers.extend(values.filter_map(|v| v.get::<gst::Structure>().ok()));
     }
-    report += "links:\n";
-    for line in links.lock().unwrap().iter() {
-        report += &format!("  {line}\n");
+    for caller in callers {
+        report += &format!("\n    caller: {caller:?}");
     }
     report
 }
 
+/// The window in which every output has to get more buffers.
+struct Window {
+    began: Duration,
+    /// The audio path of the receiver.
+    path: Vec<Watched>,
+    /// What the caller feeds into its muxer, PIDs 0x42 and 0x43.
+    sent: Vec<Watched>,
+    srt_stats: String,
+}
+
+impl Window {
+    fn start(pipeline: &gst::Pipeline, caller: &Caller, trace: &Trace) -> Self {
+        watch_warnings(&caller.pipeline, "caller", trace);
+        let sent = caller
+            .pipeline
+            .iterate_recurse()
+            .into_iter()
+            .flatten()
+            .filter(|e| factory_name(e) == "mpegtsmux")
+            .flat_map(|mux| ["sink_66", "sink_67"].map(|name| mux.static_pad(name)))
+            .flatten()
+            .map(watch)
+            .collect();
+        let path = audio_path(pipeline)
+            .iter()
+            .flat_map(|element| element.pads())
+            .map(watch)
+            .collect();
+        Window {
+            began: trace.started.elapsed(),
+            path,
+            sent,
+            srt_stats: srt_stats(pipeline),
+        }
+    }
+
+    /// One line, for a window that passed too.
+    fn summary(&self) -> String {
+        let sent: Vec<usize> = self.sent.iter().map(|w| w.seen.buffers()).collect();
+        let demuxed: Vec<String> = self
+            .path
+            .iter()
+            .filter(|w| is_demuxed_audio(&w.pad))
+            .map(|w| format!("{} {}", w.pad.name(), w.seen.buffers()))
+            .collect();
+        format!(
+            "{} pads watched, caller fed {sent:?}, tsdemux gave {demuxed:?}",
+            self.path.len()
+        )
+    }
+
+    fn report(&self, pipeline: &gst::Pipeline, trace: &Trace) -> String {
+        let mut report = format!("window began at {:?}\ncaller:\n", self.began);
+        for entry in &self.sent {
+            report += &format!(
+                "  {}: {} buffers in the window\n",
+                pad_path(&entry.pad),
+                entry.seen.buffers()
+            );
+        }
+        report += &format!("srtsrc stats when the window began: {}\n", self.srt_stats);
+        report += &format!("srtsrc stats now: {}\n", srt_stats(pipeline));
+        report += "audio path:\n";
+        for entry in &self.path {
+            let pad = &entry.pad;
+            let flags = pad.pad_flags();
+            let factory = pad.parent_element().map(|e| factory_name(&e));
+            report += &format!(
+                "  {} {factory:?}: {} buffers in the window, peer {:?}, last flow {:?}, \
+                 EOS {}, flushing {}, blocked {}\n",
+                pad_path(pad),
+                entry.seen.buffers(),
+                pad.peer().map(|p| pad_path(&p)),
+                pad.last_flow_result(),
+                flags.contains(gst::PadFlags::EOS),
+                flags.contains(gst::PadFlags::FLUSHING),
+                pad.is_blocked()
+            );
+            if is_demuxed_audio(pad) {
+                report += &format!(
+                    "    DISCONT {}, segment events {}, offset {} then, {} now\n",
+                    entry.seen.discont.load(Ordering::Relaxed),
+                    entry.seen.segments.load(Ordering::Relaxed),
+                    entry.offset,
+                    pad.offset()
+                );
+            }
+        }
+        for pad in audio_path(pipeline).iter().flat_map(|e| e.pads()) {
+            if !self.path.iter().any(|entry| entry.pad == pad) {
+                report += &format!(
+                    "  {}: added after the count began, peer {:?}\n",
+                    pad_path(&pad),
+                    pad.peer().map(|p| pad_path(&p))
+                );
+            }
+        }
+        report += "links:\n";
+        for line in trace.links.lock().unwrap().iter() {
+            report += &format!("  {line}\n");
+        }
+        report += "warnings:\n";
+        for line in trace.warnings.lock().unwrap().iter() {
+            report += &format!("  {line}\n");
+        }
+        report
+    }
+}
+
+fn is_demuxed_audio(pad: &gst::Pad) -> bool {
+    pad.name().starts_with("audio")
+        && pad
+            .parent_element()
+            .is_some_and(|e| factory_name(&e) == "tsdemux")
+}
+
 /// Every output in `outputs` got more buffers from two seconds of `caller`.
-/// `more` adds to the failure message.
+/// `more` adds to the failure message, as does what `Window` saw.
 fn assert_all_flow(
     pipeline: &gst::Pipeline,
+    trace: &Trace,
     caller: &Caller,
     outputs: &[Output],
     more: &dyn Fn() -> String,
 ) {
+    let window = Window::start(pipeline, caller, trace);
     let before: Vec<usize> = outputs.iter().map(Output::buffers).collect();
     send(pipeline, caller, 2);
     let stopped: Vec<&str> = outputs
@@ -644,11 +807,13 @@ fn assert_all_flow(
         .filter(|(output, before)| output.buffers() <= *before)
         .map(|(output, _)| output.name.as_str())
         .collect();
+    let _ = writeln!(std::io::stderr(), "#2013 window: {}", window.summary());
     assert!(
         stopped.is_empty(),
-        "stopped: {stopped:?}\n{}\n{}",
+        "stopped: {stopped:?}\n{}\n{}\n{}",
         more(),
-        state_report(pipeline, outputs)
+        state_report(pipeline, outputs),
+        window.report(pipeline, trace)
     );
 }
 
@@ -674,12 +839,12 @@ fn in_arrival_order_both_outputs_of_a_track_carry_one_stream() {
     }
     reporting("arrival order", |running| {
         let port = common::listener_port();
-        let (pipeline, outputs) = playing_input(port, true, 2, false, &all_outputs(2));
+        let (pipeline, outputs, trace) = playing_input(port, true, 2, false, &all_outputs(2));
         running.0.push(pipeline.clone());
         let caller = start_caller(port);
         running.0.push(caller.pipeline.clone());
         send(&pipeline, &caller, 2);
-        assert_all_flow(&pipeline, &caller, &outputs, &String::new);
+        assert_all_flow(&pipeline, &trace, &caller, &outputs, &String::new);
         let ids: Vec<String> = outputs
             .iter()
             .map(|o| o.stream_id.lock().unwrap().clone())
@@ -714,18 +879,12 @@ fn an_unconnected_output_does_not_stop_the_flow() {
                 // Track 0 has no decoded consumer, track 1 none for the sound
                 // as it arrived.
                 let connect = ["audio_enc_output_0", "audio_output_1"].map(String::from);
-                let (pipeline, outputs) = playing_input(port, true, 2, by_pid, &connect);
+                let (pipeline, outputs, trace) = playing_input(port, true, 2, by_pid, &connect);
                 running.0.push(pipeline.clone());
-                let links = watch_links(&pipeline);
                 let caller = start_caller(port);
                 running.0.push(caller.pipeline.clone());
                 send(&pipeline, &caller, 2);
-                // The demuxer's elements exist by now.
-                let watched = watch_audio_path(&pipeline);
-                let before: Vec<usize> = watched.iter().map(Watched::buffers).collect();
-                assert_all_flow(&pipeline, &caller, &outputs, &|| {
-                    path_report(&pipeline, &watched, &before, &links)
-                });
+                assert_all_flow(&pipeline, &trace, &caller, &outputs, &String::new);
                 assert_playing(&pipeline);
             });
         }
@@ -744,12 +903,12 @@ fn outputs_that_share_a_stream_share_its_decoder() {
     }
     reporting("shared streams", |running| {
         let port = common::listener_port();
-        let (pipeline, outputs) = playing_input(port, true, 4, true, &all_outputs(4));
+        let (pipeline, outputs, trace) = playing_input(port, true, 4, true, &all_outputs(4));
         running.0.push(pipeline.clone());
         let caller = start_caller(port);
         running.0.push(caller.pipeline.clone());
         send(&pipeline, &caller, 2);
-        assert_all_flow(&pipeline, &caller, &outputs, &String::new);
+        assert_all_flow(&pipeline, &trace, &caller, &outputs, &String::new);
         assert_playing(&pipeline);
         // Two streams on 0x42 and 0x43: outputs 2 and 3 carry the first.
         let pids = [0x42, 0x42, 0x43, 0x43, 0x42, 0x42, 0x42, 0x42];
@@ -778,13 +937,13 @@ fn outputs_the_feed_has_no_stream_for_do_not_hold_the_flow() {
     }
     reporting("fewer streams than outputs", |running| {
         let port = common::listener_port();
-        let (pipeline, outputs) = playing_input(port, true, 4, false, &all_outputs(4));
+        let (pipeline, outputs, trace) = playing_input(port, true, 4, false, &all_outputs(4));
         running.0.push(pipeline.clone());
         let caller = start_caller(port);
         running.0.push(caller.pipeline.clone());
         send(&pipeline, &caller, 2);
         // Two streams, so the first two tracks are fed.
-        assert_all_flow(&pipeline, &caller, &outputs[..4], &String::new);
+        assert_all_flow(&pipeline, &trace, &caller, &outputs[..4], &String::new);
         assert_playing(&pipeline);
         for output in &outputs[4..] {
             assert_eq!(output.buffers(), 0, "{}", output.name);
@@ -802,7 +961,8 @@ fn an_absent_caller_does_not_hold_the_flow() {
         let what = format!("absent caller, map_audio_by_pid={by_pid}");
         reporting(&what, |running| {
             let port = common::listener_port();
-            let (pipeline, _outputs) = playing_input(port, true, 2, by_pid, &all_outputs(2));
+            let (pipeline, _outputs, _trace) =
+                playing_input(port, true, 2, by_pid, &all_outputs(2));
             running.0.push(pipeline.clone());
             assert_playing(&pipeline);
             assert_no_error(&pipeline, "waiting");
@@ -833,7 +993,7 @@ fn reconnect(encoded: bool, by_pid: bool, running: &mut Running) {
             .map(String::from)
             .to_vec()
     };
-    let (pipeline, outputs) = playing_input(port, encoded, 2, by_pid, &connect);
+    let (pipeline, outputs, trace) = playing_input(port, encoded, 2, by_pid, &connect);
     running.0.push(pipeline.clone());
     // Tell a failure at the SRT source from one in the video or audio path.
     let received = count_buffers(&pipeline, "tsin:srtsrc");
@@ -848,7 +1008,7 @@ fn reconnect(encoded: bool, by_pid: bool, running: &mut Running) {
     let first = start_caller(port);
     running.0.push(first.pipeline.clone());
     send(&pipeline, &first, 2);
-    assert_all_flow(&pipeline, &first, &outputs, &|| {
+    assert_all_flow(&pipeline, &trace, &first, &outputs, &|| {
         format!("first caller: {}", counts())
     });
     first.pipeline.set_state(gst::State::Null).unwrap();
@@ -859,7 +1019,7 @@ fn reconnect(encoded: bool, by_pid: bool, running: &mut Running) {
     running.0.push(second.pipeline.clone());
     send(&pipeline, &second, 2);
     let settled = counts();
-    assert_all_flow(&pipeline, &second, &outputs, &|| {
+    assert_all_flow(&pipeline, &trace, &second, &outputs, &|| {
         format!(
             "second caller: when the first left: {left}; 2 s into the second: {settled}; \
              now: {}",

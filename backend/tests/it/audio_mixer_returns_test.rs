@@ -14,6 +14,7 @@
 //! A return consumer that ends is covered by
 //! `audio_mixer_output_containment_test`.
 
+use crate::audio_mixer_ramp_diag;
 use crate::common;
 use crate::common::bounded::run_bounded;
 use crate::vision_mixer_input_format::{elem, link};
@@ -28,7 +29,7 @@ use gstreamer::prelude::*;
 use strom::blocks::BlockBuilder;
 use strom::events::EventBroadcaster;
 use strom::gst::pipeline::PipelineManager;
-use strom_types::block::{BlockInstance, Position};
+use strom_types::block::{BlockInstance, ExposedProperty, Position};
 use strom_types::mixer::DEFAULT_LIMITER_LOOKAHEAD;
 use strom_types::{Flow, PropertyValue as PV};
 
@@ -376,14 +377,19 @@ fn set(manager: &PipelineManager, name: &str, on: bool) {
     write_property(manager, name, PV::Bool(on));
 }
 
+/// The mixer block's definition of the property `name`.
+fn mixer_property(name: &str) -> ExposedProperty {
+    strom::blocks::builtin::mixer::get_blocks()
+        .remove(0)
+        .exposed_properties
+        .into_iter()
+        .find(|p| p.name == name)
+        .unwrap_or_else(|| panic!("the mixer has no property {name}"))
+}
+
 /// `set` for any value. A `bool_to_volume` property takes a `Bool`.
 fn write_property(manager: &PipelineManager, name: &str, value: PV) {
-    let definition = strom::blocks::builtin::mixer::get_blocks().remove(0);
-    let property = definition
-        .exposed_properties
-        .iter()
-        .find(|p| p.name == name)
-        .unwrap_or_else(|| panic!("the mixer has no property {name}"));
+    let property = mixer_property(name);
     let value = match (property.mapping.transform.as_deref(), value) {
         (Some("bool_to_volume"), PV::Bool(on)) => PV::Float(if on { 1.0 } else { 0.0 }),
         (_, value) => value,
@@ -810,6 +816,9 @@ fn report_arrivals(name: &str, offset: Duration, pipeline: &gst::Pipeline, arriv
     let _ = writeln!(std::io::stderr(), "{line}");
 }
 
+/// The writes whose `volume` is recorded buffer by buffer (#2086).
+const RAMP_WATCHED: [&str; 2] = ["ch3_to_main", "ch3_fader"];
+
 /// Start a fresh flow, make `writes` on it and return, for each write, the
 /// largest second difference in each of `OUTPUTS`. Each write must change the
 /// level in Main, and in return 1 too if `in_return`.
@@ -870,6 +879,19 @@ fn steps_of_writes(writes: &[(&str, PV)], in_return: bool, offset: Duration) -> 
         .by_name("mix:group0_volume")
         .expect("the group 1 volume");
     let arrivals = arrivals(&pipeline);
+    // What the written `volume` does around the writes #2086 failed on.
+    let ramps: Vec<_> = writes
+        .iter()
+        .map(|(name, _)| {
+            RAMP_WATCHED.contains(name).then(|| {
+                let element_id = format!("mix:{}", mixer_property(name).mapping.element_id);
+                let volume = pipeline
+                    .by_name(&element_id)
+                    .unwrap_or_else(|| panic!("no element {element_id}"));
+                audio_mixer_ramp_diag::watch(&volume)
+            })
+        })
+        .collect();
     let runtime = tokio::runtime::Handle::current();
     let started = run_bounded(move |progress| {
         let _runtime = runtime.enter();
@@ -881,7 +903,8 @@ fn steps_of_writes(writes: &[(&str, PV)], in_return: bool, offset: Duration) -> 
     std::thread::sleep(Duration::from_secs(1) + offset);
     writes
         .iter()
-        .map(|(name, value)| {
+        .zip(&ramps)
+        .map(|((name, value), ramp)| {
             for recording in recordings.iter().chain([&group]) {
                 let (samples, gaps, times) = &mut *recording.lock().unwrap();
                 samples.clear();
@@ -894,7 +917,9 @@ fn steps_of_writes(writes: &[(&str, PV)], in_return: bool, offset: Duration) -> 
             std::thread::sleep(Duration::from_millis(300));
             let written = [&recordings[0], &group].map(|r| r.lock().unwrap().0.len());
             let position = group_volume.query_position::<gst::ClockTime>();
+            let before_write = ramp.as_ref().map(|ramp| ramp.read());
             write_property(&started.manager, name, value.clone());
+            let after_write = ramp.as_ref().map(|ramp| ramp.read());
             std::thread::sleep(Duration::from_millis(500));
             let recorded = recordings
                 .each_ref()
@@ -903,6 +928,10 @@ fn steps_of_writes(writes: &[(&str, PV)], in_return: bool, offset: Duration) -> 
             // Before the assertions, so that a failing run shows the line.
             report_write(name, value, offset, &recorded, &group, written, position);
             report_arrivals(name, offset, &pipeline, &arrivals);
+            if let (Some(ramp), Some(before), Some(after)) = (ramp, before_write, after_write) {
+                let what = format!("{name}, offset {} us", offset.as_micros());
+                ramp.report(&what, before, after);
+            }
             let mut largest = [0.0_f32; 2];
             for (index, (samples, _, _)) in recorded.into_iter().enumerate() {
                 let output = OUTPUTS[index];
