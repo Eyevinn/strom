@@ -396,7 +396,13 @@ fn play_queue(
 /// Print what was seen, then hold PGM to the limit.
 fn check_pgm(case: &str, pgm: &Seen, rest: &str) {
     check_still(case, pgm, rest);
-    assert!(pgm.mixed >= 10, "no transitions: {case}{rest}");
+    // A mix that falls on skipped ticks is not counted, and the macOS runner
+    // skips many (#1775). 29 macOS jobs measured 7 to 46 mixed frames (#2081):
+    // 7 in job 162630938428, 10 in 162640804371 and 162749543475, and 22, 30
+    // and 20 for the case that got 7, in jobs 162575819357, 162635125532 and
+    // 162640804371. Off Linux, any mixed frame counts.
+    let floor = if cfg!(target_os = "linux") { 10 } else { 1 };
+    assert!(pgm.mixed >= floor, "no transitions: {case}{rest}");
 }
 
 /// [`check_pgm`] without asking for transitions.
@@ -586,4 +592,31 @@ fn an_old_lane_slow_to_free_does_not_hold_back_a_cut() {
 #[serial_test::serial(replay_real_time)]
 fn an_old_lane_slow_to_free_does_not_hold_back_a_mix() {
     clip_change("slow_mix", Some(mix()));
+}
+
+/// Figures that pass every check of [`check_pgm`] but the one on `mixed`.
+fn steady(mixed: u64) -> Seen {
+    Seen {
+        ticks: WINDOW / FRAME,
+        mixed,
+        tick_gap: FRAME,
+        still: FRAME,
+        still_wall: FRAME,
+        freezes: 0,
+        late_ticks: 0,
+        misses: 0,
+    }
+}
+
+#[test]
+#[should_panic(expected = "no transitions")]
+fn a_run_with_no_mixed_frame_fails() {
+    check_pgm("no mixed frame", &steady(0), "");
+}
+
+/// The lowest count measured on macOS (#2081).
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn seven_mixed_frames_pass_off_linux() {
+    check_pgm("seven mixed frames", &steady(7), "");
 }
