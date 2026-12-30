@@ -11181,6 +11181,7 @@
           "skipped_frames",
           "misses",
           "late_ticks",
+          "transitions_given_up",
           "index_segments",
           "fetched_segments",
           "fetches",
@@ -11336,6 +11337,12 @@
           "time_errors": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "transitions_given_up": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Video transitions played as a cut because their pictures were late.",
             "minimum": 0
           },
           "wanted": {

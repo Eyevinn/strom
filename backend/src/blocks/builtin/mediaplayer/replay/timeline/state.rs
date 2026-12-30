@@ -399,6 +399,7 @@ impl ReplayTimeline {
             skipped_frames: p.skipped_frames.load(Ordering::Relaxed),
             misses: p.misses.load(Ordering::Relaxed),
             late_ticks: p.late_ticks.load(Ordering::Relaxed),
+            transitions_given_up: p.transitions_given_up.load(Ordering::Relaxed),
             index_segments: p.index_segments.load(Ordering::Relaxed),
             fetched_segments: p.fetched_segments.load(Ordering::Relaxed),
             fetches: p.fetches.load(Ordering::Relaxed),

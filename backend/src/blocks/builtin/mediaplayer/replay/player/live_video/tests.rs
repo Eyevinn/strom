@@ -434,7 +434,7 @@ const BLACK: [u8; 3] = [0; 3];
 /// applied, and each tick reads the cursor and the line as the player does.
 struct Group {
     tl: Arc<ReplayTimeline>,
-    _camera: Arc<PlayerStats>,
+    camera: Arc<PlayerStats>,
     shaper: LiveShaper,
     rate: u32,
     /// The recording there is before an incoming clip's in, and after an
@@ -456,7 +456,7 @@ impl Group {
         tl.register_player(&camera);
         Self {
             tl,
-            _camera: camera,
+            camera,
             shaper: LiveShaper::default(),
             rate,
             before: 10 * S,
@@ -467,8 +467,10 @@ impl Group {
 
     /// Apply a command on tick `k`.
     fn cmd(&self, k: i64, command: serde_json::Value) {
-        let command = parse_command(command).unwrap().command;
-        self.tl.apply_at(command, tick_rt(k, self.rate, 1)).unwrap();
+        let request = parse_command(command).unwrap();
+        self.tl
+            .apply_req_at(request, tick_rt(k, self.rate, 1))
+            .unwrap();
     }
 
     /// `cue` of `[0, 2 s)` from [`BASE`], with `more` fields.
@@ -711,6 +713,8 @@ fn a_speed_ramp_reads_the_pictures_of_a_transition_once() {
         let t = group.video_tick(k);
         video.plan_ahead(
             &t,
+            &group.camera,
+            &AtomicUsize::new(0),
             || Some("cam".into()),
             |_, request| {
                 asked += 1;
@@ -790,6 +794,8 @@ fn a_speed_change_waits_for_the_pictures_read_at_the_new_speed() {
             let t = group.video_tick(k);
             video.plan_ahead(
                 &t,
+                &group.camera,
+                &AtomicUsize::new(0),
                 || Some("cam".into()),
                 |_, request| {
                     asked += 1;
@@ -833,6 +839,8 @@ fn a_speed_ramp_reads_thinned_pictures_again_once_it_is_over() {
         let t = group.video_tick(k);
         video.plan_ahead(
             &t,
+            &group.camera,
+            &AtomicUsize::new(0),
             || Some("cam".into()),
             |_, request| {
                 asked += 1;
@@ -866,6 +874,8 @@ fn a_request_given_up_tells_its_thread() {
     let t = group.video_tick(20);
     video.plan_ahead(
         &t,
+        &group.camera,
+        &AtomicUsize::new(0),
         || Some("cam".into()),
         |_, request| flag = Some(Arc::clone(&request.given_up)),
     );
@@ -873,12 +883,26 @@ fn a_request_given_up_tells_its_thread() {
     assert!(!flag.load(Ordering::Relaxed));
     group.cmd(21, json!({"cmd": "clear_queue"}));
     let t = group.video_tick(21);
-    video.plan_ahead(&t, || Some("cam".into()), |_, _| {});
+    video.plan_ahead(
+        &t,
+        &group.camera,
+        &AtomicUsize::new(0),
+        || Some("cam".into()),
+        |_, _| {},
+    );
     assert!(flag.load(Ordering::Relaxed));
+    // Play left it: nothing was late.
+    assert_eq!(transitions_given_up(&group), 0);
+}
+
+/// `transitions_given_up` as the diagnostics route serves it.
+fn transitions_given_up(group: &Group) -> u64 {
+    group.tl.diagnostics().angles[0].transitions_given_up
 }
 
 /// The give-up line says where the read was (#1936): the first read answers
-/// nothing, the next is still under way when the boundary comes.
+/// nothing, the next is still under way when the boundary comes. It is a
+/// warning that names the clip, and it is counted (#2107).
 #[test]
 fn a_transition_given_up_says_where_its_read_was() {
     let group = Group::new(25);
@@ -886,7 +910,8 @@ fn a_transition_given_up_says_where_its_read_was() {
     group.cue_next(
         10 * S,
         2 * S,
-        json!({"video_transition": {"type": "mix", "duration_ms": 400}}),
+        json!({"client_ref": "clip-b",
+            "video_transition": {"type": "mix", "duration_ms": 400}}),
     );
     group.cmd(10, json!({"cmd": "play"}));
     let mut video = LiveVideo::default();
@@ -899,6 +924,8 @@ fn a_transition_given_up_says_where_its_read_was() {
         let t = group.video_tick(k);
         video.plan_ahead(
             &t,
+            &group.camera,
+            &AtomicUsize::new(0),
             || Some("cam".into()),
             |_, request| {
                 asked += 1;
@@ -922,13 +949,56 @@ fn a_transition_given_up_says_where_its_read_was() {
         .filter(|l| l.contains("given up undecided"))
         .collect();
     assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains(" WARN "), "not a warning: {}", lines[0]);
     for want in [
+        "queued clip 1 (client_ref \"clip-b\") given up undecided",
+        "from the ask to the end of each step so far: starting the thread ",
+        " ms, decoding the incoming pictures ",
+        "0 read decoder(s) open",
         "asked 2 time(s), first 2000 ms before the boundary",
         "1 read(s) answered without pictures",
         "a read was under way, decoding the incoming pictures for ",
     ] {
         assert!(lines[0].contains(want), "no `{want}`: {}", lines[0]);
     }
+    assert_eq!(transitions_given_up(&group), 1);
+}
+
+/// The pictures of the next transition are asked for on the same tick as a
+/// late one's boundary: the late one is still said and counted (#2107).
+#[test]
+fn a_late_transition_is_counted_when_the_next_one_is_already_due() {
+    let group = Group::new(25);
+    group.cue(json!({}));
+    let mix = json!({"video_transition": {"type": "mix", "duration_ms": 400}});
+    group.cue_next(10 * S, 2 * S, mix.clone());
+    group.cue_next(20 * S, 2 * S, mix);
+    group.cmd(10, json!({"cmd": "play"}));
+    let mut video = LiveVideo::default();
+    // Held, so that no read answers.
+    let mut under_way = Vec::new();
+    let (logs, _guard) = crate::redact::test_logs::capture();
+    // The first boundary is at tick 60.
+    for k in 10..=62 {
+        let t = group.video_tick(k);
+        video.plan_ahead(
+            &t,
+            &group.camera,
+            &AtomicUsize::new(0),
+            || Some("cam".into()),
+            |_, request| {
+                let (tx, rx) = mpsc::sync_channel(1);
+                under_way.push(tx);
+                request.reading = Some(rx);
+            },
+        );
+        video.shaper.tick(&t);
+    }
+    assert_eq!(under_way.len(), 2, "reads");
+    let text = logs.text();
+    assert_eq!(text.matches("given up undecided").count(), 1, "{text}");
+    assert!(text.contains("queued clip 1 given up undecided"), "{text}");
+    assert_eq!(transitions_given_up(&group), 1);
 }
 
 /// A read that ends after its transition was given up says what each of its
