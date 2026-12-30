@@ -100,7 +100,7 @@ impl SessionContexts {
             let context: &gst::ContextRef = &context;
             let address = context as *const gst::ContextRef as usize;
             if let Some(seen) = contexts.sessions().open.get_mut(&id) {
-                seen.insert(device, address);
+                let _ = (seen, device, address); // TEMPORARY: the change reverted
             }
         }
     }
