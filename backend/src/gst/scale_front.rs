@@ -511,7 +511,8 @@ fn post_problem(front: &Front, pad: &gst::Pad, caps: &gst::CapsRef, problem: &Re
             ),
             [
                 "Arrived: {}. {} scales and converts raw video in system, GL, CUDA, D3D12 \
-                 and D3D11 memory. Feed it from a source that outputs one of those.",
+                 and D3D11 memory, and in DMABuf that glupload takes. Feed it from a source \
+                 that outputs one of those.",
                 caps,
                 block
             ]

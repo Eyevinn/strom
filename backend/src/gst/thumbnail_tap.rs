@@ -575,11 +575,11 @@ impl std::fmt::Debug for ThumbnailTap {
 /// Answer ALLOCATION queries at the DMABuf branch's entry with `GstVideoMeta`.
 ///
 /// Linking the branch to a running tee makes the decoder negotiate its
-/// allocation again, and `tee` asks every branch. The new one has not seen caps
-/// yet, so its `glupload` fails the query; `tee` then drops every meta, also
-/// those of the other branches, and `vah264dec` stops its source on DMABuf
-/// without `GstVideoMeta` (#1972, `docs/UPSTREAM_NOTES.md`). `glupload` reads
-/// the meta, and the queue in between passes it on.
+/// allocation again. The tee keeps a meta only if every branch proposes it,
+/// and the new branch may not propose `GstVideoMeta` at this point; without it
+/// `vah264dec` stops its source on DMABuf (#1972). The cause on Intel VA is
+/// unverified, see `docs/UPSTREAM_NOTES.md`. `glupload` reads the meta, and
+/// the queue in between passes it on.
 ///
 /// The probe fires per query, never per buffer, and lives as long as the pad.
 fn offer_video_meta(queue_sink: &gst::Pad) {

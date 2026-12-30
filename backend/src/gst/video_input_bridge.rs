@@ -448,8 +448,9 @@ fn post_refusal(pad: &gst::Pad, caps: &gst::CapsRef, name_prefix: &str, refusal:
             ),
             [
                 "Arrived: {}. WHEP Output takes raw video in system, GL, CUDA, D3D12 or \
-                 D3D11 memory, a GPU memory its encoders accept, or encoded video. Feed it from a \
-                 source that outputs one of those, or encode with builtin.videoenc first.",
+                 D3D11 memory, DMABuf that glupload takes, a GPU memory its encoders accept, or \
+                 encoded video. Feed it from a source that outputs one of those, or encode with \
+                 builtin.videoenc first.",
                 caps
             ]
         ),

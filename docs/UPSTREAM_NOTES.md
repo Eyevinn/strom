@@ -1114,19 +1114,25 @@ workaround can go once we move past that version.
 
 ## Data flow
 
-### `tee` drops every allocation meta when a branch attached at runtime has no caps yet
-- **Seen on:** GStreamer 1.28.2, Intel VA (`vah264dec`, iHD 1.24.0), Linux `xe`.
-- **Symptom:** linking `queue ! glupload ...` to a running `tee` that carries
-  `video/x-raw(memory:DMABuf), format=DMA_DRM` makes `vah264dec` log "DMABuf caps negotiated
-  without the mandatory support of VideoMeta", and the source stops with `not-negotiated`.
-  The same branch built before PLAYING runs. Measured on hardware by the reporter of #1972.
-- **Repro:** not with `gst-launch-1.0`, the attach has to be at runtime. CI has no real DMABuf.
-- **Hint:** read in the 1.28.2 source, not traced on the failing host: linking sends
-  RECONFIGURE, the decoder asks for allocation again, `gst_tee_query_allocation` returns
-  FALSE when any linked branch fails the query and `tee` then clears every meta.
-  `GstBaseTransform` (`glupload`) fails it until it has seen caps. `gstvabasedec.c`
-  `decide_allocation` requires `GstVideoMeta` for DMA_DRM caps. Strom answers the query on
-  the branch's entry pad.
+### Attaching a branch to a running DMABuf `tee` loses `GstVideoMeta`
+- **Seen on:** GStreamer 1.28.2, Intel VA (`vah264dec`, iHD 1.24.0), Linux `xe`. In CI, with
+  stand-ins for DMABuf, on the Linux image (GStreamer 1.28).
+- **Symptom:** measured on hardware by the reporter of #1972: linking `queue ! glupload ...` to
+  a running `tee` that carries `video/x-raw(memory:DMABuf), format=DMA_DRM` makes `vah264dec`
+  log "DMABuf caps negotiated without the mandatory support of VideoMeta", and the source stops
+  with `not-negotiated`. The same branch built before PLAYING runs. Measured in CI (run for
+  [#2097](https://github.com/Eyevinn/strom/pull/2097), Strom's answer on the branch removed):
+  with the branch attached, an ALLOCATION query through the `tee` returns `true` without
+  `GstVideoMeta`, although the other branch proposes it.
+- **Repro:** not with `gst-launch-1.0`, the attach has to be at runtime. CI has no real DMABuf:
+  it pushes a system-memory buffer under DMABuf caps and stands in for `glupload`'s CAPS answer.
+- **Hint:** a guess, not traced on the failing host. `tee` keeps a meta only if every branch
+  proposes it, so the new branch probably does not propose `GstVideoMeta` when the decoder asks
+  again. Why is not known. One reading, that the new `glupload` has no caps yet, fails the query
+  and so `tee` drops every meta, was not reproduced: in `gsttee.c` 1.28.2 a failing branch makes
+  the `tee` query return `false`, and in CI it returned `true`. Read in the source:
+  `decide_allocation` in `gstvabasedec.c` requires `GstVideoMeta` for DMA_DRM caps. Strom
+  answers the query on the branch's entry pad, which does not depend on the cause.
 - **Tests:** `a_dmabuf_tee_keeps_video_meta_with_the_thumbnail_attached`.
 - **Upstream:** not searched, not reported.
 - **Found in:** [#1972](https://github.com/Eyevinn/strom/issues/1972),
