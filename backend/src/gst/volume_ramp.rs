@@ -73,7 +73,7 @@ const UNMUTE_LEAD: gst::ClockTime = GATE_LEAD;
 /// 20 ms ramp laid out from that position has ended before the next one, so the
 /// whole change is one step (#2086). The same hazard as at a gate, so the same
 /// lead. Later ramps get none, so that live control has no added delay.
-const FIRST_RAMP_LEAD: gst::ClockTime = GATE_LEAD;
+const FIRST_RAMP_LEAD: gst::ClockTime = gst::ClockTime::ZERO;
 
 /// Manages per-element volume control sources and pre-mute volume state.
 ///
