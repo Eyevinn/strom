@@ -20,7 +20,6 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use serial_test::serial;
 use std::collections::HashMap;
-use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
@@ -57,7 +56,7 @@ struct LogWriter(Arc<Mutex<Vec<u8>>>);
 impl std::io::Write for LogWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(data);
-        std::io::stderr().write_all(data)?;
+        std::io::Write::write_all(&mut std::io::stderr(), data)?;
         Ok(data.len())
     }
 
@@ -167,6 +166,20 @@ async fn running_element(state: &AppState, flow_id: &FlowId, name: &str) -> gst:
         .pipeline()
         .by_name(name)
         .unwrap_or_else(|| panic!("element {name} in pipeline"))
+}
+
+/// Looks up an element a block built, which its pipeline knows by id and not by
+/// GStreamer name. The caller drops it before stopping the flow, as above.
+async fn block_element(state: &AppState, flow_id: &FlowId, id: &str) -> gst::Element {
+    let pipelines = state.pipelines_read().await;
+    pipelines
+        .get(flow_id)
+        .expect("flow is running")
+        .element_weak_refs()
+        .into_iter()
+        .find(|(name, _)| name == id)
+        .and_then(|(_, element)| element.upgrade())
+        .unwrap_or_else(|| panic!("element {id} in pipeline"))
 }
 
 /// Pulls samples until `accept` returns true for one, or the deadline passes.
@@ -727,7 +740,7 @@ async fn an_unreachable_page_shows_once_it_is_loaded_again() {
         .await
         .downcast::<gst_app::AppSink>()
         .expect("tap is an appsink");
-    let cefsrc = running_element(&state, &flow_id, "web:cefsrc").await;
+    let cefsrc = block_element(&state, &flow_id, "web:cefsrc").await;
     tokio::task::block_in_place(|| assert_transparent_after_failed_load(&tap, log_start));
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -756,7 +769,7 @@ async fn an_unreachable_page_shows_once_it_is_loaded_again() {
             pixel(sample, 160, 90) == [0, 255, 0, 255]
         })
     });
-    let same_element = running_element(&state, &flow_id, "web:cefsrc").await == cefsrc;
+    let same_element = block_element(&state, &flow_id, "web:cefsrc").await == cefsrc;
     let element_state = cefsrc.current_state();
     let stored = state
         .get_block_properties(&flow_id, "web")
