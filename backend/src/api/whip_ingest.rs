@@ -4,7 +4,9 @@
 //! PATCH/DELETE requests are routed to the correct session's port via the
 //! WhipSessionManager resource_id lookup.
 
-use crate::api::sdp_transform::{add_goog_remb, fix_video_bitrate_hints, strip_cvo_extension};
+use crate::api::sdp_transform::{
+    add_goog_remb, fix_video_bitrate_hints, offers_only_unsupported_video, strip_cvo_extension,
+};
 use crate::blocks::builtin::whip::{create_whipserversrc_for_session, CreatedSession};
 use crate::json_rejection::JsonBody;
 use crate::state::AppState;
@@ -19,6 +21,7 @@ use axum::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use strom_types::whip::WHIP_INPUT_VIDEO_CODECS;
 use tracing::{debug, error, info, warn};
 
 /// Serve the WHIP ingest page.
@@ -95,6 +98,7 @@ pub use strom_types::whip::ClientLogEntry;
     responses(
         (status = 201, description = "WHIP session created, SDP answer returned", content_type = "application/sdp"),
         (status = 404, description = "WHIP endpoint not found"),
+        (status = 422, description = "The offer has video but no supported video codec; the body names the supported codecs"),
         (status = 502, description = "Proxy error forwarding to internal WHIP server"),
         (status = 503, description = "WHIP element busy, retry in a moment")
     )
@@ -230,6 +234,30 @@ pub async fn whip_post(
             return (StatusCode::BAD_REQUEST, "Failed to read body").into_response();
         }
     };
+
+    // whipserversrc answers such an offer as if it took the video, and then
+    // creates no pad for it: the publisher connects and no picture comes out.
+    if config.mode.has_video()
+        && offers_only_unsupported_video(
+            &String::from_utf8_lossy(&body_bytes),
+            &WHIP_INPUT_VIDEO_CODECS,
+        )
+    {
+        let supported = WHIP_INPUT_VIDEO_CODECS.join(", ");
+        warn!(
+            "WHIP: Refusing offer for endpoint '{}': its video has no supported codec ({})",
+            endpoint_id, supported
+        );
+        pending.abandon();
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "Unsupported video codec. WHIP Input supports these video codecs: {}",
+                supported
+            ),
+        )
+            .into_response();
+    }
 
     let content_type = headers
         .get(header::CONTENT_TYPE)

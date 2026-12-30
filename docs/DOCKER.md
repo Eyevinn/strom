@@ -105,8 +105,12 @@ provides GStreamer 1.28 with the nvcodec fix:
 3. **Runtime** — minimal Ubuntu with the GStreamer runtime plugins and the GL/EGL libraries
    required for CUDA-GL interop.
 
+4. **Full** — the runtime image plus HTML rendering (CEF, Xvfb), published as `strom-full`.
+   It is the last stage, so a build without `--target` produces it.
+
 ```bash
-docker build -t strom:local .
+docker build --target runtime -t strom:local .       # strom
+docker build -t strom-full:local .                    # strom-full
 docker run -p 8080:8080 -v "$(pwd)/data:/data" strom:local
 ```
 

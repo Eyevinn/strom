@@ -26,6 +26,108 @@ workaround can go once we move past that version.
 
 ---
 
+## Core
+
+### An inactive ghost pad fails a push with `GST_FLOW_ERROR`, not flushing
+- **Seen on:** Strom's Linux CI, GStreamer 1.28.2.
+- **Symptom:** a source ghost pad is given a target that is already pushing, and is activated
+  afterwards. A buffer that arrives in between returns `GST_FLOW_ERROR` to the source, which
+  stops with `streaming stopped, reason error (-5)`. No other element posts an error.
+- **Repro:** not possible with `gst-launch-1.0`; the Strom test below pushes a buffer from the
+  target's `linked` signal.
+- **Hint:** read in `gstghostpad.c` and `gstpad.c` at 1.28.0, not traced: the ghost pad's
+  internal pad is not flushing from construction, so it accepts the sticky events before it
+  is activated, and passes them to the ghost pad, whose `gst_pad_push_event` returns FALSE
+  while it is inactive. `gst_pad_send_event_unchecked` turns that into `GST_FLOW_ERROR` for
+  any sticky event but caps. Activating the ghost pad before setting its target avoids it.
+- **Tests:** `a_buffer_that_arrives_while_a_pad_is_exposed_does_not_stop_the_source` in
+  `whep/input/stream.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1587](https://github.com/Eyevinn/strom/issues/1587).
+
+### A pause sent to a changing pipeline does not reach its elements
+- **Seen on:** GStreamer 1.28.8 (Homebrew, macOS).
+- **Symptom:** `set_state(Paused)` on a pipeline that is on its way to PLAYING, or that lost
+  its state because a sink was added while it played, returns without error and leaves sinks
+  PLAYING: data keeps flowing with the pipeline reporting its target as PAUSED. The player
+  pauses its appsinks itself.
+- **Also seen:** GStreamer 1.28.2 (Linux, CI), audio starting 1 s after video, player paused
+  within 10 ms of a load: with the player pausing its appsinks too, audio buffers (1, 29 or 70
+  per run) still reached the output, in 77 of 100 runs, and no appsink reported PLAYING as its
+  current or pending state 2 s later. The cause inside GStreamer is not identified. The bridge drops
+  samples while the player is paused (#1469); test
+  `media_player_pause_late_audio_test::pause_right_after_a_load_keeps_late_audio_silent`.
+- **Also:** an `async=true` sink going from PLAYING to PAUSED is not PAUSED until another buffer
+  reaches it, and a paused `clocksync` in front of it lets none through, so it stays PLAYING,
+  pending PAUSED (`gstbasesink.c` and `gstclocksync.c` at 1.28.2, read, not traced). Expected
+  GStreamer behaviour, not a bug. The player turns `async` off on its appsinks for the pause;
+  test `bridge::tests::a_pause_completes_when_no_further_buffer_arrives`.
+- **Repro:** not possible with `gst-launch-1.0`; the two tests below.
+- **Hint:** read in `gstelement.c` at 1.28.8, not traced: while a change is under way,
+  `gst_element_set_state_func` returns after updating the target and pending state (`was_busy`)
+  if the pending state is at or below the requested one, or the next state is already the
+  requested one. A pause after a sink was added while playing is the first case.
+- **Tests:** `media_player_stop_test::stop_right_after_a_load_stops_both_streams` and
+  `bridge::tests::a_pause_after_a_late_link_reaches_every_appsink`.
+- **Upstream:** not searched.
+- **Found in:** #1341.
+
+### A relink from an IDLE probe can lose the sticky event that was being pushed
+- **Seen on:** Strom's Linux CI (GStreamer 1.28.2). Not reproduced on 1.28.10 (Homebrew,
+  macOS CI), where the new peer gets the caps event
+  ([#1962](https://github.com/Eyevinn/strom/issues/1962)). Read in the 1.22.0 and 1.28.0
+  source; not measured on 1.22.
+- **Symptom:** a source pad is moved to a new peer from an `IDLE` probe while it pushes a
+  sticky event. The new peer never gets that event, though the source pad still holds it. In
+  WHEP Input the event was caps: the new `decodebin` got stream-start and 136 buffers but no
+  caps, typefind failed on the raw RTP with "Could not determine type of stream", and the
+  error ended the WHEP session.
+- **Repro:** not possible with `gst-launch-1.0`. The Strom test below adds the `IDLE` probe
+  from the old peer's caps event.
+- **Hint:** read in `gstpad.c`, the mechanism not traced in a debug log. When the pad is in
+  use, `gst_pad_add_probe` defers the `IDLE` callback to the thread that ends the push, and
+  `gst_pad_push_event_unchecked` calls it before it returns to `push_sticky`. The callback's
+  `gst_pad_link` marks every sticky event not received (`schedule_events`), then
+  `push_sticky` and `events_foreach` store `received = TRUE` for the push to the old peer.
+  `schedule_events` does not change `events_cookie`, so nothing notices.
+- **Tests:** `a_decoder_linked_during_the_caps_push_still_decodes` in
+  `whep/input/stream.rs`.
+- **Upstream:** fixed in 1.28.5 by commit `f5fd830c`, "pad: Implement sticky event resending
+  on linking" ([MR 11948](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/merge_requests/11948)):
+  a relink during the push makes the pad send its sticky events again to the new peer. Not on
+  the 1.26 branch. From reading the upstream commit, tags and branches, not measured; the
+  1.28.10 result above agrees with it.
+- **Found in:** [#1338](https://github.com/Eyevinn/strom/issues/1338).
+
+### An IDLE pad probe's callback can run twice at once
+- **Seen on:** Strom's Linux and macOS CI (1.28.x).
+- **Symptom:** a probe that unlinks and relinks its pad and returns `Remove` logs `WasLinked`
+  from its own link, with the two pads already linked to each other.
+- **Repro:** none; it is a race.
+- **Hint:** guess, `gstpad.c` not traced: `gst_pad_add_probe` calls the callback on the calling
+  thread when the pad is idle, and the streaming thread calls it too as a push ends, before
+  either call has returned `Remove`.
+- **Tests:** `a_second_run_of_the_relink_probe_does_nothing` runs the body twice in turn; it
+  does not reproduce the race.
+- **Upstream:** not searched.
+- **Found in:** #1990.
+
+### `volume`: a newly attached control binding can step or leave volumes unwritten
+- **Seen on:** read in the GStreamer 1.28.0 sources. Strom saw the step on a beta build
+  (#1993); its GStreamer version was not recorded here.
+- **Symptom:** a step in the sound at the first ramp on a `volume` element. Later ramps make
+  none.
+- **Repro:** untested as `gst-launch`.
+- **Hint:** two things, both from reading. `volume_update_volume` (`gstvolume.c`) rules out
+  passthrough when a binding is attached, but only runs when volume or mute changes, so an
+  element at 1.0 stays in passthrough until a buffer syncs a different value.
+  `gst_direct_control_binding_get_value_array` returns TRUE and leaves entries unwritten for
+  samples before the first control point, and `volume_transform_ip` then uses what is in
+  `self->volumes`.
+- **Tests:** `the_first_change_after_a_start_makes_no_step` in `audio_mixer_returns_test`.
+- **Upstream:** not searched.
+- **Found in:** #1993. Worked around in `gst/volume_ramp.rs`.
+
 ## Clocks
 
 ### `GstSystemClock` with `clock-type=tai` reads monotonic time on macOS
@@ -47,6 +149,123 @@ workaround can go once we move past that version.
 
 ## Video
 
+### `h264parse` states field coding as `coded-picture-structure`, never as `interlace-mode`
+- **Seen on:** GStreamer 1.28 (source read); 1.28.2 on Linux with Intel VA-API (reporter's measurement, not repeated by us).
+- **Symptom:** `h264parse` writes `coded-picture-structure=frame` or `field` and adds no `interlace-mode`. From `tsdemux`, an interlaced stream's caps therefore have no `interlace-mode`, and code that reads a missing field as progressive (the rule for raw caps) takes it for progressive. Linked directly to `x264enc`, the encoder's `interlace-mode` passes through, which hides this. `field` follows `frame_mbs_only_flag=0`, so progressive pictures in MBAFF or PAFF coding are marked `field` too (read from source). `h265parse` writes neither field, so HEVC caps cannot say whether the stream is progressive. A test pins this for progressive input from `x265enc` through MPEG-TS.
+- **Repro:** `gst-launch-1.0 -v videotestsrc num-buffers=30 ! video/x-raw,format=I420 ! interlace field-pattern=2:2 ! x264enc interlaced=true ! video/x-h264,stream-format=byte-stream ! mpegtsmux ! tsdemux ! h264parse ! fakesink`, then read the `h264parse` source caps. Untested as a command line.
+- **Hint:** `gst_h264_parse_update_src_caps` in `gsth264parse.c`.
+- **Tests:** `an_interlaced_stream_from_h264parse_is_not_forwarded`, `a_progressive_stream_from_h264parse_is_forwarded` and `a_progressive_stream_from_h265parse_is_not_forwarded` in `decode_chain.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1971](https://github.com/Eyevinn/strom/issues/1971).
+
+### `vah264dec` keeps system memory when `decodebin` links it downstream after its first negotiation
+- **Seen on:** GStreamer 1.28.2, iHD 26.4.4, Intel Arc Pro B60, Linux (reporter's measurement, not repeated by us).
+- **Symptom:** inside `decodebin` with nothing answering `autoplug-query`, `vah264dec` sees ANY downstream caps and outputs system-memory NV12. After the pad is linked to `glupload`, the RECONFIGURE does not move it to `memory:DMABuf`; the log says "Input state hasn't changed, no need to (re-)open the decoder".
+- **Repro:** `videotestsrc num-buffers=10 ! video/x-raw,format=NV12,width=1280,height=720 ! x264enc ! h264parse ! mpegtsmux ! decodebin ! identity ! queue ! glupload ! fakesink`, then read the `vah264dec` source caps (from the report).
+- **Hint:** `gst_va_base_dec_negotiate` in `gstvabasedec.c`.
+- **Tests:** none runs VA-API. `mpegtssrt_decoder_caps_test` checks, with a stand-in decoder, that Strom forwards the query.
+- **Upstream:** not searched.
+- **Found in:** #1888.
+
+### `vah264dec` stops its source when a `glupload` branch is attached to a `tee` carrying its DMABuf
+- **Seen on:** GStreamer 1.28.2, iHD 1.24.0, Mesa 26.2.4, Intel Arc Pro B60 VF, Linux (reporter's measurement, not repeated by us).
+- **Symptom:** a branch with `glupload` is linked to a running `tee` that carries `memory:DMABuf` from `vah264dec`. The decoder logs "DMABuf caps negotiated without the mandatory support of VideoMeta", and the source stops with `not-negotiated`. The same chain built before the start runs (reporter's `gst-launch-1.0` control).
+- **Repro:** none without attaching at run time. In Strom before the fix: MPEG-TS/SRT Input (`decode=true`) → Video Thumbnail → GPU Vision Mixer, then request the thumbnail.
+- **Hint:** a guess, not traced: the new allocation query through the `tee` is answered without `GstVideoMeta` while the attached branch has not negotiated yet. It may be how Strom attaches rather than an upstream bug.
+- **Tests:** `test_dmabuf_is_refused_before_anything_is_attached` in `thumbnail_tap.rs` checks the refusal, not the decoder.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1972](https://github.com/Eyevinn/strom/issues/1972); a way to take DMABuf is [#2036](https://github.com/Eyevinn/strom/issues/2036).
+
+### Replay transitions on CUDA frames fail with "Failed to convert video buffer" (NVIDIA L4)
+- **Seen on:** GStreamer 1.28.2, Linux, NVIDIA L4.
+- **Symptom:** replay transitions on CUDA frames (`cudadownload !
+  video/x-raw(memory:GLMemory) ! glcolorconvert ! ... ! cudaupload`) fail in playback and export
+  with "Failed to convert video buffer". Measured with frames from `nvh264dec`: the element is the
+  `glcolorconvert` behind `cudadownload` (`convert_a` or `convert_b`), and with
+  `GST_DEBUG=glconvert:2` it logs `gstglcolorconvert.c:3708:_do_convert: input must be
+  GstGLMemory`.
+- **Repro:** not reduced. A transition in a replay playlist or export with CUDA frames.
+- **Hint:** `cudadownload` handed on a buffer under `memory:GLMemory` caps that was not GL memory
+  (read from the error). Why is not known; guess: CUDA-GL interop or the GL context. From reading
+  the 1.28.2 source, not run: `video/x-raw` system caps do not force system memory between
+  `gldownload` or `glupload` and the CUDA elements. `gldownload` passes GL memory through and
+  `glupload` proposes a GL pool, so a route that only changes the caps would likely still use
+  interop.
+- **Tests:** `replay::video_gl::tests::cuda_frames_enter_gl_through_glupload` checks the route's
+  description only; nothing runs it (needs an NVIDIA GPU).
+- **Upstream:** not searched.
+- **Found in:** #1846. Strom puts `glupload` between `cudadownload` and `glcolorconvert`, as on a
+  flow's GL inputs; not yet confirmed on the L4. The way out (`glcolorconvert ! cudaupload`) is
+  unchanged: the failing runs did not get that far.
+
+### `gldownload` of RGBA is slow on Mesa's Intel driver
+- **Seen on:** GStreamer 1.28.2, Mesa 26.2.4, Intel Arc Pro B60 (Battlemage) SR-IOV virtual
+  function, `xe` kernel driver, Ubuntu 26.04. Measured by the reporter of #1718; other GPUs not
+  checked.
+- **Symptom:** downloading one 1280x720 RGBA frame takes 13.5 ms (29.9 ms at 1920x1080).
+  Converted to NV12 with `glcolorconvert` first, conversion and download take 1.8 ms (3.4 ms).
+  The CPU stays mostly idle and nothing warns.
+- **Repro:** not run by us. Compare the running time of
+  `gst-launch-1.0 gltestsrc num-buffers=600 ! 'video/x-raw(memory:GLMemory),format=RGBA,width=1280,height=720' ! gldownload ! video/x-raw ! fakesink sync=false`
+  with and without `glcolorconvert ! 'video/x-raw(memory:GLMemory),format=NV12' !` in front of
+  `gldownload`.
+- **Hint:** a guess: RGBA textures are read back through a slower path than the one- and
+  two-channel textures of NV12.
+- **Tests:** none for the speed. `videoenc_gl_nv12_test` checks that the Video Encoder converts
+  first.
+- **Upstream:** not searched, not reported.
+- **Found in:** #1718.
+
+### Two `gldownload` exporting DMABuf behind one `tee` segfault
+- **Seen on:** GStreamer 1.28.2, Mesa 26.2.4, iHD 26.4.4, Intel Arc Pro B60 (Battlemage)
+  SR-IOV virtual function, `xe` kernel driver. Measured by the reporter of #1889; other GPUs
+  and drivers not checked.
+- **Symptom:** `SIGSEGV` (exit 139) on a `queueN:src` thread. With `glshader` in front of each
+  `gldownload`, 600 of 600 frames passed (also the reporter's measurement).
+- **Repro:** not run by us. From #1889:
+  `gst-launch-1.0 -f gltestsrc num-buffers=60 ! 'video/x-raw(memory:GLMemory),format=RGBA,width=1280,height=720,framerate=60/1,texture-target=2D' ! tee name=t t. ! queue ! gldownload ! 'video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=AB24:0x0100000000000009' ! vapostproc ! 'video/x-raw(memory:VAMemory)' ! fakesink t. ! queue ! gldownload ! 'video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=AB24:0x0100000000000009' ! vapostproc ! 'video/x-raw(memory:VAMemory)' ! fakesink`
+- **Hint:** a guess from the reporter's `GST_DEBUG=gldownloadelement:7` log: each `gldownload`
+  proposes its own DMABuf-backed GL pool upstream (`gstgldownloadelement.c`), and behind a
+  `tee` the upstream element allocates from one branch's pool and hands those buffers to both
+  `gldownload` threads.
+- **Also reported:** unconstrained `gldownload ! vapostproc` picks 10-bit `AR30` for 8-bit
+  RGBA input, which was slower, less accurate in colour and crashed behind `glvideomixer`.
+- **Tests:** none; CI has no VA device. Strom puts a `glshader` in front of each `gldownload`
+  (`STROM_GL_TO_VA`), and asks for `AB24` first.
+- **Upstream:** not searched, not reported.
+- **Found in:** #1889.
+
+### `glcolorconvert` before 1.24 converts RGB to YUV with BT.601 whatever the output says
+- **Seen on:** read in the sources of 1.22.0 and 1.24.0 (`gstglcolorconvert.c`); not run.
+- **Symptom:** expected: RGB to NV12 in HD gives BT.601 values under caps that read as BT.709,
+  so colours shift.
+- **Repro:** untested. On 1.22, convert HD colour bars with `glcolorconvert` to NV12 and compare
+  with `videoconvert`.
+- **Hint:** 1.22 picks the RGB to YUV matrix from the *input* colorimetry, which for RGB is
+  never BT.709. 1.24 picks it from the output colorimetry.
+- **Tests:** `videoenc_gl_nv12_test` compares the colours; Strom does not convert RGB to NV12
+  in GL below 1.24.
+- **Upstream:** fixed in 1.24.
+- **Found in:** #1718.
+
+### iHD `vah264enc` on Battlemage: wrong colours when the height is not a multiple of 32
+- **Seen on:** GStreamer 1.28.2, iHD 26.4.4, kernel 7.3.10 (`xe`), Ubuntu 26.04 container, on
+  Arc Pro B60 and B50 SR-IOV virtual functions. Other Battlemage cards, a whole GPU, other
+  Intel GPUs, H.265 and AV1 not checked.
+- **Symptom:** at 1280x720 the chroma sits 32 lines too high, with a green band at the bottom.
+  Mean error per chroma byte against the source (colour bars, decoded in software): 11.72,
+  against 0.01 for `x264enc` and `qsvh264enc`. 1920x1080 is correct. Nothing is logged.
+- **Repro:** `gst-launch-1.0 videotestsrc num-buffers=60 ! video/x-raw,format=NV12,width=1280,height=720 ! vah264enc ! h264parse ! avdec_h264 ! videoconvert ! pngenc snapshot=true ! filesink location=out.png`
+- **Hint:** a guess: it matches intel/media-driver#2120, a wrong chroma offset in the iHD
+  driver where the height aligned to 16 and to 32 differ.
+- **Tests:** none runs the driver; CI has no Intel GPU.
+  `videoenc::tests::battlemage_on_linux_selects_qsv_over_va_for_h264` covers the workaround's
+  choice (`backend/src/gst/intel_qsv_battlemage.rs`; remove it, or gate it on the driver
+  version, once fixed).
+- **Upstream:** [intel/media-driver#2120](https://github.com/intel/media-driver/issues/2120).
+  No fixed release known.
+- **Found in:** [#1719](https://github.com/Eyevinn/strom/issues/1719)
+
 ### `videoscale`: borders are pink in YUV formats deeper than 8 bits
 - **Seen on:** GStreamer 1.28.8 (Windows MSI). Not seen on 1.26.10, but the trigger path
   was different there. 1.22 not checked.
@@ -62,6 +281,24 @@ workaround can go once we move past that version.
   scaler itself.
 - **Upstream:** a quick search found no report. Not reported.
 - **Found in:** [#1156](https://github.com/Eyevinn/strom/issues/1156)
+
+### GL elements pick a pixel aspect ratio of 1/2147483647 for caps that state none
+- **Seen on:** GStreamer 1.28.2 (Ubuntu 26.04, Mesa software GL, CI). Other versions not
+  checked.
+- **Symptom:** raw caps without `pixel-aspect-ratio` (which means 1/1) go through
+  `glupload ! glcolorconvert` to a downstream that offers a range of ratios, and the output
+  gets the lowest one. `glvideomixerelement` with `sizing-policy=keep-aspect-ratio` then
+  computes a tile of no width and logs `gst_video_meta_transform_matrix_init: assertion
+  'out_rectangle->w > 0' failed` for every frame.
+- **Cause (from reading the 1.28.2 source, not traced in a debugger):**
+  `gst_gl_color_convert_fixate_caps` intersects the offered caps with the input caps, which
+  are empty when the formats differ, and fixates what was offered; fixating a fraction range
+  takes its low end.
+- **Workaround:** the Strip Switcher adds `pixel-aspect-ratio=1/1` to caps that state none, at
+  the sink pad of each input's `glupload`
+  (`backend/src/blocks/builtin/strip_switcher/gl_bus.rs`).
+- **Upstream:** not searched.
+- **Found in:** [#1625](https://github.com/Eyevinn/strom/issues/1625)
 
 ### `autovideoconvert` behind `gldownload` crashes or hangs
 - **Seen on:** GStreamer 1.24.2 (Ubuntu 24.04, surfaceless EGL). Later versions not checked.
@@ -120,6 +357,32 @@ workaround can go once we move past that version.
 - **Found in:** [#1284](https://github.com/Eyevinn/strom/pull/1284). The Video Encoder block
   now sets the property to 0 and limits only requests without a running time, in an upstream
   event probe (`backend/src/blocks/builtin/videoenc/keyframe_requests.rs`).
+
+### `gst_pad_set_offset` re-sends stream-start, and `GstVideoDecoder` drains on it
+- **Seen on:** GStreamer 1.28.8 (macOS, Homebrew) and the Ubuntu 26.04 GStreamer in Strom's
+  Docker image (Linux arm64). Read in the 1.22.0, 1.24.2 and 1.28.0 source.
+- **Symptom:** changing a pad's offset while data flows makes the pad push every sticky event
+  again: stream-start, caps, segment and tags, with their old sequence numbers. A
+  `GstVideoDecoder` downstream drains on each stream-start. `avdec_h264` and `avdec_h265`
+  then decode the frames up to the next keyframe without their references, flagged
+  `CORRUPTED`, and they show gray. Measured in Strom's SRT input, which moves the offset
+  every few seconds: 3 to 30% of program frames gray over 120 s runs (Linux, H.264 and
+  HEVC). Only the segment carries anything new.
+- **Repro:** untested as one line. A pad probe on `tsdemux`'s video pad that calls
+  `set_offset` with a new value every second, in front of `h264parse ! avdec_h264`, fed an
+  H.264 stream with long GOPs; count buffers flagged `CORRUPTED` after the decoder.
+- **Hint:** `gst_pad_set_offset` (`gstpad.c`) marks every sticky event not received and sets
+  `GST_PAD_FLAG_PENDING_EVENTS`. The stream-start case in
+  `gst_video_decoder_sink_event_default` (`gstvideodecoder.c`) calls
+  `gst_video_decoder_drain_out`, and gst-libav's drain flushes the codec. Re-sending is
+  documented ("resend all sticky events with updated offset"), so the cost is the decoder
+  treating an identical stream-start as a new stream. A probe that drops the repeat must
+  return `HANDLED`: on `DROP`, `push_sticky` leaves the event pending and re-sends it before
+  every buffer.
+- **Tests:** `mpegtssrt_arrival_retiming_test::offset_changes_do_not_restart_the_decoder`
+  and its B-frame and passthrough variants.
+- **Upstream:** not searched.
+- **Found in:** [#1325](https://github.com/Eyevinn/strom/issues/1325)
 
 ### `nvcodec` has no NVDEC 4:2:2 decode
 - **Seen on:** GStreamer 1.24, 1.26, 1.28 and main (sources read).
@@ -234,6 +497,47 @@ workaround can go once we move past that version.
   2026-11-27.
 - **Found in:** [#1278](https://github.com/Eyevinn/strom/issues/1278).
 
+### GL on macOS: every GL context gives the process a Dock icon
+- **Seen on:** GStreamer 1.28.6 (Homebrew, macOS on Apple Silicon) and 1.28.9 (the Open Live
+  Ingest bundle). Other versions not checked; the call is unchanged on `main`.
+- **Symptom:** a process without a window becomes a `Foreground` app with a Dock icon as
+  soon as it creates a GL context, even one that never shows a window. `LSUIElement` in a
+  bundle's `Info.plist` does not prevent it. Measured with `lsappinfo info -only
+  applicationtype -app <pid>`: `UIElement` before, `Foreground` after.
+- **Repro:** measured.
+  `gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,width=64,height=64,framerate=5/1 ! glupload ! fakesink`
+  reports `Foreground` after a few seconds; the same line without `glupload` reports
+  `UIElement`.
+- **Hint:** read in the source, not traced: `gst_gl_window_cocoa_create_window`
+  (`gst-libs/gst/gl/cocoa/gstglwindow_cocoa.m`), which runs on the main thread for every
+  `GstGLContextCocoa`, ends with
+  `[NSApp setActivationPolicy:NSApplicationActivationPolicyRegular]`, whether or not the
+  window is ever shown. `gst_macos_main` (`gst/gstmacos.m`) sets Accessory before that. Setting
+  Regular only when the window is shown would fix it upstream.
+- **Tests:** `macos_dock_test` (headless Strom stays `UIElement` after the startup GL probe
+  and a GL flow). Strom works around it in headless mode by setting Accessory again from a
+  main run loop observer.
+- **Upstream:** not searched. Not reported.
+- **Found in:** [#1279](https://github.com/Eyevinn/strom/issues/1279).
+
+### `Xvfb` crashes at start on an NVIDIA GPU server when libglvnd picks NVIDIA's EGL
+- **Seen on:** the `strom-full` image (Ubuntu 26.04), NVIDIA L4, driver 580.196.11. Xvfb, Mesa
+  and `libnvidia-egl-gbm` versions not recorded.
+- **Symptom:** measured: `Xvfb :99 -screen 0 1920x1080x24` crashes at container start, with
+  `libnvidia-egl-gbm.so.1` frames under Mesa's `swrast_dri.so` in the backtrace, and `cefsrc`
+  cannot start. Without a GPU the same image runs Xvfb.
+- **Repro:** start the image with `--gpus all` on such a server and look for `Xvfb` in `ps`. Not
+  reproduced outside that server.
+- **Hint:** guess, read from the backtrace: the image has an NVIDIA EGL vendor file for
+  libglvnd (`10_nvidia.json`), so once the driver is mounted, the EGL that Xvfb's software GLX
+  loads is NVIDIA's, which crashes in its GBM platform library. Not confirmed, and it is not
+  known which of Mesa, libglvnd and the driver is at fault. The workaround, Mesa's vendor file
+  in `__EGL_VENDOR_LIBRARY_FILENAMES` for Xvfb only, is not yet verified on a GPU.
+- **Tests:** `xvfb_start_test` checks how Xvfb is started, with stand-ins; it cannot reproduce
+  the crash.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#2059](https://github.com/Eyevinn/strom/issues/2059).
+
 ## HTTP
 
 ### libsoup HTTP/2: a paused download reads the whole file into memory
@@ -272,7 +576,78 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** [#1225](https://github.com/Eyevinn/strom/pull/1225)
 
+### `flvdemux` 1.28: all AAC after a repeated `onMetaData` is dropped
+- **Seen on:** GStreamer 1.28.10 (Debian sid). The same loss on Strom's Linux CI (1.28.2).
+  1.22.0 (Debian 12) reads the same kind of file whole.
+- **Symptom:** an FLV with AAC at 48 kHz gives a few audio buffers, then none; video comes
+  through. No bus message, only `got AAC audio packet before codec data` in the debug log.
+- **Repro:** mux H.264 (`x264enc`) and 48 kHz AAC (`avenc_aac`) with `flvmux`, then
+  `filesrc ! flvdemux ! audio/mpeg ! aacparse ! avdec_aac`. 10 of 95 audio frames came out.
+  With every `onMetaData` tag after the first removed from the file, all 95 came out.
+- **Hint:** `gstflvdemux.c` (1.28.2): `audiosamplerate` in `onMetaData` overwrites the
+  track's rate (48000). The next AAC tag header says 44100, as FLV always does for AAC, so
+  `gst_flv_demux_parse_tag_audio` takes the settings as changed and clears the codec data.
+- **Effect in Strom:** `flvmux` in the RTMP Output repeats `onMetaData` mid-stream, so a
+  receiver that reads it with this `flvdemux` loses the audio. Not changed in the product.
+- **Tests:** `aac_delay_outputs_test` removes the repeated tags before it reads back.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1759](https://github.com/Eyevinn/strom/issues/1759).
+
 ## Transport
+
+### `tsdemux`: timestamps move early behind a hole in the PCR
+- **Seen on:** GStreamer 1.22.0 (Debian 12). The same frames came out wrong on Strom's Linux
+  CI (GStreamer 1.28). A beta build (1.28.2) showed a matching shift; that this is its cause
+  is a guess, its segments' PCR layout was not read.
+- **Symptom:** MPEG-TS from `appsrc format=bytes` with a continuous PCR that has a step over
+  about 500 ms (`mpegtsmux` writes it on the video packets, so missing video leaves one).
+  Every stream comes out early behind it. 50 fps H.264 with 24 frames missing (520 ms
+  step): video and audio 20 ms early. More missing frames, a larger shift. A 500 ms step
+  was right.
+- **Repro:** mux 50 fps H.264 that lacks 30 frames in a row with `mpegtsmux`, then compare
+  the PTS out of `tsdemux` with the PTS in the PES headers.
+- **Hint:** guess: `mpegtspacketizer.c` takes a long PCR step for a discontinuity and
+  estimates the time behind it. Source not read. `ignore-pcr=true` is no way out with byte
+  input: every PTS came out empty.
+- **Also seen:** TAMS Output segments of a file with 25 video frames (500 ms) missing, on
+  Strom's Linux CI. Counting decoded samples, sound came 20 to 60 ms later behind the gap
+  than the file has it; by `tsdemux` timestamps the offset to the picture was unchanged. That
+  the PCR on the video PID is the cause is inferred from this entry, not measured there.
+- **Also seen:** the same Linux CI, a source file read through `filesrc ! tsdemux`, PCR on the
+  video PID, 25 video frames (50 fps) missing in each of two places. The PES headers had no
+  repeated video PTS; `tsdemux` gave several frames one PTS behind each hole. The Media
+  Player, which reads the file with it, put pictures 20 ms early behind the first hole and
+  80 ms behind the second. The sound's timestamps moved with them while its samples did not,
+  so by sample count the sound at the player's outputs was 20 ms, then 80 ms, further behind
+  the picture. With the PCR on a PID of its own the same file imported in step
+  ([#1922](https://github.com/Eyevinn/strom/pull/1922), head `adb9304e`). The stored
+  segments of that run had repeated video PTS and were 80 ms short (head `1660bd1c`).
+- **Tests:** `an_offline_export_keeps_sound_and_picture_in_step_after_a_gap` in
+  `replay/mod.rs`, `tams_import_gap_test.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1666](https://github.com/Eyevinn/strom/issues/1666),
+  [#1727](https://github.com/Eyevinn/strom/issues/1727). Workarounds (both in
+  `mediaplayer/pcr.rs`): replay clears every PCR but the first in an object whose PCR has a
+  step over 400 ms and is otherwise continuous. A Media Player playlist that plays once
+  (`eos_at_end` without `loop_playlist`) clears every PCR but the first as `tsdemux` reads
+  its source, and keeps the one that starts a new time base; it cannot seek, and may report
+  no duration. Other playlists seek by those PCRs and keep them, so the fault remains
+  there. Live Recorder and TAMS Output give the PCR a PID of its own
+  (`prog-map`), so missing video leaves no hole in the clock of the PID the PMT names.
+
+### `mpegtsmux`: with a `PCR_n` PID in `prog-map`, the first PCR goes on PID 0
+- **Seen on:** Strom's Linux CI, GStreamer 1.28.2 (PR #1735, `Check (Linux)`: every segment carries PCRs on PIDs 0, 65, 66 and 256).
+- **Symptom:** the first PCR-only packet is on PID 0, not on the PCR PID. The video and audio
+  packets carry PCRs too. A file of one video frame then has no PCR on the PID its PMT names,
+  and `tsdemux` got no frame out of it (inferred from the code and a failing test).
+- **Repro:** mux one H.264 frame with `prog-map="program_map,PCR_1=256"` and demux the file.
+- **Hint (UNVERIFIED, from reading `tsmux.c`, not reproduced):** `tsmux_write_stream_packet` may write
+  the header from `program->pi` before setting `program->pi.pid = pcr_pid`.
+- **Tests:** `tams_import_gap_test.rs`, `ts_rebase.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1727](https://github.com/Eyevinn/strom/issues/1727). Workaround: TAMS Output
+  moves that packet to the PCR PID in the finished segment (`ts_rebase::name_first_pcr`). Live
+  Recorder sets `PCR_1` too and has no workaround; very short files from it are not measured.
 
 ### `tsdemux`: PTS wrap puts timestamps 26.5 h ahead in `ignore-pcr` mode
 - **Seen on:** GStreamer 1.28.2 (Ubuntu 26.04) and earlier.
@@ -283,6 +658,39 @@ workaround can go once we move past that version.
   `libgstmpegtsdemux.so` until the distro ships it.
 - **Found in:** [#1101](https://github.com/Eyevinn/strom/issues/1101),
   [#1132](https://github.com/Eyevinn/strom/pull/1132)
+
+### `tsdemux`: a second stream-start with the same stream id and group id on macOS
+- **Seen on:** the `Build (macOS)` CI runner, image `macos-26-arm64`, GStreamer from Homebrew:
+  1.28.9 in the failing job, 1.28.10_2 in the passing diagnostic job (both from the job logs).
+  Not seen on Linux CI.
+- **Symptom:** measured at `837ab108` (job 155708839120): during the start-up offset changes the
+  video pad's output carries a second stream-start with a new seqnum (28311, the first was
+  28086) but the same stream id and the same group id as the first. It reaches the output at
+  video buffer 1. Two fixes to Strom's repeat filter (`ccf54062`, `837ab108`) both still failed the test. The
+  decoder `decodebin` picked was `vtdec_hw`, but the second stream-start was already on the
+  demuxer pad. Not measured: why this happens only on macOS. A diagnostic run at `699d0a77`
+  (run 50480487506, job 155762038244, debug target and link trace on) passed all three
+  `offset_changes_*` tests, and its trace shows the filter dropping every repeat, so the
+  failure did not reproduce there and the cause is not shown.
+- **Repro:** the Strom test below, on a macOS runner. Not reduced to `gst-launch-1.0`, and not
+  run on a Mac by hand. It streams MPEG-TS over SRT into the MPEG-TS SRT input block in decode
+  mode, makes the sender stall so the block changes the pad offset, and counts stream-starts
+  after the demuxer.
+- **Hint:** all UNVERIFIED. Related to the entry above: `gst_pad_set_offset` re-sends the sticky
+  events, and Strom's `ResentStickyFilter` is meant to drop that repeat. One reading is that
+  `on_linked()` clears the filter's remembered identity when decodebin links or re-links the
+  demux pad between the two stream-starts, so the repeat looks new
+  (`strom:backend/src/gst/ts_arrival_clock.rs:542-547,640 @ 837ab108`). If so this is a Strom
+  ordering problem on that runner, not a `tsdemux` bug; it is filed here until someone with a
+  Mac can show which.
+- **Tests:** `mpegtssrt_arrival_retiming_test::offset_changes_do_not_restart_the_decoder` is
+  skipped on macOS (`backend/tests/it/mpegtssrt_arrival_retiming_test.rs:642` on `main`).
+  Its B-frame and passthrough variants run there and pass.
+- **Upstream:** not reported.
+- **Found in:** [#1484](https://github.com/Eyevinn/strom/issues/1484), tried in
+  [#1496](https://github.com/Eyevinn/strom/pull/1496) (not merged). Runs: 50480487506 (job
+  155762038244, passed); job 155708839120 (failed). Related entry: "`gst_pad_set_offset`
+  re-sends stream-start, and `GstVideoDecoder` drains on it" ([#1325](https://github.com/Eyevinn/strom/issues/1325)).
 
 ### `tsdemux`: `ignore-pcr` anchors every stream once, on the first PES parsed
 - **Seen on:** GStreamer 1.28.6 (macOS, Homebrew), read in the 1.28 source. Linux not run.
@@ -335,6 +743,36 @@ workaround can go once we move past that version.
 - **Tests:** `mpegtssrt_arrival_retiming_test` pauses 500 ms between the two stops.
 - **Upstream:** not searched.
 - **Found in:** [#1265](https://github.com/Eyevinn/strom/issues/1265)
+
+### `srtsrc`: a caller that dies uncleanly takes the next caller down with it
+- **Seen on:** GStreamer 1.28.6 (macOS, Strom's MPEG-TS/SRT Input block, measured) and
+  GStreamer 1.26.10 (Windows, plain `srtsrc`, measured). Linux not run.
+- **Symptom:** a listener `srtsrc` with `keep-listening=true` keeps reading a caller that
+  was killed without an SRT shutdown until SRT's peer idle timeout, about 5 s. A
+  replacement caller that connects meanwhile completes its handshake but is never read,
+  and is dropped when the source restarts. Measured with plain `srtsrc` on Windows: caller
+  B delivered zero bytes in a 12 s window; about 4.8 s after B's connection request
+  `gst_srt_object_read()` logged `Error on SRT socket: Unknown or erroneous (0)`, the
+  listener reopened, and B exited with an I/O error about 7 s after it started. In Strom
+  the loss is about 7 s, not about 1 s. A clean close from the caller is not affected. A
+  shorter `peeridletimeo` only shortens the loss; it does not fix it.
+- **Repro:** from the issue thread (Windows, GStreamer 1.26.10): run
+  `gst-launch-1.0 srtsrc uri="srt://127.0.0.1:<port>?mode=listener" latency=200 keep-listening=true auto-reconnect=true wait-for-connection=false ! fdsink fd=1 sync=false`,
+  send an MPEG-TS stream to it with FFmpeg as caller A, confirm data flows, kill A without
+  a shutdown handshake, and at once start caller B against the same listener. Not run on
+  Linux or with a one-line caller.
+- **Hint:** from reading the 1.28.6 source, not measured on 1.28.6. In `gstsrtobject.c`
+  `thread_func()` accepts a caller, and for a source the accept loop then ends.
+  `gst_srt_object_read()` keeps reading that caller until it disconnects or times out. A
+  read error returns 0 to `gst_srt_src_fill()`, and in `gstsrtsrc.c` a zero-length read
+  calls `gst_srt_src_stop()`, after which `keep-listening` starts the source again.
+  Stopping closes the listener and its connections, so B's pending connection goes with
+  it. The commenter suggests that a failed caller should be retired without closing the listener, so
+  a queued caller can be accepted. Whether a new caller should replace a live one at once
+  is a separate policy question.
+- **Tests:** none.
+- **Upstream:** not reported. The owner found no upstream issue (comment on #968); not searched further.
+- **Found in:** [#968](https://github.com/Eyevinn/strom/issues/968)
 
 ### `srtsink`: a caller without a peer blocks the streaming thread
 - **Seen on:** GStreamer 1.28.2 (Linux) and 1.28.6 (macOS, Homebrew). 1.22 read in the source, not run.
@@ -505,7 +943,7 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** #1257 (capabilities review).
 
-### `whepserversink` (`whep_signaller`): a second ICE gathering `complete` aborts the process
+### `whepserversink` and `whipserversrc` (signallers): a second ICE gathering `complete` aborts the process
 - **Seen on:** gst-plugin-webrtc 0.15.4. Seen in the field (Linux) and reproduced on macOS.
 - **Symptom:** when a viewer's webrtcbin reports `ice-gathering-state` `complete` a second time,
   the signaller panics with "SDP answer Sender needs to be valid". The panic is in a GObject
@@ -522,14 +960,22 @@ workaround can go once we move past that version.
   back to `gathering` and reach `complete` again. The WHIP server signaller
   (`src/whip_signaller/imp.rs`, around line 681) has the same `.expect` on `sdp_answer`, under
   the same lock, in the `notify::ice-gathering-state` handler it connects in `webrtcbin-ready`
-  (read, not run). WHIP Input (`whipserversrc`) has no guard for it.
+  (read, not run). WHIP Input (`whipserversrc`) is guarded the same way since #1289: its
+  signaller connects the handler in `webrtcbin-ready` and `webrtcsrc` has no `consumer-added`, so
+  the guard is connected from a `deep-element-added` handler on the session's `whipserversrc`,
+  which GStreamer emits for the webrtcbin when `webrtcsrc` adds the session bin, before
+  `webrtcbin-ready` (read in gst-plugins-rs 0.15.4 `webrtcsrc/imp.rs` 2128-2133 and GStreamer
+  1.28.2 `gstbin.c` 1109-1148; not measured on the floor, 1.22).
 - **Tests:** `whep_output_repeated_ice_complete_test::second_ice_gathering_complete_does_not_abort`
-  (a test binary of its own, since the panic aborts the process). WHEP Output works around it:
+  (a test binary of its own, since the panic aborts the process) and
+  `whip_input_repeated_ice_complete_test::second_ice_gathering_complete_does_not_abort` for
+  WHIP Input. WHEP Output works around it:
   it stops the emission on every `complete` after the first, in a handler connected in
   `consumer-added`, before the signaller's own
-  (`backend/src/blocks/builtin/whep/output/ice_complete_guard.rs`).
+  (`backend/src/blocks/builtin/whep/output/ice_complete_guard.rs`); WHIP Input does the same in
+  `backend/src/blocks/builtin/whip/input/ice_complete_guard.rs`.
 - **Upstream:** not searched.
-- **Found in:** #1283.
+- **Found in:** #1283 (WHEP), #1289 (WHIP).
 
 ### `whepserversink` (webrtcsink): a viewer that never connects keeps its session forever
 - **Seen on:** gst-plugin-webrtc 0.15.4, GStreamer 1.28.2 (Linux, Docker), GLib 2.88; leak
@@ -559,7 +1005,260 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** [#1290](https://github.com/Eyevinn/strom/pull/1290)
 
+### `whepserversink` (webrtcsink): the WHEP server does not listen until codec discovery is done
+- **Seen on:** gst-plugin-webrtc 0.15.4 (source read). The delay was measured on Strom's Windows
+  CI runner with GStreamer 1.28; the plugin version in those runs was not recorded.
+- **Symptom:** after the pipeline goes to PLAYING, connections to the signaller's `host-addr`
+  are refused until every input has been through codec discovery. With raw 1920x1080p30 video
+  on a GitHub Windows runner, the test that does this took 6.6 s and 9.3 s in two passing runs,
+  and in eight runs nothing was listening 10 s after the first connect. Pre-encoded H.264 in
+  the same runs was served within the 10 s.
+- **Repro:** not tried with `gst-launch-1.0`; feed `whepserversink` raw 1080p video and connect
+  to its `host-addr` in a loop from the moment the pipeline starts.
+- **Hint:** read in `src/webrtcsink/imp.rs`: `should_start_signaller` requires
+  `codec_discovery_done`, and for raw input `lookup_caps` runs one discovery pipeline, with a
+  real encoder, per codec. That discovery is what takes the time on the runner is a guess from
+  the source and the timing, not traced.
+- **Tests:** `whep_output_profile_filter_test::level_3_1_offer_gets_1080p_video_encoded_by_the_block`
+  waits longer on Windows.
+- **Upstream:** not searched.
+- **Found in:** [#1789](https://github.com/Eyevinn/strom/issues/1789)
+
+### `whepsrc` (webrtcsrc, WHEP signaller): not finalized after NULL and removal
+- **Seen on:** gst-plugin-webrtc 0.15.4, GStreamer 1.28 (Linux CI image). Other platforms and
+  1.22 not checked.
+- **Symptom:** a `whepsrc` that connected to a WHEP server and played for 2 s, then was set to
+  NULL, removed from its pipeline and dropped by the test, is still alive 10 s later: its own
+  ref count is 7 (one held by the report itself), it has no parent, and its inner `webrtcbin`
+  has a ref count of 10. Measured once on CI with no Strom block code in the pipeline. Whether
+  it is ever finalized after more than 10 s is not checked. In Strom's WHEP Input, which
+  rebuilds the session's `whepsrc` on reconnect, every reconnect leaves one such element (and
+  its `webrtcbin`) behind.
+- **Repro:** in Rust, play a bare pipeline `whepsrc whep-endpoint=http://192.0.2.1:8000/whep/x`
+  against a `whepserversink`, link each added pad to a `fakesink`, wait for webrtcbin's
+  `connection-state` to be `connected`, then set the `whepsrc` to NULL, remove it, drop it and
+  watch a `WeakRef` to it. Not tried as a `gst-launch` line.
+- **Hint:** a guess: references held inside the element after NULL, such as the signaller's
+  session objects or async tasks (a pending DELETE), or handlers on its children that capture
+  the parent. The source was not read.
+- **Tests:** `whep_input_reconnect_test::upstream_a_bare_whepsrc_is_not_finalized_after_null_and_removal`
+  passes while upstream leaks the element and fails once upstream finalizes it, so a fix is
+  noticed. `whep_input_reconnects_after_the_server_restarts_twice` requires only that the old
+  session is NULL and out of the pipeline, and `whep_input_failed_attempts_test` measures what
+  failed attempts against a server that is down cost in memory, threads and file descriptors.
+- **Upstream:** not searched.
+- **Found in:** [#1414](https://github.com/Eyevinn/strom/pull/1414), for
+  [#1356](https://github.com/Eyevinn/strom/issues/1356).
+
+### webrtcsink fixes its payloader table at registration, so plugin order decides AV1
+- **Seen on:** gst-plugin-webrtc 0.15.4 and gst-plugin-rtp 0.15.4 linked statically,
+  GStreamer 1.28 (ubuntu:26.04 CI image). Not seen where `rtpav1pay` is already in the
+  registry when the webrtc plugin registers (probably Windows and macOS, UNVERIFIED).
+- **Symptom:** `whepserversink` with AV1 input posts "There is no codec present that can
+  handle the stream's type" on the first caps: "Failed to look up output caps: Unsupported
+  caps: video/x-av1 ...". H.264, H.265 and VP9 work (their payloaders are in
+  gst-plugins-good). Measured, CI run 50491628319.
+- **Repro:** register `gstrswebrtc` before `gstrsrtp` in one process, then run a WHEP output
+  with `video/x-av1` input. Untested as `gst-launch`.
+- **Hint (read in the source, not run):** `utils.rs` `CODECS` is a `LazyLock` that lists
+  payloaders once (`Codec::new` -> `get_payloader_for_codec`, utils.rs:465-475, 587, 1002-1021). The
+  first element registration reaches it, through `ObjectImpl::properties()` (webrtcsink/imp.rs:5061)
+  and the pad template (imp.rs:5851); that this happens inside `gst_element_register` is
+  UNVERIFIED. `rtpav1pay` (gst-plugin-rtp av1/pay/imp.rs:585, rank MARGINAL) is then missing,
+  AV1 has no `encoding_info`, `list_encoders_and_payloaders` (utils.rs:1108) drops it and
+  `lookup_caps` (imp.rs:4532, 4555) bails with "Unsupported caps".
+- **Tests:** `whep_output_starts_and_follows_a_size_change_av1`.
+- **Upstream:** not searched, not reported.
+- **Found in:** #1252, #1514. Strom registers the RTP plugin first
+  (`strom::gst::register_static_plugins`).
+
+### `whipserversrc` (webrtcsrc, WHIP server signaller): stopping it from a tokio worker aborts the process
+- **Seen on:** gst-plugin-webrtc 0.15.4, tokio 1.54.1, GStreamer 1.28 (Linux CI image). Other
+  platforms and 1.22 not checked.
+- **Symptom:** `set_state(Null)` on a pipeline holding a `whipserversrc`, called from a thread
+  that drives a tokio runtime (a `#[tokio::test(flavor = "multi_thread")]` body), panics with
+  "Cannot start a runtime from within a runtime". The panic is raised inside GStreamer's
+  `extern "C"` state-change callback, so it cannot unwind: "panic in a function that cannot
+  unwind", SIGABRT, and the whole test binary stops. Seen once, CI job 156744291449, test
+  `whip_output_flow_reports_no_pipeline_error_while_reconnecting`.
+- **Repro:** untested as `gst-launch` (it needs a tokio caller). In Rust: inside a multi-thread
+  tokio test, play a pipeline `whipserversrc ! fakesink`, then set it to NULL on the test's own
+  thread.
+- **Hint (from the backtrace, source not read further):** the state change reaches
+  `webrtcsrc/imp.rs:2267`, `:1704`, `:1967`, then the WHIP signaller's stop, which calls
+  `Runtime::block_on` on the plugin's runtime at `whip_signaller/imp.rs:1162`. tokio refuses
+  `block_on` on a thread that already runs a runtime.
+- **Tests:** `whip_output_reconnect_test` stops its server and client pipelines on a plain
+  `std::thread`, which is the workaround. Not checked: whether any Strom product path stops a
+  `whipserversrc` from a tokio worker (the WHIP Input block's own shutdown path was not read for
+  this entry).
+- **Upstream:** not searched, not reported.
+- **Found in:** #1593, for #1564.
+
+### `whipserversrc` (webrtcsrc): an offer with no codec it may take is answered as accepted, with no pad
+- **Seen on:** gst-plugin-webrtc 0.15.4, Linux beta build. GStreamer version not recorded.
+- **Symptom:** with `video-codecs=["H264"]`, an offer whose video is only VP8, VP9 or H.265 gets
+  an answer that lists that codec as `recvonly`. The publisher connects and sends (about 245
+  frames measured), no `video_0` pad appears, and after a while the connection goes to
+  "disconnected". Neither side reports an error.
+- **Repro:** untested as `gst-launch`. POST a VP8-only offer to a `whipserversrc` with
+  `video-codecs` set to `H264`.
+- **Hint:** read in `src/webrtcsrc/imp.rs` of the 0.15.4 crate, not traced: only payloads in the
+  configured list are kept, and when none is left it logs "Not using media ... doesn't match our
+  codec restrictions" and leaves the transceiver alone. Since GStreamer 1.26 webrtcbin creates the
+  transceiver from the offer itself, which would explain the accepting answer (guess).
+- **Tests:** none run the upstream behaviour. WHIP Input refuses such an offer before forwarding
+  it (`whip_input_codec_refusal_test`).
+- **Upstream:** not searched, not reported.
+- **Found in:** #1700.
+
+## Data flow
+
+### `matroskamux` writes a block before its cluster's time, and `matroskademux` plays one before zero at zero
+- **Seen on:** GStreamer on the macOS CI runner (Homebrew, version not recorded) and on the
+  Windows CI runner (version not recorded; -2 ms measured, #1863).
+- **Symptom:** audio from just before a video keyframe is written into the cluster the keyframe
+  starts, with a negative relative time (-19 ms measured). That is valid Matroska. A file whose
+  cluster times are moved so that this cluster is at 0, as when a recording is split, then holds
+  a block before zero, which demuxes at 0: it plays late by as much.
+- **Repro:** none with `gst-launch-1.0`; it takes a split that rebases cluster times.
+- **Hint:** `gst_matroska_mux_write_data` starts a cluster at the keyframe's time and writes
+  older buffers of other tracks after it; `matroskademux` sets a time below zero to 0
+  (`matroska-demux.c`, read at 1.22.0 and 1.28.2). Strom moves a file's zero back to the
+  earliest block of its first cluster.
+- **Also:** the block that starts a cluster can be stored 1 ms after the cluster's time (audio at
+  0.556 ms stored at 1 in a cluster at 0, on the Linux CI runner). A guess: block times are
+  rounded to the nearest millisecond and the cluster's is not. A test must allow for it.
+- **Tests:** `live_recorder_test::fragment_sink::an_mkv_file_starts_at_its_earliest_block` and,
+  through `matroskamux` with late audio,
+  `live_recorder_test::file_start_time::mkv_files_with_b_frames_start_at_their_earliest_block`.
+- **Upstream:** not reported.
+- **Found in:** #1836.
+
+### `whipserversrc` (webrtcsrc): a second `webrtcbin` source pad is left unlinked and stops the video
+- **Seen on:** gst-plugin-webrtc 0.15.4 (statically linked) on Strom's Linux CI, GStreamer
+  1.28. The same test has delivered no frames at all on macOS once; that log has not been tied
+  to this.
+- **Symptom:** decoded video from a `whipclientsink` publisher stops for good after 4 to 6
+  frames. Measured: a RED packet (payload type 96, next to H.264 on 97) reaches the session's
+  `rtpptdemux`, `webrtcbin` adds a second source pad `src_1`, nothing links it
+  (`whipserversrc` exposes `video_0` only), and its last flow result is `not-linked`. In the
+  same millisecond `rtpjitterbuffer` stops pushing; about 30 ms later `nicesrc` stops reading
+  and the socket's receive queue fills. ICE and DTLS stay connected and nothing is posted on
+  the bus. Cycles without a RED pad passed.
+- **Repro:** not possible with `gst-launch-1.0`; the test below puts the RED payload type on one
+  H.264 packet of a live session.
+- **Hint:** `rtpptdemux` returns its pad's flow return as it is (`gst_rtp_pt_demux_chain`, read
+  at 1.28.2), and `webrtcsrc`'s `handle_webrtc_src_pad` adds a ghost pad with no target for a
+  pad it has no source pad for ("Unused webrtcbin pad", read at 0.15.4). Guess: the
+  jitterbuffer's task pauses on the `not-linked` (source not read). Not known: how a RED packet
+  gets past `rtpreddec` in the runs that failed, and whether other publishers send one that
+  does.
+- **Tests:** `a_webrtcbin_pad_nobody_exposes_does_not_stop_the_video` in
+  `whip_input_unused_pad_test.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1730](https://github.com/Eyevinn/strom/issues/1730). Workaround: WHIP Input
+  drains a session `webrtcbin` source pad that is still unlinked after `webrtcsrc` has handled
+  it (`blocks/builtin/whip/input/unlinked_pad_drain.rs`). WHEP Input also builds on `webrtcsrc`
+  and has not been checked.
+
+### `GstAggregator` stops on `not-negotiated` without posting to the bus
+- **Seen on:** GStreamer 1.28.8 (macOS, Homebrew).
+- **Symptom:** after a downstream `not-negotiated`, the aggregator pauses its source pad
+  task and posts nothing. No element changes state, so the pipeline reports `PLAYING`
+  while that branch carries nothing. Measured with a `videotestsrc` input: the source
+  posts `Internal data stream error` (not-negotiated) and names itself, so the only
+  error points at the wrong element.
+- **Repro:** not one `gst-launch` line, the caps have to change while running:
+  `videotestsrc is-live=true ! compositor ! capsfilter ! fakesink`, then set the
+  `capsfilter` to `video/x-bayer`.
+- **Hint:** `gstaggregator.c`: on a flow return other than OK or EOS, `gst_aggregator_loop`
+  marks the sink pads flushing and `gst_aggregator_aggregate_func` pauses the task. It
+  pushes EOS for `GST_FLOW_ERROR` only, and posts nothing for `not-negotiated` (read in
+  the 1.29.2.1 development source, not the 1.28.8 build).
+- **Tests:** `aggregator_stall_posts_nothing_itself_and_leaves_pipeline_playing`.
+- **Upstream:** not searched.
+- **Found in:** [#786](https://github.com/Eyevinn/strom/pull/786).
+
+### AAC encoders do not signal their delay, and `avenc_aac` has rank NONE
+- **Seen on:** beta build `c596c417` (Linux, Docker image): sound 33 ms late against the
+  picture after one AAC encode (Strom #1701). Source read on the GStreamer 1.28 branch.
+  For `faac`: GStreamer 1.28.10 and faac 3.0.1 from Homebrew, `macos-26-arm64` CI runner.
+- **Symptom:** an AAC encoder puts priming samples before the audio and gives the first
+  packet the PTS of the first input sample. Without an edit list (MPEG-TS) the decoded sound
+  is late by the delay. `gstavaudenc.c` registers `avenc_aac` with `GST_RANK_NONE`, so
+  choosing an encoder by rank skips it, and without `fdkaacenc` the Audio Encoder block gets
+  `voaacenc`. The blocks that encode raw audio themselves (Live Recorder, MPEG-TS/SRT
+  Output, RTMP Output) create `avenc_aac` by name. Sound into a Live Recorder measured
+  21.0 ms late on macOS (Strom #1759), which fits 1024 samples at 48 kHz; that this is
+  FFmpeg's priming was not read from its source. Homebrew's GStreamer on macOS has `faac`
+  and neither `voaacenc` nor `fdkaacenc` (seen on 1.28.7, Strom #1747), so the block picks
+  `faac` there. `faac` is late by 1024 samples through the block, measured at 44.1 kHz
+  (23.2 ms) and 48 kHz (21.3 ms), each at 64 and 192 kbps (Strom #1747,
+  [job 160252738728](https://github.com/Eyevinn/strom/actions/runs/51834782365/job/160252738728)).
+  Other rates, and `faac` on Linux or Windows, are not measured.
+- **Repro:** `backend/tests/it/audioenc_delay_test.rs`; for `avenc_aac`,
+  `backend/tests/it/aac_delay_outputs_test.rs` and `aac_delay_srt_output_test.rs`.
+- **Hint:** `gstfdkaacenc.c` lists "Signal encoder delay" as not done; `gstvoaacenc.c` does
+  nothing about it. 1600 samples for `voaacenc` matches the 33 ms measured at 48 kHz, and
+  2048 is libfdk-aac's AAC-LC delay (not measured here). That the beta image picked
+  `voaacenc` is inferred from the ranks and the figure, not read from its log. For `faac`,
+  neither `gstfaac.c` nor libfaac was read; that 1024 samples is its priming is a guess.
+- **Tests:** `aac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay`,
+  `beep_stays_with_the_picture_in_the_segment_tams_output_stores` and
+  `beep_stays_with_the_picture_in_the_mp4_the_recorder_writes`; the
+  `raw_audio_in_*_is_not_late_by_the_encoder_delay` tests. For `faac`,
+  `faac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay` prints the figures
+  and, where the block picks `faac`, checks the correction.
+- **Upstream:** not searched.
+- **Found in:** [#1701](https://github.com/Eyevinn/strom/issues/1701). Workaround: the Audio
+  Encoder block and the three outputs shift the encoder's output by the delay with a pad
+  offset (`backend/src/gst/aac_delay.rs`). The Audio Encoder block's own `avenc_aac` path
+  is left as it is.
+
 ## Muxing
+
+### `isofmp4mux` (gst-plugin-isobmff): `add_elst_info` subtracts with overflow on a clipped AAC buffer
+- **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin), with `gstreamer-rs` 0.25.3, on the `Build (macOS)` CI runner (GitHub-hosted, Homebrew GStreamer; 1.28.10 in job 160364382907, not read for the earlier runs). Not seen on `Check (Linux)` (1.28.2 in job 160363333250).
+- **Symptom:** two muxer threads panic with `attempt to subtract with overflow` at `gstreamer-0.25.3/src/format/clock_time.rs:623`, from `add_elst_info` (`src/isobmff/fmp4mux/imp.rs:584`) <- `pop_buffer` (`:1008`) <- `queue_available_buffers` (`:1473`) <- `aggregate` (`:5133`). The aggregator then stops, nothing is recorded, and the Live Recorder cases time out. Measured: three of three PR runs (job 156224460862 and two others) panic the same way.
+
+  **Measured** muxer input, one run per platform on Strom commit c4451bee (macOS job 160364382907, Linux job 160363333250): audio buffer 0 into `isofmp4mux:sink_1` in `mp4_first_file_starts_at_the_earliest_track` (AAC-LC, 44100 Hz, mono).
+
+  | | macOS | Linux |
+  |---|---|---|
+  | PTS = DTS | 0:00:00.000287667 | 0:00:00.000423772 |
+  | duration | 0:00:00.023219954 | 0:00:00.023219954 |
+  | size | 196 | 302 |
+  | flags | `DISCONT` | `DISCONT` |
+  | `AudioClippingMeta` (start, end), `Default` format | 1275069150, 912488033 | none |
+
+  Also measured: audio buffers 1 and 2 carry no clipping meta on either platform; the video buffers logged in the mp4 and mkv cases carry none; on macOS, audio buffer 0 into `matroskamux` carries the same two numbers, and that case passed.
+- **Repro:** untested. Sketch: `audiotestsrc is-live=true ! audioconvert ! audioresample ! avenc_aac ! aacparse ! isofmp4mux` with a video pad, on macOS.
+- **Hint:** guess, from reading `add_elst_info`. The function takes the buffer's `AudioClippingMeta` and, when the meta has an `end` value, computes `duration = buffer.end_pts - end` on `ClockTime`, which panics when `end` is larger than `end_pts`. For a clip in samples that is a duration to remove, not a position, so it looks like a mix-up of a trim length and a timestamp; it would underflow on any buffer whose end PTS is smaller than the clip, such as the first ones of a live stream. The measured `end` on macOS is far larger than any trim of one AAC frame, so the meta itself may be wrong too. A further guess: written as little-endian bytes, the two numbers are `DE 02 00 4C 61 76 63 36`, which looks like the start of an FFmpeg AAC fill element carrying "Lavc6", so the meta may hold payload bytes rather than a real trim. It does: gst-libav attaches it, and only with FFmpeg 9.1, which the macOS runner gets from Homebrew (see "gst-libav `avenc_*`: `AudioClippingMeta` holds bytes of the compressed packet").
+- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the four Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`. `backend/tests/it/vision_mixer_bframe_join_srt_test.rs`, all four cases (skipped on macOS CI; job 157210314302 shows the same panic and no file recorded). `live_recorder_test::file_start_time::mp4_first_file_starts_at_the_earliest_track` is not skipped, and failed on macOS with this panic in job 160364382907.
+- **Upstream:** not searched, not reported.
+- **Found in:** strom#1571, strom#1636. Workaround: Live Recorder removes an impossible trim in front of the muxer (`backend/src/blocks/builtin/live_recorder/clipping.rs`); the cases described under **Tests** as skipped on macOS run on Linux. `mp4_first_file_starts_at_the_earliest_track` and, where they run, the four Live Recorder cases of `recorder_codec_change_test` log the muxer's input (lines starting `#1571`).
+
+### `isofmp4mux` (gst-plugin-isobmff): releasing a request pad mid-stream stops all output
+- **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin); one beta run of the Live Recorder, GStreamer version not read.
+- **Symptom:** after a video request pad is released while the muxer is running, nothing more is written, the other tracks included. No error reaches the bus. Measured once: video 9.70 s and audio 9.73 s in the file of a flow that ran about 14 s longer.
+- **Repro:** untested. Sketch: a live video and audio into `isofmp4mux`, then unlink and `release_request_pad` the video pad after a few fragments.
+- **Hint:** from reading the source, not traced at run time: `release_pad` (`src/isobmff/fmp4mux/imp.rs`) removes the pad but leaves its stream in `state.streams`. That stream has no buffers and its pad never reports EOS, and video streams sort first, so a timeout drain asks for more data for ever.
+- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the refused Live Recorder case reads the file back.
+- **Upstream:** not searched, not reported.
+- **Found in:** strom#931. Workaround: the Live Recorder keeps the pad and ends the track with EOS.
+
+### `multifilesink`: `next-file=max-duration` assumes PTS never steps back
+- **Seen on:** read in the 1.22.0 source; not observed or measured.
+- **Symptom (expected):** a buffer with a PTS below that of the file's first buffer starts a
+  new file at once. A file whose first buffer has no PTS is never split by time.
+- **Repro:** none, untested.
+- **Hint:** `gst/multifile/gstmultifilesink.c`: the `max-duration` case computes
+  `GST_BUFFER_PTS (buffer) - file_pts` unsigned, and sets `file_pts` only when a file opens.
+- **Tests:** none hits it: `mpegtsmux` stamps its output from the DTS of the PCR stream, so
+  B-frames do not step it back (`ts_passthrough_splits_by_time`).
+- **Upstream:** not searched.
+- **Found in:** https://github.com/Eyevinn/strom/issues/1684
 
 ### `splitmuxsink`: a fragment is closed one GOP after its last frame
 - **Seen on:** GStreamer 1.28.2 (Linux, Docker) and 1.28.6 (Homebrew, macOS); the code is
@@ -629,3 +1328,219 @@ workaround can go once we move past that version.
 - **Tests:** `tams_output_test::close_at_boundary::mp4_segments_are_complete_files`.
 - **Upstream:** not searched.
 - **Found in:** TAMS Output segmenter.
+
+### `splitmuxsink`: robust muxing overwrites the muxer's `reserved-max-duration` with `max-size-time`
+- **Seen on:** GStreamer 1.22 and 1.28 (source read, branches `1.22` and `1.28` of gst-plugins-good). Measured: draft PR [#1403](https://github.com/Eyevinn/strom/pull/1403) (fix disabled), Check (Linux) run 49917683760, read the muxer's `reserved-max-duration` back as 2000000000 ns (= `max-size-time`, 2 s) while PLAYING with `use-robust-muxing`. Platform: the Linux CI image (`.github/ci-images/linux.Dockerfile`, `ubuntu:26.04` packages; exact GStreamer version not read from the log here). The Strom test reads the value back while PLAYING.
+- **Symptom:** an `mp4mux` given a long `reserved-max-duration` (Strom sets 12 h) and handed to a `splitmuxsink` with `use-robust-muxing` and `max-size-time` ends up reserving one split. Once the reference (primary video) stream has ended, `splitmuxsink` makes no more split decisions (they are all taken on that stream's GOPs), so audio that goes on arriving fills one file past its header reservation: "Not enough free reserved header space", which fails the Strom flow. Reported on the issue as reproducing 5 of 5 with a 2 s split and a 9 s video stall.
+- **Repro:** untested as `gst-launch`: `splitmuxsink muxer=<mp4mux reserved-max-duration=43200000000000> use-robust-muxing=true max-size-time=2000000000`, one video and one audio pad, EOS on the video pad, audio for more than a few seconds.
+- **Hint:** `update_muxer_properties` in `gstsplitmuxsink.c` (1.28 around `:738-765`, called at `:845` and `:3981`; 1.22 around `:718-745`, `:825`, `:3733`) sets `reserved-max-duration` from the time threshold when robust muxing is on. Guess: the intent is a header sized for one fragment, which is right only while the reference stream keeps cutting files.
+- **Tests:** `backend/tests/it/recorder_stall_test.rs`, module `reserved_header`.
+- **Upstream:** not searched.
+- **Found in:** strom#932. Workaround: the Recorder (`backend/src/blocks/builtin/recorder/reservation.rs`) sets the muxer's reservation to `max-size-time` plus one hour and puts it back from a `notify` handler whenever `splitmuxsink` lowers it. Audio-only stretches past that hour are not handled.
+
+### A bin with `async-handling` can be left short of its target state for good
+- **Seen on:** GStreamer 1.28 in CI (Linux) and 1.28.10 (conda-forge, Linux), `splitmuxsink` with
+  `async-handling=true`.
+- **Symptom:** the pipeline stays `PAUSED` with `PLAYING` pending and never posts EOS, although
+  EOS reached the file sink inside `splitmuxsink`. `splitmuxsink` is `PAUSED` with `PLAYING`
+  pending, and the pipeline posts `ASYNC_DONE` over and over (947622 of them in 30 s). About one
+  run in twenty of a 50-buffer audio-only recording in CI; within 30 recordings when the test is
+  pinned to one busy CPU. Measured.
+- **Repro:** untested, and not `gst-launch`: unlock such a bin in a pipeline still going to
+  `PAUSED` and call `gst_element_sync_state_with_parent` from a streaming thread.
+- **Hint:** measured with `GST_DEBUG=bin:5,GST_STATES:4`: the continuation is scheduled, the
+  pipeline sets the sink to `PAUSED`, then `state continue aborted due to intervening change`.
+  Read in `gstbin.c` (1.28.2): the bin takes the
+  `ASYNC_DONE` of its first preroll and queues `gst_bin_continue_func`, which returns without
+  doing anything if `state_cookie` changed, as it does when the parent asks for `PAUSED` and
+  then `PLAYING`. A later `set_state` finds a state still pending and returns `ASYNC`, so nothing
+  continues it. A parent whose child answers `ASYNC` without having posted `ASYNC_START` commits
+  and retries at once, hence the flood of `ASYNC_DONE`.
+- **Tests:** `recorder_test::activation_during_preroll`.
+- **Upstream:** not searched.
+- **Found in:** strom#1749. Workaround: the Recorder never sets its sink further than the pipeline
+  has asked of its children (`activate_recording_sink` in
+  `backend/src/blocks/builtin/recorder.rs`).
+
+### A pipeline at PLAYING can hold every sink's EOS and not post its own
+- **Seen on:** GStreamer 1.28.10 (conda-forge, Linux), test processes pinned to one busy CPU.
+- **Symptom:** pipeline and `splitmuxsink` are `PLAYING`, `splitmuxsink` has posted EOS to the
+  pipeline, and the pipeline posts none. 4 stalls in about 700 runs of up to 92 short recordings.
+  Measured.
+- **Repro:** none outside the Recorder tests. A loop with no late-joining sink, `splitmuxsink` with
+  and without `async-handling`, did not stall in about 25000 recordings each.
+- **Hint:** a guess. `gst_bin_post_message` posts a `state-changed` first and sets `posted_playing`
+  after, so an older message posted by a second state-continue thread could clear the flag that
+  `bin_do_eos` needs. The flag was not observed.
+- **Tests:** `recorder_test::activation_during_preroll` and `unfed_track` can hit it.
+- **Upstream:** not searched.
+- **Found in:** strom#1749. No workaround.
+
+### `splitmuxsink`: a file sink that cannot open its file pauses the source behind a `tee`
+- **Seen on:** GStreamer 1.28.2 (Strom beta build at `aeaa62dc`).
+- **Symptom:** an `mp4` recording into a folder that does not exist logs "Could not open file" and
+  "Could not start new output sink", and a source feeding the branch through a `tee` pauses a few
+  seconds later without an error of its own.
+- **Repro:** untested as `gst-launch`: `videotestsrc is-live=true ! x264enc ! h264parse !
+  splitmuxsink location=/no/such/folder/f%05d.mp4`.
+- **Hint:** measured in CI: the push into the failed branch returns `FLUSHING` to the recorder's
+  input, which a `tee` hands on to the source. With the input guard containing it, the other leg
+  of the `tee` received 60 buffers in the next 2 s. Also measured: a pipeline holding the failed
+  `splitmuxsink` did not reach `NULL`: the sink stays in `READY` with `PAUSED` pending, and
+  `set_state(NULL)` on the pipeline fails with the other elements still `PLAYING`. Inferred from
+  the bus errors: on the way down the pipeline asks the sink for `PAUSED`, which opens the file
+  again and fails.
+- **Tests:** `recorder_branch_failure_test::an_mp4_recorder_that_cannot_open_its_file_does_not_stop_the_others`
+  reports what the branch did.
+- **Upstream:** not searched.
+- **Found in:** strom#1353. Workaround: the recording guard treats `FLUSHING` as a failure of the
+  branch (`backend/src/blocks/builtin/branch_guard.rs`), and a flow stop locks such a sink and sets it
+  to `NULL` by itself (`set_pipeline_null` in `backend/src/gst/pipeline/lifecycle.rs`). Not yet
+  repeated on a beta build.
+
+### `valve` renegotiates everything upstream on each change of `drop`
+- **Seen on:** read in the 1.28 sources; the step below in Strom's Linux CI.
+- **Symptom:** in a live audio mixer, opening a closed `valve` for the second time sometimes
+  gave a step from silence to near full level on the bus (measured: 0.29 and 0.46 of a 0.5
+  tone). That the event below is the cause of the step is a guess.
+- **Repro:** not tried with `gst-launch-1.0`.
+- **Hint:** `gst_valve_set_property` in `gstvalve.c` pushes `gst_event_new_reconfigure` out of
+  the sink pad whenever `drop` changes, also with `drop-mode=forward-sticky-events`. `tee` and
+  transform elements pass it on; they and the source then renegotiate on the next buffer, and a
+  serialized ALLOCATION query waits behind the data in each `queue` (`gstqueue.c`).
+- **Tests:** `audio_mixer_idle_send_test`, which checks that the event does not go upstream.
+- **Upstream:** not searched.
+- **Found in:** #1977.
+
+## Switching
+
+### `glcolorscale` in passthrough offers only the downstream size, and refuses new input caps
+- **Seen on:** GStreamer 1.28.2, `Check (Linux)`, surfaceless EGL (llvmpipe). Other versions not checked.
+- **Symptom:** `glcolorscale ! capsfilter` with a fixed size, its input already at that size. A CAPS
+  query at the sink pad returns that size only. Behind a `tee`, another branch's source then fails
+  to renegotiate to any other size: `not negotiated` from `gst_base_transform_reconfigure_unlocked`
+  (measured). By reading, new input caps of another size are also refused when the capsfilter has
+  already taken its new size (not run without the workaround).
+- **Repro:** the Strom test below. Not reduced to `gst-launch`.
+- **Hint:** read in the 1.28.2 source. `gst_gl_filter_transform_caps` returns the caps unchanged
+  while `gst_base_transform_is_passthrough`, and `glcolorscale` sets `passthrough_on_same_caps`.
+  `GstBaseTransform` updates passthrough only when it configures new caps, after
+  `find_transform` has used the old value.
+- **Tests:** `strip_switcher_size_change_test` (the control runs and the program-size run).
+- **Upstream:** not searched.
+- **Found in:** strom#1938. Workaround: `gl_bus` in the Strip Switcher answers the query and turns
+  passthrough off before new caps.
+
+### A CAPS query through a `capsfilter` whose caps change meanwhile can come back empty
+- **Seen on:** not measured by itself. GStreamer 1.28.2 source.
+- **Symptom:** (guess) an upstream `GstBaseTransform` that renegotiates while another thread sets
+  the capsfilter's `caps` posts `not negotiated`, although both the old and the new caps would do
+  through the scaler in front of the filter.
+- **Repro:** none.
+- **Hint:** `gst_base_transform_query_caps` asks its peer with a filter and then transforms the
+  answer. A capsfilter reads its `filter_caps` once for each of the two transforms, so a change in
+  between intersects the old size with the new one.
+- **Tests:** `strip_switcher_size_change_test` (the runs with changing inputs on the buses) failed
+  in CI without the workaround; that this race is why is not shown.
+- **Upstream:** not searched.
+- **Found in:** strom#1938. Workaround: queries from the inputs do not reach the capsfilter.
+
+### `input-selector`: a cut deadlocks when an upstream event meets a push held under the reader lock
+- **Seen on:** GStreamer 1.28.9 (Homebrew, macOS, Apple M5). Linux not tried.
+- **Symptom:** `PATCH` of a Strip Switcher's `program`/`preview` and every later read of the
+  block's properties never returned; the flow's video and audio stopped. Measured with two
+  selectors over the same seven inputs, `mpegtsmux` behind the second, about a minute into
+  cuts every 3 s (the first run hung, thread sample taken). The same shape stopped a
+  four-switcher topology on its second cut.
+- **Repro:** not reduced. Untested as `gst-launch`: two `input-selector`s fed from one `tee`,
+  one feeding a `mpegtsmux`, cuts of the second selector while the muxer asks upstream for a
+  keyframe.
+- **Hint:** from the thread sample. `gst_selector_pad_chain` holds the selector's reader lock
+  across its downstream push. A cut makes the next buffer's thread wait for the writer lock
+  (`gst_input_selector_maybe_commit_active_pad`), and the pthread rwlock then holds back new
+  readers. The muxer's aggregate thread was pushing an upstream event (a keyframe request)
+  that reaches `gst_input_selector_event` and wants the reader lock. The push that holds the
+  reader lock sits in the muxer pad, waiting for that same aggregate thread. Guess: any
+  aggregator behind a selector can close this cycle.
+- **Tests:** none for the cycle (it needs a muxer and a cut at the wrong moment). The Strip
+  Switcher builder tests cover the topology that avoids it.
+- **Upstream:** not searched.
+- **Found in:** Strip Switcher with two buses and strip sets. Workaround: a leaky `queue`
+  behind each selector's source pad, so the push under the lock never waits. Built for every
+  selector of the block, with one bus as with two: the cycle was only seen with two buses, but
+  its mechanism (one selector, an aggregator behind it that sends events upstream, and a cut)
+  does not need a second one, and a block with one bus has not been shown safe without it.
+
+### `input-selector` with `sync-streams=true`: an input with no data stalls the other pads' upstream
+- **Seen on:** GStreamer 1.28.9 (Homebrew, macOS, Apple M5).
+- **Symptom:** with the active pad receiving nothing (a paused player), the other pads wait in
+  the chain for the active pad's running time. Their queues stop draining, a serialized query
+  (the allocation query) sent through the input's `tee` waits for such a queue, and the whole
+  upstream chain of that input stalls. Measured: program audio of a Strip Switcher with two
+  buses stopped for good after the first cut to a paused player (0 AAC packets in 8 s).
+- **Repro:** untested as `gst-launch`: audio source, `tee`, `queue`, `input-selector
+  sync-streams=true` with a second pad that never gets data.
+- **Hint:** not read. `gst_queue_handle_sink_query` waits for a serialized query to drain.
+- **Tests:** none.
+- **Upstream:** not searched.
+- **Found in:** Strip Switcher with two buses. Workaround: `sync-streams` off on the
+  selectors of such a block.
+
+## Playback
+
+### `uridecodebin3` started straight to PLAYING can lose its video pad
+- **Seen on:** GStreamer 1.28.10 (conda-forge), Linux, on a loaded machine. About one run in 30
+  of `playback_carries_on_in_time_after_a_file_switch` as it was before #1874, which started
+  the pipeline that way (18 of 512, counted with temporary tracing added to the code; 3 of 116
+  without it).
+- **Symptom:** the pipeline reaches PLAYING and audio starts, but the video pad is never added:
+  none after 4 s, until the source is set up again. No error is posted. The last flow return on
+  the video branch (demuxer, parsebin multiqueue, decodebin3 sink pad) is `flushing`.
+- **Repro:** a Matroska file with raw video and audio, `uridecodebin3` in a pipeline, one
+  `set_state(PLAYING)` from NULL, with all CPU cores busy. Untested as `gst-launch`.
+- **Hint:** guess: the PAUSED-to-PLAYING pass runs while the source is still setting up.
+- **Tests:** none for the upstream behaviour. The Media Player starts to PAUSED, waits for the
+  source and then goes to PLAYING.
+- **Upstream:** not searched.
+- **Found in:** #1874, in a test that started the player's pipeline without going through the
+  player.
+
+### GL window of a `vtdec` context is never released in a process with no main run loop
+- **Seen on:** GStreamer 1.28.6 (Homebrew, macOS). Linux is flat (measured, GStreamer 1.24.2).
+  Windows was not measured.
+- **Symptom:** every file switch that creates a new GL context leaves one `GstGLWindowCocoa`
+  alive, and with it a `GMainContext` whose wakeup is a pipe pair: two FDs per switch. Measured
+  in a test process: 600 back-to-back switches took the open FDs from 16 to 1220. With 500 ms
+  between switches the count stayed at 24, because the previous context is still alive and each
+  new `vtdec` reuses it.
+- **Repro:** `uridecodebin3 ! fakesink`, READY, set the uri, PLAYING, a hundred times in a
+  process that runs no Cocoa run loop: FDs 8 -> 213. With a `CFRunLoop` running on the main
+  thread: 8 -> 11. Measured, no Strom code involved.
+- **Hint:** guess from a `leaks` tracer snapshot (one live `GstGLWindowCocoa` per switch and
+  nothing else of note). On a fast switch the old decoder and its GL context are gone before the
+  new `vtdec` negotiates, so each switch creates a context and a Cocoa window. The window is
+  released through the main dispatch queue, which nothing services in such a process. Strom runs
+  a Cocoa run loop on the main thread in production (`gstreamer::macos_main` headless, winit with
+  the GUI), where the windows are released.
+- **Tests:** `media_player_fd_test` guards FD growth on Linux only. It does not run on macOS,
+  where it would fail for this reason.
+- **Upstream:** not searched.
+- **Found in:** #1044 (Media Player file switches under the storm test of #963). No change in the
+  player. Keeping the internal pipeline's GL context across switches would also save a context,
+  thread and window per fast switch; not done.
+
+### `GstStream` left alive after each file switch (GStreamer 1.24)
+- **Seen on:** GStreamer 1.24.2, Ubuntu 24.04. GStreamer 1.28.6 on macOS showed none. GStreamer
+  1.28 on Linux (CI, run 49981774432): no `GstStream` alive after the stop, 10 calm switches
+  400 ms apart (test `file_switches_leave_no_gststream_alive_after_the_stop`).
+- **Symptom:** the `leaks` tracer shows one `GstStream` per file switch still alive after the
+  flow stopped, each with its caps, tag list and a small buffer. Also on calm switches: 20
+  switches 500 ms apart left 20 streams. A few KB per switch, no FDs. Measured.
+- **Repro:** the Media Player in a flow, `GST_TRACERS=leaks`, switch files, stop the flow, list
+  live objects. Untested as `gst-launch`.
+- **Hint:** the leak seen on 1.24.2 does not reproduce on 1.28 in this test, which points at a
+  GStreamer issue fixed between the two. Which upstream change fixed it is not known.
+- **Tests:** `media_player_stream_leak_test` (own test binary, Linux), asserts no `GstStream` is
+  alive after the stop.
+- **Upstream:** not searched. Not reproduced on 1.28, so nothing to report there.
+- **Found in:** #1044.

@@ -17,28 +17,39 @@ on:
       - 'docs/**'
       - '.github/ISSUE_TEMPLATE/**'
       - 'LICENSE*'
-    # `labeled` is what lets a maintainer ask for a macOS or Windows build on a
-    # pull request (see build-macos). Naming `types` at all replaces the default
-    # set, so the three defaults have to be listed again or pushes to a PR stop
-    # triggering CI.
+    # `labeled` is what lets a maintainer ask for a macOS, Windows or cefsrc
+    # run on a pull request (see build-macos and test-cef). Naming `types` at
+    # all replaces the default set, so the three defaults have to be listed
+    # again or pushes to a PR stop triggering CI.
     types: [opened, synchronize, reopened, labeled]
+  # macOS and Windows builds run here, every night on main, instead of on every
+  # merge (see build-macos and build-windows). 02:00 UTC is outside working hours
+  # in Europe. A scheduled run always uses the default branch.
+  schedule:
+    - cron: '0 2 * * *'
   workflow_dispatch:
     inputs:
       platforms:
-        description: "Which extra platform builds to run on a branch (they run on main and on ci:macos / ci:windows PRs anyway)"
+        description: "Which extra platform builds to run on a branch (they run nightly on main and on ci:macos / ci:windows PRs anyway)"
         type: choice
         default: both
         options: [both, macos, windows, none]
+      cef:
+        description: "Run the cefsrc tests (they run on main, on ci:cef PRs and on PRs touching the gstcefsrc pin anyway)"
+        type: boolean
+        default: true
 
 # One run per ref, and the newest event wins on a pull request: a push or a
 # `ci:` label cancels the run in progress and starts a full one, so a PR never
 # builds macOS/Windows twice at once (a label run used to be left running on
 # the old commit next to the push run). On main a running build is left to
-# finish, and only the newest waiting push is kept: without this a burst of
-# merges stacked up one 45-minute macOS + Windows pair per commit. Any other
-# label gets a group of its own, cancels nothing, and its run skips every job.
+# finish, and only the newest waiting push is kept. A push to main runs the
+# Linux jobs only, the slowest of which are the two Check (Linux) test jobs;
+# macOS and Windows run in the nightly run, which has a group of its own so
+# their long runs never hold a merge's Linux gate back. Any other label gets a
+# group of its own, cancels nothing, and its run skips every job.
 concurrency:
-  group: ci-${{ github.ref }}${{ (github.event.action == 'labeled' && !startsWith(github.event.label.name, 'ci:')) && format('-unrelated-label-{0}', github.run_id) || '' }}
+  group: ci-${{ github.ref }}${{ (github.event.action == 'labeled' && !startsWith(github.event.label.name, 'ci:')) && format('-unrelated-label-{0}', github.run_id) || (github.event_name == 'schedule' && '-nightly' || '') }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -173,7 +184,217 @@ jobs:
             echo "$name=$image" >> "$GITHUB_OUTPUT"
           done
 
-  # Tests on Linux (fmt and clippy run in clippy-linux)
+  # Whether a pull request touches the gstcefsrc build, the strom-full image,
+  # or the cefsrc tests. It runs on a `ci:` label too: that run replaces the
+  # one it cancels (see preflight), and test-cef reads this to decide.
+  cef-changes:
+    name: cefsrc change detection
+    if: >-
+      github.event_name == 'pull_request'
+      && (github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:'))
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      touched: ${{ steps.files.outputs.touched }}
+      image: ${{ steps.files.outputs.image }}
+    steps:
+      - name: List changed files
+        id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
+            --jq '.[].filename' > changed-files.txt
+          if grep -E '^(Dockerfile$|docker/strom-full/|docker/gstcefsrc/|\.github/workflows/build-gstcefsrc\.yml$|backend/tests/cefsrc_test\.rs$|backend/tests/it/stinger_web_test\.rs$|backend/tests/common/stinger\.rs$|backend/src/stinger/|backend/src/state/stinger(\.rs$|/)|backend/src/gst/pipeline/effects/stinger\.rs$|backend/src/blocks/builtin/html_input\.rs$|backend/src/cef_pages\.rs$)' changed-files.txt; then
+            echo "touched=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "touched=false" >> "$GITHUB_OUTPUT"
+          fi
+          if grep -E '^(Dockerfile$|docker/strom-full/)' changed-files.txt; then
+            echo "image=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "image=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Tests against a real cefsrc (gstcefsrc, the element behind HTML sources, DSK
+  # graphics and page stingers). No other job has it, and its tests skip without
+  # it: cefsrc_test and the stinger_web_test module of the it binary.
+  #
+  # Runs on every merge to main, on a pull request carrying the `ci:cef` label
+  # or touching the gstcefsrc pin or the page stinger code, and on demand. It
+  # downloads a ~450 MB plugin tarball and starts Chromium, which most diffs
+  # have no reason to pay for.
+  #
+  # It runs in the image check-linux runs in (see ci-images): ubuntu:26.04 is
+  # what strom-full ships, with GStreamer 1.28. The plugin assets published so
+  # far (gstcefsrc-deps 144.0.21-strom5) were built on ubuntu:questing and load
+  # on 26.04; build-gstcefsrc builds on 26.04 from the next rebuild.
+  test-cef:
+    name: Test (Linux, cefsrc)
+    needs: [preflight, ci-images, cef-changes]
+    if: >-
+      !cancelled()
+      && needs.preflight.result == 'success'
+      && needs.ci-images.result == 'success'
+      && (github.event_name == 'push'
+          || (github.event_name == 'pull_request'
+              && (contains(github.event.pull_request.labels.*.name, 'ci:cef')
+                  || needs.cef-changes.outputs.touched == 'true'))
+          || (github.event_name == 'workflow_dispatch' && inputs.cef))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.ci-images.outputs.linux }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 45
+    env:
+      RUSTC_WRAPPER: ${{ needs.preflight.outputs.cache_ok == 'true' && 'sccache' || '' }}
+      # Line tables keep panic locations; full debuginfo only costs disk here.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      # The one package this job needs that the image lacks: CEF wants a display.
+      - name: Install Xvfb
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb
+
+      - uses: actions/checkout@v6
+
+      - name: Check GStreamer is the baseline
+        run: .github/scripts/check-gst-baseline.sh
+
+      - name: Setup sccache
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: mozilla-actions/sccache-action@v0.0.10
+
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
+
+      # One pin for the image and CI: the ARGs in the Dockerfile's full stage.
+      - name: Read gstcefsrc version
+        id: gstcefsrc
+        run: |
+          VERSION=$(sed -n 's/^ARG GSTCEFSRC_VERSION=//p' Dockerfile)
+          SHA256=$(sed -n 's/^ARG GSTCEFSRC_SHA256_AMD64=//p' Dockerfile)
+          test -n "$VERSION"
+          test -n "$SHA256"
+          {
+            echo "version=$VERSION"
+            echo "sha256=$SHA256"
+            echo "tarball=$RUNNER_TEMP/gstcefsrc-$VERSION-linux-amd64.tar.gz"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cache gstcefsrc tarball
+        uses: actions/cache@v5
+        with:
+          path: ${{ steps.gstcefsrc.outputs.tarball }}
+          key: gstcefsrc-${{ steps.gstcefsrc.outputs.version }}-linux-amd64-${{ steps.gstcefsrc.outputs.sha256 }}
+
+      - name: Install gstcefsrc
+        env:
+          GSTCEFSRC_VERSION: ${{ steps.gstcefsrc.outputs.version }}
+          GSTCEFSRC_SHA256: ${{ steps.gstcefsrc.outputs.sha256 }}
+        run: sh docker/strom-full/install-gstcefsrc.sh "${{ steps.gstcefsrc.outputs.tarball }}"
+
+      - name: Build tests
+        run: cargo test --package strom --test cefsrc_test --test it --no-run
+
+      - name: Run cefsrc tests
+        env:
+          # Same values as the ENV lines in the full stage of the Dockerfile.
+          GST_PLUGIN_PATH: /usr/local/lib/gstreamer-1.0
+          LD_LIBRARY_PATH: /usr/local/lib/cef
+          GST_CEF_SUBPROCESS_PATH: /usr/local/lib/gstreamer-1.0/gstcefsubprocess
+          # Turn a missing cefsrc into a failure — see common::cef_available().
+          STROM_REQUIRE_CEF: 1
+        # Explicit bash turns on pipefail, so the tee cannot hide a test failure.
+        shell: bash
+        run: |
+          gst-inspect-1.0 cefsrc > /dev/null
+          . docker/strom-full/cef-env.sh
+          cef_start_xvfb
+          # Wait for the X socket, so the first test does not race Xvfb.
+          for _ in $(seq 100); do
+            [ -S /tmp/.X11-unix/X99 ] && break
+            sleep 0.1
+          done
+          [ -S /tmp/.X11-unix/X99 ] || { echo "Xvfb did not start within 10 s" >&2; exit 1; }
+          export GST_CEF_CHROME_EXTRA_FLAGS="$CEF_SOFTWARE_FLAGS"
+          cef_setup_cache
+          cef_preload_mallinfo_shim
+          cargo test --package strom --test cefsrc_test -- --nocapture 2>&1 | tee cefsrc-test.log
+          # The GPU test must run here, not skip for want of a GL context.
+          STROM_REQUIRE_GL=1 cargo test --package strom --test it -- stinger_web_test:: --nocapture --test-threads=1 \
+            2>&1 | tee stinger-web-test.log
+          # A filter that matches nothing passes.
+          ! grep -q '^running 0 tests' stinger-web-test.log
+
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cefsrc-test-log
+          path: |
+            cefsrc-test.log
+            stinger-web-test.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Builds the strom-full image when a pull request changes it. The publish
+  # workflow is the only other build, and it runs after merge. Nothing is
+  # pushed. The base is the published eyevinntechnology/strom:latest, not this
+  # pull request's backend: the check is on the layers strom-full adds.
+  build-strom-full:
+    name: Build strom-full image
+    needs: cef-changes
+    if: needs.cef-changes.outputs.image == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # Reads the publish workflow's layer cache but does not write to it.
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: full
+          build-contexts: |
+            runtime=docker-image://eyevinntechnology/strom:latest
+          push: false
+          load: true
+          tags: strom-full:ci
+          platforms: linux/amd64
+          build-args: |
+            TARGETARCH=amd64
+          cache-from: type=gha,scope=docker-full-amd64
+          provenance: false
+          sbom: false
+
+      # Goes through the entrypoint, so this fails if cef-env.sh is missing or
+      # broken, or if the plugin did not install where the ENV lines point.
+      - name: Load cefsrc through the entrypoint
+        run: docker run --rm strom-full:ci gst-inspect-1.0 cefsrc > /dev/null
+
+  # Tests on Linux (fmt and clippy run in clippy-linux), in two parallel jobs
+  # because one after the other they took most of 40 minutes (#1969):
+  #   check-linux              the `it` binary, the longest single target;
+  #   check-linux-own-process  everything else: lib, bins, doctests, every
+  #                            other [[test]] target, strom-types, frontend.
+  # The two benches run only nightly and on demand, in the second job.
+  # A change to one job's setup belongs in the other too.
   check-linux:
     name: Check (Linux)
     # See preflight for the label condition. `github.event.action` is unset
@@ -192,7 +413,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 25
+    timeout-minutes: 60
     env:
       RUSTC_WRAPPER: ${{ needs.preflight.outputs.cache_ok == 'true' && 'sccache' || '' }}
     steps:
@@ -218,11 +439,18 @@ jobs:
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
 
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
+
       # --no-fail-fast: without it cargo stops at the first failing test
-      # binary, and every binary after it alphabetically never runs, so one
-      # flaky or crashing test hides the rest of the suite.
-      - name: Run tests on backend
-        run: cargo test --no-fail-fast --package strom --features efp
+      # binary, so one flaky or crashing test hides the rest.
+      # name-crashed-test.sh names the tests that were running when a test
+      # binary stops without a `test result:` line (#1422); it adds no run time
+      # unless that happens, and keeps cargo's exit status.
+      - name: Run the it tests on backend
+        run: .github/scripts/name-crashed-test.sh cargo test --no-fail-fast --package strom --features efp --test it
         env:
           # Turn a missing-element skip into a failure — see plugins_available().
           STROM_REQUIRE_GST_PLUGINS: 1
@@ -233,8 +461,92 @@ jobs:
           # Skip tests that list "linux" — see common::skip_known_ci_failure().
           STROM_SKIP_KNOWN_CI_FAILURES: 1
 
+  check-linux-own-process:
+    name: Check (Linux, lib and own-process tests)
+    # See preflight for the label condition. `github.event.action` is unset
+    # for push and workflow_dispatch, so it is a no-op there.
+    if: github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:')
+    needs: [preflight, ci-images]
+    # Same setup as check-linux; the reasons are given there.
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.ci-images.outputs.linux }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 60
+    env:
+      RUSTC_WRAPPER: ${{ needs.preflight.outputs.cache_ok == 'true' && 'sccache' || '' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check GStreamer is the baseline
+        run: .github/scripts/check-gst-baseline.sh
+
+      # check-linux's key, restore only: both jobs build the same dependencies,
+      # and rust-cache saves once per key, so check-linux alone saves it.
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-x86_64-ubuntu-26.04
+          cache-on-failure: true
+          save-if: false
+
+      - name: Setup sccache
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: mozilla-actions/sccache-action@v0.0.10
+
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
+
+      # Every backend test target but `it` and the two benches, plus lib, bins
+      # and doctests. Cargo cannot exclude a test target, so the list is read
+      # from `cargo metadata`: a new [[test]] target runs here with no edit.
+      # --doc cannot be combined with other target flags, hence two runs.
+      - name: Run lib, own-process and doc tests on backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The CI image has no jq: each target is one JSON object with "kind"
+          # first and no nested object, so grep can cut them out.
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          targets=$(grep -oE '\{"kind":\[[^]]*\][^{}]*\}' <<<"$metadata")
+          # Every target has one "src_path": fail if the pattern missed any.
+          if [ "$(grep -c . <<<"$targets")" -ne "$(grep -o '"src_path":' <<<"$metadata" | grep -c .)" ]; then
+            echo "::error::could not read every target from cargo metadata"
+            exit 1
+          fi
+          strom=$(grep -E '"src_path":"[^"]*/backend/' <<<"$targets")
+          # A kind of target `cargo test` would run that no flag below selects.
+          missed=$(grep -F '"test":true' <<<"$strom" | grep -vE '^\{"kind":\["(lib|bin|test)"\]' || true)
+          if [ -n "$missed" ]; then
+            echo "::error::no Linux test job runs these targets: $missed"
+            exit 1
+          fi
+          own=$(grep -E '^\{"kind":\["test"\]' <<<"$strom" | sed -E 's/.*"name":"([^"]*)".*/\1/' \
+            | grep -vxE 'it|srt_output_cpu_bench|whep_fanout_bench' || true)
+          if [ -z "$own" ]; then
+            echo "::error::found no own-process test targets in cargo metadata"
+            exit 1
+          fi
+          echo "Own-process test targets:"
+          echo "$own"
+          args=()
+          for name in $own; do args+=(--test "$name"); done
+          status=0
+          .github/scripts/name-crashed-test.sh cargo test --no-fail-fast --package strom --features efp --lib --bins "${args[@]}" || status=$?
+          .github/scripts/name-crashed-test.sh cargo test --no-fail-fast --package strom --features efp --doc || status=$?
+          exit "$status"
+        env:
+          # The three variables of check-linux's test step.
+          STROM_REQUIRE_GST_PLUGINS: 1
+          STROM_REQUIRE_GL: 1
+          STROM_SKIP_KNOWN_CI_FAILURES: 1
+
       - name: Run tests on shared types
-        run: cargo test --package strom-types
+        run: .github/scripts/name-crashed-test.sh cargo test --package strom-types
 
       # The frontend's own tests are plain logic (no wasm, no GL), so this
       # Linux job is the only place they need to run. The wasm job below
@@ -242,7 +554,22 @@ jobs:
       # cfg(test) module is not built for a crate pulled in as a dependency,
       # so without this step frontend test code is neither run nor compiled.
       - name: Run tests on frontend
-        run: cargo test --package strom-frontend
+        run: .github/scripts/name-crashed-test.sh cargo test --package strom-frontend
+
+      # The benches, nightly and on demand only (#1969): together they took
+      # about 3 minutes of every change's run. They assert no CPU figures; they
+      # fail when their setup no longer works, and whep_smoke_encoded when the
+      # WHEP Output encodes input that is already encoded. macOS and Windows
+      # run every target in their own jobs.
+      - name: Run CPU benches
+        if: >-
+          !cancelled()
+          && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        run: .github/scripts/name-crashed-test.sh cargo test --no-fail-fast --package strom --features efp --test srt_output_cpu_bench --test whep_fanout_bench
+        env:
+          STROM_REQUIRE_GST_PLUGINS: 1
+          STROM_REQUIRE_GL: 1
+          STROM_SKIP_KNOWN_CI_FAILURES: 1
 
   # fmt + clippy on Linux, in parallel with check-linux's tests. Clippy only
   # type-checks, so it shares no build output with the test build and gains
@@ -275,6 +602,11 @@ jobs:
       - name: Setup sccache
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
+
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -321,6 +653,11 @@ jobs:
       - name: Setup sccache
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
+
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
 
       - name: Run Clippy on frontend
         run: cargo clippy --package strom-frontend --target wasm32-unknown-unknown --all-features -- -D warnings
@@ -377,6 +714,11 @@ jobs:
       - name: Setup sccache
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
+
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
 
       # The features the shipped Linux binary has (release.yml), so the EFP
       # plugin's static registration runs on 1.22 too.
@@ -448,6 +790,76 @@ jobs:
       - name: Unit tests
         run: node --test backend/static/tests/*.test.js
 
+  # The served WHEP/WHIP pages in a real browser. Static JS above only parses them
+  # and tests pure helpers; this loads the pages unmodified (Playwright answers
+  # every request they make, so there is no Strom server and no GStreamer) and
+  # checks what the listener or the sender gets: audible elements, offers, teardown.
+  # Chromium only (#883). The tests are `backend/static/tests/*.pw.js`, a name the
+  # `*.test.js` glob above does not match. The npm manifest beside them is for
+  # this job alone: nothing under backend/static/tests is embedded or shipped.
+  browser-tests:
+    name: Browser Tests (Chromium)
+    # See preflight. Dependabot's labels are not `ci:` labels, so labelling its
+    # PRs after they open still costs nothing.
+    if: github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:')
+    # Pinned, not ubuntu-latest: that label now resolves to ubuntu-26.04, which
+    # Playwright 1.57 does not support ("does not support chromium on
+    # ubuntu26.04-x64"). 24.04 is what the other jobs here use. Moving to a newer
+    # image means bumping @playwright/test first.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Read-only token: the job only checks out and runs tests.
+    permissions:
+      contents: read
+    # This job does not use sccache (no RUSTC_WRAPPER). Blank the workflow-level
+    # cache keys so no step, including npm install scripts, can read them.
+    env:
+      AWS_ACCESS_KEY_ID: ""
+      AWS_SECRET_ACCESS_KEY: ""
+    defaults:
+      run:
+        working-directory: backend/static/tests
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      # `npm ci` takes @playwright/test at the version pinned in package.json and
+      # package-lock.json; the browser build it downloads follows from that version.
+      - name: Install Playwright
+        run: npm ci --no-audit --no-fund
+
+      - name: Cache Chromium
+        id: browsers
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('backend/static/tests/package-lock.json') }}
+
+      # Download on a miss. --with-deps also installs the system libraries Chromium
+      # needs, which no cache restores: on a hit they are installed alone.
+      - name: Install Chromium
+        if: steps.browsers.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+
+      - name: Install Chromium system libraries
+        if: steps.browsers.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
+
+      - name: Browser tests
+        run: npx playwright test
+
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-test-results
+          path: backend/static/tests/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
   # Linux x86_64 build
   build-linux-x86_64:
     name: Build (Linux x86_64)
@@ -473,6 +885,11 @@ jobs:
       - name: Setup sccache
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
+
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
 
       # Must NOT share a key with check-linux: rust-cache saves only once per
       # key and skips saving on a full-match restore. check-linux finishes
@@ -588,6 +1005,11 @@ jobs:
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
 
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
+
       # save-if main: see check-linux.
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
@@ -672,8 +1094,12 @@ jobs:
   # the workflow and most diffs contain no `target_os = "windows"` code.
   build-windows:
     name: Build (Windows)
+    # Nightly on main, not on every merge: a push to main is gated by the Linux
+    # jobs alone, so a merge does not wait on a 45-minute run and the agents
+    # that build main see a result in about 11 minutes. A pull request that
+    # touches this platform asks for it with the ci:windows label.
     if: >-
-      github.event_name == 'push'
+      github.event_name == 'schedule'
       || (github.event_name == 'pull_request'
           && contains(github.event.pull_request.labels.*.name, 'ci:windows'))
       || (github.event_name == 'workflow_dispatch'
@@ -727,6 +1153,11 @@ jobs:
       - name: Setup sccache
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
+
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
 
       - name: Run Clippy
         run: |
@@ -789,8 +1220,11 @@ jobs:
   # that makes sure it happens at all.
   build-macos:
     name: Build (macOS)
+    # Nightly on main, not on every merge: a push to main is gated by the Linux
+    # jobs alone, so a merge does not wait on a 45-minute run. A pull request
+    # that touches this platform asks for it with the ci:macos label.
     if: >-
-      github.event_name == 'push'
+      github.event_name == 'schedule'
       || (github.event_name == 'pull_request'
           && contains(github.event.pull_request.labels.*.name, 'ci:macos'))
       || (github.event_name == 'workflow_dispatch'
@@ -801,9 +1235,10 @@ jobs:
     # (measured 0.00% Rust hit rate), which means clippy, the test build and the
     # release build each compile the tree from scratch — 27 minutes observed.
     # A fork's pull request has no sccache credentials at all, so it is always
-    # that number. Matches the Windows job, which sits at 45 for the same
-    # reason.
-    timeout-minutes: 45
+    # that number. 45 was not enough either: on 2026-12-27 several runs were
+    # stopped there while the tests were still running. Nor was 60, for the same
+    # reason: three runs were stopped there on 2026-12-29.
+    timeout-minutes: 90
     env:
       RUSTC_WRAPPER: ${{ needs.preflight.outputs.cache_ok == 'true' && 'sccache' || '' }}
     steps:
@@ -841,6 +1276,11 @@ jobs:
       - name: Setup sccache
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
+
+      # Falls back to an uncached build if the server will not start.
+      - name: Check sccache starts
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: ./.github/actions/sccache-guard
 
       - name: Run Clippy
         run: |

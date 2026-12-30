@@ -1,0 +1,270 @@
+# Loop one test binary many times on the Linux CI image and keep what a crash
+# leaves behind: one log per run, the core dump, the test binary and a gdb
+# backtrace (#1365, for the 1-in-50 crash in #1097).
+#
+# Manual: Actions > Loop test > Run workflow. The pull_request trigger below
+# only runs this workflow when the workflow file itself changes, with 3 runs
+# of vision_mixer_input_format_test, to show that the loop, the crash
+# detection and the artifact upload work.
+name: Loop test
+
+on:
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Test to loop: a [[test]] target of backend/Cargo.toml, or a module name of the `it` binary (backend/tests/it)"
+        type: string
+        required: true
+      iterations:
+        description: "How many times to run the test binary"
+        type: string
+        default: "50"
+      gst_debug:
+        description: "GST_DEBUG for every run (a level, or a category list)"
+        type: string
+        default: "2"
+      features:
+        description: "Cargo features of the strom package"
+        type: string
+        default: "efp"
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/loop-test.yml'
+
+# Least privilege: read the repository, pull the CI image from GHCR. No other
+# secret is used and there is no sccache: this is a cold build on purpose, so
+# the numbers do not depend on a cache.
+permissions:
+  contents: read
+  packages: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: 0
+  GSTREAMER_BASELINE: "1.28"
+  # Same as ci.yml: function names and line numbers for the backtrace, small build.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  loop:
+    name: Loop ${{ inputs.test || 'vision_mixer_input_format_test' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    # A pull request run has no inputs; these are its values. A manual run
+    # always has all four (the defaults above fill the optional ones).
+    env:
+      LOOP_TEST: ${{ inputs.test || 'vision_mixer_input_format_test' }}
+      LOOP_ITERATIONS: ${{ inputs.iterations || '3' }}
+      LOOP_GST_DEBUG: ${{ inputs.gst_debug || '2' }}
+      LOOP_FEATURES: ${{ inputs.features || 'efp' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      # The job does not use `container:`. A core dump needs a core_pattern
+      # that writes a file, and that setting belongs to the host kernel: a job
+      # container cannot change it (the runner's default is typically a pipe
+      # into apport, which does not exist in the container), and its default
+      # core ulimit is not ours to choose. So the host step sets the pattern
+      # with sudo and runs the CI image itself with `docker run --ulimit
+      # core=-1` (the fallback #1365 names for exactly this).
+      - name: Check the inputs
+        run: |
+          set -euo pipefail
+          [[ "$LOOP_TEST" =~ ^[A-Za-z0-9_]+$ ]] || { echo "::error::test must be a target or module name, got '$LOOP_TEST'"; exit 1; }
+          [[ "$LOOP_ITERATIONS" =~ ^[0-9]+$ && "$LOOP_ITERATIONS" -ge 1 ]] || { echo "::error::iterations must be a positive number, got '$LOOP_ITERATIONS'"; exit 1; }
+          [[ "$LOOP_FEATURES" =~ ^[A-Za-z0-9_,-]*$ ]] || { echo "::error::features may only hold letters, digits, _ - and commas"; exit 1; }
+          [[ "$LOOP_GST_DEBUG" =~ ^[A-Za-z0-9_,:*+-]*$ ]] || { echo "::error::gst_debug has characters GST_DEBUG does not use"; exit 1; }
+
+      # Same image as Check (Linux): ci.yml names it by a hash of
+      # linux.Dockerfile and rust-toolchain.toml, and its ci-images job builds
+      # and pushes it. This workflow only looks it up. If the tag is missing
+      # (an image change that CI has not built yet), run CI on that branch
+      # first.
+      - name: Find the CI image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          tag=$(cat .github/ci-images/linux.Dockerfile rust-toolchain.toml | sha256sum | cut -c1-16)
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/strom-ci-linux:$tag"
+          if ! docker manifest inspect "$image" >/dev/null 2>&1; then
+            echo "::error::$image does not exist. ci.yml (ci-images job) builds it; run CI on this commit first."
+            exit 1
+          fi
+          echo "CI_IMAGE=$image" >> "$GITHUB_ENV"
+          docker pull --quiet "$image"
+
+      # Core files go to $RUNNER_TEMP/cores, mounted at /cores in the
+      # container. For a file pattern the kernel writes the core in the
+      # crashing process's own mount namespace, so /cores there is that mount.
+      - name: Enable core dumps on the host
+        run: |
+          set -euo pipefail
+          echo "core_pattern before: $(cat /proc/sys/kernel/core_pattern)"
+          mkdir -p "$RUNNER_TEMP/cores" "$RUNNER_TEMP/out"
+          chmod 777 "$RUNNER_TEMP/cores" "$RUNNER_TEMP/out"
+          sudo sysctl -w kernel.core_pattern='/cores/core.%p.%t'
+          echo "core_pattern now:    $(cat /proc/sys/kernel/core_pattern)"
+
+      # The loop. Everything runs inside the container as root; the checkout
+      # is mounted read-write, the build goes to /tmp/target inside the
+      # container, results to /out (= $RUNNER_TEMP/out, uploaded below).
+      #
+      # A failing run must not stop the loop, so there is no `set -e` around
+      # the runs: each exit status is captured by hand. Exit status above 128
+      # is a signal (128 + number: 139 SIGSEGV, 134 SIGABRT, 132 SIGILL, 135
+      # SIGBUS); 124 is the per-run timeout, which sends SIGABRT first so that
+      # a hang leaves a core too. Status 101 is an ordinary test failure.
+      - name: Build the test binary once and loop it
+        env:
+          RUN_TIMEOUT: 900
+        run: |
+          set +e
+          docker run --rm -i \
+            --ulimit core=-1 \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -v "$RUNNER_TEMP/cores:/cores" \
+            -v "$RUNNER_TEMP/out:/out" \
+            -e LOOP_TEST -e LOOP_ITERATIONS -e LOOP_GST_DEBUG -e LOOP_FEATURES \
+            -e RUN_TIMEOUT -e RUST_BACKTRACE -e CARGO_TERM_COLOR -e CARGO_INCREMENTAL \
+            -e CARGO_PROFILE_DEV_DEBUG -e GSTREAMER_BASELINE \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            -e STROM_REQUIRE_GST_PLUGINS=1 \
+            -e STROM_REQUIRE_GL=1 \
+            -e STROM_SKIP_KNOWN_CI_FAILURES=1 \
+            -w /work \
+            "$CI_IMAGE" bash -s <<'INNER'
+          set -u
+          git config --global --add safe.directory '*'
+          ulimit -c unlimited
+          echo "core ulimit in the container: $(ulimit -c)"
+          .github/scripts/check-gst-baseline.sh || echo "::warning::GStreamer baseline check failed"
+          gst-inspect-1.0 --version | head -1
+
+          # gdb is the only extra package. The CI image does not carry it and
+          # a change to the image would change every CI run.
+          apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gdb >/dev/null \
+            || echo "::warning::could not install gdb; no backtraces will be taken"
+
+          # A [[test]] target of backend/Cargo.toml is its own binary. Any other
+          # name is a module of the `it` binary and becomes a name filter.
+          if grep -qx "name = \"$LOOP_TEST\"" backend/Cargo.toml; then
+            test_args=(--test "$LOOP_TEST")
+            run_args=()
+            echo "$LOOP_TEST is a [[test]] target"
+          else
+            test_args=(--test it)
+            run_args=("$LOOP_TEST::")
+            echo "$LOOP_TEST is not a [[test]] target; looping module $LOOP_TEST::* of the it binary"
+          fi
+
+          # Build once. `Executable tests/x.rs (path)` is how cargo names the
+          # binary it built.
+          if ! CARGO_TERM_COLOR=never cargo test --package strom --features "$LOOP_FEATURES" "${test_args[@]}" --no-run 2>/tmp/build.log; then
+            cat /tmp/build.log
+            echo "::error::the test binary did not build"
+            exit 2
+          fi
+          cat /tmp/build.log | tail -5
+          # Strip colour codes as well, in case a cargo config turns colour on.
+          bin=$(sed 's/\x1b\[[0-9;]*m//g' /tmp/build.log | sed -n 's/^ *Executable .* (\(.*\))$/\1/p' | tail -1)
+          case "$bin" in /*) ;; *) bin="/work/$bin" ;; esac
+          if [ -z "$bin" ] || [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+            echo "::error::could not find the built test binary in the cargo output"
+            exit 2
+          fi
+          # Keep a copy that gdb can find for the whole loop.
+          cp "$bin" /tmp/test-binary
+          bin=/tmp/test-binary
+          echo "test binary: $bin"
+
+          # The binary is run from backend/, as cargo test does.
+          cd /work/backend
+          mkdir -p /out/logs /out/crashes
+          : > /out/exit-codes.txt
+          runs=0 ok=0 failed=0 crashed=0 timedout=0
+          crash_list=""
+          for i in $(seq 1 "$LOOP_ITERATIONS"); do
+            n=$(printf '%04d' "$i")
+            rm -f /cores/core.*
+            GST_DEBUG="$LOOP_GST_DEBUG" GST_DEBUG_NO_COLOR=1 GST_DEBUG_FILE="/out/logs/run-$n.gst.log" \
+              timeout -s ABRT --kill-after=30 "$RUN_TIMEOUT" "$bin" "${run_args[@]}" \
+              >"/out/logs/run-$n.log" 2>&1
+            code=$?
+            runs=$((runs + 1))
+            if [ "$code" -eq 0 ]; then
+              kind=ok; ok=$((ok + 1))
+            elif [ "$code" -eq 124 ]; then
+              kind="timeout"; timedout=$((timedout + 1))
+            elif [ "$code" -gt 128 ]; then
+              kind="signal $((code - 128)) ($(kill -l "$((code - 128))" 2>/dev/null))"; crashed=$((crashed + 1))
+            else
+              kind="test failure"; failed=$((failed + 1))
+            fi
+            echo "run $n: exit $code: $kind" | tee -a /out/exit-codes.txt
+
+            # A crash or a hang: keep the core, the binary and a backtrace.
+            if [ "$code" -gt 128 ] || [ "$code" -eq 124 ]; then
+              crash_list="$crash_list $n"
+              mkdir -p "/out/crashes/run-$n"
+              echo "::error::run $n of $LOOP_ITERATIONS ended with exit $code ($kind)"
+              cores=$(ls /cores/core.* 2>/dev/null)
+              if [ -z "$cores" ]; then
+                echo "::warning::run $n left no core file (core_pattern or ulimit did not take effect)"
+                echo "no core file written" > "/out/crashes/run-$n/NO_CORE"
+              fi
+              for core in $cores; do
+                mv "$core" "/out/crashes/run-$n/"
+                core="/out/crashes/run-$n/$(basename "$core")"
+                gdb -batch -ex 'set pagination off' -ex 'thread apply all bt' "$bin" "$core" \
+                  >"$core.backtrace.txt" 2>&1 || echo "::warning::gdb failed for $core"
+                echo "--- backtrace of $core (first lines) ---"
+                head -60 "$core.backtrace.txt"
+              done
+              # One copy of the binary for the whole job is enough, but a crash
+              # directory that stands alone is easier to hand over.
+              [ -f /out/crashes/test-binary ] || cp "$bin" /out/crashes/test-binary
+            fi
+          done
+
+          # Cores are written by root with mode 0600; the runner user uploads them.
+          chmod -R a+rwX /out
+
+          {
+            echo "test:        $LOOP_TEST"
+            echo "features:    $LOOP_FEATURES"
+            echo "GST_DEBUG:   $LOOP_GST_DEBUG"
+            echo "runs:        $runs"
+            echo "passed:      $ok"
+            echo "test failed: $failed (ordinary failures, exit status 101)"
+            echo "signals:     $crashed (exit status above 128)"
+            echo "timeouts:    $timedout (after ${RUN_TIMEOUT}s, ABRT sent)"
+            echo "crashed runs:${crash_list:- none}"
+            echo
+            echo "exit codes per run: /out/exit-codes.txt"
+          } | tee /out/summary.txt
+
+          # Non-zero when any run crashed, hung or failed, so the job is red.
+          [ "$crashed" -eq 0 ] && [ "$timedout" -eq 0 ] && [ "$failed" -eq 0 ]
+          INNER
+          status=$?
+          # Copy the summary to the job page, whatever the status.
+          if [ -f "$RUNNER_TEMP/out/summary.txt" ]; then
+            { echo '### Loop test'; echo '```'; cat "$RUNNER_TEMP/out/summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $status
+
+      # Logs for every run; the crash directories (core, binary, backtrace)
+      # only exist when something crashed. Cores are large; a short
+      # retention keeps the storage quota.
+      - name: Upload logs, summary and crash artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: loop-test-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: warn
+          retention-days: 14

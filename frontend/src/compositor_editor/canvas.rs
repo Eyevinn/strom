@@ -3,6 +3,32 @@ use strom_types::PropertyValue;
 
 use super::*;
 
+/// The whole texture.
+fn full_uv() -> Rect {
+    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+}
+
+/// UV rectangle that crops a texture of aspect `thumb_aspect` (width / height) so it
+/// fills an input box of aspect `input_aspect` without distortion. A non-finite or
+/// non-positive aspect (zero-sized texture or box) gives the full texture.
+fn keep_aspect_uv(thumb_aspect: f32, input_aspect: f32) -> Rect {
+    let valid = |a: f32| a.is_finite() && a > 0.0;
+    if !valid(thumb_aspect) || !valid(input_aspect) {
+        return full_uv();
+    }
+    if input_aspect > thumb_aspect {
+        // Input is wider - crop top/bottom of thumbnail
+        let visible_height = thumb_aspect / input_aspect;
+        let margin = (1.0 - visible_height) / 2.0;
+        Rect::from_min_max(egui::pos2(0.0, margin), egui::pos2(1.0, 1.0 - margin))
+    } else {
+        // Input is taller - crop left/right of thumbnail
+        let visible_width = input_aspect / thumb_aspect;
+        let margin = (1.0 - visible_width) / 2.0;
+        Rect::from_min_max(egui::pos2(margin, 0.0), egui::pos2(1.0 - margin, 1.0))
+    }
+}
+
 impl CompositorEditor {
     /// Show the canvas with input boxes.
     pub(super) fn show_canvas(&mut self, ui: &mut egui::Ui) {
@@ -89,27 +115,18 @@ impl CompositorEditor {
                 let alpha = (input.alpha * opacity_mult).clamp(0.0, 1.0);
                 let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * alpha) as u8);
 
-                // Calculate UV rect based on sizing policy
-                // Thumbnail is 320x180 (16:9), input rect may have different aspect ratio
-                let thumb_aspect = 320.0 / 180.0; // 16:9
+                // Calculate UV rect based on sizing policy. The thumbnail keeps the
+                // source's aspect ratio, so take it from the texture itself.
+                let tex_size = texture.size_vec2();
+                let thumb_aspect = tex_size.x / tex_size.y;
                 let input_aspect = rect.width() / rect.height();
 
                 let uv_rect = if input.sizing_policy == "none" {
                     // Stretch: use full UV (0,0 to 1,1)
-                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+                    full_uv()
                 } else {
                     // keep-aspect-ratio: crop the thumbnail to match input's aspect ratio
-                    if input_aspect > thumb_aspect {
-                        // Input is wider - crop top/bottom of thumbnail
-                        let visible_height = thumb_aspect / input_aspect;
-                        let margin = (1.0 - visible_height) / 2.0;
-                        Rect::from_min_max(egui::pos2(0.0, margin), egui::pos2(1.0, 1.0 - margin))
-                    } else {
-                        // Input is taller - crop left/right of thumbnail
-                        let visible_width = input_aspect / thumb_aspect;
-                        let margin = (1.0 - visible_width) / 2.0;
-                        Rect::from_min_max(egui::pos2(margin, 0.0), egui::pos2(1.0 - margin, 1.0))
-                    }
+                    keep_aspect_uv(thumb_aspect, input_aspect)
                 };
 
                 painter.image(texture.id(), screen_rect, uv_rect, tint);
@@ -806,5 +823,65 @@ impl CompositorEditor {
                 );
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIDE: f32 = 16.0 / 9.0;
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-5
+    }
+
+    fn assert_uv(r: Rect, min: (f32, f32), max: (f32, f32)) {
+        assert!(close(r.min.x, min.0), "min.x: {r:?}");
+        assert!(close(r.min.y, min.1), "min.y: {r:?}");
+        assert!(close(r.max.x, max.0), "max.x: {r:?}");
+        assert!(close(r.max.y, max.1), "max.y: {r:?}");
+    }
+
+    #[test]
+    fn same_aspect_is_full_uv() {
+        assert_uv(keep_aspect_uv(WIDE, WIDE), (0.0, 0.0), (1.0, 1.0));
+    }
+
+    #[test]
+    fn four_by_three_texture_in_wide_input_crops_top_and_bottom() {
+        // 240x180 texture: visible height = (4/3) / (16/9) = 0.75, margin 0.125.
+        let uv = keep_aspect_uv(240.0 / 180.0, WIDE);
+        assert_uv(uv, (0.0, 0.125), (1.0, 0.875));
+    }
+
+    #[test]
+    fn portrait_texture_in_wide_input_crops_top_and_bottom() {
+        // 9:16 texture: visible height = (9/16) / (16/9) = 81/256, margin = 175/512.
+        let margin = (1.0 - 81.0 / 256.0) / 2.0;
+        let uv = keep_aspect_uv(9.0 / 16.0, WIDE);
+        assert_uv(uv, (0.0, margin), (1.0, 1.0 - margin));
+    }
+
+    #[test]
+    fn wide_texture_in_portrait_input_crops_left_and_right() {
+        let margin = (1.0 - 81.0 / 256.0) / 2.0;
+        let uv = keep_aspect_uv(WIDE, 9.0 / 16.0);
+        assert_uv(uv, (margin, 0.0), (1.0 - margin, 1.0));
+    }
+
+    #[test]
+    fn degenerate_sizes_give_full_uv_without_nan() {
+        for (t, i) in [
+            (0.0, WIDE),
+            (WIDE, 0.0),
+            (f32::NAN, WIDE),
+            (WIDE, f32::NAN),
+            (f32::INFINITY, WIDE),
+            (WIDE, f32::INFINITY),
+            (-1.0, WIDE),
+        ] {
+            assert_uv(keep_aspect_uv(t, i), (0.0, 0.0), (1.0, 1.0));
+        }
     }
 }

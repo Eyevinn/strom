@@ -49,6 +49,11 @@ impl<K: Hash + Eq + Copy> Backoff<K> {
         e.attempts
     }
 
+    /// Consecutive failures of `key` so far.
+    pub fn attempts(&self, key: &K) -> u32 {
+        self.entries.get(key).map_or(0, |e| e.attempts)
+    }
+
     /// Forget `key` after a success.
     pub fn succeed(&mut self, key: &K) {
         self.entries.remove(key);

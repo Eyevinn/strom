@@ -93,6 +93,20 @@ pub struct IndexView {
 /// Decodes kept per player in [`PlayerStats`]' log.
 const DECODE_LOG: usize = 16;
 
+/// Most short segments kept per player in [`PlayerStats`].
+const HELD_LOG: usize = 64;
+
+/// Output frames an export held because a segment gave fewer frames than its
+/// timerange.
+#[derive(Debug, Clone)]
+pub struct HeldRecord {
+    /// The segment's start, source time.
+    pub segment: i64,
+    /// The group time of the first held frame.
+    pub at: i64,
+    pub frames: u64,
+}
+
 /// One segment decode, for diagnostics.
 #[derive(Debug, Clone)]
 pub struct DecodeRecord {
@@ -101,15 +115,29 @@ pub struct DecodeRecord {
     pub end_ns: i64,
     /// Wall time of the decode, ms.
     pub ms: u64,
+    /// Frames the decoder gave, before they were placed.
+    pub decoded: usize,
     /// Frames placed on the player's grid.
     pub frames: usize,
     /// Why the segment gave no usable frames.
     pub error: Option<String>,
 }
 
+/// An incoming source: its identity, its media (source time), and whether a
+/// queued clip brought it.
+type Incoming = (SourceIdent, (i64, i64), bool);
+
 /// State and telemetry of one player in the group.
 pub struct PlayerStats {
     pub block_id: String,
+    /// The player has an audio output (`audio` on, real time): it appears in
+    /// the state's `audio_levels`.
+    pub has_audio: AtomicBool,
+    /// Level of the audio pushed (tick thread writes).
+    pub audio_levels: super::super::audio::AudioLevels,
+    /// The labels of the audio tracks the player found in its source, one per
+    /// track (`None` where the source gives none). The length is the count.
+    pub audio_track_labels: Mutex<Vec<Option<String>>>,
     pub config: PlayerConfig,
     /// TAI extent of the player's source, `[start, end)` (source time).
     pub start_tai: AtomicI64,
@@ -165,6 +193,8 @@ pub struct PlayerStats {
     pub(super) decode_ms_max: AtomicU64,
     /// The decoder element and the number of decode workers.
     pub(super) decoder: Mutex<Option<(String, usize)>>,
+    /// The short segments of an export, at most [`HELD_LOG`].
+    held: Mutex<Vec<HeldRecord>>,
     /// The latest decodes, oldest first (diagnostics).
     pub(super) decode_log: Mutex<std::collections::VecDeque<DecodeRecord>>,
     /// No frame rate is known: none in the index, the stream's caps or its
@@ -172,6 +202,9 @@ pub struct PlayerStats {
     pub frame_rate_missing: AtomicBool,
     /// [`TimeDomain`] of the source, as u8.
     time_domain: AtomicU8,
+    /// Duration of the source's newest segment, ns, or [`UNKNOWN`]: the step
+    /// its live edge makes.
+    segment_ns: AtomicI64,
     index_view: Mutex<IndexView>,
     /// The source shown now (the build's, or the last one switched to).
     ident: Mutex<SourceIdent>,
@@ -179,12 +212,35 @@ pub struct PlayerStats {
     offset_ns: AtomicI64,
     /// The source being switched to, without credentials.
     pending_source: Mutex<Option<String>>,
+    /// The source a `cue {source}` or a queued clip is moving the angle to,
+    /// its media (source time), and whether a queued clip brought it: counted
+    /// in the group's range until the player shows that source or gives it
+    /// up, and for a queued clip no longer than the clip plays.
+    incoming: Mutex<Option<Incoming>>,
     /// The player, for a source switch; `None` for a player that cannot
     /// switch (an export, a test).
     control: Mutex<Option<Weak<dyn SourceControl>>>,
 }
 
 impl PlayerStats {
+    /// The player decoded a segment with `count` audio tracks. The labels
+    /// stay as they were for the tracks that were there, and are `None` for
+    /// new ones.
+    pub fn note_audio_tracks(&self, count: usize) {
+        lock(&self.audio_track_labels).resize(count, None);
+    }
+
+    /// The labels of the tracks the source names (see
+    /// [`TrackIds::label`](super::super::track_ids::TrackIds::label)), for
+    /// the tracks found. A track the source names no label for keeps its.
+    pub fn note_audio_labels(&self, ids: &super::super::track_ids::TrackIds) {
+        for (k, slot) in lock(&self.audio_track_labels).iter_mut().enumerate() {
+            if let Some(l) = ids.label(k) {
+                *slot = Some(l.to_string());
+            }
+        }
+    }
+
     pub fn new(block_id: &str) -> Self {
         Self::with_config(block_id, PlayerConfig::default())
     }
@@ -198,9 +254,13 @@ impl PlayerStats {
         let offset_ns = source_offsets::lookup(config.flow_id, &ident).unwrap_or(config.offset_ns);
         Self {
             block_id: block_id.to_string(),
+            has_audio: AtomicBool::new(false),
+            audio_levels: Default::default(),
+            audio_track_labels: Mutex::new(Vec::new()),
             ident: Mutex::new(ident),
             offset_ns: AtomicI64::new(offset_ns),
             pending_source: Mutex::new(None),
+            incoming: Mutex::new(None),
             control: Mutex::new(None),
             config,
             start_tai: AtomicI64::new(UNKNOWN),
@@ -236,9 +296,11 @@ impl PlayerStats {
             decode_ms_total: AtomicU64::new(0),
             decode_ms_max: AtomicU64::new(0),
             decoder: Mutex::new(None),
+            held: Mutex::new(Vec::new()),
             decode_log: Mutex::new(std::collections::VecDeque::new()),
             frame_rate_missing: AtomicBool::new(false),
             time_domain: AtomicU8::new(TimeDomain::Unknown as u8),
+            segment_ns: AtomicI64::new(UNKNOWN),
             index_view: Mutex::new(IndexView::default()),
         }
     }
@@ -270,6 +332,67 @@ impl PlayerStats {
         *lock(&self.pending_source) = source;
     }
 
+    /// A source time range of the source `ident` on the group's axis, with
+    /// that source's trim.
+    pub fn group_extent_of(&self, ident: &SourceIdent, (s, e): (i64, i64)) -> (i64, i64) {
+        let o = source_offsets::lookup(self.config.flow_id, ident).unwrap_or(self.config.offset_ns);
+        (s.saturating_add(o), e.saturating_add(o))
+    }
+
+    /// Set (or forget) the source a switch is moving the angle to, and its
+    /// media.
+    pub fn set_incoming(&self, incoming: Option<(SourceIdent, (i64, i64))>) {
+        *lock(&self.incoming) = incoming.map(|(ident, media)| (ident, media, false));
+    }
+
+    /// The queued clip starting now brings this source and its media.
+    pub fn set_clip_incoming(&self, ident: SourceIdent, media: (i64, i64)) {
+        *lock(&self.incoming) = Some((ident, media, true));
+    }
+
+    /// Forget the media a queued clip brought, unless it is of the source
+    /// shown. `true` when there was some to forget.
+    pub fn drop_unshown_clip(&self) -> bool {
+        let shown = self.source_ident();
+        lock(&self.incoming)
+            .take_if(|(ident, _, clip)| *clip && *ident != shown)
+            .is_some()
+    }
+
+    /// Forget the source the angle is moving to (only if it is `only`, when
+    /// given). Returns the media it had, on the group's axis.
+    pub fn take_incoming(&self, only: Option<&SourceIdent>) -> Option<(i64, i64)> {
+        let (ident, media, _) =
+            lock(&self.incoming).take_if(|(i, ..)| only.is_none_or(|o| o == i))?;
+        Some(self.group_extent_of(&ident, media))
+    }
+
+    /// What the angle adds to the group's range: its extent, and while it
+    /// moves to another source, that source's too.
+    pub fn bounds_extent(&self) -> Option<(i64, i64)> {
+        let own = self.extent();
+        let incoming = lock(&self.incoming).clone();
+        let Some((ident, media, _)) = incoming else {
+            return own;
+        };
+        let (s, e) = self.group_extent_of(&ident, media);
+        Some(own.map_or((s, e), |(os, oe)| (os.min(s), oe.max(e))))
+    }
+
+    /// [`Self::bounds_extent`] without the media a queued clip brought of a
+    /// source the angle does not show.
+    pub fn shown_extent(&self) -> Option<(i64, i64)> {
+        let shown = self.source_ident();
+        let unshown = lock(&self.incoming)
+            .as_ref()
+            .is_some_and(|(ident, _, clip)| *clip && *ident != shown);
+        if unshown {
+            self.extent()
+        } else {
+            self.bounds_extent()
+        }
+    }
+
     /// Who switches this player's source.
     pub fn set_control(&self, control: Weak<dyn SourceControl>) {
         *lock(&self.control) = Some(control);
@@ -283,7 +406,7 @@ impl PlayerStats {
     /// about its source: identity, extent, grid, time domain and index; the
     /// trim is the new source's. The counters stay: they are the player's.
     pub fn adopt_source(&self, from: &PlayerStats, ident: SourceIdent) {
-        *lock(&self.ident) = ident;
+        *lock(&self.ident) = ident.clone();
         self.refresh_offset();
         self.start_tai
             .store(from.start_tai.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -292,6 +415,8 @@ impl PlayerStats {
         *lock(&self.grid) = from.grid();
         self.time_domain
             .store(from.time_domain.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.segment_ns
+            .store(from.segment_ns.load(Ordering::Relaxed), Ordering::Relaxed);
         *lock(&self.index_view) = from.index_view();
         self.frame_rate_missing.store(
             from.frame_rate_missing.load(Ordering::Relaxed),
@@ -299,6 +424,11 @@ impl PlayerStats {
         );
         *lock(&self.gap_now) = None;
         *lock(&self.pending_source) = None;
+        // The extent is the new source's own from here on. Until it is known,
+        // what was read for the command stands in for it.
+        if from.source_extent().is_some() {
+            self.take_incoming(Some(&ident));
+        }
     }
 
     pub fn set_time_domain(&self, d: TimeDomain) {
@@ -362,6 +492,27 @@ impl PlayerStats {
         *lock(&self.decoder) = Some((name.to_string(), workers));
     }
 
+    /// The recent decodes in a line: per segment, the frames decoded and
+    /// those placed (for an error that names what a lane lacks).
+    pub fn describe_decodes(&self) -> String {
+        let log = lock(&self.decode_log);
+        let items: Vec<String> = log
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} decoded {} placed {}{}",
+                    super::tai_string(r.start_ns),
+                    r.decoded,
+                    r.frames,
+                    r.error
+                        .as_ref()
+                        .map_or(String::new(), |e| format!(" ({})", e))
+                )
+            })
+            .collect();
+        items.join(", ")
+    }
+
     /// One segment decoded (or failed to), for the counters and the log.
     pub fn note_decode(&self, rec: DecodeRecord) {
         if rec.error.is_some() {
@@ -410,6 +561,17 @@ impl PlayerStats {
         }
     }
 
+    /// The duration of the source's newest segment.
+    pub fn set_segment_ns(&self, ns: i64) {
+        self.segment_ns.store(ns, Ordering::Relaxed);
+    }
+
+    /// The duration of the source's newest segment, if known.
+    pub fn segment_ns(&self) -> Option<i64> {
+        let v = self.segment_ns.load(Ordering::Relaxed);
+        (v != UNKNOWN && v > 0).then_some(v)
+    }
+
     pub fn set_index_view(&self, v: IndexView) {
         *lock(&self.index_view) = v;
     }
@@ -443,6 +605,26 @@ impl PlayerStats {
                 .wrapping_mul(1_000_003)
                 .wrapping_add(e as u64)
         })
+    }
+
+    /// An output frame at group time `at` was held for the segment starting
+    /// at `segment`.
+    pub fn note_held(&self, segment: i64, at: i64) {
+        let mut held = lock(&self.held);
+        if let Some(h) = held.iter_mut().find(|h| h.segment == segment) {
+            h.frames += 1;
+        } else if held.len() < HELD_LOG {
+            held.push(HeldRecord {
+                segment,
+                at,
+                frames: 1,
+            });
+        }
+    }
+
+    /// The short segments of the export, in the order met.
+    pub fn held_frames(&self) -> Vec<HeldRecord> {
+        lock(&self.held).clone()
     }
 
     pub fn set_gap(&self, gap: Option<(i64, i64)>) {

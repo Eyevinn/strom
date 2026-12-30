@@ -53,7 +53,7 @@ pub enum AppMessage {
     RefreshNeeded,
 
     /// System information loaded from backend
-    SystemInfoLoaded(crate::api::SystemInfo),
+    SystemInfoLoaded(Box<crate::api::SystemInfo>),
 
     /// The outcome of one attempt to load the server capabilities
     Capabilities(crate::capabilities::CapabilitiesUpdate),

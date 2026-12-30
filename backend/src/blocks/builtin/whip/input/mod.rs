@@ -8,12 +8,16 @@
 //! - `slots`: the per-slot output chains, built with the block.
 //! - `session`: the per-session `whipserversrc` pipeline.
 //! - `bridge`: carries a session's samples into its slot.
+//! - `ice_complete_guard`: keeps a repeated ICE `complete` from aborting Strom.
+//! - `unlinked_pad_drain`: keeps a webrtcbin pad nobody links from stopping the media.
 //! - `watchdog`: reaps a session that stops producing usable media.
 
 mod bridge;
 pub(crate) mod definition;
+mod ice_complete_guard;
 mod session;
 mod slots;
+mod unlinked_pad_drain;
 mod watchdog;
 
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};

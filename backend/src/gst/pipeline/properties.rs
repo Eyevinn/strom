@@ -94,7 +94,10 @@ impl PipelineManager {
     ) -> Result<(), PipelineError> {
         debug!(
             "Setting property: {}.{} = {:?} (ramp_ms={:?})",
-            element_id, prop_name, prop_value, ramp_ms
+            element_id,
+            prop_name,
+            crate::redact::value(prop_name, prop_value),
+            ramp_ms
         );
 
         // Audio volume element: route through the ramp manager to avoid
@@ -113,17 +116,29 @@ impl PipelineManager {
                     _ => None,
                 };
                 if let Some(target) = target {
-                    if self.volume_ramps.apply_volume_ramp(
-                        element,
-                        element_id,
-                        target,
-                        ramp_ms.unwrap_or(DEFAULT_VOLUME_RAMP_MS),
-                    ) {
+                    let ramp_ms = ramp_ms.unwrap_or(DEFAULT_VOLUME_RAMP_MS);
+                    let gate = self.send_gate(element_id);
+                    // Open before the ramp is laid out, so none of it is lost.
+                    if let Some(gate) = gate.filter(|_| target > 0.0) {
+                        self.volume_ramps.set_send_gate(gate, element_id, true);
+                    }
+                    if self
+                        .volume_ramps
+                        .apply_volume_ramp(element, element_id, target, ramp_ms)
+                    {
+                        if let Some(gate) = gate.filter(|_| target <= 0.0) {
+                            self.volume_ramps
+                                .close_send_gate_after_ramp(element, gate, element_id, ramp_ms);
+                        }
                         return Ok(());
                     }
                 }
             } else if prop_name == "mute" {
                 if let PropertyValue::Bool(v) = prop_value {
+                    // Unmuting restores a volume, so the gate must let it by.
+                    if let Some(gate) = self.send_gate(element_id).filter(|_| !*v) {
+                        self.volume_ramps.set_send_gate(gate, element_id, true);
+                    }
                     if self.volume_ramps.apply_mute(
                         element,
                         element_id,
@@ -167,7 +182,22 @@ impl PipelineManager {
             }
         })?;
 
+        // A send volume written without a ramp takes its gate with it.
+        if prop_name == "volume" {
+            if let Some(gate) = self.send_gate(element_id) {
+                let open = element.property::<f64>("volume") > 0.0;
+                self.volume_ramps.set_send_gate(gate, element_id, open);
+            }
+        }
+
         Ok(())
+    }
+
+    /// The gate of the send branch whose `volume` element is `element_id`, if
+    /// that is a send of an audio mixer.
+    fn send_gate(&self, element_id: &str) -> Option<&gst::Element> {
+        self.elements
+            .get(&crate::blocks::builtin::mixer::send_gate_id(element_id))
     }
 
     /// Update a property on a live element in the pipeline.
@@ -185,7 +215,10 @@ impl PipelineManager {
     ) -> Result<(), PipelineError> {
         debug!(
             "Updating property {}.{} to {:?} on running pipeline (ramp_ms={:?})",
-            element_id, property_name, value, ramp_ms
+            element_id,
+            property_name,
+            crate::redact::value(property_name, value),
+            ramp_ms
         );
 
         // Get element reference
@@ -209,6 +242,18 @@ impl PipelineManager {
         ) {
             let _ = self.pipeline.recalculate_latency();
             return Ok(());
+        }
+
+        // Strip Switcher: `program` is an input number, and the selector takes
+        // a pad.
+        if let Some(result) =
+            crate::blocks::builtin::strip_switcher::set_program(element, property_name, value)
+        {
+            return result.map_err(|reason| PipelineError::InvalidProperty {
+                element: element_id.to_string(),
+                property: property_name.to_string(),
+                reason,
+            });
         }
 
         // HTML Input: cefsrc loads a new URL into a running browser, but does
@@ -275,9 +320,21 @@ impl PipelineManager {
             }
         }
 
+        // Audio mixer: a routing change also moves the channel in or out of
+        // the N-1 returns, over the same ramp.
+        if property_name == "volume" {
+            self.return_taps
+                .follow(&self.elements, element_id, value, |tap, tap_id, volume| {
+                    let volume = PropertyValue::Float(volume);
+                    self.set_property(tap, tap_id, "volume", &volume, ramp_ms)
+                })?;
+        }
+
         info!(
             "Successfully updated element property {}.{} to {:?}",
-            element_id, property_name, value
+            element_id,
+            property_name,
+            crate::redact::value(property_name, value)
         );
 
         Ok(())
@@ -302,6 +359,11 @@ impl PipelineManager {
             element_id,
             property_name,
         ) {
+            return Ok(v);
+        }
+
+        if let Some(v) = crate::blocks::builtin::strip_switcher::program_of(element, property_name)
+        {
             return Ok(v);
         }
 
@@ -378,7 +440,10 @@ impl PipelineManager {
     ) -> Result<(), PipelineError> {
         debug!(
             "Updating pad property {}:{}:{} to {:?}",
-            element_id, pad_name, property_name, value
+            element_id,
+            pad_name,
+            property_name,
+            crate::redact::value(property_name, value)
         );
 
         // Get element reference
@@ -410,7 +475,10 @@ impl PipelineManager {
 
         info!(
             "Successfully updated pad property {}:{}:{} to {:?}",
-            element_id, pad_name, property_name, value
+            element_id,
+            pad_name,
+            property_name,
+            crate::redact::value(property_name, value)
         );
 
         Ok(())
@@ -511,7 +579,10 @@ impl PipelineManager {
     ) -> Result<(), PipelineError> {
         debug!(
             "Setting pad property: {}:{}:{} = {:?}",
-            element_id, pad_name, prop_name, prop_value
+            element_id,
+            pad_name,
+            prop_name,
+            crate::redact::value(prop_name, prop_value)
         );
 
         // Some pad properties are version- or backend-specific. The clearest
@@ -1328,5 +1399,100 @@ mod tests {
         let pspec = volume.find_property("volume").unwrap();
         let value = checked_property_value(&pspec, &PropertyValue::Int(1)).expect("1 is a volume");
         assert_eq!(value.get::<f64>().expect("not a gdouble"), 1.0);
+    }
+
+    /// A pad with a string `passphrase`, which the pads of the elements CI
+    /// installs for these tests do not offer for a live write.
+    mod secret_pad {
+        use gstreamer as gst;
+        use gstreamer::glib;
+        use gstreamer::prelude::*;
+        use gstreamer::subclass::prelude::*;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        pub struct Imp {
+            passphrase: Mutex<Option<String>>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for Imp {
+            const NAME: &'static str = "StromRedactSecretPad";
+            type Type = SecretPad;
+            type ParentType = gst::Pad;
+        }
+
+        impl ObjectImpl for Imp {
+            fn properties() -> &'static [glib::ParamSpec] {
+                static PROPS: std::sync::OnceLock<Vec<glib::ParamSpec>> =
+                    std::sync::OnceLock::new();
+                PROPS.get_or_init(|| vec![glib::ParamSpecString::builder("passphrase").build()])
+            }
+            fn set_property(&self, _id: usize, value: &glib::Value, _pspec: &glib::ParamSpec) {
+                *self.passphrase.lock().unwrap() = value.get().unwrap();
+            }
+            fn property(&self, _id: usize, _pspec: &glib::ParamSpec) -> glib::Value {
+                self.passphrase.lock().unwrap().to_value()
+            }
+        }
+
+        impl GstObjectImpl for Imp {}
+        impl PadImpl for Imp {}
+
+        glib::wrapper! {
+            pub struct SecretPad(ObjectSubclass<Imp>) @extends gst::Pad, gst::Object;
+        }
+    }
+
+    // `PipelineManager::new` needs the multi-threaded runtime. The write is
+    // synchronous, so it logs on this thread, where the lines are captured.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_live_pad_property_write_is_logged_without_the_secret() {
+        gst::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = PipelineManager::new(
+            &strom_types::Flow::new("pad"),
+            crate::events::EventBroadcaster::default(),
+            &crate::blocks::BlockRegistry::new(dir.path().join("blocks.json")),
+            vec![],
+            "all".to_string(),
+            None,
+            dir.path().to_path_buf(),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
+        )
+        .expect("pipeline");
+        let pad = glib::Object::builder::<secret_pad::SecretPad>()
+            .property("name", "in")
+            .property("direction", gst::PadDirection::Sink)
+            .build();
+        let bin = gst::Bin::new();
+        bin.add_pad(&pad).expect("add pad");
+        manager.elements.insert("secret".to_string(), bin.upcast());
+        let (logs, _guard) = crate::redact::test_logs::capture();
+
+        manager
+            .update_pad_property(
+                "secret",
+                "in",
+                "passphrase",
+                &PropertyValue::String("hunter2-live".to_string()),
+            )
+            .expect("set passphrase");
+
+        // The write reached the pad, so the success line is one of a real write.
+        assert_eq!(
+            pad.property::<Option<String>>("passphrase").as_deref(),
+            Some("hunter2-live")
+        );
+        let logs = logs.text();
+        for line in [
+            "Updating pad property secret:in:passphrase",
+            "Setting pad property: secret:in:passphrase",
+            "Successfully updated pad property secret:in:passphrase",
+        ] {
+            assert!(logs.contains(line), "no '{line}' line in:\n{logs}");
+        }
+        crate::redact::test_logs::assert_no_secret(&logs);
     }
 }

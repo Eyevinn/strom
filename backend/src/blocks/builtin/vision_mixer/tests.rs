@@ -85,10 +85,11 @@ fn test_parse_input_labels_custom() {
 }
 
 const ASPECT_16_9: f64 = 16.0 / 9.0;
+const STANDARD: layout::MultiviewLayout = layout::MultiviewLayout::Standard;
 
 #[test]
 fn test_layout_compute_basic() {
-    let l = layout::compute_layout(1920, 1080, 4, 0, ASPECT_16_9, false);
+    let l = layout::compute_layout(1920, 1080, 4, 0, ASPECT_16_9, false, STANDARD);
     assert_eq!(l.num_inputs, 4);
     assert_eq!(l.thumbnail_rects.len(), 4);
     assert_eq!(l.label_positions.len(), 4);
@@ -114,8 +115,8 @@ fn test_layout_compute_basic() {
 
 #[test]
 fn test_layout_swap_pvw_pgm() {
-    let normal = layout::compute_layout(1920, 1080, 4, 0, ASPECT_16_9, false);
-    let swapped = layout::compute_layout(1920, 1080, 4, 0, ASPECT_16_9, true);
+    let normal = layout::compute_layout(1920, 1080, 4, 0, ASPECT_16_9, false, STANDARD);
+    let swapped = layout::compute_layout(1920, 1080, 4, 0, ASPECT_16_9, true, STANDARD);
     // Swap mirrors the two big rects: PGM is now on the left, PVW on the right.
     assert!(swapped.pgm_rect.x < swapped.pvw_rect.x);
     // The geometry is exactly mirrored — swapped PVW sits where PGM was.
@@ -129,7 +130,7 @@ fn test_layout_swap_pvw_pgm() {
 fn test_layout_compute_10_inputs() {
     // 10 slots → (5, 2) grid (cell aspect ≈ 1.43, zero empty cells beats
     // any alternative on the combined aspect+empty cost).
-    let l = layout::compute_layout(1920, 1080, 10, 0, ASPECT_16_9, false);
+    let l = layout::compute_layout(1920, 1080, 10, 0, ASPECT_16_9, false, STANDARD);
     assert_eq!(l.thumbnail_rects.len(), 10);
     // First 5 in row 1, next 5 in row 2
     let row1_y = l.thumbnail_rects[0].y;
@@ -150,7 +151,7 @@ fn test_layout_compute_with_pip_tile() {
     // 4 inputs + 1 PiP tile = 5 slots → (3, 2) grid: 3 in row 1, 2 in row 2.
     // PiP is slot 4 → row 1 (second row), col 1. Last input is slot 3 →
     // row 1, col 0. Same row, PiP to the right of last input.
-    let l = layout::compute_layout(1920, 1080, 4, 1, ASPECT_16_9, false);
+    let l = layout::compute_layout(1920, 1080, 4, 1, ASPECT_16_9, false, STANDARD);
     assert_eq!(l.num_inputs, 4);
     assert_eq!(l.num_pips, 1);
     assert_eq!(l.thumbnail_rects.len(), 4);
@@ -185,7 +186,7 @@ fn test_layout_compute_with_pip_tile() {
 
 #[test]
 fn test_pip_overlay_rects_tile_within_bg() {
-    let l = layout::compute_layout(1920, 1080, 4, 1, ASPECT_16_9, false);
+    let l = layout::compute_layout(1920, 1080, 4, 1, ASPECT_16_9, false, STANDARD);
     let (bx, by, bw, bh) = layout::pip_bg_pad_position(&l, 0);
 
     // Two overlays → side-by-side aspect-preserving cells within the PiP tile.
@@ -314,7 +315,7 @@ fn overlay_registries_round_trip() {
     let block_id = "test-vm-overlay-cleanup-block-id";
     let other_block_id = "test-vm-overlay-cleanup-other-flow-block-id";
 
-    let lo = layout::compute_layout(1280, 720, 4, 0, ASPECT_16_9, false);
+    let lo = layout::compute_layout(1280, 720, 4, 0, ASPECT_16_9, false, STANDARD);
     let state = Arc::new(VisionMixerOverlayState::new(
         4,
         0,
@@ -399,7 +400,7 @@ fn shutdown_overlay_timers_joins_running_timer() {
     let flow_id = strom_types::FlowId::new_v4();
     let block_id = "test-vm-overlay-timer-shutdown-block-id";
 
-    let lo = layout::compute_layout(1280, 720, 4, 0, ASPECT_16_9, false);
+    let lo = layout::compute_layout(1280, 720, 4, 0, ASPECT_16_9, false, STANDARD);
     let state = Arc::new(VisionMixerOverlayState::new(
         4,
         0,
@@ -508,7 +509,7 @@ fn overlay_timer_exits_when_its_appsrc_is_orphaned() {
     let flow_id = strom_types::FlowId::new_v4();
     let block_id = "test-vm-overlay-timer-orphan-block-id";
 
-    let lo = layout::compute_layout(1280, 720, 4, 0, ASPECT_16_9, false);
+    let lo = layout::compute_layout(1280, 720, 4, 0, ASPECT_16_9, false, STANDARD);
     let state = Arc::new(VisionMixerOverlayState::new(
         4,
         0,
@@ -829,7 +830,7 @@ fn audio_meter_does_not_hold_the_upstream_thread_in_preroll() {
 
 /// Overlay state with four inputs labelled A-D, for the live label tests.
 fn four_input_overlay_state() -> std::sync::Arc<super::overlay::VisionMixerOverlayState> {
-    let lo = layout::compute_layout(1280, 720, 4, 0, ASPECT_16_9, false);
+    let lo = layout::compute_layout(1280, 720, 4, 0, ASPECT_16_9, false, STANDARD);
     std::sync::Arc::new(super::overlay::VisionMixerOverlayState::new(
         4,
         0,
@@ -1095,7 +1096,7 @@ fn input_media_age_tracks_buffer_arrival() {
     use super::layout;
     use super::overlay::VisionMixerOverlayState;
 
-    let lo = layout::compute_layout(1280, 720, 3, 0, ASPECT_16_9, false);
+    let lo = layout::compute_layout(1280, 720, 3, 0, ASPECT_16_9, false, STANDARD);
     let state = VisionMixerOverlayState::new(
         3,
         0,
@@ -1159,7 +1160,7 @@ fn activity_probes_stamp_buffers_from_a_running_compositor() {
 
     gst::init().unwrap();
 
-    let lo = layout::compute_layout(1280, 720, 2, 0, ASPECT_16_9, false);
+    let lo = layout::compute_layout(1280, 720, 2, 0, ASPECT_16_9, false, STANDARD);
     let state = Arc::new(VisionMixerOverlayState::new(
         2,
         0,

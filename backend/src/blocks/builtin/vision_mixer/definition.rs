@@ -169,7 +169,7 @@ fn vision_mixer_definition() -> BlockDefinition {
         ExposedProperty {
             name: "min_upstream_latency".to_string(),
             label: "Min Upstream Latency (ms)".to_string(),
-            description: "Minimum upstream latency in milliseconds".to_string(),
+            description: "Latency in milliseconds reserved for inputs that join after the flow starts, for example 700 for SRT latency 500 with a software decoder".to_string(),
             property_type: PropertyType::UInt,
             default_value: Some(PropertyValue::UInt(
                 strom_types::vision_mixer::DEFAULT_MIN_UPSTREAM_LATENCY_MS,
@@ -266,6 +266,36 @@ fn vision_mixer_definition() -> BlockDefinition {
             mapping: PropertyMapping {
                 element_id: "_block".to_string(),
                 property_name: "swap_pvw_pgm".to_string(),
+                transform: None,
+            },
+            live: false,
+            persist: None,
+            visible_when: None,
+        },
+        // Size of the thumbnail tiles in the multiview layout
+        ExposedProperty {
+            name: MULTIVIEW_LAYOUT_PROPERTY.to_string(),
+            label: "Multiview Layout".to_string(),
+            description: "Fill enlarges the multiview tiles to use the area below PVW and PGM."
+                .to_string(),
+            property_type: PropertyType::Enum {
+                values: vec![
+                    EnumValue {
+                        value: MULTIVIEW_LAYOUT_STANDARD.to_string(),
+                        label: Some("Standard".to_string()),
+                        visible_when: None,
+                    },
+                    EnumValue {
+                        value: MULTIVIEW_LAYOUT_FILL.to_string(),
+                        label: Some("Fill (larger tiles)".to_string()),
+                        visible_when: None,
+                    },
+                ],
+            },
+            default_value: Some(PropertyValue::String(MULTIVIEW_LAYOUT_STANDARD.to_string())),
+            mapping: PropertyMapping {
+                element_id: "_block".to_string(),
+                property_name: MULTIVIEW_LAYOUT_PROPERTY.to_string(),
                 transform: None,
             },
             live: false,
@@ -486,7 +516,7 @@ fn vision_mixer_definition() -> BlockDefinition {
                             format!("video_in_{}", i),
                             format!("V{}", i),
                             MediaType::Video,
-                            format!("queue_{}", i),
+                            format!("guard_{}", i),
                             "sink".to_string(),
                         )
                     })

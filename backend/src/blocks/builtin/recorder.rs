@@ -13,8 +13,8 @@
 //!
 //! Pipeline structure:
 //! ```text
-//! video_in (identity) --[pad probe]--> [parser] --> splitmuxsink:video_0
-//! audio_in_N (identity) --[pad probe]--> [parser chain] --> splitmuxsink:audio_0..N
+//! video_in (branch guard) --[pad probe]--> [parser] --> splitmuxsink:video_0
+//! audio_in_N (branch guard) --[pad probe]--> [parser chain] --> splitmuxsink:audio_0..N
 //! ```
 //!
 //! splitmuxsink stalls forever on a pad that is never fed, so sink pads are requested at
@@ -32,8 +32,11 @@
 //!
 //! Output files are written to: {media_path}/{output_dir}/{filename_prefix}_%05d.{ext}
 
+use super::branch_guard::branch_guard_input;
 use super::inputs::input_is_connected;
-use super::refusal::{audio_refusal, refuse_input, video_refusal};
+use super::refusal::{
+    accept_any_caps, audio_refusal, refuse_input, refuse_video_codec_change, video_refusal,
+};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use chrono;
 use gst::glib::prelude::ToValue;
@@ -41,13 +44,15 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use strom_types::{
     block::{EnumValue, *},
     PropertyValue, *,
 };
 use tracing::{debug, error, info, warn};
+
+mod reservation;
 
 pub struct RecorderBuilder;
 
@@ -59,6 +64,7 @@ const DEFAULT_CONTAINER: &str = "mp4";
 const DEFAULT_MAX_SIZE_TIME_SECS: u64 = 0; // 0 = unlimited
 const DEFAULT_MAX_SIZE_BYTES: u64 = 0; // 0 = unlimited
 const DEFAULT_MAX_DURATION_MINS: u64 = 0; // 0 = disabled
+const DEFAULT_COMPACT_MP4: bool = false;
 const DEFAULT_NUM_VIDEO_TRACKS: usize = 1;
 const DEFAULT_NUM_AUDIO_TRACKS: usize = 1;
 
@@ -72,19 +78,78 @@ pub const SPLITMUXSINK_SUFFIX: &str = "splitmuxsink";
 /// PLAYING — and a flow where only some inputs are live has recorders in
 /// exactly that position. Locked, the sink sits in NULL and writes no file
 /// until `activate_recording_sink` brings it in on a track's first caps.
+///
+/// Lock only. The sink is a `splitmuxsink` or, for `ts_passthrough`, a
+/// `multifilesink`, and only the first is a `GstBin`: see
+/// `absorb_recording_sink_async_start` for the second half.
 fn prepare_idle_recording_sink(sink: &gst::Element) {
     sink.set_locked_state(true);
 }
 
+/// Let the `splitmuxsink` bin absorb its own async state change.
+///
+/// Unlocked in a running pipeline, the sink still has to preroll, and its
+/// ASYNC_START would otherwise reach the pipeline and flip a PLAYING flow to
+/// PAUSED (and broadcast `FlowStateChanged`) until the first buffers land. With
+/// `async-handling` the bin absorbs it, as the late-joining decodebins of the WHIP
+/// and TS inputs do. It does not hide a preroll failure: an ERROR still reaches
+/// the pipeline bus.
+///
+/// `async-handling` is a `GstBin` property; setting it on a non-bin element panics.
+/// The `ts_passthrough` `multifilesink` is a `GstBaseSink`, has no such property,
+/// and keeps its previous behaviour (locked only).
+fn absorb_recording_sink_async_start(splitmuxsink: &gst::Element) {
+    debug_assert!(splitmuxsink.is::<gst::Bin>());
+    splitmuxsink.set_property("async-handling", true);
+}
+
 /// Bring the recording sink into the running pipeline, from the caps probe of a
 /// track that is about to be linked to it. Idempotent across tracks.
+///
+/// Not `sync_state_with_parent`: the probe runs on a streaming thread, often
+/// while the pipeline is still on its way to PAUSED, and that call takes the sink
+/// straight to PLAYING. The pipeline then asks the sink for PAUSED and PLAYING
+/// again. With `async-handling`, `splitmuxsink` continues its own state change
+/// on another thread after its first preroll, and GStreamer drops that
+/// continuation if the target changed in between. The sink stays short of
+/// PLAYING for good and the pipeline never posts EOS (#1749). So the sink is
+/// never taken further than the pipeline has asked of its children.
 fn activate_recording_sink(sink: &gst::Element, instance_id: &str) {
     sink.set_locked_state(false);
-    if let Err(e) = sink.sync_state_with_parent() {
-        error!(
-            "Recorder {}: failed to sync recording sink with pipeline state: {}",
-            instance_id, e
-        );
+    let Some(parent) = sink
+        .parent()
+        .and_then(|p| p.downcast::<gst::Element>().ok())
+    else {
+        error!("Recorder {}: recording sink has no parent", instance_id);
+        return;
+    };
+    loop {
+        let target = state_for_joining_child(&parent);
+        if let Err(e) = sink.set_state(target) {
+            error!(
+                "Recorder {}: failed to bring recording sink to {:?}: {}",
+                instance_id, target, e
+            );
+            return;
+        }
+        // The pipeline may have moved on, and already passed the sink, while
+        // it was being set: then follow it.
+        if state_for_joining_child(&parent) == target {
+            return;
+        }
+    }
+}
+
+/// The state a child joining `parent` can be set to without getting ahead of it.
+///
+/// Until `parent` has reached PAUSED that is PAUSED at most, whatever its final
+/// target: its own PAUSED->PLAYING pass comes later and takes the child along.
+fn state_for_joining_child(parent: &gst::Element) -> gst::State {
+    let (_, current, pending) = parent.state(gst::ClockTime::ZERO);
+    match pending {
+        gst::State::VoidPending => current,
+        pending if current < gst::State::Paused => pending.min(gst::State::Paused),
+        pending => pending,
     }
 }
 
@@ -157,7 +222,7 @@ struct WatchedTrack {
 /// Without it the branch answers upstream with a flow error, and a WHIP seat's
 /// encoder — which feeds the vision mixer through the same tee — stops with it.
 ///
-/// It has to be the identity's **sink** pad. `end_stalled_track` retires a track by
+/// It has to be the branch guard's **sink** pad. `end_stalled_track` retires a track by
 /// pushing EOS out of the src pad, and `gst_pad_push` answers `GST_FLOW_EOS` from
 /// that sticky flag before it dispatches any probe — so a drop probe on the src pad
 /// stops running at the one moment it is needed.
@@ -221,9 +286,10 @@ fn add_muxer_intake_probe(pad: &gst::Pad, activity: &Arc<TrackActivity>, epoch: 
         if let Some(segment) = segment.segment().downcast_ref::<gst::ClockTime>() {
             let base = segment.base().unwrap_or(gst::ClockTime::ZERO).nseconds() as i64;
             let start = segment.start().unwrap_or(gst::ClockTime::ZERO).nseconds() as i64;
+            let offset = segment.offset().unwrap_or(gst::ClockTime::ZERO).nseconds() as i64;
             segment_activity
                 .running_time_offset_ns
-                .store(base - start, Ordering::Relaxed);
+                .store(base - start - offset, Ordering::Relaxed);
         }
         gst::PadProbeReturn::Ok
     });
@@ -259,21 +325,102 @@ fn add_muxer_intake_probe(pad: &gst::Pad, activity: &Arc<TrackActivity>, epoch: 
 /// The EOS is pushed from the watchdog thread rather than from an IDLE probe. By
 /// the time a track has stalled, the thread that fed it is usually parked inside
 /// `gst_pad_push` on this very pad, so the pad never goes idle and an IDLE probe
-/// would never run. An identity src pad has no task of its own, so its stream lock
+/// would never run. A branch guard src pad has no task of its own, so its stream lock
 /// is free and the push goes straight through.
 fn end_stalled_track(input: &gst::Element, activity: &TrackActivity) {
     if activity.retired.swap(true, Ordering::SeqCst) {
         return;
     }
+    push_track_eos(input);
+}
+
+/// Send EOS into the track's chain, from its branch guard.
+fn push_track_eos(input: &gst::Element) {
     let Some(pad) = input.static_pad("src") else {
         return;
     };
     if !pad.push_event(gst::event::Eos::new()) {
         warn!(
-            "Recorder: {} refused the EOS that would end its track — the recording stays stalled",
+            "Recorder: {} refused the EOS that would end its track",
             pad.parent()
                 .map(|p| p.name().to_string())
                 .unwrap_or_default()
+        );
+    }
+}
+
+/// Refused video tracks that were not ended, for the stop drain to end.
+type HeldTracks = Arc<Mutex<Vec<gst::glib::WeakRef<gst::Element>>>>;
+
+/// Take a refused video track, which has been recorded, out of the recording.
+///
+/// It is ended only while another of the `connected` tracks is still in it.
+/// Ending the last one would end `splitmuxsink`, the block's only sink, and the
+/// pipeline would post EOS while the source still runs (#931). The last one is
+/// put in `held` instead, and [`finish_held_tracks`] ends it on the stop.
+fn end_refused_track(
+    input: &gst::Element,
+    activity: &TrackActivity,
+    connected: &OnceLock<Vec<Arc<TrackActivity>>>,
+    held: &HeldTracks,
+) {
+    // Retired first, so that two tracks refused at the same time cannot each
+    // count on the other.
+    if activity.retired.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let others_open = connected
+        .get()
+        .is_some_and(|all| all.iter().any(|t| !t.retired.load(Ordering::SeqCst)));
+    if others_open {
+        push_track_eos(input);
+    } else if let Ok(mut held) = held.lock() {
+        held.push(input.downgrade());
+    }
+}
+
+/// How long a stop waits for `splitmuxsink` to finish a held track's file.
+const HELD_TRACK_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The stop drain: end the tracks in `held` and wait until the file is
+/// finished. A stop sets the pipeline to NULL without EOS, and a muxer that
+/// gets no more data would leave out what it took in since it last wrote its
+/// index.
+fn finish_held_tracks(held: &HeldTracks, splitmuxsink: &gst::Element) {
+    let inputs: Vec<gst::Element> = match held.lock() {
+        Ok(held) => held.iter().filter_map(|i| i.upgrade()).collect(),
+        Err(_) => return,
+    };
+    if inputs.is_empty() {
+        return;
+    }
+    let Some(bin) = splitmuxsink.downcast_ref::<gst::Bin>() else {
+        return;
+    };
+    // EOS at splitmuxsink's own file sink: the muxer has written everything.
+    let (tx, rx) = mpsc::sync_channel::<()>(1);
+    for sink in bin.iterate_sinks().into_iter().flatten() {
+        let Some(pad) = sink.static_pad("sink") else {
+            continue;
+        };
+        let tx = tx.clone();
+        pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_pad, info| {
+            if let Some(gst::PadProbeData::Event(event)) = info.data.as_ref() {
+                if event.type_() == gst::EventType::Eos {
+                    let _ = tx.try_send(());
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+    drop(tx);
+    for input in &inputs {
+        push_track_eos(input);
+    }
+    if rx.recv_timeout(HELD_TRACK_DRAIN_TIMEOUT).is_err() {
+        warn!(
+            "Recorder: the file was not finished within {:?}; it may end short",
+            HELD_TRACK_DRAIN_TIMEOUT
         );
     }
 }
@@ -615,6 +762,16 @@ impl BlockBuilder for RecorderBuilder {
             })
             .unwrap_or(DEFAULT_MAX_DURATION_MINS);
 
+        // Compact MP4 applies to the mp4 container only; any other container ignores it.
+        let compact_mp4 = container == "mp4"
+            && properties
+                .get("compact_mp4")
+                .and_then(|v| match v {
+                    PropertyValue::Bool(b) => Some(*b),
+                    _ => None,
+                })
+                .unwrap_or(DEFAULT_COMPACT_MP4);
+
         let num_video_tracks = properties
             .get("num_video_tracks")
             .and_then(|v| match v {
@@ -705,6 +862,22 @@ impl BlockBuilder for RecorderBuilder {
                 m.set_property("alignment", 7i32);
                 m
             }
+            "mp4" if compact_mp4 => {
+                // Compact MP4 (strom#1626): for a recording that ends with end-of-stream
+                // (an offline export). No reserved moov space and no robust muxing, so the
+                // file holds no large `free` box; `faststart` puts moov before mdat so it
+                // can start playing from a URL. A recording that is killed before EOS is
+                // not playable: that is the price, and why this is off by default.
+                // Applies to every split file the same way when `max_size_time_secs` is set.
+                let m = gst::ElementFactory::make("mp4mux")
+                    .name(&mux_id)
+                    .build()
+                    .map_err(|e| BlockBuildError::ElementCreation(format!("mp4mux: {}", e)))?;
+                if m.has_property("faststart") {
+                    m.set_property("faststart", true);
+                }
+                m
+            }
             _ => {
                 // MP4 (default): use robust muxing so the file is playable even if killed.
                 // reserved-max-duration: upper bound on recording duration (12 hours).
@@ -721,6 +894,11 @@ impl BlockBuilder for RecorderBuilder {
                 if m.has_property("reserved-moov-update-period") {
                     m.set_property("reserved-moov-update-period", two_seconds_ns);
                 }
+                // With a split length, splitmuxsink lowers the reservation to one
+                // split; keep it an hour longer for audio that outlives the video.
+                if container == "mp4" && max_size_time_secs > 0 {
+                    reservation::keep_reserved_duration(&m, max_size_time_secs);
+                }
                 m
             }
         };
@@ -733,6 +911,7 @@ impl BlockBuilder for RecorderBuilder {
             .map_err(|e| BlockBuildError::ElementCreation(format!("splitmuxsink: {}", e)))?;
 
         prepare_idle_recording_sink(&splitmuxsink);
+        absorb_recording_sink_async_start(&splitmuxsink);
 
         splitmuxsink.set_property("location", &location);
         splitmuxsink.set_property("muxer", &mux);
@@ -750,7 +929,8 @@ impl BlockBuilder for RecorderBuilder {
         // reserved moov header, keeping the file playable if the pipeline is killed.
         // Not needed for MKV or MPEG-TS (inherently robust).
         // Note: use-robust-muxing and async-finalize are mutually exclusive.
-        if container == "mp4" && splitmuxsink.has_property("use-robust-muxing") {
+        // Compact MP4 leaves it off: robust muxing is what needs the reservation.
+        if container == "mp4" && !compact_mp4 && splitmuxsink.has_property("use-robust-muxing") {
             splitmuxsink.set_property("use-robust-muxing", true);
         }
 
@@ -783,15 +963,24 @@ impl BlockBuilder for RecorderBuilder {
         let mut video_activities: Vec<Arc<TrackActivity>> = Vec::new();
         let mut audio_activities: Vec<Arc<TrackActivity>> = Vec::new();
 
+        // The tracks holding a muxer pad, filled in by the hook that requests
+        // them, and the refused ones left for the stop to end.
+        let connected_tracks: Arc<OnceLock<Vec<Arc<TrackActivity>>>> = Arc::default();
+        let held_tracks: HeldTracks = Arc::default();
+        {
+            let held_tracks = Arc::clone(&held_tracks);
+            let splitmuxsink_weak = splitmuxsink.downgrade();
+            ctx.register_stop_drain(Box::new(move || {
+                if let Some(splitmuxsink) = splitmuxsink_weak.upgrade() {
+                    finish_held_tracks(&held_tracks, &splitmuxsink);
+                }
+            }));
+        }
+
         // --- Create video input chains ---
         for vi in 0..num_video_tracks {
             let video_input_id = format!("{}:video_input_{}", instance_id, vi);
-            let video_input = gst::ElementFactory::make("identity")
-                .name(&video_input_id)
-                .build()
-                .map_err(|e| {
-                    BlockBuildError::ElementCreation(format!("video identity {}: {}", vi, e))
-                })?;
+            let video_input = branch_guard_input(&video_input_id)?;
 
             let parser_inserted = Arc::new(AtomicBool::new(false));
             let splitmuxsink_weak = splitmuxsink.downgrade();
@@ -801,12 +990,12 @@ impl BlockBuilder for RecorderBuilder {
             video_pad_cells.push(Arc::clone(&pad_name_cell));
             video_input_weaks.push(video_input.downgrade());
 
-            // Use a pad probe on the identity src pad to detect caps and insert parser
+            // Use a pad probe on the branch guard src pad to detect caps and insert parser
             let src_pad = video_input.static_pad("src").ok_or_else(|| {
-                BlockBuildError::ElementCreation("video identity has no src pad".to_string())
+                BlockBuildError::ElementCreation("video branch guard has no src pad".to_string())
             })?;
             let sink_pad_for_drops = video_input.static_pad("sink").ok_or_else(|| {
-                BlockBuildError::ElementCreation("video identity has no sink pad".to_string())
+                BlockBuildError::ElementCreation("video branch guard has no sink pad".to_string())
             })?;
 
             let activity = Arc::new(TrackActivity {
@@ -816,6 +1005,20 @@ impl BlockBuilder for RecorderBuilder {
                 retired: AtomicBool::new(false),
             });
             add_retired_input_probe(&sink_pad_for_drops, &activity);
+            // The parser linked behind the input refuses a codec it was not built
+            // for, in the ACCEPT_CAPS query, before any caps event arrives: upstream
+            // would fail with not-negotiated. Answer the queries here, and refuse a
+            // codec change with a message when its caps arrive (#931).
+            accept_any_caps(&sink_pad_for_drops);
+            let refused_activity = Arc::clone(&activity);
+            let connected = Arc::clone(&connected_tracks);
+            let held = Arc::clone(&held_tracks);
+            refuse_video_codec_change(
+                &video_input,
+                BLOCK_NAME,
+                &format!("video track {}", vi),
+                move |input| end_refused_track(input, &refused_activity, &connected, &held),
+            );
             let probe_activity = Arc::clone(&activity);
             video_activities.push(activity);
 
@@ -995,7 +1198,7 @@ impl BlockBuilder for RecorderBuilder {
                     };
 
                     if let Err(e) = pad.link(&parser_sink) {
-                        error!("Recorder {}: failed to link identity to parser: {:?}", instance_id_clone, e);
+                        error!("Recorder {}: failed to link branch guard to parser: {:?}", instance_id_clone, e);
                         give_pad_back();
                         return gst::PadProbeReturn::Ok;
                     }
@@ -1012,7 +1215,7 @@ impl BlockBuilder for RecorderBuilder {
                         return gst::PadProbeReturn::Ok;
                     }
 
-                    info!("Recorder {}: video chain linked: identity -> {} -> queue -> splitmuxsink", instance_id_clone, parser_factory);
+                    info!("Recorder {}: video chain linked: branch guard -> {} -> queue -> splitmuxsink", instance_id_clone, parser_factory);
                     gst::PadProbeReturn::Ok
                 },
             );
@@ -1023,12 +1226,7 @@ impl BlockBuilder for RecorderBuilder {
         // --- Create audio input chains ---
         for i in 0..num_audio_tracks {
             let audio_input_id = format!("{}:audio_input_{}", instance_id, i);
-            let audio_input = gst::ElementFactory::make("identity")
-                .name(&audio_input_id)
-                .build()
-                .map_err(|e| {
-                    BlockBuildError::ElementCreation(format!("audio identity {}: {}", i, e))
-                })?;
+            let audio_input = branch_guard_input(&audio_input_id)?;
 
             let parser_inserted = Arc::new(AtomicBool::new(false));
             let splitmuxsink_weak = splitmuxsink.downgrade();
@@ -1039,10 +1237,13 @@ impl BlockBuilder for RecorderBuilder {
             audio_input_weaks.push(audio_input.downgrade());
 
             let src_pad = audio_input.static_pad("src").ok_or_else(|| {
-                BlockBuildError::ElementCreation(format!("audio_{} identity has no src pad", i))
+                BlockBuildError::ElementCreation(format!("audio_{} branch guard has no src pad", i))
             })?;
             let sink_pad_for_drops = audio_input.static_pad("sink").ok_or_else(|| {
-                BlockBuildError::ElementCreation(format!("audio_{} identity has no sink pad", i))
+                BlockBuildError::ElementCreation(format!(
+                    "audio_{} branch guard has no sink pad",
+                    i
+                ))
             })?;
 
             let activity = Arc::new(TrackActivity {
@@ -1229,7 +1430,7 @@ impl BlockBuilder for RecorderBuilder {
                     };
 
                     if let Err(e) = pad.link(&parser_sink) {
-                        error!("Recorder {}: failed to link identity to audio parser: {:?}", instance_id_clone, e);
+                        error!("Recorder {}: failed to link branch guard to audio parser: {:?}", instance_id_clone, e);
                         give_pad_back();
                         return gst::PadProbeReturn::Ok;
                     }
@@ -1246,7 +1447,7 @@ impl BlockBuilder for RecorderBuilder {
                         return gst::PadProbeReturn::Ok;
                     }
 
-                    info!("Recorder {}: audio_{} chain linked: identity -> parser -> queue -> splitmuxsink", instance_id_clone, i);
+                    info!("Recorder {}: audio_{} chain linked: branch guard -> parser -> queue -> splitmuxsink", instance_id_clone, i);
 
                     gst::PadProbeReturn::Ok
                 },
@@ -1363,6 +1564,11 @@ impl BlockBuilder for RecorderBuilder {
                     }
                 }
 
+                // Set once: the setup hook runs once, before the pipeline
+                // leaves NULL.
+                let _ = connected_tracks
+                    .set(watched.iter().map(|t| Arc::clone(&t.activity)).collect());
+
                 // Every pad requested above is one the muxer will wait for. Watch
                 // exactly those.
                 spawn_track_stall_watchdog(&block_id, &splitmuxsink, watched, stall_epoch);
@@ -1395,6 +1601,8 @@ impl BlockBuilder for RecorderBuilder {
                     flow_id,
                     block_id: block_id_clone.clone(),
                     filename: relative_path,
+                    start_running_time_ns: None,
+                    start_utc_us: None,
                 });
                 // Return the filename — the signal requires a gchararray return value
                 Some(filename.to_value())
@@ -1431,7 +1639,7 @@ impl BlockBuilder for RecorderBuilder {
     }
 }
 
-/// Build a TS passthrough pipeline: identity -> multifilesink.
+/// Build a TS passthrough pipeline: branch guard -> multifilesink.
 ///
 /// The raw MPEG-TS bitstream is written directly to file without any demux/remux.
 /// Uses multifilesink for optional size/time-based file rotation.
@@ -1444,10 +1652,7 @@ pub(crate) fn build_ts_passthrough(
     let input_id = format!("{}:ts_input", instance_id);
     let sink_id = format!("{}:multifilesink", instance_id);
 
-    let ts_input = gst::ElementFactory::make("identity")
-        .name(&input_id)
-        .build()
-        .map_err(|e| BlockBuildError::ElementCreation(format!("identity: {}", e)))?;
+    let ts_input = branch_guard_input(&input_id)?;
 
     let multifilesink = gst::ElementFactory::make("multifilesink")
         .name(&sink_id)
@@ -1457,16 +1662,22 @@ pub(crate) fn build_ts_passthrough(
     prepare_idle_recording_sink(&multifilesink);
 
     multifilesink.set_property("location", location);
-    // next-file=4 means split on each buffer that has the DISCONT flag, which
-    // aligns well with TS packet boundaries when used with tsparse upstream.
-    // We override to time/size-based splitting when limits are configured.
+    // `next-file` is an enum: set it by nick, as `set_property` with an integer
+    // panics (#1684). Its default, `buffer`, writes one file per buffer, so
+    // every case sets it (#1685).
     if max_size_bytes > 0 {
-        multifilesink.set_property("next-file", 3i32); // max-size
+        multifilesink.set_property_from_str("next-file", "max-size");
         multifilesink.set_property("max-file-size", max_size_bytes);
     } else if max_size_time_secs > 0 {
         let max_ns = max_size_time_secs * 1_000_000_000u64;
-        multifilesink.set_property("next-file", 2i32); // max-duration
+        multifilesink.set_property_from_str("next-file", "max-duration");
         multifilesink.set_property("max-file-duration", max_ns);
+    } else {
+        // No limit: `max-size` with a size no recording reaches. It splits on
+        // nothing else, a DISCONT included. Not `filesink`, which truncates
+        // the file on a flush.
+        multifilesink.set_property_from_str("next-file", "max-size");
+        multifilesink.set_property("max-file-size", u64::MAX);
     }
     // sync=false: don't block on clock, write as fast as data arrives
     multifilesink.set_property("sync", false);
@@ -1480,7 +1691,7 @@ pub(crate) fn build_ts_passthrough(
     // are pushed before caps and dropped by the inactive peer; GStreamer replays
     // sticky events only on link, so linking after activation is what delivers them.
     let src_pad = ts_input.static_pad("src").ok_or_else(|| {
-        BlockBuildError::ElementCreation("ts_input identity has no src pad".to_string())
+        BlockBuildError::ElementCreation("ts_input branch guard has no src pad".to_string())
     })?;
     let sink_weak = multifilesink.downgrade();
     let activated = AtomicBool::new(false);
@@ -1662,6 +1873,21 @@ fn recorder_definition() -> BlockDefinition {
                 visible_when: None,
             },
             ExposedProperty {
+                name: "compact_mp4".to_string(),
+                label: "Compact MP4 (for recordings that end normally)".to_string(),
+                description: "MP4 only. Header at the start, no reserved space, for recordings that end normally (offline export). A killed recording is not playable.".to_string(),
+                property_type: PropertyType::Bool,
+                default_value: Some(PropertyValue::Bool(DEFAULT_COMPACT_MP4)),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: "compact_mp4".to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: Some(PropertyCondition::one_of_strings("container", &["mp4"])),
+            },
+            ExposedProperty {
                 name: "max_duration_mins".to_string(),
                 label: "Auto-stop After (min)".to_string(),
                 description: "Stop the flow automatically after this many minutes of recording. 0 = disabled.".to_string(),
@@ -1834,5 +2060,20 @@ mod tests {
         );
 
         let _ = pipeline.set_state(gst::State::Null);
+    }
+
+    #[test]
+    fn compact_mp4_is_listed_and_off_by_default() {
+        let definition = recorder_definition();
+        let property = definition
+            .exposed_properties
+            .iter()
+            .find(|p| p.name == "compact_mp4")
+            .expect("the Recorder lists compact_mp4");
+        assert!(matches!(property.property_type, PropertyType::Bool));
+        assert!(matches!(
+            property.default_value,
+            Some(PropertyValue::Bool(false))
+        ));
     }
 }

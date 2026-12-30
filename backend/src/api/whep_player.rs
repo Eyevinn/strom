@@ -745,10 +745,17 @@ fn parse_ice_server(url: &str) -> IceServer {
     )
 )]
 pub async fn get_ice_servers(State(state): State<AppState>) -> axum::Json<IceServersResponse> {
+    let turn_auth = state.turn_auth();
+    let now = std::time::SystemTime::now();
     let ice_servers = state
         .ice_servers()
         .iter()
-        .map(|url| parse_ice_server(url))
+        .map(|url| {
+            turn_auth
+                .as_ref()
+                .and_then(|auth| auth.client_ice_server(url, now))
+                .unwrap_or_else(|| parse_ice_server(url))
+        })
         .collect();
 
     axum::Json(IceServersResponse {

@@ -132,7 +132,13 @@ pub fn push_from_player(pipeline: &gst::Pipeline, caps: &str) -> Outcome {
         .push_sample(&sample)
         .expect("appsrc takes the sample");
 
-    let video_out_src = element(pipeline, &names[2]).static_pad("src").unwrap();
+    // `video_out` is a `tee`: its src pads are request pads, so take the one
+    // the flow linked to the mixer.
+    let video_out_src = element(pipeline, &names[2])
+        .src_pads()
+        .into_iter()
+        .find(|p| p.is_linked())
+        .expect("video_out has a src pad linked to the mixer");
     let bus = pipeline.bus().unwrap();
     let mut errors = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);

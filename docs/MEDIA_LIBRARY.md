@@ -68,6 +68,14 @@ The same is available over the API: `POST /api/media/download` with
 `DELETE /api/media/downloads/{job_id}` cancels one. Progress arrives as `MediaDownloadProgress`
 events on `/api/ws`. The OpenAPI page (`/swagger-ui`) has the full shapes.
 
+For a server that wants a credential, add `headers` to the request:
+`[{"name": "Authorization", "value": "Bearer <token>"}]` (at most 8; `Host`, `Content-Length`,
+`Transfer-Encoding` and `Connection` are refused). The headers are sent with the request and
+with a redirect only when it stays on the same scheme, host and port. A redirect to another
+origin is followed without them. The values are not logged and are not part of the job, the list
+or the progress events. `GET /api/media/downloads` also returns `download_max_bytes`, the
+largest file a download may write, so a caller can check a file's size first.
+
 What to expect:
 
 - Only `http` and `https` URLs. The file name comes from the server's `Content-Disposition`

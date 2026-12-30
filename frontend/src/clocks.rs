@@ -474,8 +474,7 @@ fn render_system_clock_panel(
     let health_summary = match health.level {
         ClockHealthLevel::Healthy => "All checks pass.",
         ClockHealthLevel::Degraded => {
-            "Clock is being disciplined but at least one metric is outside the healthy range. \
-             See details below."
+            "The clock may be usable, but at least one check did not pass. See details below."
         }
         ClockHealthLevel::Bad => {
             "Clock is not synchronized. Media timestamps will not be reliable."

@@ -1,0 +1,30 @@
+name: sccache guard
+description: >-
+  Start the sccache server and, if it will not start, turn the compile cache off
+  for the rest of the job so the build runs uncached instead of failing.
+# The `preflight` job probes the S3 backend once, but a job's own sccache server
+# can still fail to start ("Timed out waiting for server startup"), and then
+# every cargo call fails because RUSTC_WRAPPER names a wrapper that cannot run.
+# The cache is an optimisation, never a dependency (see the comment on `env` in
+# ci.yml). Runs after mozilla-actions/sccache-action, which puts sccache on PATH.
+runs:
+  using: composite
+  steps:
+    - name: Start sccache or fall back to an uncached build
+      shell: bash
+      run: |
+        SCCACHE_BIN="${SCCACHE_PATH:-sccache}"
+        export SCCACHE_STARTUP_TIMEOUT=60
+        for attempt in 1 2 3; do
+          if "$SCCACHE_BIN" --start-server >/dev/null 2>&1 && "$SCCACHE_BIN" --show-stats >/dev/null 2>&1; then
+            echo "sccache server up (attempt $attempt)"
+            exit 0
+          fi
+          echo "sccache did not start (attempt $attempt of 3)"
+          "$SCCACHE_BIN" --stop-server >/dev/null 2>&1 || true
+          sleep 5
+        done
+        echo "::warning::sccache server would not start after 3 attempts - building WITHOUT compile cache"
+        # An empty RUSTC_WRAPPER is treated by cargo as unset. $GITHUB_ENV overrides
+        # the job-level value for the steps that follow.
+        echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"

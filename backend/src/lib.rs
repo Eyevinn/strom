@@ -41,6 +41,7 @@ pub mod gui;
 pub mod json_rejection;
 pub mod layout;
 pub mod macos_app_nap;
+pub mod macos_dock;
 pub mod mcp;
 pub mod media_download;
 pub mod network;
@@ -48,7 +49,9 @@ pub mod openapi;
 pub mod osc;
 pub mod paths;
 pub mod ports;
+pub mod process_threads;
 pub mod ptp_monitor;
+pub mod redact;
 pub mod relay;
 pub mod rtsp_server;
 pub mod server_hardening;
@@ -64,6 +67,7 @@ pub mod tams;
 pub mod thread_handle;
 pub mod thread_registry;
 pub mod tls;
+pub mod turn_credentials;
 pub mod version;
 pub mod whep_registry;
 pub mod whip_registry;
@@ -187,6 +191,10 @@ pub async fn create_app_with_config(
             get(api::replay::get_source_offsets).patch(api::replay::patch_source_offsets),
         )
         .route(
+            "/flows/{id}/replay-still/{source_id}",
+            get(api::replay::replay_still),
+        )
+        .route(
             "/flows/{id}/webrtc-stats",
             get(api::flows::get_webrtc_stats),
         )
@@ -292,6 +300,10 @@ pub async fn create_app_with_config(
             get(api::vision_mixer_page::get_pgm_endpoint),
         )
         .route(
+            "/flows/{flow_id}/blocks/{block_id}/strip-layout",
+            get(api::strip_switcher::get_strip_layout),
+        )
+        .route(
             "/flows/{flow_id}/blocks/{block_id}/whep-endpoint",
             get(api::whep_endpoint::get_whep_endpoint),
         )
@@ -309,6 +321,11 @@ pub async fn create_app_with_config(
         .route(
             "/flows/{id}/probes/{probe_id}",
             delete(api::probes::deactivate_probe),
+        )
+        // Fault injection (testing only; refused unless switched on at startup)
+        .route(
+            "/flows/{id}/debug/fault",
+            post(api::debug_fault::inject_fault),
         )
         .route("/elements", get(api::elements::list_elements))
         .route("/elements/{name}", get(api::elements::get_element_info))
@@ -331,6 +348,10 @@ pub async fn create_app_with_config(
         .route("/version", get(api::version::get_version))
         .route("/capabilities", get(api::capabilities::get_capabilities))
         .route("/system/clock", get(api::system_clock::get_system_clock))
+        .route(
+            "/system/threads",
+            get(api::system_threads::get_system_threads),
+        )
         .route("/ws", get(api::websocket::websocket_handler))
         // gst-launch-1.0 import/export
         .route("/gst-launch/parse", post(api::gst_launch::parse_gst_launch))
