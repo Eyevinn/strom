@@ -101,10 +101,10 @@ impl Release {
 
     fn send_kept(&mut self, block_id: &str, threads: &PipelineThreads, count: &Arc<AtomicUsize>) {
         #[cfg(test)]
-        if self.no_thread {
-            return;
-        }
-        if self.thread.is_none() {
+        let may_start = !self.no_thread;
+        #[cfg(not(test))]
+        let may_start = true;
+        if self.thread.is_none() && may_start {
             match Releaser::new(block_id, threads, count) {
                 Ok(r) => self.thread = Some(r),
                 Err(e) => warn!("Replay {}: no thread to free pictures: {}", block_id, e),

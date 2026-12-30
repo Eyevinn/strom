@@ -1147,9 +1147,7 @@ fn a_transition_shortened_by_the_wait_for_room_says_so() {
         "planned with no room"
     );
     waiting.room = None;
-    waiting.until("the read to end once there is room", || {
-        waiting.read_over()
-    });
+    waiting.until("the read to end once there is room", || waiting.read_over());
     // Two frames before the boundary: of the mix's frames -5 to 5, -2 to 5.
     waiting.tick(58);
     let planned: Vec<i64> = waiting

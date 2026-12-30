@@ -692,7 +692,7 @@ fn out_point_tai(clip: &Clip) -> Option<i64> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::blocks::builtin::mediaplayer::replay::decode::PipelineThreads;
     use crate::blocks::builtin::mediaplayer::replay::source::{self, SourceSpec};
