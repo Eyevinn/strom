@@ -75,8 +75,9 @@ pub struct VolumeRampManager {
     /// Active volume control sources keyed by element id. Kept alive while the
     /// binding is attached to the element.
     sources: Mutex<HashMap<String, InterpolationControlSource>>,
-    /// Pre-mute volume per element id, captured when entering mute so we can
-    /// restore it on unmute.
+    /// Pre-mute volume per element id (the level last asked for, not the one
+    /// the element is at), captured when entering mute so we can restore it on
+    /// unmute.
     pre_mute: Mutex<HashMap<String, f64>>,
     /// Per-element generation counter, bumped on every `apply_mute` call. The
     /// delayed `mute=true` toggle scheduled by `apply_mute(true, ramp_ms)`
@@ -286,12 +287,14 @@ impl VolumeRampManager {
             // overwriting on repeat-mute).
             let already_muted = element.property::<bool>("mute");
             if !already_muted {
-                let current = element.property::<f64>("volume");
-                if current > 0.0 {
+                // Zero here is a fade-out still running, whose saved level
+                // stays, or a fader at zero.
+                let level = self.commanded_volume(element, element_id);
+                if level > 0.0 {
                     self.pre_mute
                         .lock()
                         .unwrap()
-                        .insert(element_id.to_string(), current);
+                        .insert(element_id.to_string(), level);
                 }
             }
 
@@ -388,6 +391,20 @@ impl VolumeRampManager {
             }
         }
         true
+    }
+
+    /// The level last asked for on `element`: where its latest ramp ends, or
+    /// the property if it never had one. The property follows the ramp, so it
+    /// reads 0 while an unmute holds silence and part of the level during a
+    /// fade.
+    fn commanded_volume(&self, element: &gst::Element, element_id: &str) -> f64 {
+        self.sources
+            .lock()
+            .unwrap()
+            .get(element_id)
+            // Past the last keyframe a control source holds its value.
+            .and_then(|cs| gstreamer::prelude::ControlSourceExt::value(cs, gst::ClockTime::MAX))
+            .unwrap_or_else(|| element.property::<f64>("volume"))
     }
 
     /// Open or close the gate of a send branch now, and cancel any close still
@@ -610,15 +627,13 @@ mod unit_tests {
         assert_eq!(db_to_amp(-100.0), 0.0);
     }
 
-    /// Two buffers past the position an unmute was laid out from leave silent,
-    /// as in the failing run of #2015. The audio after them must still fade in.
-    /// The buffers are pushed by hand, so no timing is involved: the two silent
-    /// ones are written here and `volume` gets the ones after them.
-    #[test]
-    fn an_unmute_that_buffers_outrun_makes_no_step() {
-        const SAMPLES: usize = 480; // 10 ms at 48 kHz
-        const LEVEL: f32 = 0.25;
+    const SAMPLES: usize = 480; // 10 ms at 48 kHz
+    const LEVEL: f32 = 0.25;
 
+    /// `appsrc ! volume ! appsink`, playing, with the buffers pushed by hand so
+    /// that no timing is involved. The closure sends buffer `index`, all
+    /// [`LEVEL`], through `volume` and returns what came out.
+    fn hand_fed(muted: bool) -> (gst::Pipeline, gst::Element, impl Fn(u64) -> Vec<f32>) {
         gst::init().unwrap();
         let caps = gst::Caps::builder("audio/x-raw")
             .field("format", "F32LE")
@@ -631,7 +646,7 @@ mod unit_tests {
             .format(gst::Format::Time)
             .build();
         let volume = gst::ElementFactory::make("volume")
-            .property("mute", true)
+            .property("mute", muted)
             .build()
             .expect("volume");
         let sink = gstreamer_app::AppSink::builder().sync(false).build();
@@ -642,8 +657,7 @@ mod unit_tests {
         gst::Element::link_many([src.upcast_ref(), &volume, sink.upcast_ref()]).unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();
 
-        // Buffer `index` through `volume`, and what came out.
-        let process = |index: u64| -> Vec<f32> {
+        let process = move |index: u64| -> Vec<f32> {
             let bytes: Vec<u8> = std::iter::repeat_n(LEVEL.to_le_bytes(), SAMPLES)
                 .flatten()
                 .collect();
@@ -658,11 +672,19 @@ mod unit_tests {
                 .try_pull_sample(gst::ClockTime::from_seconds(5))
                 .expect("a buffer out of volume");
             let map = sample.buffer().unwrap().map_readable().unwrap();
-            let values = map.chunks_exact(4);
-            values
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                .collect()
+            let values = map.as_chunks::<4>().0.iter();
+            values.map(|b| f32::from_le_bytes(*b)).collect()
         };
+        (pipeline, volume, process)
+    }
+
+    /// Two buffers past the position an unmute was laid out from leave silent,
+    /// as in the failing run of #2015. The audio after them must still fade in.
+    /// The two silent ones are written here and `volume` gets the ones after
+    /// them.
+    #[test]
+    fn an_unmute_that_buffers_outrun_makes_no_step() {
+        let (pipeline, volume, process) = hand_fed(true);
 
         let mut heard: Vec<f32> = (0..3).flat_map(&process).collect();
         let manager = VolumeRampManager::new();
@@ -679,5 +701,49 @@ mod unit_tests {
         assert!(step < 0.01, "a step of {step} at the unmute");
         let last = *heard.last().unwrap();
         assert!((last - LEVEL).abs() < 0.001, "no fade-in, ends at {last}");
+    }
+
+    /// A mute while an unmute still holds silence finds the `volume` property
+    /// at 0. The next unmute must return to the fader's level, not to unity.
+    #[test]
+    fn a_mute_during_the_unmute_hold_keeps_the_fader_level() {
+        const FADER: f64 = 0.4;
+
+        // `apply_mute(true)` spawns the `mute=true` toggle. Nothing drives this
+        // runtime, so the second unmute always comes before it.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+
+        let (pipeline, volume, process) = hand_fed(false);
+        volume.set_property("volume", FADER);
+        let manager = VolumeRampManager::new();
+        (0..3).for_each(|i| drop(process(i)));
+        assert!(manager.apply_mute(&volume, "v", true, 30));
+        // As the toggle would have left it.
+        volume.set_property("mute", true);
+        (3..8).for_each(|i| drop(process(i)));
+
+        assert!(manager.apply_mute(&volume, "v", false, 30));
+        drop(process(8));
+        let held = volume.property::<f64>("volume");
+        assert!(held < 0.3, "not inside the unmute, volume is {held}");
+        assert!(manager.apply_mute(&volume, "v", true, 30));
+        assert!(manager.apply_mute(&volume, "v", false, 30));
+        let heard: Vec<f32> = (9..25).flat_map(&process).collect();
+        let restored = volume.property::<f64>("volume");
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        assert!(
+            (restored - FADER).abs() < 0.001,
+            "volume {restored}, not the fader's {FADER}"
+        );
+        let last = *heard.last().unwrap();
+        let expected = LEVEL * FADER as f32;
+        assert!(
+            (last - expected).abs() < 0.001,
+            "ends at {last}, not {expected}"
+        );
     }
 }
