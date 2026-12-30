@@ -136,7 +136,6 @@ pub(super) fn build_gpu_pipeline(
         let q_id = p.id(&format!("queue_dsk_{}", i));
         let up_id = p.id(&format!("glupload_dsk_{}", i));
         let cc_id = p.id(&format!("glcolorconvert_dsk_{}", i));
-        let cf_id = p.id(&format!("capsfilter_gl2d_dsk_{}", i));
 
         let queue = elements::make_queue(&q_id)?;
         let glupload = elements::make_element("glupload", &up_id)?;
@@ -147,8 +146,6 @@ pub(super) fn build_gpu_pipeline(
         elems.push((q_id.clone(), queue));
         elems.push((up_id.clone(), glupload));
         elems.push((cc_id.clone(), glcolorconvert));
-        // In both FX modes: a DSK input has no glshader to pin its textures.
-        elems.push((cf_id.clone(), make_gl_2d_capsfilter(&cf_id)?));
 
         links.push((
             ElementPadRef::pad(&q_id, "src"),
@@ -157,10 +154,6 @@ pub(super) fn build_gpu_pipeline(
         links.push((
             ElementPadRef::pad(&up_id, "src"),
             ElementPadRef::pad(&cc_id, "sink"),
-        ));
-        links.push((
-            ElementPadRef::pad(&cc_id, "src"),
-            ElementPadRef::pad(&cf_id, "sink"),
         ));
         // NOTE: link to mixer is added later, after video input links, to ensure correct pad order
     }
@@ -500,9 +493,9 @@ pub(super) fn build_gpu_pipeline(
     }
     // DSK inputs on dist compositor (after video inputs)
     for i in 0..p.num_dsk_inputs {
-        let cf_id = p.id(&format!("capsfilter_gl2d_dsk_{}", i));
+        let cc_id = p.id(&format!("glcolorconvert_dsk_{}", i));
         links.push((
-            ElementPadRef::pad(&cf_id, "src"),
+            ElementPadRef::pad(&cc_id, "src"),
             ElementPadRef::pad(&mixer_id, format!("sink_{}", p.num_inputs + i)),
         ));
     }
