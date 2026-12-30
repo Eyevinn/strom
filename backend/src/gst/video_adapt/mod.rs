@@ -286,10 +286,9 @@ fn decide_with(
             if offers_only(producer, DMABUF_MEMORY_FEATURE) {
                 let uploaded = dmabuf_upload(producer, &available, templates)?;
                 let mut adapters = vec![Adapter::GlUpload];
-                // `glupload` can hand out external-oes textures, which
-                // `gldownload` cannot map: convert to 2D in between.
+                // Revert check: the conversion is called for but not inserted.
                 let (major, minor, _, _) = gst::version();
-                adapters.extend(require(dmabuf_gl_conversion(major, minor), &available)?);
+                require(dmabuf_gl_conversion(major, minor), &available)?;
                 adapters.extend(pinned_download(
                     Adapter::GlDownload,
                     &uploaded,
