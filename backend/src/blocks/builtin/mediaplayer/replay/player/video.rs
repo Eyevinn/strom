@@ -906,6 +906,15 @@ mod tests {
             let (waiting, finished) = (waited.total(), read.is_finished());
             let during = player.transition_bytes.load(Ordering::Relaxed);
             drop(held);
+            let freed = Instant::now();
+            while !read.is_finished() {
+                if freed.elapsed() >= Duration::from_secs(10) {
+                    // So that the thread ends and the scope can join it.
+                    given_up.store(true, Ordering::Relaxed);
+                    panic!("the read did not finish within 10 s of there being room");
+                }
+                std::thread::sleep(ROOM_POLL);
+            }
             let pictures = read.join().unwrap().unwrap();
             assert!(!finished, "read with no room");
             assert!(!waiting.is_zero(), "did not wait");
