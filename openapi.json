@@ -11303,6 +11303,24 @@
               "null"
             ]
           },
+          "pictures": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Decoded pictures the player stores, counted when read.",
+            "minimum": 0
+          },
+          "pool_buffers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Picture buffers in the pools of the open decode workers' decoders\nthat were stored without a copy; 0 where pictures are copied.",
+            "minimum": 0
+          },
           "recent_decodes": {
             "type": "array",
             "items": {
@@ -11317,6 +11335,15 @@
           "skipped_frames": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "spare_buffers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Those of `pool_buffers` that hold no picture of the player. Pictures\nof a segment still being decoded are counted here.",
             "minimum": 0
           },
           "strip_frame": {

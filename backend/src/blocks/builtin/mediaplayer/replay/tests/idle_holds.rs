@@ -6,6 +6,7 @@
 use super::live_load::{log_players, take_held_lines};
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::player::lane_watch;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const BASE: u64 = 1_800_000_000_000_000_000;
@@ -132,6 +133,106 @@ fn play_round(tl: &timeline::ReplayTimeline, sink: &gst_app::AppSink) -> String 
         .clone()
 }
 
+/// A player of source "a" in `root` in a playing pipeline, past its first
+/// picture, and what disconnects its bus handler.
+fn start(
+    block: &str,
+    root: &std::path::Path,
+) -> (
+    gst::Pipeline,
+    gst_app::AppSink,
+    Arc<timeline::ReplayTimeline>,
+    impl FnOnce(),
+) {
+    let flow_id = Uuid::new_v4();
+    let props = props(&[
+        ("_media_path", st(root.to_str().unwrap())),
+        ("_flow_id", st(&flow_id.to_string())),
+        (SOURCE_PROPERTY, st("a")),
+        (GROUP_PROPERTY, st("g")),
+        (LAYOUT_CHANGES_PROPERTY, PropertyValue::Bool(true)),
+    ]);
+    let built = build(block, &props, SessionThreadConfig::new()).unwrap();
+    let pipeline = gst::Pipeline::new();
+    crate::gst::thread_priority::reset_streaming_threads(&pipeline);
+    let elements = install_block(&pipeline, &built);
+    let sink = gst_app::AppSink::builder()
+        .caps(&gst::Caps::builder("video/x-raw").build())
+        .sync(false)
+        .build();
+    pipeline.add(&sink).unwrap();
+    elements[&format!("{block}:video_out")].link(&sink).unwrap();
+    let bus = pipeline.bus().unwrap();
+    let handler = (built.bus_message_handler.unwrap())(
+        &bus,
+        flow_id,
+        crate::events::EventBroadcaster::default(),
+    );
+    pipeline.set_state(gst::State::Playing).unwrap();
+    sink.try_pull_sample(gst::ClockTime::from_seconds(20))
+        .expect("no first picture");
+    let tl = timeline::get(flow_id, "g").unwrap();
+    (pipeline, sink, tl, move || bus.disconnect(handler))
+}
+
+/// The pictures, pool buffers and spare buffers of #2117 are read from the
+/// diagnostics while a clip plays, after a seek and while paused, with no
+/// transition and no stop before any of them. CI decodes into system memory,
+/// which is copied: no pool buffer is counted.
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn a_players_picture_figures_are_read_while_it_runs() {
+    gst::init().unwrap();
+    let root = sources();
+    let (pipeline, sink, tl, disconnect) = start("held_reads", root.path());
+    let cmd = |v: serde_json::Value| {
+        tl.apply(timeline::parse_command(v).unwrap()).unwrap();
+    };
+    let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
+    let wait_for = |from_ms: u64| {
+        let started = Instant::now();
+        loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "no picture from {from_ms} ms on"
+            );
+            let s = sink
+                .try_pull_sample(gst::ClockTime::from_seconds(10))
+                .expect("no picture");
+            let tai = s
+                .buffer()
+                .unwrap()
+                .iter_meta::<gst::ReferenceTimestampMeta>()
+                .find(|m| m.reference().can_intersect(&tai_caps))
+                .map(|m| m.timestamp().nseconds());
+            if tai.is_some_and(|t| t >= BASE + from_ms * MS) {
+                return;
+            }
+        }
+    };
+    let read = |when: &str| {
+        let d = tl.diagnostics();
+        assert_eq!(d.angles.len(), 1, "{when}");
+        let a = &d.angles[0];
+        assert!(a.pictures.is_some_and(|n| n > 0), "{when}: {a:?}");
+        assert_eq!(a.pool_buffers, Some(0), "{when}: {a:?}");
+        assert_eq!(a.spare_buffers, Some(0), "{when}: {a:?}");
+    };
+    cmd(serde_json::json!({"cmd": "cue", "source": "a",
+        "in": {"t": at(500)}, "out": {"t": at(3500)}}));
+    cmd(serde_json::json!({"cmd": "play"}));
+    wait_for(1000);
+    read("playing");
+    cmd(serde_json::json!({"cmd": "seek", "to": {"t": at(2500)}}));
+    wait_for(2500);
+    read("after a seek");
+    cmd(serde_json::json!({"cmd": "pause"}));
+    std::thread::sleep(Duration::from_millis(500));
+    read("paused");
+    pipeline.set_state(gst::State::Null).unwrap();
+    disconnect();
+}
+
 /// After each round the player logs what it holds, and it holds no transition
 /// pictures, no batch to free, one lane at most and no more than after the
 /// first round.
@@ -145,34 +246,7 @@ fn what_a_player_holds_does_not_grow_from_round_to_round() {
     log_players();
     let root = sources();
     let lanes = lane_watch::watch(BLOCK);
-    let flow_id = Uuid::new_v4();
-    let props = props(&[
-        ("_media_path", st(root.path().to_str().unwrap())),
-        ("_flow_id", st(&flow_id.to_string())),
-        (SOURCE_PROPERTY, st("a")),
-        (GROUP_PROPERTY, st("g")),
-        (LAYOUT_CHANGES_PROPERTY, PropertyValue::Bool(true)),
-    ]);
-    let built = build(BLOCK, &props, SessionThreadConfig::new()).unwrap();
-    let pipeline = gst::Pipeline::new();
-    crate::gst::thread_priority::reset_streaming_threads(&pipeline);
-    let elements = install_block(&pipeline, &built);
-    let sink = gst_app::AppSink::builder()
-        .caps(&gst::Caps::builder("video/x-raw").build())
-        .sync(false)
-        .build();
-    pipeline.add(&sink).unwrap();
-    elements[&format!("{BLOCK}:video_out")].link(&sink).unwrap();
-    let bus = pipeline.bus().unwrap();
-    let handler = (built.bus_message_handler.unwrap())(
-        &bus,
-        flow_id,
-        crate::events::EventBroadcaster::default(),
-    );
-    pipeline.set_state(gst::State::Playing).unwrap();
-    sink.try_pull_sample(gst::ClockTime::from_seconds(20))
-        .expect("no first picture");
-    let tl = timeline::get(flow_id, "g").unwrap();
+    let (pipeline, sink, tl, disconnect) = start(BLOCK, root.path());
 
     let mut first: Option<(u64, u64)> = None;
     // CI decodes into system memory, which is always copied: these pin the
@@ -189,6 +263,7 @@ fn what_a_player_holds_does_not_grow_from_round_to_round() {
         let pool = (field(&line, "pool_buffers"), field(&line, "pool_bytes"));
         let was = *first_pool.get_or_insert(pool);
         assert!(pool.0 <= was.0 && pool.1 <= was.1, "round {round}: {line}");
+        assert_eq!(field(&line, "spare_buffers"), 0, "{line}");
         assert!(line.contains(" per_worker_pool=[0 "), "{line}");
         assert!(line.contains(" per_lane=[current "), "{line}");
         assert!(line.contains(" gl_list=["), "{line}");
@@ -225,5 +300,5 @@ fn what_a_player_holds_does_not_grow_from_round_to_round() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    bus.disconnect(handler);
+    disconnect();
 }
