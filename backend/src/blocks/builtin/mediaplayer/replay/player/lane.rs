@@ -123,8 +123,7 @@ impl Lane {
 pub(super) struct SourceFacts {
     /// The layout (size, format, memory) its pictures decode to.
     pub(super) caps: gst::Caps,
-    /// The source's audio tracks (see `preflight_audio_tracks`); 0 when it
-    /// has none or they were not asked for.
+    /// The audio tracks of the first segment; 0 when none or not asked for.
     pub(super) audio_tracks: usize,
 }
 
@@ -382,17 +381,16 @@ impl ReplayPlayer {
     /// Offline preflight: open the source `uri` as a lane at group time
     /// `aim` (the in point of the first clip that plays from it), wait until
     /// its first segment is decoded, and report what was found; the lane is
-    /// then dropped, never shown. With `audio`, the part of a clip that names
-    /// audio tracks, it also counts the source's tracks there
-    /// ([`Self::preflight_audio_tracks`]). `Err(None)` when the player stops;
-    /// `Err(Some(why))` when the source cannot be played or gives no picture
-    /// in time.
+    /// then dropped, never shown. With `want_audio` (the block has an audio
+    /// output) it also waits for the audio of that segment, so the number of
+    /// tracks is known. `Err(None)` when the player stops; `Err(Some(why))`
+    /// when the source cannot be played or gives no picture in time.
     pub(super) fn preflight_source(
         &self,
         open: &OpenSource,
         uri: &str,
         aim: i64,
-        audio: Option<(i64, i64)>,
+        want_audio: bool,
     ) -> Result<SourceFacts, Option<String>> {
         let opened = open(uri).map_err(Some)?;
         let lane = self.new_lane(opened, None, 0, false);
@@ -407,7 +405,15 @@ impl ReplayPlayer {
             // source of another size is seen here, not as an error.
             let caps = lock(&lane.caps).clone();
             if let Some(caps) = caps {
-                break Ok(caps);
+                let audio_known = !want_audio
+                    || lane.error().is_some()
+                    || !lock(&lane.decoded).audio_done.is_empty();
+                if audio_known {
+                    break Ok(SourceFacts {
+                        caps,
+                        audio_tracks: lock(&lane.stats().audio_track_labels).len(),
+                    });
+                }
             } else if let Err(e) = usable(&lane) {
                 break Err(Some(e));
             }
@@ -419,100 +425,8 @@ impl ReplayPlayer {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        let result = match (result, audio) {
-            (Ok(caps), Some((from, to))) => self
-                .preflight_audio_tracks(&lane, from, to)
-                .map(|audio_tracks| SourceFacts { caps, audio_tracks }),
-            (Ok(caps), None) => Ok(SourceFacts {
-                caps,
-                audio_tracks: 0,
-            }),
-            (Err(e), _) => Err(e),
-        };
         self.drop_pending(&lane, "preflight done");
         result
-    }
-
-    /// Offline preflight: the audio tracks of the source `lane` reads, counted
-    /// in `[from, to)` (group time), the part of a clip that names tracks, as
-    /// the first segment there with sound has them. A segment without sound
-    /// says nothing about the source, so the lane is aimed on past it (#2106).
-    /// When no segment of the part has sound, or the part has no media, the
-    /// count is that of what the lane decoded elsewhere: 0 when nothing it
-    /// decoded had sound. The lane is left aimed at the segment counted, so
-    /// that an export starting there does not decode it again.
-    pub(super) fn preflight_audio_tracks(
-        &self,
-        lane: &Arc<Lane>,
-        from: i64,
-        to: i64,
-    ) -> Result<usize, Option<String>> {
-        let offset = lane.stats().offset_ns();
-        // In the source's own time.
-        let mut at = from.saturating_sub(offset);
-        let end = to.saturating_sub(offset);
-        let mut deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
-        loop {
-            if !self.alive() {
-                return Err(None);
-            }
-            // Nothing left to look at. A source that failed (or changed to a
-            // layout the output refuses) gives no more segments either.
-            let done = at >= end
-                || lane
-                    .stats()
-                    .source_extent()
-                    .is_some_and(|(s, e)| at >= e || end <= s)
-                || lane.error().is_some();
-            if !done {
-                let listed = lane.store().segments_in(at, end);
-                // A segment that failed to decode is passed over, as in
-                // `wait_audio`.
-                let next = {
-                    let failed = lock(&lane.failed);
-                    listed
-                        .iter()
-                        .find(|s| failed.attempts(&s.start_ns) == 0)
-                        .cloned()
-                };
-                let aim = next.as_ref().map_or(at, |s| s.start_ns.max(at));
-                lane.fetcher.set_aim(Some(aim.saturating_add(offset)));
-                let skip_to = match next {
-                    Some(s) => match lock(&lane.decoded).audio_done.get(&s.start_ns) {
-                        Some(0) => Some(s.end_ns),
-                        Some(found) => return Ok(*found),
-                        None => None,
-                    },
-                    // Only failed segments, or a hole of the recording.
-                    None => match listed.last() {
-                        Some(s) => Some(s.end_ns),
-                        None => lane
-                            .store()
-                            .hold()
-                            .filter(|h| h.holds(at))
-                            .map(|h| h.hole.1),
-                    },
-                };
-                if let Some(t) = skip_to {
-                    at = t;
-                    deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
-                    continue;
-                }
-            }
-            let known = lock(&lane.stats().audio_track_labels).len();
-            let any_decoded = known > 0 || !lock(&lane.decoded).audio_done.is_empty();
-            let late = Instant::now() > deadline;
-            if any_decoded && (done || late) {
-                return Ok(known);
-            }
-            if late {
-                return Err(Some(format!(
-                    "no audio from the source after {:?}",
-                    OFFLINE_FRAME_TIMEOUT
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 
     /// Drop the pending lane `p` without showing it.
