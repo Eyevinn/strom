@@ -450,7 +450,7 @@ fn frame_guard() -> Vec<(&'static str, serde_json::Value)> {
 /// this returns; the rest of the guard's life runs on its own.
 async fn guard(port: u16, target_id: String, who: String) {
     use futures::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::{Error, Message};
+    use tokio_tungstenite::tungstenite::Message;
 
     let url = format!("ws://127.0.0.1:{}/devtools/page/{}", port, target_id);
     let mut socket = match tokio_tungstenite::connect_async(&url).await {
@@ -462,6 +462,7 @@ async fn guard(port: u16, target_id: String, who: String) {
     };
     let setup = [
         ("Page.enable", serde_json::json!({})),
+        load_failure::network_enable(),
         (
             "Page.setInterceptFileChooserDialog",
             serde_json::json!({ "enabled": true }),
@@ -514,9 +515,6 @@ async fn guard(port: u16, target_id: String, who: String) {
         warn!("{}: its page guard was not confirmed in time", who);
     }
 
-    // Before this returns, so that the page's first load is seen.
-    let mut reasons = load_failure::watch_reasons(&url, &who).await;
-
     tokio::spawn(async move {
         let mut next_id = 100u64;
         // Whether the page has left its blank start, and the command that
@@ -527,39 +525,13 @@ async fn guard(port: u16, target_id: String, who: String) {
         let mut history_cleared = false;
         let mut reset_id: Option<u64> = None;
         let mut failure = load_failure::LoadFailure::default();
-        // When a failed load is reported even without its reason.
-        let mut report_by = tokio::time::Instant::now();
-        let mut reasons_lost = false;
-        loop {
-            let message = tokio::select! {
-                message = socket.next() => message,
-                reason = reasons.recv(), if !reasons_lost => {
-                    match reason {
-                        Some(reason) => failure.on_reason(&who, reason),
-                        None => {
-                            reasons_lost = true;
-                            failure.report(&who);
-                        }
-                    }
-                    continue;
-                }
-                _ = tokio::time::sleep_until(report_by), if failure.is_unreported() => {
-                    failure.report(&who);
-                    continue;
-                }
+        while let Some(Ok(message)) = socket.next().await {
+            let Message::Text(text) = message else {
+                continue;
             };
-            let text = match message {
-                Some(Ok(Message::Text(text))) => text,
-                Some(Ok(_)) => continue,
-                Some(Err(Error::Capacity(e))) => {
-                    warn!(
-                        "{}: lost its page guard, so its page is no longer refused anything: {}",
-                        who, e
-                    );
-                    break;
-                }
-                Some(Err(_)) | None => break,
-            };
+            if load_failure::is_unused_network_event(&text) {
+                continue;
+            }
             let Ok(event) = serde_json::from_str::<serde_json::Value>(&text) else {
                 continue;
             };
@@ -585,13 +557,6 @@ async fn guard(port: u16, target_id: String, who: String) {
             if session.is_none() {
                 for (method, params) in failure.on_event(&who, &event) {
                     sends.push((method, params, None));
-                }
-                if failure.is_unreported() {
-                    if reasons_lost {
-                        failure.report(&who);
-                    } else {
-                        report_by = tokio::time::Instant::now() + load_failure::REASON_TIMEOUT;
-                    }
                 }
             }
             match event.get("method").and_then(|m| m.as_str()) {
@@ -659,7 +624,6 @@ async fn guard(port: u16, target_id: String, who: String) {
                 break;
             }
         }
-        failure.report(&who);
         debug!("{}: page guard ended", who);
     });
 }
