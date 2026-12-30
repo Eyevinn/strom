@@ -22,7 +22,7 @@ flowchart LR
     classDef solo   fill:#5c2b29,stroke:#ef9a9a,color:#fff
 
     IN["Channel<br/>Inputs<br/>1 … N"]:::input
-    CH["Channel Strip<br/>Gain · HPF · Gate · Comp ·<br/>EQ · Pan · Fader · Mute"]:::input
+    CH["Channel Strip<br/>Gain · HPF · Voice · Gate ·<br/>Comp · EQ · Pan · Fader · Mute"]:::input
     GRP["Group Buses<br/>1 … 32"]:::bus
     AUX["Aux Buses<br/>1 … 32<br/>(pre/post)"]:::bus
     MAIN["Main Bus<br/>Comp · EQ · Master Fader ·<br/>Limiter"]:::bus
@@ -66,23 +66,23 @@ mixed, and every output (main, monitor, aux, group) runs at it.
 Each channel is identical and is processed in this order:
 
 ```
-                ┌─────────────────────────────────────────────────┐
-                │                                                 │
-INPUT  ──►  GAIN ──► HPF ──► GATE ──► COMP ──► EQ ──► METER ──► [TAP A] ──► PAN ──► FADER ──► [TAP B] ──►  ROUTING
-              (dB)    (Hz)                                         │                  + MUTE         │              │
-                                                                  │                                  │              ├──► Main
-                                                                  │                                  │              ├──► Group 1…N
-                                                                  │                                  │              └──► (aux sends, see below)
-                                                                  │                                  │
-                                                                  │   ┌──────────────────────────────┘
-                                                                  ▼   ▼
-                                                               [Pre-fader tap]   [Post-fader tap]
-                                                                  │   │
-                                                                  │   ├──► PFL (Pre-Fader Listen)
-                                                                  │   └──► AFL (After-Fader Listen)
-                                                                  │
-                                                                  └──► Pre-fader aux sends
-                                                                       (Post-fader aux sends take from [TAP B])
+                ┌───────────────────────────────────────────────────────────┐
+                │                                                           │
+INPUT  ──►  GAIN ──► HPF ──► VOICE ──► GATE ──► COMP ──► EQ ──► METER ──► [TAP A] ──► PAN ──► FADER ──► [TAP B] ──►  ROUTING
+              (dB)    (Hz)                                                   │                  + MUTE         │              │
+                                                                            │                                  │              ├──► Main
+                                                                            │                                  │              ├──► Group 1…N
+                                                                            │                                  │              └──► (aux sends, see below)
+                                                                            │                                  │
+                                                                            │   ┌──────────────────────────────┘
+                                                                            ▼   ▼
+                                                                         [Pre-fader tap]   [Post-fader tap]
+                                                                            │   │
+                                                                            │   ├──► PFL (Pre-Fader Listen)
+                                                                            │   └──► AFL (After-Fader Listen)
+                                                                            │
+                                                                            └──► Pre-fader aux sends
+                                                                                 (Post-fader aux sends take from [TAP B])
 ```
 
 The channel **METER** is tapped pre-fader (right after EQ, before pan /
@@ -97,17 +97,23 @@ the pre- or post-fader signal.
 |---|---|---|---|
 | 1 | **Input Gain** | −20 dB … +20 dB | Trim. Sets working level into the channel processing. |
 | 2 | **HPF** | 20 Hz … 500 Hz, 24 dB/oct | Bypass when disabled. Default cutoff 80 Hz. |
-| 3 | **Gate** | Threshold −60 … 0 dB, Attack 0–200 ms, Release 10–1000 ms | Stereo gate. Defaults: −40 dB / 5 ms / 100 ms. |
-| 4 | **Compressor** | Thresh −60…0 dB · Ratio 1:1…20:1 · Atk 0–200 ms · Rel 10–1000 ms · Makeup 0…+24 dB · Knee −24…0 dB | Stereo. Defaults: −20 dB / 4:1 / 10 ms / 100 ms / 0 dB / −6 dB. |
-| 5 | **EQ** | 4 bell bands (Low / Low-Mid / Hi-Mid / High), Gain −15 … +15 dB, Q 0.1 … 10 | Default freqs: 80 / 400 / 2000 / 8000 Hz. All bands flat by default. |
-| 6 | **Pan** | −1.0 = hard L · 0.0 = centre · +1.0 = hard R | Constant-power panorama. |
-| 7 | **Fader** | 0.0 … 2.0 (linear gain, ≈ −∞ dB … +6 dB) | 1.0 = unity. A short 20 ms anti-zipper ramp is applied to fader moves. |
-| 8 | **Mute** | On/Off | A 30 ms anti-click ramp is applied automatically on mute toggle. |
-| 9 | **Meter (channel)** | RMS + Peak + Decay, 100 ms update | **Pre-fader, post-EQ/dynamics.** Shows the signal hitting the fader — independent of fader position and mute. Use AFL to read the post-fader signal. |
+| 3 | **Voice isolation** (`Voice`) | On/Off, Max cut 6 … 100 dB | Keeps speech and suppresses other sound. While on, the channel is mono and 60 ms late. Default off, 100 dB = no limit. |
+| 4 | **Gate** | Threshold −60 … 0 dB, Attack 0–200 ms, Release 10–1000 ms | Stereo gate. Defaults: −40 dB / 5 ms / 100 ms. |
+| 5 | **Compressor** | Thresh −60…0 dB · Ratio 1:1…20:1 · Atk 0–200 ms · Rel 10–1000 ms · Makeup 0…+24 dB · Knee −24…0 dB | Stereo. Defaults: −20 dB / 4:1 / 10 ms / 100 ms / 0 dB / −6 dB. |
+| 6 | **EQ** | 4 bell bands (Low / Low-Mid / Hi-Mid / High), Gain −15 … +15 dB, Q 0.1 … 10 | Default freqs: 80 / 400 / 2000 / 8000 Hz. All bands flat by default. |
+| 7 | **Pan** | −1.0 = hard L · 0.0 = centre · +1.0 = hard R | Constant-power panorama. |
+| 8 | **Fader** | 0.0 … 2.0 (linear gain, ≈ −∞ dB … +6 dB) | 1.0 = unity. A short 20 ms anti-zipper ramp is applied to fader moves. |
+| 9 | **Mute** | On/Off | A 30 ms anti-click ramp is applied automatically on mute toggle. |
+| 10 | **Meter (channel)** | RMS + Peak + Decay, 100 ms update | **Pre-fader, post-EQ/dynamics.** Shows the signal hitting the fader — independent of fader position and mute. Use AFL to read the post-fader signal. |
 
-Each processing stage (HPF, Gate, Comp, EQ) has an independent **on/off
+Each processing stage (HPF, Voice isolation, Gate, Comp, EQ) has an independent **on/off
 enable** — when disabled the audio passes through unaltered, so the
 settings are preserved while you compare.
+
+**Voice isolation** delays its channel by 60 ms in everything the channel
+feeds: Main, groups, aux sends, PFL/AFL and N-1 returns. Other channels are
+not delayed. Switching it on repeats the last 60 ms and switching it off skips
+60 ms, so do not switch it in the middle of a sentence.
 
 ### Tap points
 
@@ -270,7 +276,7 @@ flowchart LR
     classDef metr fill:#5a4a1f,stroke:#ffd54f,color:#fff,stroke-width:2px
 
     CHIN["Channel in"]
-    CHPROC["Gain / HPF / Gate / Comp / EQ"]
+    CHPROC["Gain / HPF / Voice / Gate / Comp / EQ"]
     CHFADER["Pan / Fader / Mute"]
     CHM(["Channel<br/>METER"]):::metr
     MAIN["Main: Comp/EQ/Lim/Fader"]
@@ -312,6 +318,7 @@ All meters update at **100 ms** and report RMS, Peak and Decay.
 | Fader | 1.0 (unity, 0 dB) |
 | Mute | Off |
 | HPF | disabled, 80 Hz |
+| Voice isolation | disabled, no limit (100 dB) |
 | Gate | disabled, −40 dB / 5 ms / 100 ms |
 | Compressor | disabled, −20 dB / 4:1 / 10 ms / 100 ms / 0 dB makeup / −6 dB knee |
 | EQ | disabled, all bands flat (80 / 400 / 2000 / 8000 Hz, Q = 1) |
