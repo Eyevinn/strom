@@ -1195,6 +1195,7 @@ impl LiveVideo {
             Arc::clone(&request.progress),
             player.block_id.clone(),
         );
+        let threads = player.threads.clone();
         let job = move || -> Result<Read, Option<String>> {
             let started = Instant::now();
             let in_uri = need
@@ -1310,27 +1311,26 @@ impl LiveVideo {
         };
         let (tx, rx) = mpsc::sync_channel(1);
         let seq = request.need.next.seq;
-        let spawned = std::thread::Builder::new()
-            .name("replay-video-transition".into())
-            .spawn(move || {
-                let answer = job().map_err(|e| {
-                    // `None`: the player is stopping, or the request is gone.
-                    if let Some(e) = e {
-                        warn!(
-                            "Replay: no pictures read for a transition into queued clip {}: {}",
-                            seq, e
-                        );
-                    }
-                });
-                let (given_up, progress, block_id) = late;
-                if given_up.load(Ordering::Relaxed) {
-                    log_late_read(&block_id, seq, &progress);
+        let name = format!("replay-read-{}", late.2);
+        let spawned = threads.spawn_thread(name, move || {
+            let answer = job().map_err(|e| {
+                // `None`: the player is stopping, or the request is gone.
+                if let Some(e) = e {
+                    warn!(
+                        "Replay: no pictures read for a transition into queued clip {}: {}",
+                        seq, e
+                    );
                 }
-                // Refused when the request was given up.
-                let _ = tx.send(answer.ok());
             });
+            let (given_up, progress, block_id) = late;
+            if given_up.load(Ordering::Relaxed) {
+                log_late_read(&block_id, seq, &progress);
+            }
+            // Refused when the request was given up.
+            let _ = tx.send(answer.ok());
+        });
         match spawned {
-            Ok(_) => request.reading = Some(rx),
+            Ok(()) => request.reading = Some(rx),
             Err(e) => warn!("Replay: no thread to read a transition's pictures: {}", e),
         }
     }
