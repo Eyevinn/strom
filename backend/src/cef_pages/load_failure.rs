@@ -20,9 +20,7 @@ const LOADING_FAILED: &str = "Network.loadingFailed";
 pub(super) fn is_unused_network_event(message: &str) -> bool {
     message
         .strip_prefix(r#"{"method":""#)
-        .is_some_and(|method| {
-            method.starts_with("Network.") && !method.starts_with(LOADING_FAILED)
-        })
+        .is_some_and(|method| method.starts_with("Network.") && !method.starts_with(LOADING_FAILED))
 }
 
 /// The command that makes Chromium report why a load failed. No response
@@ -124,7 +122,9 @@ mod tests {
                 "unreachableUrl": "https://user:hunter2@no-such-host.invalid/?token=hunter2",
             })),
         );
-        assert!(sends.iter().any(|(method, _)| *method == "Runtime.evaluate"));
+        assert!(sends
+            .iter()
+            .any(|(method, _)| *method == "Runtime.evaluate"));
 
         let logs = logs.text();
         assert!(logs.contains("ERR_NAME_NOT_RESOLVED"), "{logs}");
