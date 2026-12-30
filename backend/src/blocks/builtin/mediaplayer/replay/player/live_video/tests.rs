@@ -5,11 +5,16 @@
 
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::audio;
+use crate::blocks::builtin::mediaplayer::replay::decode::PipelineThreads;
+use crate::blocks::builtin::mediaplayer::replay::player::release::Counted;
+use crate::blocks::builtin::mediaplayer::replay::player::video::tests::write_fast_source;
 use crate::blocks::builtin::mediaplayer::replay::player::video::Account;
+use crate::blocks::builtin::mediaplayer::replay::source::{self, SourceSpec};
 use crate::blocks::builtin::mediaplayer::replay::timeline::{
     get_or_create, parse_command, tick_rt, PlayerConfig, PlayerStats, Region, ReplayTimeline,
 };
 use crate::blocks::builtin::mediaplayer::replay::video_transition::ClipFade;
+use crate::client_auth::AuthMethod;
 use serde_json::json;
 use std::collections::BTreeMap;
 use strom_types::replay::{
@@ -962,6 +967,201 @@ fn a_transition_given_up_says_where_its_read_was() {
         assert!(lines[0].contains(want), "no `{want}`: {}", lines[0]);
     }
     assert_eq!(transitions_given_up(&group), 1);
+}
+
+/// A player that reads transitions' pictures from 8 s of recording at
+/// [`BASE`], opened as for a source switch.
+fn reader(root: &std::path::Path, block_id: &str) -> Arc<ReplayPlayer> {
+    write_fast_source(root, 8);
+    let index = source::open(
+        &SourceSpec::Local(root.join("fast")),
+        AuthMethod::None,
+        root,
+    )
+    .unwrap();
+    let appsrc = gst::ElementFactory::make("appsrc")
+        .build()
+        .unwrap()
+        .downcast::<gst_app::AppSrc>()
+        .unwrap();
+    let opened = Arc::clone(&index);
+    let open: Arc<OpenSource> = Arc::new(move |uri: &str| -> Result<OpenedSource, String> {
+        Ok(OpenedSource {
+            index: Arc::clone(&opened),
+            uri: uri.to_string(),
+            ident: Default::default(),
+            media: Default::default(),
+        })
+    });
+    ReplayPlayer::new(
+        block_id,
+        index,
+        get_or_create(uuid::Uuid::new_v4(), "g"),
+        &appsrc,
+        2,
+        4,
+        Output {
+            switching: Some(("cam".into(), open)),
+            ..Default::default()
+        },
+        PipelineThreads::Outside,
+    )
+}
+
+/// A cue and a queued clip with a 400 ms mix between them, the boundary at
+/// tick 60, whose pictures `player` reads itself while its whole decoded
+/// budget is held.
+struct Waiting {
+    group: Group,
+    player: Arc<ReplayPlayer>,
+    video: LiveVideo,
+    /// Of the one read asked for: its thread holds it until it has answered.
+    progress: Arc<ReadProgress>,
+    room: Option<Counted>,
+}
+
+impl Waiting {
+    /// Ask on tick 10 and return once the read waits for room.
+    fn new(player: Arc<ReplayPlayer>) -> Self {
+        let group = Group::new(25);
+        group.cue(json!({}));
+        group.cue_next(
+            4 * S,
+            2 * S,
+            json!({"client_ref": "clip-b",
+                "video_transition": {"type": "mix", "duration_ms": 400}}),
+        );
+        group.cmd(10, json!({"cmd": "play"}));
+        let room = Counted::new(&player.transition_bytes, player.decoded_budget);
+        let mut video = LiveVideo {
+            block_id: player.block_id.clone(),
+            ..Default::default()
+        };
+        video.read_ahead(&player, &group.video_tick(10), &output_caps());
+        let request = video.request.as_ref().expect("nothing asked");
+        assert!(request.reading.is_some(), "no read thread");
+        let progress = Arc::clone(&request.progress);
+        let waiting = Self {
+            group,
+            player,
+            video,
+            progress,
+            room: Some(room),
+        };
+        waiting.until("the read to wait or end", || {
+            !waiting.progress.waited.total().is_zero() || waiting.read_over()
+        });
+        assert!(
+            !waiting.progress.waited.total().is_zero(),
+            "the read did not wait for room"
+        );
+        assert_eq!(waiting.budget_waits(), 1);
+        assert!(!waiting.read_over(), "the read ended with no room");
+        waiting
+    }
+
+    fn budget_waits(&self) -> u64 {
+        self.player.holding.budget_waits.load(Ordering::Relaxed)
+    }
+
+    /// The read's thread has ended: only the request and `self` hold its
+    /// progress.
+    fn read_over(&self) -> bool {
+        Arc::strong_count(&self.progress) == 2
+    }
+
+    fn until(&self, what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn tick(&mut self, k: i64) {
+        let t = self.group.video_tick(k);
+        self.video.read_ahead(&self.player, &t, &output_caps());
+        self.video.shaper.tick(&t);
+    }
+}
+
+fn output_caps() -> gst::Caps {
+    caps_of(gst_video::VideoFormat::Nv12, 320, 240)
+}
+
+/// The one warning in `logs`, which names the player and the clip and says
+/// that the wait for room did `outcome` to the transition.
+fn assert_waited_warning(logs: &str, block_id: &str, outcome: &str) {
+    let warnings: Vec<&str> = logs.lines().filter(|l| l.contains(" WARN ")).collect();
+    assert_eq!(warnings.len(), 1, "{logs}");
+    let want = format!(
+        "Replay {block_id}: the transition into queued clip 1 (client_ref \"clip-b\") \
+         is {outcome}: its read waited "
+    );
+    assert!(warnings[0].contains(&want), "no `{want}`: {}", warnings[0]);
+    assert!(
+        warnings[0].contains("for room in the decoded budget"),
+        "{}",
+        warnings[0]
+    );
+    assert!(!warnings[0].contains("given up undecided"), "{logs}");
+}
+
+/// A transition whose read never gets room in the decoded budget is a cut
+/// with a warning of its own, and giving it up ends the wait (#2096).
+#[test]
+fn a_transition_cut_by_the_wait_for_room_says_so() {
+    gst::init().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut waiting = Waiting::new(reader(root.path(), "waitcut"));
+    let (logs, _guard) = crate::redact::test_logs::capture();
+    for k in 11..=62 {
+        waiting.tick(k);
+    }
+    assert!(waiting.video.shaper.joins.is_empty(), "not a cut");
+    // With the room still held: the give-up alone ends the wait.
+    waiting.until("the read given up to end", || waiting.read_over());
+    assert!(waiting.room.is_some());
+    assert_waited_warning(&logs.text(), "waitcut", "a cut");
+    let given_up = &waiting.player.stats.transitions_given_up;
+    assert_eq!(given_up.load(Ordering::Relaxed), 1);
+    waiting.player.shutdown();
+}
+
+/// A transition whose read gets room only just before the boundary is
+/// shortened, with a warning that names the clip (#2096).
+#[test]
+fn a_transition_shortened_by_the_wait_for_room_says_so() {
+    gst::init().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut waiting = Waiting::new(reader(root.path(), "waitshort"));
+    let (logs, _guard) = crate::redact::test_logs::capture();
+    for k in 11..=57 {
+        waiting.tick(k);
+    }
+    assert!(
+        waiting.video.shaper.joins.is_empty(),
+        "planned with no room"
+    );
+    waiting.room = None;
+    waiting.until("the read to end once there is room", || {
+        waiting.read_over()
+    });
+    // Two frames before the boundary: of the mix's frames -5 to 5, -2 to 5.
+    waiting.tick(58);
+    let planned: Vec<i64> = waiting
+        .video
+        .shaper
+        .joins
+        .iter()
+        .map(|j| j.window.end - j.window.start)
+        .collect();
+    assert_eq!(planned, [7], "{}", logs.text());
+    assert_waited_warning(&logs.text(), "waitshort", "shortened to 7 of 10 frames");
+    waiting.player.shutdown();
 }
 
 /// A request given up while its read is still pending changes nothing of the

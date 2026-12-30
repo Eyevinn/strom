@@ -89,6 +89,41 @@ impl Drop for Account {
     }
 }
 
+/// How often a read waiting for room in the decoded budget looks again.
+const ROOM_POLL: Duration = Duration::from_millis(5);
+
+/// How long the read for one transition has waited for room in the decoded
+/// budget.
+#[derive(Default)]
+pub(super) struct BudgetWait {
+    /// The waits that are over, and when the one under way began.
+    state: Mutex<(Duration, Option<Instant>)>,
+}
+
+impl BudgetWait {
+    pub(super) fn begin(&self) {
+        lock(&self.state).1 = Some(Instant::now());
+    }
+
+    fn end(&self) {
+        let mut state = lock(&self.state);
+        if let Some(since) = state.1.take() {
+            state.0 += since.elapsed();
+        }
+    }
+
+    /// Count `earlier`, what the reads before this one waited.
+    pub(super) fn add(&self, earlier: Duration) {
+        lock(&self.state).0 += earlier;
+    }
+
+    /// All the waits, the one under way included.
+    pub(super) fn total(&self) -> Duration {
+        let state = lock(&self.state);
+        state.0 + state.1.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+}
+
 /// Keep of `frames` only those [`Pictures::at`] gives for one of `times`.
 /// Applied again with more frames, it gives what it would for all of them at
 /// once.
@@ -379,6 +414,9 @@ impl ReplayPlayer {
                 &out_times,
                 (on, od),
                 &|| {},
+                // An export holds both sides until the join is over: waiting
+                // for room there could wait for itself.
+                &|_| Ok(()),
             )
             .map_err(|e| e.map(fail(n)))?;
         let incoming = open_side(next)?;
@@ -397,6 +435,9 @@ impl ReplayPlayer {
                 &in_times,
                 (on, od),
                 &|| {},
+                // An export holds both sides until the join is over: waiting
+                // for room there could wait for itself.
+                &|_| Ok(()),
             )
             .map_err(|e| e.map(fail(n + 1)))?;
         let next_len = match (in_point_tai(&next.clip), out_point_tai(&next.clip)) {
@@ -488,6 +529,9 @@ impl ReplayPlayer {
     /// Decode the pictures of the segments of `source` in `[lo, hi)` (source
     /// time) and keep those shown at `times`. A segment that does not decode
     /// counts as not recorded. `listed` is called once the index is read.
+    /// `room` is asked before each segment is decoded, with the bytes the
+    /// read will hold once it is; its error ends the read.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn read_pictures(
         &self,
         source: &EdgeSource,
@@ -496,6 +540,7 @@ impl ReplayPlayer {
         times: &[i64],
         rate: (u32, u32),
         listed: &dyn Fn(),
+        room: &dyn Fn(u64) -> Result<(), Option<String>>,
     ) -> Result<Pictures, Option<String>> {
         let info = source.request(source.index.info())?;
         // Listed from well before `lo`, for the segment that holds it.
@@ -520,6 +565,21 @@ impl ReplayPlayer {
             if !self.alive() {
                 return Err(None);
             }
+            // What is kept so far, and the pictures `times` take of this
+            // segment, at the size of the largest seen.
+            let kept: u64 = pictures.frames.values().map(|b| b.size() as u64).sum();
+            let each = pictures
+                .frames
+                .values()
+                .map(|b| b.size() as u64)
+                .max()
+                .unwrap_or_else(|| self.picture_size());
+            let shown = times
+                .iter()
+                .filter(|t| (seg.start_ns..seg.end_ns).contains(*t))
+                .count()
+                .max(1) as u64;
+            room(kept.saturating_add(each.max(1).saturating_mul(shown)))?;
             let bytes = Arc::new(source.request(source.index.fetch(seg))?);
             let timeout = decode_timeout(seg.duration_ns());
             let decoded = match decoder.decode(bytes, container, timeout) {
@@ -571,6 +631,55 @@ impl ReplayPlayer {
         }));
         Ok(pictures)
     }
+
+    /// The bytes of one picture in the output's layout; 0 before there is one.
+    fn picture_size(&self) -> u64 {
+        lock(&self.caps)
+            .as_ref()
+            .and_then(|c| gstreamer_video::VideoInfo::from_caps(c).ok())
+            .map_or(0, |i| i.size() as u64)
+    }
+
+    /// Wait until `bytes` more fit in the decoded budget beside what
+    /// transitions and an old lane hold. `Err(None)` when the request is
+    /// given up, or the player stops, first.
+    pub(super) fn wait_for_room(
+        &self,
+        bytes: u64,
+        given_up: &AtomicBool,
+        waited: &BudgetWait,
+    ) -> Result<(), Option<String>> {
+        let room = || {
+            let held = self.transition_bytes.load(Ordering::Relaxed);
+            held.saturating_add(bytes) <= self.decoded_budget
+        };
+        if room() {
+            return Ok(());
+        }
+        self.holding.budget_waits.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        super::slow_release::note_wait(&self.block_id);
+        info!(
+            "Replay {}: a transition's read waits for room in the decoded budget: \
+             {} bytes more, {} of {} held",
+            self.block_id,
+            bytes,
+            self.transition_bytes.load(Ordering::Relaxed),
+            self.decoded_budget
+        );
+        waited.begin();
+        let answer = loop {
+            if given_up.load(Ordering::Relaxed) || !self.alive() {
+                break Err(None);
+            }
+            if room() {
+                break Ok(());
+            }
+            std::thread::sleep(ROOM_POLL);
+        };
+        waited.end();
+        answer
+    }
 }
 
 fn out_point_tai(clip: &Clip) -> Option<i64> {
@@ -583,7 +692,7 @@ fn out_point_tai(clip: &Clip) -> Option<i64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::blocks::builtin::mediaplayer::replay::decode::PipelineThreads;
     use crate::blocks::builtin::mediaplayer::replay::source::{self, SourceSpec};
@@ -592,8 +701,9 @@ mod tests {
 
     const BASE: i64 = 1_800_000_000_000_000_000;
 
-    /// Two 1 s segments of 100 fps H.264 with B-frames in `root/fast`.
-    fn write_fast_source(root: &std::path::Path) {
+    /// `count` 1 s segments of 100 fps H.264 with B-frames in `root/fast`,
+    /// from [`BASE`].
+    pub(in super::super) fn write_fast_source(root: &std::path::Path, count: i64) {
         let p = gst::parse::launch(
             "videotestsrc num-buffers=100 ! video/x-raw,width=320,height=240,framerate=100/1 ! \
              x264enc bframes=2 key-int-max=100 ! h264parse ! mpegtsmux ! \
@@ -616,7 +726,7 @@ mod tests {
         let dir = root.join("fast");
         std::fs::create_dir_all(&dir).unwrap();
         let mut segments = Vec::new();
-        for i in 0..2i64 {
+        for i in 0..count {
             let name = format!("seg_{}.ts", i);
             std::fs::write(dir.join(&name), &ts).unwrap();
             segments.push(serde_json::json!({
@@ -642,7 +752,7 @@ mod tests {
     fn a_transition_keeps_the_pictures_the_output_shows() {
         gst::init().unwrap();
         let root = tempfile::tempdir().unwrap();
-        write_fast_source(root.path());
+        write_fast_source(root.path(), 2);
         let index = source::open(
             &SourceSpec::Local(root.path().join("fast")),
             AuthMethod::None,
@@ -687,6 +797,7 @@ mod tests {
                 &times,
                 (25, 1),
                 &|| {},
+                &|_| Ok(()),
             )
             .unwrap();
 
@@ -724,5 +835,94 @@ mod tests {
         cuda.make_mut()
             .set_features_simple(Some(gst::CapsFeatures::new(["memory:CUDAMemory"])));
         assert!(!fittable(&small, &cuda));
+    }
+
+    /// A read for a transition decodes nothing while its pictures would not
+    /// fit the decoded budget, and goes on once there is room (#2096). The
+    /// budget bounds the transitions' pictures; a clip change still hands an
+    /// old lane's store over the top of it, and the lanes keep their floor.
+    #[test]
+    fn a_transition_read_waits_for_room_in_the_budget() {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_fast_source(root.path(), 2);
+        let index = source::open(
+            &SourceSpec::Local(root.path().join("fast")),
+            AuthMethod::None,
+            root.path(),
+        )
+        .unwrap();
+        let appsrc = gst::ElementFactory::make("appsrc")
+            .build()
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let player = ReplayPlayer::new(
+            "room",
+            Arc::clone(&index),
+            get_or_create(uuid::Uuid::new_v4(), "g"),
+            &appsrc,
+            2,
+            4,
+            Output::default(),
+            PipelineThreads::Outside,
+        );
+        let open: Arc<OpenSource> = Arc::new(move |uri: &str| -> Result<OpenedSource, String> {
+            Ok(OpenedSource {
+                index: Arc::clone(&index),
+                uri: uri.to_string(),
+                ident: Default::default(),
+                media: Default::default(),
+            })
+        });
+        let edge = player.edge_source(open.as_ref(), "fast").unwrap();
+        let step = S / 25;
+        let at = BASE + 800_000_000;
+        let times: Vec<i64> = (0..11).map(|n| at + n * step).collect();
+        let budget = player.decoded_budget;
+        // All of it held but one byte, as by a transition before.
+        let held = crate::blocks::builtin::mediaplayer::replay::player::release::Counted::new(
+            &player.transition_bytes,
+            budget - 1,
+        );
+        let given_up = AtomicBool::new(false);
+        let waited = BudgetWait::default();
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                player.read_pictures(
+                    &edge,
+                    at - 11 * step,
+                    at + 11 * step,
+                    &times,
+                    (25, 1),
+                    &|| {},
+                    &|bytes| player.wait_for_room(bytes, &given_up, &waited),
+                )
+            });
+            let started = Instant::now();
+            while waited.total().is_zero() && started.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(ROOM_POLL);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            let (waiting, finished) = (waited.total(), read.is_finished());
+            let during = player.transition_bytes.load(Ordering::Relaxed);
+            drop(held);
+            let freed = Instant::now();
+            while !read.is_finished() {
+                if freed.elapsed() >= Duration::from_secs(10) {
+                    // So that the thread ends and the scope can join it.
+                    given_up.store(true, Ordering::Relaxed);
+                    panic!("the read did not finish within 10 s of there being room");
+                }
+                std::thread::sleep(ROOM_POLL);
+            }
+            let pictures = read.join().unwrap().unwrap();
+            assert!(!finished, "read with no room");
+            assert!(!waiting.is_zero(), "did not wait");
+            assert_eq!(during, budget - 1);
+            assert!(!pictures.frames.is_empty());
+            assert!(player.transition_bytes.load(Ordering::Relaxed) <= budget);
+        });
+        assert_eq!(player.holding.budget_waits.load(Ordering::Relaxed), 1);
     }
 }

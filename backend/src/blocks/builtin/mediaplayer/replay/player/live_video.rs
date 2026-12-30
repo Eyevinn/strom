@@ -19,7 +19,7 @@
 use super::release::Retired;
 use super::tick_times::PictureTimes;
 use super::transitions::clip_ticks;
-use super::video::{blend_pictures, caps_memory, fit_picture, fits_into, Pictures};
+use super::video::{blend_pictures, caps_memory, fit_picture, fits_into, BudgetWait, Pictures};
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::timeline::{AudioLine, EndAction, QueueItem};
 use crate::blocks::builtin::mediaplayer::replay::video_gl::{GlBlender, GlFitter};
@@ -654,6 +654,9 @@ struct ReadProgress {
     step: AtomicU8,
     /// When each step began, in microseconds after `asked`.
     began: [AtomicU64; ReadStep::ALL.len()],
+    /// The waits for room in the decoded budget, of this read and those
+    /// before it for the same request.
+    waited: BudgetWait,
 }
 
 impl ReadProgress {
@@ -662,6 +665,7 @@ impl ReadProgress {
             asked: Instant::now(),
             step: AtomicU8::new(ReadStep::Starting as u8),
             began: Default::default(),
+            waited: BudgetWait::default(),
         }
     }
 
@@ -1114,7 +1118,17 @@ impl LiveVideo {
                      opened",
                     self.block_id, seq, out.0, out.1, out.2, into.0, into.1, into.2, r.decoders
                 );
-                match self.shaper.joins.iter().find(|j| j.next.seq == seq) {
+                let waited = r.progress.waited.total();
+                let planned = self.shaper.joins.iter().find(|j| j.next.seq == seq);
+                let frames = planned.map_or(0, |j| j.window.end - j.window.start);
+                if !waited.is_zero() && frames < need.len {
+                    let outcome = match planned {
+                        Some(_) => format!("shortened to {frames} of {} frames", need.len),
+                        None => "a cut".to_string(),
+                    };
+                    self.warn_waited(&need.next, waited, &outcome);
+                }
+                match planned {
                     Some(j) => info!(
                         "Replay {}: transition into queued clip {} planned {:.0} ms before \
                          the boundary: {:?}, asked for {} frames",
@@ -1132,7 +1146,9 @@ impl LiveVideo {
             } else if again && r.reading.is_none() && t.rt - r.asked_rt >= RETRY_NS {
                 r.asked_rt = t.rt;
                 r.asks += 1;
+                let waited = r.progress.waited.total();
                 r.progress = Arc::new(ReadProgress::new());
+                r.progress.waited.add(waited);
                 r.read_at = read_at;
                 ask(self.gl.as_ref(), &mut r);
             }
@@ -1191,13 +1207,37 @@ impl LiveVideo {
             r.failed,
             read
         );
+        let waited = r.progress.waited.total();
         match late_with {
+            // Its own warning, so that the two causes can be told apart.
+            Some(open) if !waited.is_zero() => {
+                self.warn_waited(&r.need.next, waited, "a cut");
+                info!("{line}; {open} read decoder(s) open");
+            }
             Some(open) => {
                 warn!("{line}; {open} read decoder(s) open; a cut, its pictures were late")
             }
             None => info!("{line}"),
         }
         self.retire_request(r);
+    }
+
+    /// Say that waiting for room in the decoded budget cost the transition
+    /// into `next`.
+    fn warn_waited(&self, next: &QueueItem, waited: Duration, outcome: &str) {
+        let clip = next
+            .client_ref
+            .as_ref()
+            .map_or_else(String::new, |c| format!(" (client_ref {c:?})"));
+        warn!(
+            "Replay {}: the transition into queued clip {}{} is {}: its read waited {} ms \
+             for room in the decoded budget",
+            self.block_id,
+            next.seq,
+            clip,
+            outcome,
+            waited.as_millis()
+        );
     }
 
     /// Read the pictures of `request` on a thread of its own.
@@ -1278,7 +1318,9 @@ impl LiveVideo {
                 let (lo, hi) = (at - reach(step), at + reach(step));
                 progress.enter(index);
                 let listed = || progress.enter(decoding);
-                let pictures = player.read_pictures(&source, lo, hi, &times, rate, &listed)?;
+                let room = |bytes| player.wait_for_room(bytes, &given_up, &progress.waited);
+                let pictures =
+                    player.read_pictures(&source, lo, hi, &times, rate, &listed, &room)?;
                 Ok(Edge { pictures, at })
             };
             let steps = [
