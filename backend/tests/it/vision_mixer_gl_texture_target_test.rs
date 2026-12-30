@@ -167,8 +167,7 @@ struct Mixer {
 impl Mixer {
     fn build(block_id: &'static str, flow: &Flow) -> Self {
         // GL was proven to render: fail, do not skip.
-        let manager = common::manager::build(flow)
-            .expect("GPU vision mixer pipeline builds");
+        let manager = common::manager::build(flow).expect("GPU vision mixer pipeline builds");
         Mixer { manager, block_id }
     }
 
