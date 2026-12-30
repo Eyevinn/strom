@@ -15,6 +15,7 @@
 //! polls against a generous deadline, and the tests run serially.
 
 use base64::Engine;
+use futures::{SinkExt, StreamExt};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -31,6 +32,13 @@ pub mod common;
 /// Budget for the first frame. CEF's first initialisation in a process takes
 /// several seconds on a CI runner.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Awaits `call` with a deadline, and names it if it does not come back.
+async fn within_deadline<T>(what: &str, call: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(FIRST_FRAME_TIMEOUT, call)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not return within {FIRST_FRAME_TIMEOUT:?}"))
+}
 
 /// What the process has logged. The guard of a page logs from a task of its
 /// own, so only a process-wide subscriber sees it.
@@ -686,18 +694,24 @@ async fn an_unreachable_address_is_transparent_and_warned_about() {
         true,
     );
     let flow_id = flow.id;
-    state.upsert_flow(flow).await.expect("upsert_flow");
+    within_deadline("upsert_flow", state.upsert_flow(flow))
+        .await
+        .expect("upsert_flow");
     let log_start = logs().lock().unwrap().len();
-    state.start_flow(&flow_id).await.expect("start_flow");
+    within_deadline("start_flow", state.start_flow(&flow_id))
+        .await
+        .expect("start_flow");
 
-    let tap = running_element(&state, &flow_id, "tap")
+    let tap = within_deadline("running_element", running_element(&state, &flow_id, "tap"))
         .await
         .downcast::<gst_app::AppSink>()
         .expect("tap is an appsink");
     tokio::task::block_in_place(|| assert_transparent_after_failed_load(&tap, log_start));
 
     drop(tap);
-    state.stop_flow(&flow_id).await.expect("stop_flow");
+    within_deadline("stop_flow", state.stop_flow(&flow_id))
+        .await
+        .expect("stop_flow");
 
     let logs = logs_since(log_start);
     let warning = logs
@@ -719,7 +733,9 @@ async fn an_unreachable_page_shows_once_it_is_loaded_again() {
         return;
     }
 
-    const PAGE: &str = "<!doctype html><html><body style=\"margin:0;background:#0f0\">\
+    const PAGE: &str = "<!doctype html><html><body style=\"margin:0\">\
+        <div style=\"position:fixed;left:40px;top:40px;width:240px;height:100px;\
+        background:#0f0\"></div>\
         <div id=\"tick\" style=\"position:fixed;left:0;top:0;width:4px;height:4px\"></div>\
         <script>let n = 0; const tick = document.getElementById('tick');\
         (function frame() { tick.style.background = (n++ % 2) ? '#f00' : '#00f';\
@@ -732,15 +748,23 @@ async fn an_unreachable_page_shows_once_it_is_loaded_again() {
     // A page a test serves itself is on loopback, which a strict source refuses.
     let flow = html_input_flow("cefsrc_reload", &url, false);
     let flow_id = flow.id;
-    state.upsert_flow(flow).await.expect("upsert_flow");
+    within_deadline("upsert_flow", state.upsert_flow(flow))
+        .await
+        .expect("upsert_flow");
     let log_start = logs().lock().unwrap().len();
-    state.start_flow(&flow_id).await.expect("start_flow");
+    within_deadline("start_flow", state.start_flow(&flow_id))
+        .await
+        .expect("start_flow");
 
-    let tap = running_element(&state, &flow_id, "tap")
+    let tap = within_deadline("running_element", running_element(&state, &flow_id, "tap"))
         .await
         .downcast::<gst_app::AppSink>()
         .expect("tap is an appsink");
-    let cefsrc = block_element(&state, &flow_id, "web:cefsrc").await;
+    let cefsrc = within_deadline(
+        "block_element",
+        block_element(&state, &flow_id, "web:cefsrc"),
+    )
+    .await;
     tokio::task::block_in_place(|| assert_transparent_after_failed_load(&tap, log_start));
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -752,38 +776,63 @@ async fn an_unreachable_page_shows_once_it_is_loaded_again() {
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
 
-    let (_, rejected) = state
-        .update_block_properties(
+    let (_, rejected) = within_deadline(
+        "update_block_properties",
+        state.update_block_properties(
             &flow_id,
             "web",
             HashMap::from([("url".to_string(), string(&url))]),
             None,
             None,
-        )
-        .await
-        .expect("update_block_properties");
+        ),
+    )
+    .await
+    .expect("update_block_properties");
     assert!(rejected.is_empty(), "the url was refused: {rejected:?}");
 
+    // A frame from a while after the first one: the background override is
+    // removed after the page has committed, and the corner is read after that.
+    let mut first_painted: Option<Instant> = None;
     let shown = tokio::task::block_in_place(|| {
         pull_until(&tap, Duration::from_secs(30), |sample| {
-            pixel(sample, 160, 90) == [0, 255, 0, 255]
+            if pixel(sample, 160, 90) != [0, 255, 0, 255] {
+                return false;
+            }
+            let since = first_painted.get_or_insert_with(Instant::now);
+            since.elapsed() > Duration::from_secs(2)
         })
     });
-    let same_element = block_element(&state, &flow_id, "web:cefsrc").await == cefsrc;
+    let corner_alpha = shown.as_ref().map(|sample| pixel(sample, 318, 178)[3]);
+    let after = within_deadline(
+        "block_element",
+        block_element(&state, &flow_id, "web:cefsrc"),
+    )
+    .await;
+    let same_element = after == cefsrc;
+    drop(after);
     let element_state = cefsrc.current_state();
-    let stored = state
-        .get_block_properties(&flow_id, "web")
-        .await
-        .expect("get_block_properties");
+    let stored = within_deadline(
+        "get_block_properties",
+        state.get_block_properties(&flow_id, "web"),
+    )
+    .await
+    .expect("get_block_properties");
 
     let painted = shown.is_some();
     drop(shown);
     drop(tap);
     drop(cefsrc);
-    state.stop_flow(&flow_id).await.expect("stop_flow");
+    within_deadline("stop_flow", state.stop_flow(&flow_id))
+        .await
+        .expect("stop_flow");
     server.abort();
 
     assert!(painted, "the page did not show after it was loaded again");
+    assert_eq!(
+        corner_alpha,
+        Some(0),
+        "the page is no longer transparent where it paints nothing"
+    );
     assert!(same_element, "the pipeline was rebuilt");
     assert_eq!(element_state, gst::State::Playing);
     assert!(
@@ -791,4 +840,111 @@ async fn an_unreachable_page_shows_once_it_is_loaded_again() {
         "the block's url no longer reads back as configured: {:?}",
         stored.get("url")
     );
+}
+
+/// A page that receives a message too large for a DevTools session of Strom's
+/// to read (over 16 MiB) keeps its guard: an address that cannot be reached,
+/// loaded afterwards, is still hidden and warned about.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_large_message_does_not_end_the_page_guard() {
+    if !cef_ready() {
+        return;
+    }
+
+    const MESSAGE_BYTES: usize = 17 * 1024 * 1024;
+    // Red until the whole message has arrived, then green.
+    const PAGE: &str = "<!doctype html><html><body style=\"margin:0;background:#f00\">\
+        <div id=\"tick\" style=\"position:fixed;left:0;top:0;width:4px;height:4px\"></div>\
+        <script>const socket = new WebSocket('SOCKET_URL');\
+        socket.onmessage = (message) => { if (message.data.length === MESSAGE_BYTES)\
+        document.body.style.background = '#0f0'; };\
+        let n = 0; const tick = document.getElementById('tick');\
+        (function frame() { tick.style.background = (n++ % 2) ? '#f00' : '#00f';\
+        requestAnimationFrame(frame); })();</script></body></html>";
+
+    let messages = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind the message server");
+    let socket_url = format!("ws://{}/", messages.local_addr().expect("local_addr"));
+    let message_server = tokio::spawn(async move {
+        use tokio_tungstenite::tungstenite::Message;
+        let (stream, _) = messages.accept().await.expect("accept");
+        let mut socket = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("WebSocket handshake");
+        let message = "x".repeat(MESSAGE_BYTES);
+        socket
+            .send(Message::Text(message.into()))
+            .await
+            .expect("send the message");
+        // Held open for as long as the page is.
+        while let Some(Ok(_)) = socket.next().await {}
+    });
+
+    let page = PAGE
+        .replace("SOCKET_URL", &socket_url)
+        .replace("MESSAGE_BYTES", &MESSAGE_BYTES.to_string());
+    let pages = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind the page server");
+    let url = format!("http://{}/", pages.local_addr().expect("local_addr"));
+    let serve_page = axum::routing::get(axum::response::Html(page));
+    let app = axum::Router::new().route("/", serve_page);
+    let page_server = tokio::spawn(async move { axum::serve(pages, app).await });
+
+    let state = common::state::new();
+    let flow = html_input_flow("cefsrc_large_message", &url, false);
+    let flow_id = flow.id;
+    within_deadline("upsert_flow", state.upsert_flow(flow))
+        .await
+        .expect("upsert_flow");
+    let log_start = logs().lock().unwrap().len();
+    within_deadline("start_flow", state.start_flow(&flow_id))
+        .await
+        .expect("start_flow");
+
+    let tap = within_deadline("running_element", running_element(&state, &flow_id, "tap"))
+        .await
+        .downcast::<gst_app::AppSink>()
+        .expect("tap is an appsink");
+    let received = tokio::task::block_in_place(|| {
+        pull_until(&tap, FIRST_FRAME_TIMEOUT, |sample| {
+            pixel(sample, 160, 90) == [0, 255, 0, 255]
+        })
+    });
+    assert!(received.is_some(), "the page did not get the large message");
+    drop(received);
+
+    let failed_from = logs().lock().unwrap().len();
+    let unreachable = string("https://no-such-host.invalid/");
+    let (_, rejected) = within_deadline(
+        "update_block_properties",
+        state.update_block_properties(
+            &flow_id,
+            "web",
+            HashMap::from([("url".to_string(), unreachable)]),
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("update_block_properties");
+    assert!(rejected.is_empty(), "the url was refused: {rejected:?}");
+    tokio::task::block_in_place(|| assert_transparent_after_failed_load(&tap, failed_from));
+
+    drop(tap);
+    within_deadline("stop_flow", state.stop_flow(&flow_id))
+        .await
+        .expect("stop_flow");
+    message_server.abort();
+    page_server.abort();
+
+    // The message did reach a DevTools session, and was too large for it.
+    let logs = logs_since(log_start);
+    assert!(
+        logs.contains("a DevTools message was too large"),
+        "no DevTools session was sent the large message:\n{logs}"
+    );
+    assert!(!logs.contains("lost its page guard"), "{logs}");
 }
