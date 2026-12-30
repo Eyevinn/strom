@@ -29,6 +29,7 @@
 use super::super::pcr::bridge_pcr_holes;
 use super::audio::TrackPieces;
 use super::cuda_contexts::{CudaContexts, SessionContexts};
+use super::cuda_share::SessionShare;
 use super::grid::FrameGrid;
 use super::source::Segment;
 use super::track_ids::{free_index, pid_from_pad_name, TrackIds};
@@ -947,7 +948,7 @@ impl ErrorSlot {
     /// A bus has one sync handler, so this one also forwards the GL context
     /// messages to the flow `gl_anchor` is in, as
     /// [`crate::gst::context_forward::install`] would. `cuda` sees each
-    /// message first, to count CUDA contexts (#2116).
+    /// message first, to count CUDA contexts and to share them (#2116).
     fn install(
         pipeline: &gst::Pipeline,
         gl_anchor: Option<&gst::Element>,
@@ -1242,6 +1243,9 @@ pub struct DecoderSession {
     /// The decoder's CUDA contexts in the count, while the session lives:
     /// dropped after [`Drop::drop`] has taken the pipeline to NULL.
     _cuda_contexts: SessionContexts,
+    /// Holds the CUDA context shared with the flow's other sessions (CUDA
+    /// memory in a flow only), let go after the pipeline is at NULL.
+    cuda_share: Option<SessionShare>,
 }
 
 impl DecoderSession {
@@ -1280,7 +1284,7 @@ impl DecoderSession {
     }
 
     /// A session around a decoder element made by the caller.
-    fn with_decoder(
+    pub(super) fn with_decoder(
         dec: gst::Element,
         memory: FrameMemory,
         flow_anchor: Option<&gst::Element>,
@@ -1332,9 +1336,20 @@ impl DecoderSession {
         // GL memory is only usable in the GL context that made it, or one
         // shared with it: the decoder takes the flow's.
         let gl_anchor = flow_anchor.filter(|_| memory == FrameMemory::Gl);
+        let cuda_share = cuda_contexts
+            .flow()
+            .filter(|_| memory == FrameMemory::Cuda)
+            .map(SessionShare::new);
         let cuda_contexts = cuda_contexts.session();
-        let errors =
-            ErrorSlot::install(&pipeline, gl_anchor, Some(Box::new(cuda_contexts.noter())))?;
+        let note = cuda_contexts.noter();
+        let answer = cuda_share.as_ref().map(SessionShare::answerer);
+        let cuda: MessageNoter = Box::new(move |msg: &gst::Message| {
+            note(msg);
+            if let Some(answer) = &answer {
+                answer(msg);
+            }
+        });
+        let errors = ErrorSlot::install(&pipeline, gl_anchor, Some(cuda))?;
         threads.install(&pipeline);
         let session = Self {
             pipeline,
@@ -1346,11 +1361,15 @@ impl DecoderSession {
             caps: None,
             used: false,
             _cuda_contexts: cuda_contexts,
+            cuda_share,
         };
         session
             .pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| e.to_string())?;
+        if let Some(share) = &session.cuda_share {
+            share.opened();
+        }
         session
             .feed
             .set_active(true)
