@@ -67,6 +67,14 @@ const GATE_LEAD: gst::ClockTime = gst::ClockTime::from_mseconds(50);
 /// which is a step (#2015). The same hazard as at a gate, so the same lead.
 const UNMUTE_LEAD: gst::ClockTime = GATE_LEAD;
 
+/// How long after its position an element's first ramp starts. The position is
+/// read before the keyframes are written, and the first write also attaches the
+/// binding. A buffer that passes `volume` in between keeps the old gain, and a
+/// 20 ms ramp laid out from that position has ended before the next one, so the
+/// whole change is one step (#2086). The same hazard as at a gate, so the same
+/// lead. Later ramps get none, so that live control has no added delay.
+const FIRST_RAMP_LEAD: gst::ClockTime = GATE_LEAD;
+
 /// Manages per-element volume control sources and pre-mute volume state.
 ///
 /// One instance per `PipelineManager`. Element IDs are unique within a flow,
@@ -91,6 +99,9 @@ pub struct VolumeRampManager {
     /// Sends whose gate was opened: the stream time before which their ramps
     /// do not start, `None` until the first ramp after the opening sets it.
     gate_hold: Mutex<HashMap<String, Option<gst::ClockTime>>>,
+    /// Elements whose latest ramp is their first, with the stream time at which
+    /// it ends: later than its length from the position, by [`FIRST_RAMP_LEAD`].
+    first_ramp_end: Mutex<HashMap<String, gst::ClockTime>>,
 }
 
 impl VolumeRampManager {
@@ -101,6 +112,7 @@ impl VolumeRampManager {
             mute_gen: Arc::new(Mutex::new(HashMap::new())),
             gate_gen: Arc::new(Mutex::new(HashMap::new())),
             gate_hold: Mutex::new(HashMap::new()),
+            first_ramp_end: Mutex::new(HashMap::new()),
         }
     }
 
@@ -118,7 +130,8 @@ impl VolumeRampManager {
     /// Schedule a smooth interpolation of the `volume` property to `target`
     /// over `ramp_ms` milliseconds. Starts from the current interpolated
     /// value (or the property value on first call), so chained drag updates
-    /// don't produce hops. Returns `false` if the element does not yet have
+    /// don't produce hops. The first ramp on an element starts
+    /// [`FIRST_RAMP_LEAD`] later. Returns `false` if the element does not yet have
     /// a stream-time position — caller should fall back to a direct
     /// `set_property`.
     pub fn apply_volume_ramp(
@@ -141,7 +154,7 @@ impl VolumeRampManager {
 
     /// Returns the stream time at which the ramp ends, or `None` if no ramp
     /// was laid out. The ramp starts no sooner than `lead` after the element's
-    /// position.
+    /// position, or [`FIRST_RAMP_LEAD`] if it is the element's first.
     fn apply_volume_ramp_inner(
         &self,
         element: &gst::Element,
@@ -161,6 +174,7 @@ impl VolumeRampManager {
         let duration = gst::ClockTime::from_mseconds(ramp_ms as u64);
 
         let mut sources = self.sources.lock().unwrap();
+        let first = !sources.contains_key(element_id);
         let cs = sources.entry(element_id.to_string()).or_insert_with(|| {
             let cs = InterpolationControlSource::new();
             cs.set_mode(InterpolationMode::Linear);
@@ -200,7 +214,13 @@ impl VolumeRampManager {
         // leave passthrough on its own streaming thread.
         let start = if start == 1.0 { NEAR_UNITY } else { start };
 
-        // A send whose gate has just opened, and an unmute, ramp a little later.
+        // A send whose gate has just opened, an unmute and a first ramp start a
+        // little later.
+        let lead = if first {
+            lead.max(FIRST_RAMP_LEAD)
+        } else {
+            lead
+        };
         let from = self.ramp_start(element_id, now).max(now + lead);
 
         // Reset accumulated keyframes to keep memory bounded across drags.
@@ -215,6 +235,15 @@ impl VolumeRampManager {
         if !lay_out_keyframes(cs, from, duration, start, target, ramp_ms) {
             warn!("volume_ramp[{}]: failed to set keyframes", element_id);
             return None;
+        }
+
+        {
+            let mut ends = self.first_ramp_end.lock().unwrap();
+            if first {
+                ends.insert(element_id.to_string(), from + duration);
+            } else {
+                ends.remove(element_id);
+            }
         }
 
         // Mirror the new target onto pre_mute when the element is currently
@@ -450,7 +479,14 @@ impl VolumeRampManager {
         let Some(now) = volume.query_position::<gst::ClockTime>() else {
             return;
         };
-        let end = now + gst::ClockTime::from_mseconds(u64::from(ramp_ms));
+        // A first ramp starts late, so it has recorded where it ends.
+        let end = self
+            .first_ramp_end
+            .lock()
+            .unwrap()
+            .get(send_id)
+            .copied()
+            .unwrap_or_else(|| now + gst::ClockTime::from_mseconds(u64::from(ramp_ms)));
         let volume = volume.downgrade();
         let gate = gate.downgrade();
         let send_id = send_id.to_string();
@@ -494,6 +530,7 @@ impl VolumeRampManager {
         self.sources.lock().unwrap().clear();
         self.pre_mute.lock().unwrap().clear();
         self.gate_hold.lock().unwrap().clear();
+        self.first_ramp_end.lock().unwrap().clear();
         for generations in [&self.mute_gen, &self.gate_gen] {
             for v in generations.lock().unwrap().values_mut() {
                 *v = v.wrapping_add(1);
@@ -701,6 +738,72 @@ mod unit_tests {
         assert!(step < 0.01, "a step of {step} at the unmute");
         let last = *heard.last().unwrap();
         assert!((last - LEVEL).abs() < 0.001, "no fade-in, ends at {last}");
+    }
+
+    /// A fader written at a buffer start, which two buffers outrun before the
+    /// keyframes are in place, as in the failing run of #2086. The audio after
+    /// them must still ramp. The two are written here, unchanged, and `volume`
+    /// gets the ones after them.
+    #[test]
+    fn a_first_ramp_that_buffers_outrun_makes_no_step() {
+        let (pipeline, volume, process) = hand_fed(false);
+
+        let mut heard: Vec<f32> = (0..3).flat_map(&process).collect();
+        let manager = VolumeRampManager::new();
+        // The position is now the start of buffer 3.
+        assert!(manager.apply_volume_ramp(&volume, "v", 0.0, 20));
+        heard.extend(std::iter::repeat_n(LEVEL, 2 * SAMPLES));
+        heard.extend((5..20).flat_map(&process));
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        let step = heard
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(step < 0.01, "a step of {step} at the first ramp");
+        let last = *heard.last().unwrap();
+        assert!(last.abs() < 0.001, "no fade-out, ends at {last}");
+    }
+
+    /// The gate of a send closed by its first ramp stays open until that ramp,
+    /// which starts late, has played.
+    #[test]
+    fn a_gate_waits_for_the_end_of_a_first_ramp() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        // Lets the close take several looks at the position.
+        let look = || runtime.block_on(tokio::time::sleep(Duration::from_millis(400)));
+
+        let (pipeline, volume, process) = hand_fed(false);
+        let gate = gst::ElementFactory::make("valve").build().expect("valve");
+        let manager = VolumeRampManager::new();
+        (0..3).for_each(|i| drop(process(i)));
+        assert!(manager.apply_volume_ramp(&volume, "v", 0.0, 20));
+        manager.close_send_gate_after_ramp(&volume, &gate, "v", 20);
+
+        // Position 70 ms, then 80: past 20 ms from the write, short of the
+        // ramp's end at 100 ms.
+        (3..7).for_each(|i| drop(process(i)));
+        look();
+        drop(process(7));
+        look();
+        let early = gate.property::<bool>("drop");
+
+        for i in 8..30 {
+            drop(process(i));
+            look();
+            if gate.property::<bool>("drop") {
+                break;
+            }
+        }
+        let closed = gate.property::<bool>("drop");
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        assert!(!early, "the gate closed before the ramp had played");
+        assert!(closed, "the gate never closed");
     }
 
     /// A mute while an unmute still holds silence finds the `volume` property
