@@ -196,11 +196,6 @@ fn sender(port: u16, sources: &[Source]) -> Sender {
 fn sender_on(port: u16, first_pid: usize, sources: &[Source]) -> Sender {
     let mux = make("mpegtsmux");
     mux.set_property("alignment", 7i32);
-    // Wait for every stream before the first stream list. A live muxer goes on
-    // without a stream that is late and adds it in a second list, which
-    // `faac` did on macOS: with `map_audio_by_pid` the output of that stream
-    // then carries the first stream until the list arrives (#2033).
-    mux.set_property("latency", 2 * gst::ClockTime::SECOND.nseconds());
     let sink = make("srtsink");
     sink.set_property(
         "uri",
