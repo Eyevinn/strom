@@ -630,7 +630,8 @@ impl ReplayPlayer {
         let mut decoder =
             SegmentDecoder::with_memory(self.decoder, self.frame_memory(), anchor.as_ref())
                 .with_threads(self.threads.clone())
-                .with_pool_count(pool);
+                .with_pool_count(pool)
+                .with_cuda_count(self.holding.cuda_contexts.clone());
         drop(anchor);
         // Counts this worker's decoder while it has one open.
         let mut open: Option<OpenDecoder> = None;

@@ -1,11 +1,13 @@
 //! What a player holds, said in one log line when it goes idle and when its
 //! output stops (#1939): decoded pictures per live lane, pictures held for
 //! transitions, batches waiting on the release thread, GL pipelines, open
-//! decoders and what their pools gave the frame store uncopied. Idle is no
-//! video transition and no request for one held: a clip may still be playing,
-//! and the decoded window is kept.
+//! decoders, what their pools gave the frame store uncopied, and the CUDA
+//! contexts the decoders made (#2116). Idle is no video transition and no
+//! request for one held: a clip may still be playing, and the decoded window
+//! is kept.
 
 use super::*;
+use crate::blocks::builtin::mediaplayer::replay::cuda_contexts::CudaContexts;
 use crate::blocks::builtin::mediaplayer::replay::decode::WorkerPool;
 use crate::blocks::builtin::mediaplayer::replay::video_gl::GlList;
 use std::sync::atomic::AtomicUsize;
@@ -32,6 +34,8 @@ pub(super) struct Holding {
     worker_pools: [WorkerPool; DECODE_WORKERS],
     /// Decoders the reads of transition pictures have open.
     pub(super) read_decoders: Arc<AtomicUsize>,
+    /// The CUDA contexts the decoders of both kinds made (#2116).
+    pub(super) cuda_contexts: CudaContexts,
 }
 
 impl Holding {
@@ -131,7 +135,7 @@ impl ReplayPlayer {
         info!(
             "Replay {}: held ({}): lanes={} pictures={} picture_bytes={} per_lane=[{}] \
              transition_bytes={} release_waiting={} gl={} gl_list=[{}] worker_decoders={} \
-             pool_buffers={} pool_bytes={} per_worker_pool=[{}] read_decoders={}",
+             pool_buffers={} pool_bytes={} per_worker_pool=[{}] read_decoders={} {}",
             self.block_id,
             when,
             lanes.len(),
@@ -146,7 +150,8 @@ impl ReplayPlayer {
             pool_buffers,
             pool_bytes,
             per_worker.join(", "),
-            self.holding.read_decoders.load(Ordering::Relaxed)
+            self.holding.read_decoders.load(Ordering::Relaxed),
+            self.holding.cuda_contexts.figures()
         );
     }
 }

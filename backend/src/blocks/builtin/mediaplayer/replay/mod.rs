@@ -61,6 +61,7 @@ pub mod audio;
 pub mod audio_tracks;
 pub mod backoff;
 pub mod cache;
+pub mod cuda_contexts;
 pub mod decode;
 pub mod grid;
 mod lock_waits;
