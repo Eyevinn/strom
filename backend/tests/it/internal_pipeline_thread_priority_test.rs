@@ -357,8 +357,10 @@ fn play_clips_with_mixes(flow_id: FlowId) {
     let end = serde_json::json!({"t": at(2500)});
     apply(serde_json::json!({"cmd": "cue", "in": clip, "out": end}));
     for _ in 0..3 {
-        apply(serde_json::json!({"cmd": "cue_next", "in": clip, "out": end,
-            "video_transition": {"type": "mix", "duration_ms": 1000}}));
+        apply(
+            serde_json::json!({"cmd": "cue_next", "in": clip, "out": end,
+            "video_transition": {"type": "mix", "duration_ms": 1000}}),
+        );
     }
     apply(serde_json::json!({"cmd": "play"}));
 }
