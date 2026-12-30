@@ -2752,9 +2752,8 @@ pub(crate) mod tests {
         layout_changes: bool,
     ) -> Option<Outcome> {
         export_sources_outcome(id, clips, layout_changes, dirs[0].0, |root| {
-            dirs.iter().all(|(dir, hz, w, h)| {
-                write_av_segments_sized(root, dir, *hz, *w, *h).is_some()
-            })
+            dirs.iter()
+                .all(|(dir, hz, w, h)| write_av_segments_sized(root, dir, *hz, *w, *h).is_some())
         })
     }
 
@@ -4398,8 +4397,8 @@ pub(crate) mod tests {
             }
             let p = gst::parse::launch(&mux)
                 .unwrap()
-            .downcast::<gst::Pipeline>()
-            .unwrap();
+                .downcast::<gst::Pipeline>()
+                .unwrap();
             let feed = |name: &str, caps: &str, bufs: Vec<&gst::Buffer>| {
                 let src = p
                     .by_name(name)
