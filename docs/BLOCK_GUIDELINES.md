@@ -37,6 +37,10 @@ These are rules, not a description of the code. The code is the source of truth 
 ## Shared Streams
 - **When several outputs of a block can carry one source stream, the decoder (or encoder) belongs to the stream, and the outputs fan out from a `tee` behind it.** A decoder per output repeats the work for every extra output. MPEG-TS/SRT Input with `map_audio_by_pid` gives spare outputs the first stream, and first had one `decodebin` per output (#1877). Test with more outputs than streams and count the decoders: `outputs_that_share_a_stream_share_its_decoder`.
 
+## Passing A Demuxed Stream Through
+
+- **A path that passes a demuxer's stream on holds nothing.** A demuxer can replace a pad at any time, also during start-up, and whatever an element in the path still holds is lost with the chain. `aacparse` holds an ADTS frame until it has seen the next header, and #2060 lost one frame that way. Read the format on a side branch whose output goes nowhere, as `mpegtssrt_input/aac_output.rs` does (#2033). Guarded by `each_output_carries_its_own_stream` in `mpegtssrt_input_encoded_audio_codec_test`.
+
 ## Contained Parts Of A Block
 - **A part of a block whose failure must not stop the rest is entered only through branch guards, on every link into it.** The vision mixer's multiview is fed from the program tee, each input tee, the overlay and the border underlays, and each of those links goes through `PipelineParams::link_to_multiview` (a `branch_guard_multiviewer` guard). The bus handler reports an error from an element of the part as a contained `PipelineWarning` only when every sink pad upstream of it leads to such a guard. One link added without a guard (a new overlay, a new tee pad) leaves a way in from outside, the walk says "not contained", and the error ends the production as a `PipelineError` (#1431, #1430).
 - Guard test: `vision_mixer_multiview_containment_test` fails a real element of the multiview (an element error and a flow error from its chain function) and fails if the result is a `PipelineError` or the program stops. It counts the guards, so a new link into the multiview is noticed.

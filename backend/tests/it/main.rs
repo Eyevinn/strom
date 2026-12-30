@@ -98,6 +98,7 @@ pub mod mpegtssrt_decoder_gl_delivery_test;
 pub mod mpegtssrt_input_aac_to_tams_test;
 pub mod mpegtssrt_input_audio_pid_order_test;
 pub mod mpegtssrt_input_dual_audio_test;
+pub mod mpegtssrt_input_encoded_audio_codec_test;
 pub mod mpegtssrt_input_encoded_audio_test;
 pub mod mpegtssrt_input_program_change_test;
 pub mod mpegtssrt_late_caller_stall_test;
