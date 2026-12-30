@@ -908,6 +908,9 @@ fn collect_counted(
     );
 }
 
+/// Sees each message of a bus before it is dropped.
+type MessageNoter = Box<dyn Fn(&gst::Message) + Send + Sync>;
+
 /// The first error a pipeline posted and nobody has taken yet.
 #[derive(Clone, Default)]
 struct ErrorSlot(Arc<Mutex<Option<String>>>);
@@ -930,7 +933,7 @@ impl ErrorSlot {
     fn install(
         pipeline: &gst::Pipeline,
         gl_anchor: Option<&gst::Element>,
-        cuda: Option<Box<dyn Fn(&gst::Message) + Send + Sync>>,
+        cuda: Option<MessageNoter>,
     ) -> Result<Self, String> {
         let slot = Self::default();
         let keep = slot.clone();
