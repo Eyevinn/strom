@@ -6,7 +6,8 @@
 //! Media Player's `mediaplayer-internal-*` pipeline, a WHIP Input's
 //! `whip-session-*` pipeline and a WHIP Output's webrtcsink session pipeline
 //! used to run at normal priority, unpinned, and missing from the thread
-//! registry.
+//! registry. The same goes for the threads a replay player starts itself
+//! (#1865), which post nothing on any bus.
 //!
 //! Each test builds the real block in a flow at `High` priority, pinned to CPU
 //! 0, with a thread registry. It asserts that the registry holds threads of the
@@ -34,10 +35,13 @@ use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use strom::blocks::builtin::mediaplayer::replay::timeline;
 use strom::blocks::builtin::whip::{
     create_whipserversrc_for_session, WHIPInputBuilder, WHIPOutputBuilder,
 };
 use strom::blocks::BlockBuilder;
+use strom::events::EventBroadcaster;
 use strom::gst::ThreadPriorityState;
 use strom::thread_registry::{ThreadInfo, ThreadRegistry};
 use strom::whip_session_manager::WhipSessionManager;
@@ -275,6 +279,210 @@ async fn media_player_internal_pipeline_threads_join_the_flow() {
         return;
     }
     on_blocking_thread(media_player_registers_its_internal_threads).await;
+}
+
+// --- Replay player ----------------------------------------------------------
+
+/// The threads a playing replay player starts itself, but for the one that
+/// frees pictures (#1913).
+const REPLAY_THREADS: [&str; 5] = [
+    "replay-tick-player",
+    "replay-sched-player",
+    "replay-dec-player-0",
+    "replay-dec-player-1",
+    // Reads the pictures for a transition, and ends when it has them.
+    "replay-read-player",
+];
+const GROUP: &str = "angles";
+/// The TAI of the first segment.
+const BASE_NS: u64 = 1_800_000_000_000_000_000;
+
+/// A replay source in `dir`: four one-second segments of H.264 with B-frames
+/// in MPEG-TS, and their index.
+fn write_segments(dir: &std::path::Path) {
+    let writer = gst::parse::launch(
+        "videotestsrc num-buffers=25 ! video/x-raw,width=160,height=90,framerate=25/1 \
+         ! x264enc bframes=2 key-int-max=25 ! h264parse ! mpegtsmux \
+         ! appsink name=out sync=false",
+    )
+    .expect("segment writer pipeline")
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let out = writer
+        .by_name("out")
+        .unwrap()
+        .downcast::<gst_app::AppSink>()
+        .unwrap();
+    writer.set_state(gst::State::Playing).unwrap();
+    let mut ts = Vec::new();
+    while let Some(sample) = out.try_pull_sample(gst::ClockTime::from_seconds(20)) {
+        ts.extend_from_slice(&sample.buffer().unwrap().map_readable().unwrap());
+    }
+    assert!(out.is_eos(), "writing the segment did not finish");
+    writer.set_state(gst::State::Null).unwrap();
+
+    std::fs::create_dir_all(dir).unwrap();
+    let segments: Vec<_> = (0..4u64)
+        .map(|i| {
+            let name = format!("seg_{}.ts", i);
+            std::fs::write(dir.join(&name), &ts).unwrap();
+            serde_json::json!({
+                "object": name,
+                "start_ns": BASE_NS + i * 1_000_000_000,
+                "end_ns": BASE_NS + (i + 1) * 1_000_000_000,
+            })
+        })
+        .collect();
+    let index = serde_json::json!({
+        "container": "video/mp2t",
+        "codec": "video/h264",
+        "frame_rate": {"numerator": 25, "denominator": 1},
+        "absolute_time": true,
+        "segments": segments,
+    });
+    std::fs::write(dir.join("index.json"), index.to_string()).unwrap();
+}
+
+/// Cue a clip with three more after it, a mix into each, and play: every mix
+/// has the player start a thread that reads its pictures.
+fn play_clips_with_mixes(flow_id: FlowId) {
+    let timeline = timeline::get(flow_id, GROUP).expect("the player's group");
+    let at = |ms: u64| (BASE_NS + ms * 1_000_000).to_string();
+    let apply = |command: serde_json::Value| {
+        timeline
+            .apply(timeline::parse_command(command).unwrap())
+            .unwrap();
+    };
+    let clip = serde_json::json!({"t": at(1000)});
+    let end = serde_json::json!({"t": at(2500)});
+    apply(serde_json::json!({"cmd": "cue", "in": clip, "out": end}));
+    for _ in 0..3 {
+        apply(serde_json::json!({"cmd": "cue_next", "in": clip, "out": end,
+            "video_transition": {"type": "mix", "duration_ms": 1000}}));
+    }
+    apply(serde_json::json!({"cmd": "play"}));
+}
+
+fn replay_player_registers_its_own_threads() {
+    let media = tempfile::tempdir().expect("temp dir");
+    write_segments(&media.path().join("segments"));
+
+    let mut flow = Flow::new("internal_thread_priority_replay");
+    flow.properties.thread_priority = ThreadPriority::High;
+    flow.elements.push(element(
+        "sink",
+        "appsink",
+        &[
+            ("caps", PropertyValue::String("video/x-raw".to_string())),
+            ("async", PropertyValue::Bool(false)),
+            ("sync", PropertyValue::Bool(false)),
+            ("drop", PropertyValue::Bool(true)),
+            ("max-buffers", PropertyValue::UInt(1)),
+        ],
+    ));
+    flow.blocks.push(strom_types::BlockInstance {
+        id: PLAYER.to_string(),
+        block_definition_id: "builtin.media_player".to_string(),
+        name: None,
+        properties: HashMap::from([
+            (
+                "mode".to_string(),
+                PropertyValue::String("timeline".to_string()),
+            ),
+            (
+                "source".to_string(),
+                PropertyValue::String("segments".to_string()),
+            ),
+            (
+                "group".to_string(),
+                PropertyValue::String(GROUP.to_string()),
+            ),
+        ]),
+        position: strom_types::block::Position { x: 0.0, y: 0.0 },
+        runtime_data: None,
+        computed_external_pads: None,
+    });
+    flow.links.push(Link {
+        from: format!("{}:video_out", PLAYER),
+        to: "sink:sink".to_string(),
+    });
+
+    let flow_id = flow.id;
+    let registry = ThreadRegistry::new();
+    let mut manager = common::manager::build_with(
+        &flow,
+        EventBroadcaster::with_capacity(10),
+        media.path().to_path_buf(),
+    )
+    .expect("PipelineManager builds");
+    manager.set_thread_registry(registry.clone());
+    manager.set_assigned_cpus(Some(CPUS.to_vec()));
+    manager.start().expect("flow starts");
+    let state = manager
+        .thread_priority_state()
+        .cloned()
+        .expect("a started flow has a priority state");
+    manager
+        .pipeline()
+        .by_name("sink")
+        .expect("the sink")
+        .downcast::<gst_app::AppSink>()
+        .unwrap()
+        .try_pull_sample(gst::ClockTime::from_seconds(20))
+        .expect("the player's first picture");
+    play_clips_with_mixes(flow_id);
+
+    // Each thread is checked while it is registered: the read thread is not
+    // there for long, so the registry is read often.
+    let mut missing: Vec<&str> = REPLAY_THREADS.to_vec();
+    let mut failures = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !missing.is_empty() && Instant::now() < deadline {
+        for thread in registry.get_all() {
+            let Some(found) = missing.iter().position(|n| *n == thread.element_name) else {
+                continue;
+            };
+            missing.remove(found);
+            if thread.flow_id != flow_id || thread.block_id.as_deref() != Some(PLAYER) {
+                failures.push(format!(
+                    "{} is registered under flow {}, block {:?}",
+                    thread.element_name, thread.flow_id, thread.block_id
+                ));
+            }
+            if let Err(e) = check_flow_settings(&[thread], &state, &registry) {
+                failures.push(e);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let all = describe(&registry);
+    manager.stop().expect("flow stops");
+    drop(manager);
+
+    assert!(
+        missing.is_empty(),
+        "never registered: {:?}; registry: {:?}",
+        missing,
+        all
+    );
+    assert!(failures.is_empty(), "{:?}", failures);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_player_threads_join_the_flow() {
+    common::init_static_plugins();
+    if !common::plugins_available(&[
+        "videotestsrc",
+        "x264enc",
+        "h264parse",
+        "mpegtsmux",
+        "tsdemux",
+        "appsrc",
+        "appsink",
+    ]) {
+        return;
+    }
+    on_blocking_thread(replay_player_registers_its_own_threads).await;
 }
 
 // --- WHIP Input -------------------------------------------------------------
