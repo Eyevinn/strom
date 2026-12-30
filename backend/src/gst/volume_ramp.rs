@@ -65,7 +65,7 @@ const GATE_LEAD: gst::ClockTime = gst::ClockTime::from_mseconds(50);
 /// inside `volume` still muted, more while the keyframes are written. A fade
 /// started at that position is then partly over at the first audible buffer,
 /// which is a step (#2015). The same hazard as at a gate, so the same lead.
-const UNMUTE_LEAD: gst::ClockTime = GATE_LEAD;
+const UNMUTE_LEAD: gst::ClockTime = gst::ClockTime::ZERO;
 
 /// Manages per-element volume control sources and pre-mute volume state.
 ///
