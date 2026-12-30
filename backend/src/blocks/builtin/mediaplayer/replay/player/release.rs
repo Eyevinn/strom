@@ -94,6 +94,9 @@ impl Release {
         count: &Arc<AtomicUsize>,
         batch: Vec<Retired>,
     ) {
+        if count.load(Ordering::Relaxed) > 8 {
+            return drop(batch);
+        }
         count.fetch_add(1, Ordering::Relaxed);
         self.kept.push(batch);
         self.send_kept(block_id, threads, count);
