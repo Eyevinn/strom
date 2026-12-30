@@ -31,6 +31,21 @@ const DEFAULT_SAMPLE_RATE: &str = "48000";
 /// Rate the encoder delay is timed at when the sample rate follows the source.
 const ASSUMED_SOURCE_RATE: i32 = 48_000;
 
+/// The rate [`make_aac_encoder`]'s callers feed it.
+pub(crate) const AAC_SAMPLE_RATE: i32 = ASSUMED_SOURCE_RATE;
+
+/// An AAC encoder as this block builds it by default: the first one of the
+/// priority list, at the default bitrate. Returns it with its factory name.
+pub(crate) fn make_aac_encoder(name: &str) -> Result<(gst::Element, String), BlockBuildError> {
+    let factory = select_encoder(Codec::Aac)?;
+    let encoder = gst::ElementFactory::make(&factory)
+        .name(name)
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", factory, e)))?;
+    set_encoder_bitrate(&encoder, &factory, DEFAULT_BITRATE_KBPS)?;
+    Ok((encoder, factory))
+}
+
 /// Sample rates Opus can encode. Anything else has to be resampled first.
 const OPUS_SAMPLE_RATES: [i32; 5] = [8000, 12000, 16000, 24000, 48000];
 
