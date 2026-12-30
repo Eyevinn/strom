@@ -428,27 +428,6 @@ impl PipelineThreads {
         }
     }
 
-    /// Start a thread the block runs itself, named `name`. `run` has the
-    /// flow's priority and CPUs there, and the thread is filed in the flow's
-    /// thread registry under the block, until `run` returns.
-    pub(super) fn spawn_thread(
-        &self,
-        name: String,
-        run: impl FnOnce() + Send + 'static,
-    ) -> std::io::Result<()> {
-        let threads = self.clone();
-        std::thread::Builder::new()
-            .name(name.clone())
-            .spawn(move || {
-                let _flow = match &threads {
-                    Self::Block { config, block_id } => config.enter_block_thread(&name, block_id),
-                    Self::Outside => None,
-                };
-                run();
-            })
-            .map(drop)
-    }
-
     /// Hand `pipeline`'s streaming threads their settings. Before it starts.
     fn install(&self, pipeline: &gst::Pipeline) {
         match self {
