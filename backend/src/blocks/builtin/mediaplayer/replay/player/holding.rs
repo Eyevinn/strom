@@ -92,6 +92,8 @@ pub(super) struct Holding {
     /// Set by the output tick: a video transition, or a request for one, is
     /// held.
     pub(super) busy: AtomicBool,
+    /// The times a transition's read waited for room in the decoded budget.
+    pub(super) budget_waits: std::sync::atomic::AtomicU64,
     /// Batches the release thread has not freed yet.
     pub(super) release_waiting: Arc<AtomicUsize>,
     /// The GL blenders and fitters alive.
@@ -204,7 +206,7 @@ impl ReplayPlayer {
             .collect();
         info!(
             "Replay {}: held ({}): lanes={} pictures={} picture_bytes={} per_lane=[{}] \
-             transition_bytes={} release_waiting={} gl={} gl_list=[{}] worker_decoders={} \
+             transition_bytes={} budget_waits={} release_waiting={} gl={} gl_list=[{}] worker_decoders={} \
              pool_buffers={} spare_buffers={} pool_bytes={} per_worker_pool=[{}] \
              read_decoders={} {}",
             self.block_id,
@@ -214,6 +216,7 @@ impl ReplayPlayer {
             picture_bytes,
             per_lane.join(", "),
             self.transition_bytes.load(Ordering::Relaxed),
+            self.holding.budget_waits.load(Ordering::Relaxed),
             self.holding.release_waiting.load(Ordering::Relaxed),
             gl.len(),
             gl.join("; "),
