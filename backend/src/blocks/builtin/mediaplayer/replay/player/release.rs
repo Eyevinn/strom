@@ -262,7 +262,11 @@ mod tests {
         let mut batches = vec![probe(Some(gate), &freed)];
         batches.extend((0..20).map(|_| probe(None, &freed)));
         from_the_tick(&mut release, &count, batches);
-        assert_eq!(frees.try_iter().count(), 0, "freed while the thread is held");
+        assert_eq!(
+            frees.try_iter().count(),
+            0,
+            "freed while the thread is held"
+        );
         open.send(()).unwrap();
         for _ in 0..21 {
             let by = frees
