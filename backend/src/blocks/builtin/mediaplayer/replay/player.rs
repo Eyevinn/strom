@@ -398,7 +398,7 @@ pub struct ReplayPlayer {
     holding: Holding,
     /// The one release thread, made when there is first something to free
     /// (see [`release`]).
-    releaser: Mutex<Option<release::Releaser>>,
+    releaser: Mutex<release::Release>,
     /// Output frame rate; `None` = the source's own rate.
     output_rate: Option<(u32, u32)>,
     /// Offline: the clips to play back to back, once, on the frame counter.

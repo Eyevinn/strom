@@ -964,6 +964,58 @@ fn a_transition_given_up_says_where_its_read_was() {
     assert_eq!(transitions_given_up(&group), 1);
 }
 
+/// A transition cut because its read never got room in the decoded budget
+/// has a warning of its own, which names the player and the clip (#2096).
+#[test]
+fn a_transition_cut_by_the_wait_for_room_says_so() {
+    let group = Group::new(25);
+    group.cue(json!({}));
+    group.cue_next(
+        10 * S,
+        2 * S,
+        json!({"client_ref": "clip-b",
+            "video_transition": {"type": "mix", "duration_ms": 400}}),
+    );
+    group.cmd(10, json!({"cmd": "play"}));
+    let mut video = LiveVideo {
+        block_id: "waiter".into(),
+        ..Default::default()
+    };
+    // Held, so that the read never answers.
+    let mut under_way = None;
+    let (logs, _guard) = crate::redact::test_logs::capture();
+    // The boundary is at tick 60.
+    for k in 10..=62 {
+        let t = group.video_tick(k);
+        video.plan_ahead(
+            &t,
+            &group.camera,
+            &AtomicUsize::new(0),
+            || Some("cam".into()),
+            |_, request| {
+                let (tx, rx) = mpsc::sync_channel(1);
+                request.progress.waited.begin();
+                under_way = Some(tx);
+                request.reading = Some(rx);
+            },
+        );
+        video.shaper.tick(&t);
+    }
+    assert!(under_way.is_some(), "nothing asked");
+    assert!(video.shaper.joins.is_empty(), "not a cut");
+    let text = logs.text();
+    let warnings: Vec<&str> = text.lines().filter(|l| l.contains(" WARN ")).collect();
+    assert_eq!(warnings.len(), 1, "{text}");
+    for want in [
+        "Replay waiter: the transition into queued clip 1 (client_ref \"clip-b\") is a cut",
+        "for room in the decoded budget",
+    ] {
+        assert!(warnings[0].contains(want), "no `{want}`: {}", warnings[0]);
+    }
+    assert!(!warnings[0].contains("given up undecided"), "{text}");
+    assert_eq!(transitions_given_up(&group), 1);
+}
+
 /// A request given up while its read is still pending changes nothing of the
 /// picture: on every tick, before and after the give-up, the shaper asks for
 /// the clip's own picture, in its own layout (#2107).
