@@ -34,6 +34,8 @@ use gstreamer::prelude::*;
 use strom_types::FlowId;
 use tracing::{debug, warn};
 
+mod load_failure;
+
 /// How often Chromium's page list is read while a page is being born.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -389,6 +391,8 @@ pub fn name_page(cefsrc: &gst::Element, owner: PageOwner) {
 
 /// Run in every document of a guarded page before the page's own script.
 ///
+/// Chromium's error page is hidden before it can paint, see [`load_failure`].
+///
 /// `print()` never returns offscreen. Screen capture would hand the page this
 /// machine's display - on a desktop, the operator's real screen - because
 /// gstcefsrc runs Chromium with `enable-media-stream`, which grants media
@@ -403,6 +407,9 @@ const OFFSCREEN_SCRIPT: &str = r#"(() => {
     lock(MediaDevices.prototype, "getDisplayMedia", function () {
       return Promise.reject(new DOMException("Screen capture is not available", "NotAllowedError"));
     });
+  }
+  if (window === window.top && location.protocol === "chrome-error:" && document.documentElement) {
+    document.documentElement.style.setProperty("display", "none", "important");
   }
 })();"#;
 
@@ -431,6 +438,8 @@ fn frame_guard() -> Vec<(&'static str, serde_json::Value)> {
 /// - Screen capture is refused.
 /// - `alert`, `confirm` and `prompt` are dismissed as they open.
 ///
+/// A page that cannot be loaded is hidden and reported, see [`load_failure`].
+///
 /// It also clears the page's history once the page has left its blank start
 /// and finished loading.
 /// Attached while the page is on it, the guard makes Chromium keep that start
@@ -441,7 +450,7 @@ fn frame_guard() -> Vec<(&'static str, serde_json::Value)> {
 /// this returns; the rest of the guard's life runs on its own.
 async fn guard(port: u16, target_id: String, who: String) {
     use futures::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::{Error, Message};
 
     let url = format!("ws://127.0.0.1:{}/devtools/page/{}", port, target_id);
     let mut socket = match tokio_tungstenite::connect_async(&url).await {
@@ -505,6 +514,9 @@ async fn guard(port: u16, target_id: String, who: String) {
         warn!("{}: its page guard was not confirmed in time", who);
     }
 
+    // Before this returns, so that the page's first load is seen.
+    let mut reasons = load_failure::watch_reasons(&url, &who).await;
+
     tokio::spawn(async move {
         let mut next_id = 100u64;
         // Whether the page has left its blank start, and the command that
@@ -514,9 +526,39 @@ async fn guard(port: u16, target_id: String, who: String) {
         let mut left_start = false;
         let mut history_cleared = false;
         let mut reset_id: Option<u64> = None;
-        while let Some(Ok(message)) = socket.next().await {
-            let Message::Text(text) = message else {
-                continue;
+        let mut failure = load_failure::LoadFailure::default();
+        // When a failed load is reported even without its reason.
+        let mut report_by = tokio::time::Instant::now();
+        let mut reasons_lost = false;
+        loop {
+            let message = tokio::select! {
+                message = socket.next() => message,
+                reason = reasons.recv(), if !reasons_lost => {
+                    match reason {
+                        Some(reason) => failure.on_reason(&who, reason),
+                        None => {
+                            reasons_lost = true;
+                            failure.report(&who);
+                        }
+                    }
+                    continue;
+                }
+                _ = tokio::time::sleep_until(report_by), if failure.is_unreported() => {
+                    failure.report(&who);
+                    continue;
+                }
+            };
+            let text = match message {
+                Some(Ok(Message::Text(text))) => text,
+                Some(Ok(_)) => continue,
+                Some(Err(Error::Capacity(e))) => {
+                    warn!(
+                        "{}: lost its page guard, so its page is no longer refused anything: {}",
+                        who, e
+                    );
+                    break;
+                }
+                Some(Err(_)) | None => break,
             };
             let Ok(event) = serde_json::from_str::<serde_json::Value>(&text) else {
                 continue;
@@ -540,6 +582,18 @@ async fn guard(port: u16, target_id: String, who: String) {
                 .and_then(|s| s.as_str())
                 .map(str::to_string);
             let mut sends: Vec<(&str, serde_json::Value, Option<String>)> = Vec::new();
+            if session.is_none() {
+                for (method, params) in failure.on_event(&who, &event) {
+                    sends.push((method, params, None));
+                }
+                if failure.is_unreported() {
+                    if reasons_lost {
+                        failure.report(&who);
+                    } else {
+                        report_by = tokio::time::Instant::now() + load_failure::REASON_TIMEOUT;
+                    }
+                }
+            }
             match event.get("method").and_then(|m| m.as_str()) {
                 Some("Page.javascriptDialogOpening") => sends.push((
                     "Page.handleJavaScriptDialog",
@@ -605,6 +659,7 @@ async fn guard(port: u16, target_id: String, who: String) {
                 break;
             }
         }
+        failure.report(&who);
         debug!("{}: page guard ended", who);
     });
 }
