@@ -946,6 +946,8 @@ pub struct ReplayAngleDiagnostics {
     pub skipped_frames: u64,
     pub misses: u64,
     pub late_ticks: u64,
+    /// Video transitions played as a cut because their pictures were late.
+    pub transitions_given_up: u64,
     pub index_segments: u64,
     pub fetched_segments: u64,
     pub fetches: u64,

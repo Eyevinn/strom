@@ -176,6 +176,8 @@ pub struct PlayerStats {
     pub skipped_frames: AtomicU64,
     pub misses: AtomicU64,
     pub late_ticks: AtomicU64,
+    /// Video transitions played as a cut because their pictures were late.
+    pub transitions_given_up: AtomicU64,
     pub index_segments: AtomicU64,
     pub fetched_segments: AtomicU64,
     pub fetches: AtomicU64,
@@ -283,6 +285,7 @@ impl PlayerStats {
             skipped_frames: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             late_ticks: AtomicU64::new(0),
+            transitions_given_up: AtomicU64::new(0),
             index_segments: AtomicU64::new(0),
             fetched_segments: AtomicU64::new(0),
             fetches: AtomicU64::new(0),
