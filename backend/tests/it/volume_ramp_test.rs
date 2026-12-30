@@ -162,7 +162,7 @@ async fn mute_then_unmute_restores_volume() {
 
     // Unmute — should restore to 0.4.
     assert!(mgr.apply_mute(&p.volume, "v", false, 10));
-    settle(40).await;
+    settle(100).await; // the fade-in starts 50 ms after the unmute
     assert!(!p.mute(), "mute should be false");
     assert!(
         (p.vol() - 0.4).abs() < 0.05,

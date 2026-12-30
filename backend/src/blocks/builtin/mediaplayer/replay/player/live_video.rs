@@ -26,7 +26,7 @@ use crate::blocks::builtin::mediaplayer::replay::video_gl::{GlBlender, GlFitter}
 use crate::blocks::builtin::mediaplayer::replay::video_transition::{
     frames_of_ms, Blend, Composite, Room, VideoFade, Window,
 };
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU8, AtomicUsize};
 use strom_types::replay::ReplayVideoTransitionType;
 
 /// How far the cursor may be from where play would have taken it.
@@ -131,6 +131,15 @@ impl VideoTick {
     /// Whether the speed is `speed`, or a pause.
     fn at_speed(&self, speed: f64) -> bool {
         self.speed == 0.0 || (self.speed - speed).abs() < 1e-9
+    }
+
+    /// Whether play has reached the boundary into the queued clip `seq`: it
+    /// plays, or this tick is at or after the out of the clip before it.
+    fn reached(&self, seq: u64) -> bool {
+        let next = self.line.next.as_ref();
+        self.seq == seq
+            || (next.is_some_and(|n| n.seq == seq)
+                && self.line.ends_at.is_some_and(|e| self.to_end(e) >= 0))
     }
 }
 
@@ -945,6 +954,8 @@ impl LiveVideo {
         let fitted = self.fitter.as_ref().map(GlFitter::caps);
         self.plan_ahead(
             t,
+            &player.stats,
+            &player.holding.read_decoders,
             // The source of the clip playing: the one shown.
             || player.current().uri.clone(),
             |gl, request| Self::ask(gl, fitted.as_ref(), player, request, t, caps),
@@ -957,50 +968,31 @@ impl LiveVideo {
     fn plan_ahead(
         &mut self,
         t: &VideoTick,
+        stats: &PlayerStats,
+        read_decoders: &AtomicUsize,
         out_uri: impl FnOnce() -> Option<String>,
         mut ask: impl FnMut(Option<&GlBlender>, &mut Request),
     ) {
         let steady = (t.speed - self.speed).abs() < 1e-9;
         self.speed = t.speed;
+        // Looked at before the next transition's need, which would replace the
+        // request without a word.
+        let late = self
+            .request
+            .take_if(|r| !r.decided && r.held.is_none() && t.reached(r.need.next.seq));
+        if let Some(r) = late {
+            stats.transitions_given_up.fetch_add(1, Ordering::Relaxed);
+            let open = read_decoders.load(Ordering::Relaxed);
+            self.give_up(t, r, Some(open));
+        }
         let Some(need) = self.shaper.need(t) else {
-            // Undecided: the boundary came first, or play left it.
-            if let Some(mut r) = self.request.take() {
-                if !r.decided {
-                    let read = match r.reading.as_ref().map(|c| c.try_recv()) {
-                        Some(Err(mpsc::TryRecvError::Empty)) => {
-                            let (step, there) = r.progress.current();
-                            format!(
-                                "a read was under way, {} for {} ms",
-                                step.name(),
-                                there.as_millis()
-                            )
-                        }
-                        Some(Ok(Some(pictures))) => {
-                            // Freed off the tick, like the rest.
-                            self.retired.push(Box::new(pictures));
-                            "no read was under way, the last one's pictures not yet taken".into()
-                        }
-                        Some(_) => {
-                            r.failed += 1;
-                            "no read was under way".into()
-                        }
-                        None => "no read was under way".to_string(),
-                    };
-                    info!(
-                        "Replay {}: transition into queued clip {} given up undecided, \
-                         {} ms after its pictures were last asked for; asked {} time(s), \
-                         first {} ms before the boundary; {} read(s) answered without \
-                         pictures; {}",
-                        self.block_id,
-                        r.need.next.seq,
-                        (t.rt - r.asked_rt) / 1_000_000,
-                        r.asks,
-                        r.first_lead_ms,
-                        r.failed,
-                        read
-                    );
+            // Play left it, or the pictures are not to be used yet.
+            if let Some(r) = self.request.take() {
+                if r.decided {
+                    self.retire_request(r);
+                } else {
+                    self.give_up(t, r, None);
                 }
-                self.retire_request(r);
             }
             return;
         };
@@ -1148,6 +1140,66 @@ impl LiveVideo {
         self.request = Some(r);
     }
 
+    /// Drop `request`, undecided, and say where its read was. With
+    /// `late_with`, the read decoders open, the boundary came before the
+    /// pictures: the transition is a cut, and a warning.
+    fn give_up(&mut self, t: &VideoTick, mut r: Request, late_with: Option<usize>) {
+        let read = match r.reading.as_ref().map(|c| c.try_recv()) {
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                let (step, there) = r.progress.current();
+                let ends = late_with.map_or_else(String::new, |_| {
+                    format!(
+                        "; from the ask to the end of each step so far: {}",
+                        r.progress.ends()
+                    )
+                });
+                format!(
+                    "a read was under way, {} for {} ms{}",
+                    step.name(),
+                    there.as_millis(),
+                    ends
+                )
+            }
+            Some(Ok(Some(pictures))) => {
+                // Freed off the tick, like the rest.
+                self.retired.push(Box::new(pictures));
+                "no read was under way, the last one's pictures not yet taken".into()
+            }
+            Some(_) => {
+                r.failed += 1;
+                "no read was under way".into()
+            }
+            None => "no read was under way".to_string(),
+        };
+        let clip = r
+            .need
+            .next
+            .client_ref
+            .as_ref()
+            .map_or_else(String::new, |c| format!(" (client_ref {c:?})"));
+        let line = format!(
+            "Replay {}: transition into queued clip {}{} given up undecided, \
+             {} ms after its pictures were last asked for; asked {} time(s), \
+             first {} ms before the boundary; {} read(s) answered without \
+             pictures; {}",
+            self.block_id,
+            r.need.next.seq,
+            clip,
+            (t.rt - r.asked_rt) / 1_000_000,
+            r.asks,
+            r.first_lead_ms,
+            r.failed,
+            read
+        );
+        match late_with {
+            Some(open) => {
+                warn!("{line}; {open} read decoder(s) open; a cut, its pictures were late")
+            }
+            None => info!("{line}"),
+        }
+        self.retire_request(r);
+    }
+
     /// Read the pictures of `request` on a thread of its own.
     fn ask(
         gl: Option<&GlBlender>,
@@ -1195,6 +1247,7 @@ impl LiveVideo {
             Arc::clone(&request.progress),
             player.block_id.clone(),
         );
+        let threads = player.threads.clone();
         let job = move || -> Result<Read, Option<String>> {
             let started = Instant::now();
             let in_uri = need
@@ -1310,27 +1363,26 @@ impl LiveVideo {
         };
         let (tx, rx) = mpsc::sync_channel(1);
         let seq = request.need.next.seq;
-        let spawned = std::thread::Builder::new()
-            .name("replay-video-transition".into())
-            .spawn(move || {
-                let answer = job().map_err(|e| {
-                    // `None`: the player is stopping, or the request is gone.
-                    if let Some(e) = e {
-                        warn!(
-                            "Replay: no pictures read for a transition into queued clip {}: {}",
-                            seq, e
-                        );
-                    }
-                });
-                let (given_up, progress, block_id) = late;
-                if given_up.load(Ordering::Relaxed) {
-                    log_late_read(&block_id, seq, &progress);
+        let name = format!("replay-read-{}", late.2);
+        let spawned = threads.spawn_thread(name, move || {
+            let answer = job().map_err(|e| {
+                // `None`: the player is stopping, or the request is gone.
+                if let Some(e) = e {
+                    warn!(
+                        "Replay: no pictures read for a transition into queued clip {}: {}",
+                        seq, e
+                    );
                 }
-                // Refused when the request was given up.
-                let _ = tx.send(answer.ok());
             });
+            let (given_up, progress, block_id) = late;
+            if given_up.load(Ordering::Relaxed) {
+                log_late_read(&block_id, seq, &progress);
+            }
+            // Refused when the request was given up.
+            let _ = tx.send(answer.ok());
+        });
         match spawned {
-            Ok(_) => request.reading = Some(rx),
+            Ok(()) => request.reading = Some(rx),
             Err(e) => warn!("Replay: no thread to read a transition's pictures: {}", e),
         }
     }

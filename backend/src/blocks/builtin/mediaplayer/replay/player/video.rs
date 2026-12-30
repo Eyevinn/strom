@@ -507,7 +507,8 @@ impl ReplayPlayer {
         let anchor = self.appsrc.upgrade().map(|a| a.upcast::<gst::Element>());
         let mut decoder =
             SegmentDecoder::with_memory(self.decoder, self.frame_memory(), anchor.as_ref())
-                .with_threads(self.threads.clone());
+                .with_threads(self.threads.clone())
+                .with_cuda_count(self.holding.cuda_contexts.clone());
         let mut pictures = Pictures {
             frames: BTreeMap::new(),
             recorded: Vec::new(),

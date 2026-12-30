@@ -237,7 +237,7 @@ fn gl_nv12_gives_a_thumbnail() {
 /// The API of the GL context `gltestsrc` renders with here. Rectangle
 /// textures are desktop GL (`OPENGL`, `OPENGL3`); GLES has none. Read from a
 /// frame's memory, without the tap.
-fn gl_api() -> gst_gl::GLAPI {
+pub fn gl_api() -> gst_gl::GLAPI {
     let probe = gst::parse::launch(
         "gltestsrc num-buffers=1 ! video/x-raw(memory:GLMemory),format=RGBA,width=64,height=64 ! \
          appsink name=out sync=false",

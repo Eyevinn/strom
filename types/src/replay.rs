@@ -946,6 +946,8 @@ pub struct ReplayAngleDiagnostics {
     pub skipped_frames: u64,
     pub misses: u64,
     pub late_ticks: u64,
+    /// Video transitions played as a cut because their pictures were late.
+    pub transitions_given_up: u64,
     pub index_segments: u64,
     pub fetched_segments: u64,
     pub fetches: u64,
@@ -955,6 +957,17 @@ pub struct ReplayAngleDiagnostics {
     pub gone_segments: u64,
     pub last_fetch_ms: u64,
     pub cached_segments: u64,
+    /// Decoded pictures the player stores, counted when read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pictures: Option<u64>,
+    /// Picture buffers in the pools of the open decode workers' decoders
+    /// that were stored without a copy; 0 where pictures are copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_buffers: Option<u64>,
+    /// Those of `pool_buffers` that hold no picture of the player. Pictures
+    /// of a segment still being decoded are counted here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spare_buffers: Option<u64>,
     pub decodes: u64,
     pub last_decode_ms: u64,
     pub decode_failures: u64,

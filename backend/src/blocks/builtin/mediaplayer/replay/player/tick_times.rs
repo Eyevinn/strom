@@ -46,6 +46,7 @@ pub(super) struct CursorSteps {
 #[derive(Clone, Copy)]
 struct ThreadUsage {
     cpu: Duration,
+    voluntary: libc::c_long,
     involuntary: libc::c_long,
 }
 
@@ -67,6 +68,7 @@ impl ThreadUsage {
         };
         Some(Self {
             cpu: time(usage.ru_utime) + time(usage.ru_stime),
+            voluntary: usage.ru_nvcsw,
             involuntary: usage.ru_nivcsw,
         })
     }
@@ -129,14 +131,17 @@ impl TickTimes {
         self.waits = lock_waits::take();
     }
 
-    /// The thread's CPU time and involuntary context switches since the
-    /// start of the tick.
+    /// The thread's CPU time and context switches since the start of the
+    /// tick: voluntary ones are waits it made itself, involuntary ones the
+    /// times the system took the CPU from it.
     #[cfg(target_os = "linux")]
     fn thread_figures(&self) -> String {
         match self.usage.zip(ThreadUsage::now()) {
             Some((from, to)) => format!(
-                "thread CPU {} ms, {} involuntary context switches",
+                "thread CPU {} ms, {} voluntary context switches, \
+                 {} involuntary context switches",
                 to.cpu.saturating_sub(from.cpu).as_millis(),
+                to.voluntary - from.voluntary,
                 to.involuntary - from.involuntary
             ),
             None => "thread CPU not read".to_string(),
@@ -261,6 +266,18 @@ mod tests {
             assert!(line.contains(part), "{part}: {line}");
         }
         #[cfg(target_os = "linux")]
-        assert!(line.contains("involuntary context switches"), "{line}");
+        {
+            assert!(line.contains("involuntary context switches"), "{line}");
+            // The wait for the lock above gave up the CPU at least once.
+            let (before, _) = line
+                .split_once(" voluntary context switches")
+                .unwrap_or_else(|| panic!("no voluntary context switches: {line}"));
+            let count: u64 = before
+                .rsplit(' ')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("no count: {line}"));
+            assert!(count >= 1, "{line}");
+        }
     }
 }

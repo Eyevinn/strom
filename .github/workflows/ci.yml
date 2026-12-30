@@ -1095,9 +1095,9 @@ jobs:
   build-windows:
     name: Build (Windows)
     # Nightly on main, not on every merge: a push to main is gated by the Linux
-    # jobs alone, so a merge does not wait on a 45-minute run and the agents
-    # that build main see a result in about 11 minutes. A pull request that
-    # touches this platform asks for it with the ci:windows label.
+    # jobs alone, so a merge does not wait on a run of well over half an hour and
+    # the agents that build main see a result in about 11 minutes. A pull request
+    # that touches this platform asks for it with the ci:windows label.
     if: >-
       github.event_name == 'schedule'
       || (github.event_name == 'pull_request'
@@ -1106,7 +1106,10 @@ jobs:
           && contains(fromJSON('["both","windows"]'), inputs.platforms))
     needs: [check-wasm, preflight]
     runs-on: windows-latest
-    timeout-minutes: 45
+    # 45 was not enough: the nightly runs of 2026-12-27 to 12-29 took 36.7 to
+    # 38.9 minutes, and on 12-30 one was stopped at the limit while the tests
+    # were still running, with none failed (#2111).
+    timeout-minutes: 60
     # A `run:` step on a Windows runner defaults to pwsh, where a native command
     # exiting non-zero neither aborts the script nor fails the step on its own —
     # only the last command's exit code counts. A failing `cargo test` followed
