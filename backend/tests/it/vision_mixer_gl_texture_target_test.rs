@@ -204,6 +204,34 @@ impl Mixer {
         }
     }
 
+    /// Assert that what is behind `element` accepts its caps in 2D and
+    /// refuses them as external-oes.
+    fn assert_refuses_external_oes(&self, element: &str) {
+        let negotiated = self.wait_for_caps(element, "src");
+        let converter_src = self.pad(element, "src");
+        let accepts = |target: &str| {
+            let mut caps = negotiated.clone();
+            caps.make_mut()
+                .structure_mut(0)
+                .expect("negotiated caps have a structure")
+                .set("texture-target", target);
+            let mut query = gst::query::AcceptCaps::new(&caps);
+            converter_src.peer_query(&mut query) && query.result()
+        };
+        // Control: the same caps in 2D are taken, so a refusal is about the
+        // target.
+        assert!(
+            accepts("2D"),
+            "2D refused behind {}:{element}: {negotiated}",
+            self.block_id
+        );
+        assert!(
+            !accepts("external-oes"),
+            "external-oes accepted behind {}:{element}: {negotiated}",
+            self.block_id
+        );
+    }
+
     fn texture_target(&self, element: &str, pad: &str) -> String {
         let caps = self.wait_for_caps(element, pad);
         caps.structure(0)
@@ -243,23 +271,25 @@ async fn video_input_refuses_external_oes_without_fx() {
     let mut mixer = Mixer::build(block_id, &flow);
     mixer.start();
 
-    let negotiated = mixer.wait_for_caps("glcolorconvert_0", "src");
-    let converter_src = mixer.pad("glcolorconvert_0", "src");
-    let accepts = |target: &str| {
-        let mut caps = negotiated.clone();
-        caps.make_mut()
-            .structure_mut(0)
-            .expect("negotiated caps have a structure")
-            .set("texture-target", target);
-        let mut query = gst::query::AcceptCaps::new(&caps);
-        converter_src.peer_query(&mut query) && query.result()
-    };
-    // Control: the same caps in 2D are taken, so a refusal is about the target.
-    assert!(accepts("2D"), "2D refused: {negotiated}");
-    assert!(
-        !accepts("external-oes"),
-        "external-oes accepted behind glcolorconvert_0: {negotiated}"
-    );
+    mixer.assert_refuses_external_oes("glcolorconvert_0");
+}
+
+/// Nothing behind a DSK input's `glcolorconvert` takes external-oes textures,
+/// with the FX slots off and on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
+async fn dsk_input_refuses_external_oes_with_and_without_fx() {
+    if !common::gl_available(GL_ELEMENTS) {
+        return;
+    }
+    for (block_id, enable_fx) in [("vm2d_dsk_accept", false), ("vm2d_dsk_accept_fx", true)] {
+        let inputs = [Source::Gl2d, Source::Gl2d];
+        let flow = build_flow(block_id, enable_fx, inputs, Some(Source::Gl2d));
+        let mut mixer = Mixer::build(block_id, &flow);
+        mixer.start();
+
+        mixer.assert_refuses_external_oes("glcolorconvert_dsk_0");
+    }
 }
 
 /// A GL input that is not 2D reaches both compositors as 2D when
