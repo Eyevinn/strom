@@ -268,6 +268,7 @@ impl StromApp {
         let channels = AppStateChannels::new();
 
         let mut app = Self {
+            ws_client: None,
             api: ApiClient::new_with_auth(&api_base_url, auth_token.clone()),
             flows: Vec::new(),
             selected_flow_id: None,
@@ -499,6 +500,12 @@ impl StromApp {
 
         tracing::info!("Connecting WebSocket to: {}", ws_url);
 
+        // Stop any previous native client before starting a new one
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.ws_client = None;
+        }
+
         // Create WebSocket client with auth token if available
         #[cfg(not(target_arch = "wasm32"))]
         let mut ws_client = WebSocketClient::new_with_auth(ws_url, self.auth_token.clone());
@@ -508,5 +515,10 @@ impl StromApp {
 
         // Connect the WebSocket with the channel sender
         ws_client.connect(self.channels.sender(), ctx);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.ws_client = Some(ws_client);
+        }
     }
 }

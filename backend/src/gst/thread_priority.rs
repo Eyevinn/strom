@@ -641,6 +641,14 @@ impl ThreadSetup {
     /// otherwise under the owner's `block_id:` prefix, the way the flow's own
     /// elements are named.
     fn enter(&self, owner: &str, block_id: Option<&str>, pipeline: &str) {
+        self.enter_from(owner, block_id, pipeline, false);
+    }
+
+    /// [`ThreadSetup::enter`]; with `short_lived`, the thread is one of a
+    /// pipeline made and torn down for one piece of work. Such threads enter
+    /// many times a second, so what succeeded for them is logged at debug
+    /// (#1976). Failures are logged the same either way.
+    fn enter_from(&self, owner: &str, block_id: Option<&str>, pipeline: &str, short_lived: bool) {
         // Captured here, on the streaming thread itself, so the handle owns
         // whatever reference makes it safe to sample after this thread exits.
         let handle = ThreadHandle::current();
@@ -662,12 +670,22 @@ impl ThreadSetup {
             }
             self.state.record_success(thread_id);
         } else {
-            match set_current_thread_priority(self.priority) {
+            let result = set_current_thread_priority(self.priority);
+            #[cfg(test)]
+            let result = test_outcome::get().unwrap_or(result);
+            match result {
                 Ok(()) => {
-                    info!(
-                        "Set {:?} priority for streaming thread {} (element: {}, pipeline: {})",
-                        self.priority, thread_id, owner, pipeline
-                    );
+                    if short_lived {
+                        debug!(
+                            "Set {:?} priority for streaming thread {} (element: {}, pipeline: {})",
+                            self.priority, thread_id, owner, pipeline
+                        );
+                    } else {
+                        info!(
+                            "Set {:?} priority for streaming thread {} (element: {}, pipeline: {})",
+                            self.priority, thread_id, owner, pipeline
+                        );
+                    }
                     self.state.record_success(thread_id);
                 }
                 Err(e) => {
@@ -692,10 +710,17 @@ impl ThreadSetup {
         let pinned_cpus = match self.assigned_cpus {
             Some(ref cpus) => match affinity::pin_current_thread(cpus) {
                 Ok(true) => {
-                    info!(
-                        "Set CPU affinity {:?} for thread {} (element: {}, pipeline: {})",
-                        cpus, thread_id, owner, pipeline
-                    );
+                    if short_lived {
+                        debug!(
+                            "Set CPU affinity {:?} for thread {} (element: {}, pipeline: {})",
+                            cpus, thread_id, owner, pipeline
+                        );
+                    } else {
+                        info!(
+                            "Set CPU affinity {:?} for thread {} (element: {}, pipeline: {})",
+                            cpus, thread_id, owner, pipeline
+                        );
+                    }
                     Some(cpus.clone())
                 }
                 Ok(false) => None,
@@ -891,6 +916,25 @@ pub fn remove_thread_priority_handler(pipeline: &gst::Pipeline) {
             "Thread priority sync handler removed from pipeline '{}'",
             pipeline.name()
         );
+    }
+}
+
+/// A test says what setting an elevated priority answers on its own thread:
+/// Linux grants it only with a capability CI does not have (test builds only).
+#[cfg(test)]
+pub(crate) mod test_outcome {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static OUTCOME: RefCell<Option<Result<(), String>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn get() -> Option<Result<(), String>> {
+        OUTCOME.with(|o| o.borrow().clone())
+    }
+
+    pub(crate) fn set(outcome: Result<(), String>) {
+        OUTCOME.with(|o| *o.borrow_mut() = Some(outcome));
     }
 }
 

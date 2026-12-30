@@ -1,3 +1,4 @@
+use super::gl_to_va::{gl_to_va_dmabuf_pref_caps, VaBridge};
 use super::*;
 use gstreamer::prelude::*;
 use std::str::FromStr;
@@ -517,7 +518,7 @@ fn system_memory_cuda_memory_without_cudadownload_is_missing() {
 /// of being handed to a converter that would fail to negotiate.
 #[test]
 fn system_memory_other_gpu_memory_is_refused() {
-    for feature in ["memory:NVMM", "memory:VAMemory", "memory:DMABuf"] {
+    for feature in ["memory:NVMM", "memory:VAMemory"] {
         assert_eq!(
             decide(
                 &caps(&format!("video/x-raw({}), format=NV12", feature)),
@@ -771,6 +772,9 @@ fn every_adapter_is_listed_in_all() {
             | Adapter::CudaScale
             | Adapter::D3d12Scale
             | Adapter::D3d11Scale
+            | Adapter::GlToNv12
+            | Adapter::GlToVa
+            | Adapter::GlUpload
             | Adapter::SystemMemoryPin => {}
         }
     }
@@ -897,4 +901,440 @@ fn every_adapter_is_made_from_its_factory() {
     }
     assert_eq!(Adapter::D3d12Download.factory(), "d3d12download");
     assert_eq!(Adapter::D3d11Download.factory(), "d3d11download");
+}
+
+/// For a consumer that ends in 8-bit 4:2:0, 8-bit RGB in GL memory is made
+/// NV12 before its download; nothing else changes.
+#[test]
+fn only_even_8bit_rgb_is_converted_before_a_gl_download() {
+    let _ = gst::init();
+    let (major, minor, _, _) = gst::version();
+    if !factory_available(GL_CONVERT_FACTORY)
+        || !factory_available(GL_DOWNLOAD_FACTORY)
+        || !gl_rgb_to_yuv_is_correct(major, minor)
+    {
+        return;
+    }
+    let encoder = caps(SOFTWARE_ENCODER);
+    let gl = |format: &str, width: i32| {
+        caps(&format!(
+            "video/x-raw(memory:GLMemory), format={format}, width={width}, height=720"
+        ))
+    };
+    let pinned = Ok(vec![Adapter::GlDownload, Adapter::SystemMemoryPin]);
+    let subsampled = |producer: &gst::Caps, consumer: &gst::Caps| {
+        decide(
+            producer,
+            Consumer::ExactlySubsampled(consumer),
+            factory_available,
+        )
+    };
+    for format in ["RGBA", "BGRA", "RGBx"] {
+        assert_eq!(
+            subsampled(&gl(format, 1280), &encoder),
+            Ok(vec![
+                Adapter::GlToNv12,
+                Adapter::GlDownload,
+                Adapter::SystemMemoryPin
+            ]),
+            "{format}"
+        );
+        assert_eq!(
+            decide(
+                &gl(format, 1280),
+                Consumer::Exactly(&encoder),
+                factory_available
+            ),
+            pinned,
+            "{format}: a consumer that may keep full chroma"
+        );
+    }
+    for format in ["NV12", "I420", "Y444", "RGBA64_LE", "RGB10A2_LE"] {
+        assert_eq!(subsampled(&gl(format, 1280), &encoder), pinned, "{format}");
+    }
+    assert_eq!(
+        subsampled(&gl("RGBA", 1281), &encoder),
+        pinned,
+        "an odd width"
+    );
+    let lists_gl = caps("video/x-raw(memory:GLMemory); video/x-raw");
+    assert_eq!(
+        subsampled(&gl("RGBA", 1280), &lists_gl),
+        Ok(vec![]),
+        "an encoder that takes GL memory"
+    );
+}
+
+#[test]
+fn gl_conversion_needs_gstreamer_1_24() {
+    assert!(!gl_rgb_to_yuv_is_correct(1, 22));
+    assert!(gl_rgb_to_yuv_is_correct(1, 24));
+    assert!(gl_rgb_to_yuv_is_correct(1, 28));
+}
+
+// --- Adapter::GlToVa ------------------------------------------------
+
+/// A GPU Vision Mixer's output.
+const MIXER: &str = "video/x-raw(memory:GLMemory), format=RGBA, width=1280, height=720, \
+     texture-target=2D";
+
+/// What `videoconvert` in front of `qsvh264enc` or `vah264enc` answers.
+const VA_ENCODER: &str = "video/x-raw(memory:VAMemory), format=NV12; video/x-raw";
+
+/// Stands in for `glshader`'s sink template; every other template is unknown.
+fn glshader_only(adapter: Adapter) -> Option<gst::Caps> {
+    (adapter == Adapter::GlToVa)
+        .then(|| caps("video/x-raw(memory:GLMemory), format=RGBA, texture-target=2D"))
+}
+
+/// Stands in for `vapostproc`'s pad templates.
+fn vapostproc(direction: gst::PadDirection) -> Option<gst::Caps> {
+    Some(match direction {
+        gst::PadDirection::Sink => caps(
+            "video/x-raw(memory:VAMemory), format=NV12; \
+             video/x-raw(memory:DMABuf), format=DMA_DRM, \
+             drm-format=(string){ NV12:0x0100000000000009, AR30:0x0100000000000009, \
+             AB24:0x0100000000000009, AB24 }; \
+             video/x-raw, format=RGBA",
+        ),
+        _ => caps("video/x-raw(memory:VAMemory), format={ NV12, RGBA }; video/x-raw"),
+    })
+}
+
+fn no_vapostproc(_: gst::PadDirection) -> Option<gst::Caps> {
+    None
+}
+
+fn bridge(enabled: bool) -> VaBridge {
+    VaBridge {
+        enabled,
+        gst_version: (1, 24),
+        vapostproc,
+    }
+}
+
+/// The decision with stand-ins, for both kinds of encoder consumer, which must
+/// agree wherever the bridge is concerned.
+fn bridged(
+    producer: &str,
+    takes: &str,
+    missing: &str,
+    bridge: &VaBridge,
+) -> [Result<Vec<Adapter>, Refusal>; 2] {
+    let producer = caps(producer);
+    let takes = caps(takes);
+    [
+        Consumer::Exactly(&takes),
+        Consumer::ExactlySubsampled(&takes),
+    ]
+    .map(|consumer| {
+        decide_with_gl_to_va(
+            &producer,
+            consumer,
+            |f: &str| f != missing,
+            &glshader_only,
+            bridge,
+        )
+    })
+}
+
+/// The decision without the bridge.
+fn unbridged(producer: &str, takes: &str, missing: &str) -> [Result<Vec<Adapter>, Refusal>; 2] {
+    let producer = caps(producer);
+    let takes = caps(takes);
+    [
+        Consumer::Exactly(&takes),
+        Consumer::ExactlySubsampled(&takes),
+    ]
+    .map(|consumer| decide_with(&producer, consumer, |f: &str| f != missing, &glshader_only))
+}
+
+#[test]
+fn gl_to_va_is_picked_for_gl_rgba_into_a_va_encoder_when_on() {
+    let picked = Ok(vec![Adapter::GlToVa]);
+    assert_eq!(
+        bridged(MIXER, VA_ENCODER, "", &bridge(true)),
+        [picked.clone(), picked]
+    );
+}
+
+#[test]
+fn gl_to_va_off_leaves_the_gl_download() {
+    let download = Ok(vec![Adapter::GlDownload, Adapter::SystemMemoryPin]);
+    assert_eq!(
+        bridged(MIXER, VA_ENCODER, "", &bridge(false)),
+        [download.clone(), download]
+    );
+}
+
+/// Everything the bridge cannot or should not do gets the answer it would get
+/// with the bridge off.
+#[test]
+fn gl_to_va_on_changes_nothing_it_cannot_bridge() {
+    let same = |producer: &str, takes: &str, missing: &str, bridge: &VaBridge| {
+        assert_eq!(
+            bridged(producer, takes, missing, bridge),
+            unbridged(producer, takes, missing),
+            "{producer} into {takes}, without '{missing}'"
+        );
+    };
+    let on = bridge(true);
+    for missing in [VA_POSTPROC_FACTORY, GL_SHADER_FACTORY, GL_DOWNLOAD_FACTORY] {
+        same(MIXER, VA_ENCODER, missing, &on);
+    }
+    // x264enc: system memory only.
+    same(MIXER, SOFTWARE_ENCODER, "", &on);
+    // Encoders that take GL memory, in this format or another.
+    same(
+        MIXER,
+        "video/x-raw(memory:GLMemory); video/x-raw(memory:VAMemory); video/x-raw",
+        "",
+        &on,
+    );
+    same(
+        MIXER,
+        "video/x-raw(memory:GLMemory), format=NV12; video/x-raw(memory:VAMemory); video/x-raw",
+        "",
+        &on,
+    );
+    // GL input `glshader` does not take.
+    same(
+        "video/x-raw(memory:GLMemory), format=NV12, width=1280, height=720, texture-target=2D",
+        VA_ENCODER,
+        "",
+        &on,
+    );
+    // VA memory in a format `vapostproc` does not output.
+    same(
+        MIXER,
+        "video/x-raw(memory:VAMemory), format=Y444; video/x-raw",
+        "",
+        &on,
+    );
+    // Not GL memory.
+    same(CUDA, VA_ENCODER, "", &on);
+    let old_gstreamer = VaBridge {
+        gst_version: (1, 22),
+        ..bridge(true)
+    };
+    same(MIXER, VA_ENCODER, "", &old_gstreamer);
+    let not_installed = VaBridge {
+        vapostproc: no_vapostproc,
+        ..bridge(true)
+    };
+    same(MIXER, VA_ENCODER, "", &not_installed);
+}
+
+#[test]
+fn gl_to_va_prefers_ab24_dmabuf_then_any_dmabuf_then_system_memory() {
+    let sink = vapostproc(gst::PadDirection::Sink).expect("stand-in");
+    let pref = gl_to_va_dmabuf_pref_caps(&sink);
+    let expected = [
+        "video/x-raw(memory:DMABuf), format=DMA_DRM, \
+         drm-format=(string){ AB24:0x0100000000000009, AB24 }",
+        "video/x-raw(memory:DMABuf)",
+        "video/x-raw",
+    ];
+    let got: Vec<_> = pref.iter_with_features().collect();
+    assert_eq!(got.len(), expected.len(), "{pref}");
+    for (index, ((structure, features), expected)) in got.into_iter().zip(expected).enumerate() {
+        let expected = caps(expected);
+        let (wanted, _) = expected.iter_with_features().next().expect("one structure");
+        assert_eq!(structure, wanted, "structure {index} of {pref}");
+        assert_eq!(
+            features.contains(DMABUF_MEMORY_FEATURE),
+            index < 2,
+            "memory of structure {index} of {pref}"
+        );
+    }
+}
+
+/// Each input's own `glshader` is in front of its `gldownload`, or two inputs
+/// behind a `tee` crash (docs/UPSTREAM_NOTES.md).
+#[test]
+fn gl_to_va_links_glshader_ahead_of_gldownload() {
+    assert_eq!(
+        Adapter::GlToVa.factories(),
+        [
+            "glshader",
+            "gldownload",
+            "capsfilter",
+            "vapostproc",
+            "capsfilter"
+        ]
+    );
+}
+
+#[test]
+fn gl_to_va_is_off_unless_turned_on() {
+    for value in [None, Some(""), Some("  "), Some("off"), Some("disable")] {
+        assert_eq!(parse_gl_to_va(value), Ok(false), "{value:?}");
+    }
+    for value in ["on", "enable", " ON "] {
+        assert_eq!(parse_gl_to_va(Some(value)), Ok(true), "{value:?}");
+    }
+    for value in ["1", "true", "auto"] {
+        assert_eq!(
+            parse_gl_to_va(Some(value)),
+            Err(value.to_string()),
+            "{value:?}"
+        );
+    }
+}
+
+// --- DMABuf through glupload ----------------------------------------
+
+/// What `vah264dec` decodes to on GStreamer 1.24 and later.
+const DMA_DRM: &str = "video/x-raw(memory:DMABuf), format=DMA_DRM, \
+     drm-format=(string)NV12:0x0100000000000009, width=1920, height=1080";
+
+const THUMBNAIL: &str = "video/x-raw, format=RGBA, width=320, height=180";
+
+/// Stands in for the GL elements' sink templates, `glupload`'s as on
+/// GStreamer 1.24.
+fn gl_1_24(adapter: Adapter) -> Option<gst::Caps> {
+    match adapter {
+        Adapter::GlUpload => Some(caps("video/x-raw(memory:DMABuf), format=DMA_DRM")),
+        Adapter::GlScale | Adapter::GlDownload => Some(caps("video/x-raw(memory:GLMemory)")),
+        _ => None,
+    }
+}
+
+/// `glupload`'s DMABuf entry as before GStreamer 1.24: no `DMA_DRM`.
+fn gl_1_22(adapter: Adapter) -> Option<gst::Caps> {
+    match adapter {
+        Adapter::GlUpload => Some(caps(
+            "video/x-raw(memory:DMABuf), format=(string){ NV12, RGBA }",
+        )),
+        other => gl_1_24(other),
+    }
+}
+
+fn scaled_dmabuf(
+    output: &str,
+    available: impl Fn(&str) -> bool,
+    templates: SinkTemplates<'_>,
+) -> Result<Vec<Adapter>, Refusal> {
+    let output = caps(output);
+    decide_with(
+        &caps(DMA_DRM),
+        Consumer::ScaleConvert(&output),
+        available,
+        templates,
+    )
+}
+
+#[test]
+fn scale_convert_dmabuf_is_uploaded_scaled_then_downloaded() {
+    assert_eq!(
+        scaled_dmabuf(THUMBNAIL, all, &gl_1_24),
+        Ok(vec![
+            Adapter::GlUpload,
+            Adapter::GlScale,
+            Adapter::GlDownload,
+            Adapter::SystemMemoryPin,
+            Adapter::VideoConvert
+        ])
+    );
+}
+
+#[test]
+fn scale_convert_dmabuf_without_a_gl_scaler_downloads_first() {
+    assert_eq!(
+        scaled_dmabuf(THUMBNAIL, |f: &str| f != "glcolorscale", &gl_1_24),
+        Ok(vec![
+            Adapter::GlUpload,
+            Adapter::GlDownload,
+            Adapter::SystemMemoryPin,
+            Adapter::VideoScale,
+            Adapter::VideoConvert
+        ])
+    );
+}
+
+/// The scaler's src template is read from the registry.
+#[test]
+fn scale_convert_dmabuf_stays_on_the_gpu_for_a_gl_output() {
+    let _ = gst::init();
+    if Scaler::Gl.template(gst::PadDirection::Src).is_none() {
+        return;
+    }
+    assert_eq!(
+        scaled_dmabuf(
+            "video/x-raw(memory:GLMemory), format=RGBA, width=320, height=180",
+            all,
+            &gl_1_24
+        ),
+        Ok(vec![Adapter::GlUpload, Adapter::GlScale])
+    );
+}
+
+#[test]
+fn system_memory_dmabuf_is_uploaded_and_downloaded() {
+    assert_eq!(
+        decide_with(&caps(DMA_DRM), Consumer::SystemMemory, all, &gl_1_24),
+        Ok(vec![
+            Adapter::GlUpload,
+            Adapter::GlDownload,
+            Adapter::SystemMemoryPin
+        ])
+    );
+}
+
+#[test]
+fn dmabuf_without_glupload_is_missing() {
+    let missing = Err(Refusal::MissingFactory {
+        factory: GL_UPLOAD_FACTORY,
+    });
+    assert_eq!(scaled_dmabuf(THUMBNAIL, none, &gl_1_24), missing);
+    assert_eq!(
+        decide_with(&caps(DMA_DRM), Consumer::SystemMemory, none, &gl_1_24),
+        missing
+    );
+}
+
+#[test]
+fn dmabuf_glupload_does_not_take_is_refused() {
+    let refused = Err(Refusal::UnsupportedMemory {
+        feature: "memory:DMABuf".to_string(),
+    });
+    assert_eq!(scaled_dmabuf(THUMBNAIL, all, &gl_1_22), refused);
+    assert_eq!(
+        decide_with(&caps(DMA_DRM), Consumer::SystemMemory, all, &gl_1_22),
+        refused
+    );
+}
+
+#[test]
+fn build_elements_puts_glupload_before_the_scaler_and_the_download() {
+    let _ = gst::init();
+    let adapters = [
+        Adapter::GlUpload,
+        Adapter::GlScale,
+        Adapter::GlDownload,
+        Adapter::SystemMemoryPin,
+    ];
+    if !adapters
+        .iter()
+        .flat_map(|a| a.factories())
+        .all(|f| factory_available(f))
+    {
+        return;
+    }
+    let made: Vec<String> = build_elements(&adapters, "thumb")
+        .expect("elements")
+        .iter()
+        .filter_map(|e| e.factory().map(|f| f.name().to_string()))
+        .collect();
+    assert_eq!(
+        made,
+        [
+            "glupload",
+            "glcolorconvert",
+            "glcolorscale",
+            "glcolorconvert",
+            "gldownload",
+            "capsfilter"
+        ]
+    );
 }

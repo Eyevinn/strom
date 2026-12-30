@@ -41,6 +41,7 @@ pub mod gui;
 pub mod json_rejection;
 pub mod layout;
 pub mod macos_app_nap;
+pub mod macos_dock;
 pub mod mcp;
 pub mod media_download;
 pub mod network;
@@ -48,11 +49,14 @@ pub mod openapi;
 pub mod osc;
 pub mod paths;
 pub mod ports;
+pub mod process_threads;
 pub mod ptp_monitor;
+pub mod redact;
 pub mod relay;
 pub mod rtsp_server;
 pub mod server_hardening;
 pub mod sharing;
+pub mod shutdown;
 pub mod state;
 pub mod stats;
 pub mod stinger;
@@ -63,6 +67,7 @@ pub mod tams;
 pub mod thread_handle;
 pub mod thread_registry;
 pub mod tls;
+pub mod turn_credentials;
 pub mod version;
 pub mod whep_registry;
 pub mod whip_registry;
@@ -182,6 +187,14 @@ pub async fn create_app_with_config(
             patch(api::flows::update_flow_properties),
         )
         .route(
+            "/flows/{id}/source-offsets",
+            get(api::replay::get_source_offsets).patch(api::replay::patch_source_offsets),
+        )
+        .route(
+            "/flows/{id}/replay-still/{source_id}",
+            get(api::replay::replay_still),
+        )
+        .route(
             "/flows/{id}/webrtc-stats",
             get(api::flows::get_webrtc_stats),
         )
@@ -283,6 +296,18 @@ pub async fn create_app_with_config(
             get(api::vision_mixer_page::get_multiview_endpoint),
         )
         .route(
+            "/flows/{flow_id}/blocks/{block_id}/pgm-endpoint",
+            get(api::vision_mixer_page::get_pgm_endpoint),
+        )
+        .route(
+            "/flows/{flow_id}/blocks/{block_id}/strip-layout",
+            get(api::strip_switcher::get_strip_layout),
+        )
+        .route(
+            "/flows/{flow_id}/blocks/{block_id}/whep-endpoint",
+            get(api::whep_endpoint::get_whep_endpoint),
+        )
+        .route(
             "/flows/{flow_id}/blocks/{block_id}/animate",
             post(api::flows::animate_input),
         )
@@ -296,6 +321,11 @@ pub async fn create_app_with_config(
         .route(
             "/flows/{id}/probes/{probe_id}",
             delete(api::probes::deactivate_probe),
+        )
+        // Fault injection (testing only; refused unless switched on at startup)
+        .route(
+            "/flows/{id}/debug/fault",
+            post(api::debug_fault::inject_fault),
         )
         .route("/elements", get(api::elements::list_elements))
         .route("/elements/{name}", get(api::elements::get_element_info))
@@ -318,6 +348,10 @@ pub async fn create_app_with_config(
         .route("/version", get(api::version::get_version))
         .route("/capabilities", get(api::capabilities::get_capabilities))
         .route("/system/clock", get(api::system_clock::get_system_clock))
+        .route(
+            "/system/threads",
+            get(api::system_threads::get_system_threads),
+        )
         .route("/ws", get(api::websocket::websocket_handler))
         // gst-launch-1.0 import/export
         .route("/gst-launch/parse", post(api::gst_launch::parse_gst_launch))
@@ -414,6 +448,24 @@ pub async fn create_app_with_config(
         .route("/devtools/links", get(api::devtools::list_links))
         .route("/devtools/links", delete(api::devtools::revoke_all_links))
         .route("/devtools/links/{id}", delete(api::devtools::revoke_link))
+        // Replay control per replay group: discovery, commands, state and
+        // diagnostics, REST and WS
+        .route("/replay", get(api::replay::replay_index))
+        .route("/replay/{flow_id}", get(api::replay::replay_flow_index))
+        .route("/replay/{flow_id}/{group}", get(api::replay::replay_group))
+        .route(
+            "/replay/{flow_id}/{group}/diagnostics",
+            get(api::replay::replay_diagnostics),
+        )
+        .route(
+            "/replay/{flow_id}/{group}/command",
+            post(api::replay::replay_command),
+        )
+        .route(
+            "/replay/{flow_id}/{group}/state",
+            get(api::replay::replay_state),
+        )
+        .route("/replay/{flow_id}/{group}/ws", get(api::replay::replay_ws))
         // Logging
         .route("/log-level", get(api::logging::get_log_level))
         .route("/log-level", put(api::logging::set_log_level))
@@ -462,6 +514,15 @@ pub async fn create_app_with_config(
         .route("/whep", get(api::whep_player::whep_player))
         .route("/whep-streams", get(api::whep_player::whep_streams_page))
         .route("/whip-ingest", get(api::whip_ingest::whip_ingest_page))
+        .route("/replay/{flow_id}/{group}", get(api::replay::replay_page))
+        .route(
+            "/replay-diagnostics/{flow_id}/{group}",
+            get(api::replay::replay_diagnostics_page),
+        )
+        .route(
+            "/replay-lab/{flow_id}/{group}",
+            get(api::replay::replay_lab_page),
+        )
         .route(
             "/vision-mixer/{flow_id}",
             get(api::vision_mixer_page::vision_mixer_page),

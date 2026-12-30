@@ -210,6 +210,7 @@ impl ApiClient {
             path: target_path.to_string(),
             filename: None,
             overwrite,
+            headers: Vec::new(),
         };
 
         let response = self

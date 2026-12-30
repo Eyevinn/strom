@@ -29,23 +29,29 @@ async fn call(
             None => Body::empty(),
         })
         .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
+    let what = format!("{method} {uri}");
+    let response = bounded(&what, app.clone().oneshot(request)).await.unwrap();
     let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX);
+    let bytes = bounded(&what, body).await.unwrap();
     let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, value)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
-async fn the_library_is_edited_on_the_mixer_and_guarded_by_file() {
+fn the_library_is_edited_on_the_mixer_and_guarded_by_file() {
+    run_scenario(the_library_is_edited_on_the_mixer_and_guarded_by_file_body);
+}
+
+async fn the_library_is_edited_on_the_mixer_and_guarded_by_file_body() {
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
-    let r = start("api-lib", "cpu").await;
-    let app = strom::create_app_with_state(r.state.app()).await;
+    let r = bounded_for("start", START_LIMIT, start("api-lib", "cpu")).await;
+    let app = strom::create_app_with_state(r.state.app());
+    let app = bounded("create_app", app).await;
     let base = format!("/api/flows/{}/blocks/{}/stinger", r.flow_id, r.mixer());
     let (_, state) = call(&app, "GET", &base, None).await;
     let files: Vec<String> = state["clips"]
@@ -140,10 +146,11 @@ async fn the_library_is_edited_on_the_mixer_and_guarded_by_file() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    r.state.stop_flow(&r.flow_id).await.unwrap();
+    r.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_take_is_followed_by_its_id() {
     if !common::plugins_available(CODEC_ELEMENTS) {
@@ -205,7 +212,7 @@ async fn a_take_is_followed_by_its_id() {
     assert_eq!(started, Some(id));
     assert_eq!(completed, Some(id));
 
-    // Any other transition still needs its inputs.
+    // A vision mixer takes PGM to PVW, so any other take needs no indices.
     let (status, _) = call(
         &app,
         "POST",
@@ -213,7 +220,7 @@ async fn a_take_is_followed_by_its_id() {
         Some(json!({"transition_type": "cut"})),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::OK);
 
     r.state.stop_flow(&r.flow_id).await.unwrap();
 }
@@ -224,11 +231,9 @@ async fn a_take_is_followed_by_its_id() {
 async fn take_cued_and_watch(r: &Running) -> (String, bool, bool) {
     r.wait_until_parked().await;
     r.drain().await;
-    let take = r
-        .state
-        .stinger_take(&r.flow_id, &r.mixer(), None, None)
-        .await
-        .expect("take");
+    let mixer = r.mixer();
+    let call = r.state.stinger_take(&r.flow_id, &mixer, None, None);
+    let take = bounded("stinger_take", call).await.expect("take");
     let frames = r.collect(take.take_to_air_ms as u64 + 1600).await;
     let marker = frames
         .iter()
@@ -242,16 +247,22 @@ async fn take_cued_and_watch(r: &Running) -> (String, bool, bool) {
 
 /// Removing the cued clip cues the one that takes its place: the next take
 /// plays that clip, not the removed one still parked in the player.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
-async fn removing_the_cued_clip_parks_its_successor() {
+fn removing_the_cued_clip_parks_its_successor() {
+    run_scenario(removing_the_cued_clip_parks_its_successor_body);
+}
+
+async fn removing_the_cued_clip_parks_its_successor_body() {
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
-    let r = start("api-rm-cued", "cpu").await;
-    let app = strom::create_app_with_state(r.state.app()).await;
+    let r = bounded_for("start", START_LIMIT, start("api-rm-cued", "cpu")).await;
+    let app = strom::create_app_with_state(r.state.app());
+    let app = bounded("create_app", app).await;
     let base = format!("/api/flows/{}/blocks/{}/stinger", r.flow_id, r.mixer());
-    let s = r.state.stinger_state(&r.flow_id, &r.mixer()).await.unwrap();
+    let s = r.stinger_state_now().await;
     assert_eq!(s.cued_index, Some(0));
     let classic = s.clips[0].file.clone();
 
@@ -268,18 +279,16 @@ async fn removing_the_cued_clip_parks_its_successor() {
     assert!(marker, "the side-by-side clip's graphic never aired");
     assert!(!green, "the removed classic clip aired");
 
-    r.state.stop_flow(&r.flow_id).await.unwrap();
+    r.stop().await;
 }
 
 /// A take owns its clip source until the clip has played out: playlist
 /// edits, transport calls and library additions wait, and the clip on air
 /// is not rewound under the mixer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_take_owns_its_clip_source() {
-    if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
-        return;
-    }
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -319,7 +328,7 @@ async fn a_take_owns_its_clip_source() {
     assert!(err.to_string().contains("on air"), "{err}");
 
     let report = r.wait_for_report(0).await;
-    assert_eq!(report.frames_arrived, r.clip_frames(0).await, "{report:?}");
+    assert_frames_arrived(&report, r.clip_frames(0).await);
     let s = r.state.stinger_state(&r.flow_id, &r.mixer()).await.unwrap();
     let after: Vec<String> = s.clips.iter().map(|c| c.file.clone()).collect();
     assert_eq!(after, files, "the library changed during the take");
@@ -339,6 +348,7 @@ async fn a_take_owns_its_clip_source() {
 /// Clips added at the same moment all land in the library: each addition
 /// reads the playlist, extends it and writes it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn clips_added_together_all_land() {
     if !common::plugins_available(CODEC_ELEMENTS) {
@@ -376,6 +386,7 @@ async fn clips_added_together_all_land() {
 
 /// A playlist PUT that puts another file at the parked index re-cues it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_playlist_put_over_the_parked_index_recues_it() {
     if !common::plugins_available(CODEC_ELEMENTS) {
@@ -432,7 +443,7 @@ async fn wait_for_layout(
 ) -> strom_types::stinger::StingerClipInfo {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        let s = r.state.stinger_state(&r.flow_id, &r.mixer()).await.unwrap();
+        let s = r.stinger_state_now().await;
         if let Some(info) = s.clips[index].info.clone() {
             if info.detected_layout == layout {
                 return info;
@@ -452,14 +463,9 @@ async fn wait_for_layout(
 /// the player loaded before. Reload reports a deleted file per clip instead of
 /// failing, and is refused while a stinger is on air.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn reload_picks_up_a_clip_rewritten_on_disk() {
-    if common::skip_known_ci_failure(
-        &["windows"],
-        "Windows refuses to overwrite a clip the player holds open (Access is denied)",
-    ) {
-        return;
-    }
     use strom_types::stinger::StingerLayout;
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
@@ -515,23 +521,23 @@ async fn reload_picks_up_a_clip_rewritten_on_disk() {
 
 /// A plain cue of a clip whose file was rewritten since it was parked loads
 /// the new file, with no reload.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
-async fn a_cue_loads_a_parked_clip_rewritten_on_disk() {
-    if common::skip_known_ci_failure(
-        &["windows"],
-        "Windows refuses to overwrite a clip the player holds open (Access is denied)",
-    ) {
-        return;
-    }
+fn a_cue_loads_a_parked_clip_rewritten_on_disk() {
+    run_scenario(a_cue_loads_a_parked_clip_rewritten_on_disk_body);
+}
+
+async fn a_cue_loads_a_parked_clip_rewritten_on_disk_body() {
     use strom_types::stinger::StingerLayout;
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
-    let r = start("api-recue", "cpu").await;
-    let app = strom::create_app_with_state(r.state.app()).await;
+    let r = bounded_for("start", START_LIMIT, start("api-recue", "cpu")).await;
+    let app = strom::create_app_with_state(r.state.app());
+    let app = bounded("create_app", app).await;
     let base = format!("/api/flows/{}/blocks/{}/stinger", r.flow_id, r.mixer());
-    let s = r.state.stinger_state(&r.flow_id, &r.mixer()).await.unwrap();
+    let s = r.stinger_state_now().await;
     assert_eq!(s.cued_index, Some(0));
     let classic = s.clips[0].file.clone();
 
@@ -552,18 +558,16 @@ async fn a_cue_loads_a_parked_clip_rewritten_on_disk() {
     assert!(marker, "the rewritten clip's graphic never aired");
     assert!(!green, "the clip parked before the rewrite aired");
 
-    r.state.stop_flow(&r.flow_id).await.unwrap();
+    r.stop().await;
 }
 
 /// A clip served from a source that cannot seek plays on every take: the
 /// re-park after a take cannot rewind it, so it is loaded again instead of
 /// staying unparked, and the next cue or take failing with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_clip_that_cannot_seek_plays_on_every_take() {
-    if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
-        return;
-    }
     let mut needed = CODEC_ELEMENTS.to_vec();
     needed.extend(["souphttpsrc", "matroskamux", "matroskademux"]);
     if !common::plugins_available(&needed) {
@@ -629,10 +633,7 @@ async fn a_clip_that_cannot_seek_plays_on_every_take() {
             report.frames_expected + 1 >= N as u32,
             "take {take_no}: {report:?}"
         );
-        assert_eq!(
-            report.frames_arrived, report.frames_expected,
-            "take {take_no} lost frames: {report:?}"
-        );
+        assert_frames_arrived(&report, report.frames_expected);
     }
     r.wait_until_parked().await;
 

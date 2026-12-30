@@ -359,8 +359,13 @@ async fn ndi_sources_are_fetched_when_available() {
     assert_eq!(rx.recv().unwrap().target, "/discovery/ndi/sources");
 }
 
-/// The compositor editor rolls back its optimistic swap on failure, so a take
-/// that gets no answer must fail on the 3 s request timeout, not hang.
+/// A take that gets no answer must fail on the 3 s request timeout, not hang.
+///
+/// The error is still `Network`, but it no longer means "nothing went to air". The
+/// editor rolls back its optimistic swap on it provisionally, and a
+/// `TransitionTriggered` event for the same take restores the swap (see
+/// `event_restores_a_take_rolled_back_by_a_late_reply` in the editor's tests). The
+/// timeout stays bounded so a take with neither reply nor event still rolls back.
 #[tokio::test]
 async fn transition_times_out_as_a_network_error() {
     let (base, _rx) = serve(vec![Reply::Hang]);

@@ -169,7 +169,7 @@ fn vision_mixer_definition() -> BlockDefinition {
         ExposedProperty {
             name: "min_upstream_latency".to_string(),
             label: "Min Upstream Latency (ms)".to_string(),
-            description: "Minimum upstream latency in milliseconds".to_string(),
+            description: "Latency in milliseconds reserved for inputs that join after the flow starts, for example 700 for SRT latency 500 with a software decoder".to_string(),
             property_type: PropertyType::UInt,
             default_value: Some(PropertyValue::UInt(
                 strom_types::vision_mixer::DEFAULT_MIN_UPSTREAM_LATENCY_MS,
@@ -272,6 +272,36 @@ fn vision_mixer_definition() -> BlockDefinition {
             persist: None,
             visible_when: None,
         },
+        // Size of the thumbnail tiles in the multiview layout
+        ExposedProperty {
+            name: MULTIVIEW_LAYOUT_PROPERTY.to_string(),
+            label: "Multiview Layout".to_string(),
+            description: "Fill enlarges the multiview tiles to use the area below PVW and PGM."
+                .to_string(),
+            property_type: PropertyType::Enum {
+                values: vec![
+                    EnumValue {
+                        value: MULTIVIEW_LAYOUT_STANDARD.to_string(),
+                        label: Some("Standard".to_string()),
+                        visible_when: None,
+                    },
+                    EnumValue {
+                        value: MULTIVIEW_LAYOUT_FILL.to_string(),
+                        label: Some("Fill (larger tiles)".to_string()),
+                        visible_when: None,
+                    },
+                ],
+            },
+            default_value: Some(PropertyValue::String(MULTIVIEW_LAYOUT_STANDARD.to_string())),
+            mapping: PropertyMapping {
+                element_id: "_block".to_string(),
+                property_name: MULTIVIEW_LAYOUT_PROPERTY.to_string(),
+                transform: None,
+            },
+            live: false,
+            persist: None,
+            visible_when: None,
+        },
         // Output pixel format
         ExposedProperty {
             name: "output_format".to_string(),
@@ -318,7 +348,7 @@ fn vision_mixer_definition() -> BlockDefinition {
         ExposedProperty {
             name: strom_types::stinger::ENABLE_STINGER_PROPERTY.to_string(),
             label: "Stinger Input".to_string(),
-            description: "Add a stinger input: wire a Media Player with Stinger Clip Source turned on into it, and take stingers from the vision mixer panel. Classic stingers run on both backends; track-matte and mask-only stingers need the GPU backend and play as classic on the CPU one.".to_string(),
+            description: "Add a stinger input: wire a Media Player with Mode set to Stinger clip source into it, and take stingers from the vision mixer panel. Classic stingers run on both backends; track-matte and mask-only stingers need the GPU backend and play as classic on the CPU one.".to_string(),
             property_type: PropertyType::Bool,
             default_value: Some(PropertyValue::Bool(false)),
             mapping: PropertyMapping {
@@ -486,7 +516,7 @@ fn vision_mixer_definition() -> BlockDefinition {
                             format!("video_in_{}", i),
                             format!("V{}", i),
                             MediaType::Video,
-                            format!("queue_{}", i),
+                            format!("guard_{}", i),
                             "sink".to_string(),
                         )
                     })

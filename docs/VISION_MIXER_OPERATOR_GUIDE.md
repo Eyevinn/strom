@@ -244,7 +244,7 @@ across the matte's movement for a mask). The panel marks such clips **CPU**.
 
 1. Turn on **Stinger Input** on the Vision Mixer block. It gets a
    `stinger_in` input.
-2. Add a **Media Player**, turn on **Stinger Clip Source**, and wire its
+2. Add a **Media Player**, set its **Mode** to **Stinger clip source**, and wire its
    `video_out` to `stinger_in`. Its playlist is the stinger library. Its
    `audio_out` carries the clip's sound, if you want it: wire it into your
    audio mix.
@@ -576,7 +576,8 @@ action.
 
 All state-changing actions broadcast a `VisionMixerStateChanged`
 WebSocket event so multiple operator panels stay in sync in real time.
-Stinger takes also emit `StingerCued`, `StingerStarted`,
+A PiP layout change also emits `VisionMixerPipChanged`, with the layout after
+clamping. Stinger takes also emit `StingerCued`, `StingerStarted`,
 `StingerCompleted` and `StingerFailed`.
 
 ### 7.1 Keyboard shortcuts (operator page)
@@ -616,6 +617,12 @@ Stinger takes also emit `StingerCued`, `StingerStarted`,
 | Stinger Preroll | 80 ms |
 | Latency (ms) | 20 ms |
 | Min upstream latency | 20 ms |
+
+#### Inputs that join after the flow starts
+
+With the default `min_upstream_latency` of 20 ms, program video stops for about 0.6 s when such an input joins, for example an SRT source with B-frames that connects late. This is accepted at the default.
+
+Setting `min_upstream_latency` to 700 ms removed the stop in CI and on a beta build. The value was shown with SRT latency 500 ms and software `avdec_h264`, where the input chain answered a latency of 533 to 600 ms. A different SRT latency or decoder needs its own value.
 
 ### Transition defaults
 

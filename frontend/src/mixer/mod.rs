@@ -266,6 +266,13 @@ pub struct MixerEditor {
     /// Main bus limiter threshold (dB)
     main_limiter_threshold: f32,
 
+    /// The block's N-1 return settings. The editor has no controls for them;
+    /// a save writes them back so that it does not remove the returns.
+    return_properties: HashMap<String, PropertyValue>,
+    /// The stored `BUILD_CONFIG_KEYS` properties, as loaded. A save replaces
+    /// the block's properties wholesale, so what is not written back is lost.
+    build_config: HashMap<String, PropertyValue>,
+
     /// API client
     api: ApiClient,
 
@@ -293,10 +300,6 @@ pub struct MixerEditor {
     strip_interacted: bool,
     /// Whether the pipeline is currently running (set by the app)
     pipeline_running: bool,
-    /// Construction-time properties the editor has no controls for, kept as
-    /// loaded. A save replaces the block's properties wholesale, so anything
-    /// not written back here is lost.
-    build_config: HashMap<String, PropertyValue>,
 }
 
 impl MixerEditor {

@@ -8,8 +8,14 @@
 //! ```text
 //! [tee] ─┬─ (passthrough)
 //!         └─ queue ─[pad probe: rate limit]─→ [scale and convert]
-//!            → capsfilter(RGBA,WxH) → appsink
+//!            → capsfilter(RGBA,WxH,PAR 1/1) → appsink
 //! ```
+//!
+//! W and H keep the shape the source is shown in (its size and pixel aspect
+//! ratio, read from the tee's caps when the branch attaches) and fit inside
+//! the configured width and height, see [`fit_size`]. A portrait source gives
+//! a portrait thumbnail; no bars are drawn. A source that changes size while
+//! the branch is attached keeps the old shape until the branch is re-attached.
 //!
 //! The tap is a consumer of whatever the tee carries. The scale-and-convert
 //! chain is what [`video_adapt::decide`] calls for with
@@ -20,7 +26,9 @@
 //! whose scaler is missing, its download, then `videoscale ! videoconvert`;
 //! for system memory, `videoscale ! videoconvert`. What it cannot read (GPU
 //! memory nothing here downloads, anything but raw video) is refused before
-//! anything is attached to the tee.
+//! anything is attached to the tee. So is DMABuf, although `decide` has a
+//! chain for it: attaching that chain to a running pipeline made the decoder
+//! stop its source on Intel VA (#1972). A thumbnail of DMABuf is #2036.
 //!
 //! Frame rate is limited via a pad probe on the queue src pad that drops
 //! buffers arriving sooner than `update_interval`. This is invisible to
@@ -39,7 +47,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
 use crate::gst::thumbnail::ThumbnailError;
-use crate::gst::video_adapt::{self, Consumer};
+use crate::gst::video_adapt::{self, Consumer, Refusal, DMABUF_MEMORY_FEATURE};
 
 /// Configuration for a thumbnail tap.
 #[derive(Debug, Clone)]
@@ -233,10 +241,12 @@ impl ThumbnailTap {
         };
 
         // The thumbnail: RGBA at its size, in system memory, for the JPEG
-        // encoder.
+        // encoder. Its size has the shape the source is shown in and fits the
+        // configured box; square pixels, so the scaler does not stretch it.
+        let (out_width, out_height) = thumbnail_size(&tee_caps, &self.config);
         let caps_str = format!(
-            "video/x-raw,format=RGBA,width={},height={}",
-            self.config.width, self.config.height
+            "video/x-raw,format=RGBA,width={},height={},pixel-aspect-ratio=1/1",
+            out_width, out_height
         );
         let caps = gst::Caps::from_str(&caps_str)
             .map_err(|e| ThumbnailError::FrameMapping(format!("caps: {}", e)))?;
@@ -248,11 +258,25 @@ impl ThumbnailTap {
         // the CPU. What the CPU cannot read is refused here, before anything
         // is attached. A branch that cannot take the tee's caps would only
         // have its link refused.
-        let adapters = match video_adapt::decide(
-            &tee_caps,
-            Consumer::ScaleConvert(&caps),
-            video_adapt::factory_available,
-        ) {
+        //
+        // DMABuf is refused without asking `decide`: attaching its chain to
+        // the running tee made `vah264dec` fail its allocation and stop the
+        // source, programme output with it (#1972, #2036).
+        let dmabuf = tee_caps
+            .features(0)
+            .is_some_and(|features| features.contains(DMABUF_MEMORY_FEATURE));
+        let decided = if dmabuf {
+            Err(Refusal::UnsupportedMemory {
+                feature: DMABUF_MEMORY_FEATURE.to_string(),
+            })
+        } else {
+            video_adapt::decide(
+                &tee_caps,
+                Consumer::ScaleConvert(&caps),
+                video_adapt::factory_available,
+            )
+        };
+        let adapters = match decided {
             Ok(adapters) => {
                 state.refused_caps = None;
                 adapters
@@ -274,7 +298,7 @@ impl ThumbnailTap {
 
         debug!(
             "Activating thumbnail branch for {} ({}x{})",
-            self.name_prefix, self.config.width, self.config.height
+            self.name_prefix, out_width, out_height
         );
 
         let prefix = &self.name_prefix;
@@ -327,8 +351,6 @@ impl ThumbnailTap {
         // is gone, if it was never detached.
         let callback_state = Arc::downgrade(&self.state);
         let jpeg_quality = self.config.jpeg_quality;
-        let thumb_width = self.config.width;
-        let thumb_height = self.config.height;
         let callback_prefix = self.name_prefix.clone();
         let frame_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let first_frame_time = Arc::new(Mutex::new(None::<Instant>));
@@ -364,8 +386,7 @@ impl ThumbnailTap {
                             .map_err(|_| gst::FlowError::Error)?;
 
                     // Frame is already RGBA at target size thanks to the pipeline
-                    match encode_rgba_frame_as_jpeg(&frame, thumb_width, thumb_height, jpeg_quality)
-                    {
+                    match encode_rgba_frame_as_jpeg(&frame, jpeg_quality) {
                         Ok(jpeg) => {
                             let Some(callback_state) = callback_state.upgrade() else {
                                 return Err(gst::FlowError::Flushing);
@@ -558,16 +579,89 @@ impl std::fmt::Debug for ThumbnailTap {
     }
 }
 
+/// The thumbnail's size for the tee's negotiated caps: see [`fit_size`].
+///
+/// Falls back to the configured size when the caps carry no usable size, which
+/// is what the tap always did.
+fn thumbnail_size(tee_caps: &gst::Caps, config: &ThumbnailTapConfig) -> (u32, u32) {
+    let fallback = (config.width, config.height);
+    let Some(s) = tee_caps.structure(0) else {
+        return fallback;
+    };
+    let (Ok(width), Ok(height)) = (s.get::<i32>("width"), s.get::<i32>("height")) else {
+        return fallback;
+    };
+    let par = s
+        .get::<gst::Fraction>("pixel-aspect-ratio")
+        .unwrap_or_else(|_| gst::Fraction::new(1, 1));
+    let (Ok(width), Ok(height), Ok(par_n), Ok(par_d)) = (
+        u32::try_from(width),
+        u32::try_from(height),
+        u32::try_from(par.numer()),
+        u32::try_from(par.denom()),
+    ) else {
+        return fallback;
+    };
+    fit_size(
+        (width, height),
+        (par_n, par_d),
+        (config.width, config.height),
+    )
+}
+
+/// The largest even size that keeps the shape a `source` frame of `par`
+/// (pixel aspect ratio, numerator and denominator) is shown in and fits inside
+/// `bounds` (width and height).
+///
+/// Even, because converters and encoders downstream are happiest with it; the
+/// size is rounded to the nearest even number and never goes past `bounds`
+/// (an odd bound is rounded down) nor below 2, except for a bound of 1. A zero
+/// in the source or the PAR gives `bounds`, as before the shape was kept.
+pub(crate) fn fit_size(source: (u32, u32), par: (u32, u32), bounds: (u32, u32)) -> (u32, u32) {
+    let (max_w, max_h) = (u128::from(bounds.0), u128::from(bounds.1));
+    // The shape the frame is shown in: display width : display height.
+    let display_w = u128::from(source.0) * u128::from(par.0);
+    let display_h = u128::from(source.1) * u128::from(par.1);
+    if display_w == 0 || display_h == 0 || max_w == 0 || max_h == 0 {
+        return bounds;
+    }
+    let (w, h) = if display_w * max_h >= display_h * max_w {
+        // As wide as the box or wider: the width limits.
+        (max_w, max_w * display_h / display_w)
+    } else {
+        (max_h * display_w / display_h, max_h)
+    };
+    (even_within(w, bounds.0), even_within(h, bounds.1))
+}
+
+/// `value` rounded to the nearest even number, at least 2 and at most `max`
+/// (rounded down to even). Only a `max` of 1 gives an odd size. `max` is not 0.
+fn even_within(value: u128, max: u32) -> u32 {
+    let rounded = value.saturating_add(1) / 2 * 2;
+    let capped = if rounded > u128::from(max) {
+        max & !1
+    } else {
+        // At most `max`, so it fits.
+        u32::try_from(rounded).unwrap_or(max)
+    };
+    if capped < 2 {
+        max.min(2)
+    } else {
+        capped
+    }
+}
+
 /// Encode an RGBA video frame as JPEG.
 ///
-/// The frame is expected to be RGBA format at the target dimensions
-/// (already scaled by the GStreamer pipeline). Alpha is stripped during encoding.
+/// The frame is expected to be RGBA format (already scaled by the GStreamer
+/// pipeline). The JPEG has the frame's own size, as negotiated. Alpha is
+/// stripped during encoding.
 fn encode_rgba_frame_as_jpeg(
     frame: &gst_video::VideoFrameRef<&gst::BufferRef>,
-    width: u32,
-    height: u32,
     quality: u8,
 ) -> Result<Vec<u8>, ThumbnailError> {
+    let width = frame.width();
+    let height = frame.height();
     let data = frame
         .plane_data(0)
         .map_err(|e| ThumbnailError::FrameMapping(format!("Failed to get plane data: {}", e)))?;
@@ -787,6 +881,95 @@ mod tests {
         );
     }
 
+    /// A tee carrying DMABuf gets no branch: attaching one made a VA decoder
+    /// stop its source (#1972). The buffers here are system memory under
+    /// DMABuf caps, which `fakesink` takes; CI has no real DMABuf.
+    #[test]
+    fn test_dmabuf_is_refused_before_anything_is_attached() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        gst::init().unwrap();
+        for format in [
+            "format=DMA_DRM,drm-format=NV12:0x0100000000000009",
+            "format=NV12",
+        ] {
+            let pipeline = gst::parse::launch(
+                "appsrc name=src is-live=true format=time do-timestamp=true ! \
+                 tee name=t allow-not-linked=true ! queue ! fakesink name=out sync=false",
+            )
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            let src = pipeline
+                .by_name("src")
+                .unwrap()
+                .downcast::<gst_app::AppSrc>()
+                .unwrap();
+            let caps = gst::Caps::from_str(&format!(
+                "video/x-raw(memory:DMABuf),{format},width=64,height=36,framerate=30/1"
+            ))
+            .unwrap();
+            src.set_caps(Some(&caps));
+            let passed = Arc::new(AtomicU64::new(0));
+            let counter = passed.clone();
+            pipeline
+                .by_name("out")
+                .unwrap()
+                .static_pad("sink")
+                .unwrap()
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    gst::PadProbeReturn::Ok
+                });
+            // Push one buffer and wait for it to reach the sink.
+            let flows = || {
+                let before = passed.load(Ordering::Relaxed);
+                if src
+                    .push_buffer(gst::Buffer::with_size(64 * 36 * 3 / 2).unwrap())
+                    .is_err()
+                {
+                    return false;
+                }
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while passed.load(Ordering::Relaxed) == before && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                passed.load(Ordering::Relaxed) != before
+            };
+            let tee = pipeline.by_name("t").unwrap();
+            let tap = ThumbnailTap::new_with_tee(
+                &pipeline,
+                "dmabuf_test",
+                tee.clone(),
+                Default::default(),
+            );
+            pipeline.set_state(gst::State::Playing).unwrap();
+            assert!(flows(), "no buffer before the request ({format})");
+            let (res, _, _) = pipeline.state(gst::ClockTime::from_seconds(5));
+            assert!(res.is_ok());
+
+            let children = pipeline.children().len();
+            let picture = tap.get_thumbnail();
+            let children_after = pipeline.children().len();
+            let tee_pad = tee.static_pad("src_999");
+            let flows_after = flows();
+            pipeline.set_state(gst::State::Null).unwrap();
+
+            assert!(
+                matches!(
+                    &picture,
+                    Err(ThumbnailError::UnsupportedFormat(reason))
+                        if reason.contains("memory:DMABuf cannot be read on the CPU")
+                ),
+                "DMABuf ({format}) answered {:?}",
+                picture.map(|jpeg| jpeg.len())
+            );
+            assert_eq!(children_after, children, "elements were added ({format})");
+            assert!(tee_pad.is_none(), "a tee pad was requested ({format})");
+            assert!(flows_after, "the tapped chain stopped ({format})");
+        }
+    }
+
     /// `max_age` never undercuts the tap's own grab interval.
     #[test]
     fn test_max_age_covers_two_grabs() {
@@ -866,5 +1049,125 @@ mod tests {
             "tap answered {:?} with no frame for longer than max_age",
             stale.map(|jpeg| jpeg.len())
         );
+    }
+
+    /// The thumbnail keeps the shape the source is shown in and fits the box.
+    #[test]
+    fn test_fit_size_keeps_the_shape() {
+        const BOX: (u32, u32) = (320, 180);
+        // 16:9 fills the box.
+        assert_eq!(fit_size((1920, 1080), (1, 1), BOX), (320, 180));
+        // Portrait 9:16: the height limits; 101.25 rounds to the even 102.
+        assert_eq!(fit_size((1080, 1920), (1, 1), BOX), (102, 180));
+        // 4:3 is pillarboxed by the box, not stretched into it.
+        assert_eq!(fit_size((640, 480), (1, 1), BOX), (240, 180));
+        // Square.
+        assert_eq!(fit_size((1000, 1000), (1, 1), BOX), (180, 180));
+        // Wider than 16:9: the width limits, 320 / 2.4 = 133.3 -> 134.
+        assert_eq!(fit_size((2400, 1000), (1, 1), BOX), (320, 134));
+        // A small source is scaled up to the box, as it always was.
+        assert_eq!(fit_size((64, 36), (1, 1), BOX), (320, 180));
+    }
+
+    /// The pixel aspect ratio is part of the shape: PAL 720x576 with a 16:15
+    /// pixel is shown 4:3, anamorphic 1440x1080 with a 4:3 pixel is 16:9.
+    #[test]
+    fn test_fit_size_uses_the_pixel_aspect_ratio() {
+        const BOX: (u32, u32) = (320, 180);
+        assert_eq!(fit_size((720, 576), (16, 15), BOX), (240, 180));
+        assert_eq!(fit_size((1440, 1080), (4, 3), BOX), (320, 180));
+        // Wide pixels on a portrait frame: 540x960 with 2:1 is 1080:960.
+        assert_eq!(fit_size((540, 960), (2, 1), BOX), (202, 180));
+        // Without the PAR the same frame is portrait.
+        assert_eq!(fit_size((540, 960), (1, 1), BOX), (102, 180));
+    }
+
+    /// Sizes are even, inside the box and never 0, whatever the input.
+    #[test]
+    fn test_fit_size_is_even_bounded_and_never_zero() {
+        // An extreme strip rounds up to 2, not 0 or 1.
+        assert_eq!(fit_size((10_000, 1), (1, 1), (320, 180)), (320, 2));
+        assert_eq!(fit_size((1, 10_000), (1, 1), (320, 180)), (2, 180));
+        // An odd box: the result stays inside it.
+        assert_eq!(fit_size((1920, 1080), (1, 1), (321, 181)), (320, 180));
+        assert_eq!(fit_size((1000, 1000), (1, 1), (101, 101)), (100, 100));
+        // A box of 1 is kept, not 0.
+        assert_eq!(fit_size((1000, 1000), (1, 1), (1, 1)), (1, 1));
+        // Nothing to read from: the box, as before.
+        assert_eq!(fit_size((0, 1080), (1, 1), (320, 180)), (320, 180));
+        assert_eq!(fit_size((1920, 1080), (0, 1), (320, 180)), (320, 180));
+        assert_eq!(fit_size((1920, 1080), (1, 0), (320, 180)), (320, 180));
+        // Huge values do not overflow.
+        let (w, h) = fit_size((u32::MAX, u32::MAX), (u32::MAX, 1), (320, 180));
+        assert!(w <= 320 && h <= 180 && w > 0 && h > 0);
+    }
+
+    /// `thumbnail_size` reads size and PAR from the tee's caps and falls back
+    /// to the configured size when it cannot.
+    #[test]
+    fn test_thumbnail_size_from_caps() {
+        gst::init().unwrap();
+        let config = ThumbnailTapConfig::default();
+        let caps = |s: &str| gst::Caps::from_str(s).unwrap();
+        assert_eq!(
+            thumbnail_size(&caps("video/x-raw,width=1080,height=1920"), &config),
+            (102, 180)
+        );
+        assert_eq!(
+            thumbnail_size(
+                &caps("video/x-raw,width=720,height=576,pixel-aspect-ratio=16/15"),
+                &config,
+            ),
+            (240, 180)
+        );
+        assert_eq!(thumbnail_size(&caps("video/x-raw"), &config), (320, 180));
+    }
+
+    /// The JPEG that a tap makes for a source of `caps`, decoded for its size.
+    fn thumbnail_size_of(caps: &str) -> (u32, u32) {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(&format!(
+            "videotestsrc is-live=true ! {caps} ! \
+             tee name=t allow-not-linked=true ! queue ! fakesink sync=true"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let tee = pipeline.by_name("t").unwrap();
+        let config = ThumbnailTapConfig {
+            update_interval: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let tap = ThumbnailTap::new_with_tee(&pipeline, "shape_test", tee, config);
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let picture = first_picture(&tap, Duration::from_secs(10));
+        pipeline.set_state(gst::State::Null).unwrap();
+        let jpeg = picture.expect("no picture while the chain runs");
+        let img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .expect("the thumbnail is a JPEG");
+        (img.width(), img.height())
+    }
+
+    /// Guard for #1160: a portrait source gave a 320x180 landscape thumbnail
+    /// (squashed). Through the real tap, in system memory.
+    #[test]
+    fn test_portrait_source_gives_a_portrait_thumbnail() {
+        let (w, h) = thumbnail_size_of("video/x-raw,width=1080,height=1920,framerate=30/1");
+        assert!(h > w, "not portrait: {w}x{h}");
+        assert!(h <= 180 && w <= 320, "outside the box: {w}x{h}");
+        let aspect = w as f64 / h as f64;
+        assert!(
+            (aspect - 9.0 / 16.0).abs() < 0.02,
+            "{w}x{h} is not 9:16 within rounding"
+        );
+    }
+
+    /// Guard for #1160: a 4:3 source with a non-square pixel is shown 4:3.
+    #[test]
+    fn test_non_square_pixels_give_the_display_shape() {
+        let (w, h) = thumbnail_size_of(
+            "video/x-raw,width=720,height=576,framerate=25/1,pixel-aspect-ratio=16/15",
+        );
+        assert_eq!((w, h), (240, 180));
     }
 }

@@ -1,16 +1,21 @@
 use super::*;
 
-/// Block properties set in the property panel, not the mixer editor. The
-/// editor carries them through its saves unchanged.
+/// Block properties set in the property panel, which the mixer editor has no
+/// controls for. The editor carries them through its saves unchanged.
 const BUILD_CONFIG_KEYS: [&str; 7] = [
     "dsp_backend",
     "force_live",
     "latency",
     "internal_bus_latency",
     "min_upstream_latency",
-    "direct_outs",
     "sample_rate",
+    "direct_outs",
 ];
+
+/// `chN_return` or `chN_return_include_own`.
+fn is_return_property(name: &str) -> bool {
+    name.starts_with("ch") && (name.ends_with("_return") || name.ends_with("_return_include_own"))
+}
 
 impl MixerEditor {
     /// Create a new mixer editor.
@@ -40,8 +45,10 @@ impl MixerEditor {
             main_comp_knee: DEFAULT_COMP_KNEE,
             main_eq_enabled: false,
             main_eq_bands: DEFAULT_EQ_BANDS,
-            main_limiter_enabled: false,
+            main_limiter_enabled: true,
             main_limiter_threshold: DEFAULT_LIMITER_THRESHOLD,
+            return_properties: HashMap::new(),
+            build_config: HashMap::new(),
             api,
             status: String::new(),
             error: None,
@@ -53,12 +60,16 @@ impl MixerEditor {
             editing_label: None,
             strip_interacted: false,
             pipeline_running: false,
-            build_config: HashMap::new(),
         }
     }
 
     /// Load channel values from block properties.
     pub fn load_from_properties(&mut self, properties: &HashMap<String, PropertyValue>) {
+        self.return_properties = properties
+            .iter()
+            .filter(|(name, _)| is_return_property(name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
         self.build_config = BUILD_CONFIG_KEYS
             .iter()
             .filter_map(|&k| properties.get(k).map(|v| (k.to_string(), v.clone())))
@@ -372,7 +383,6 @@ impl MixerEditor {
             "num_groups".to_string(),
             PropertyValue::Int(self.num_groups as i64),
         );
-        props.extend(self.build_config.clone());
 
         // Main bus
         set_f!("main_fader".to_string(), self.main_fader, DEFAULT_FADER);
@@ -549,6 +559,9 @@ impl MixerEditor {
             }
         }
 
+        props.extend(self.return_properties.clone());
+        props.extend(self.build_config.clone());
+
         props
     }
 
@@ -569,7 +582,7 @@ impl MixerEditor {
         self.main_comp_knee = DEFAULT_COMP_KNEE;
         self.main_eq_enabled = false;
         self.main_eq_bands = DEFAULT_EQ_BANDS;
-        self.main_limiter_enabled = false;
+        self.main_limiter_enabled = true;
         self.main_limiter_threshold = DEFAULT_LIMITER_THRESHOLD;
 
         // Aux masters
@@ -615,6 +628,11 @@ impl MixerEditor {
             ch.eq_bands = DEFAULT_EQ_BANDS;
         }
 
+        // A reset keeps the returns, which are outputs of the block, and puts
+        // their include-own switches back to off.
+        self.return_properties
+            .retain(|name, _| name.ends_with("_return"));
+
         self.selection = None;
         self.is_reset = true;
     }
@@ -635,64 +653,81 @@ impl MixerEditor {
             "num_groups".to_string(),
             PropertyValue::Int(self.num_groups as i64),
         );
+        props.extend(self.return_properties.clone());
         props.extend(self.build_config.clone());
         props
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 
-    fn editor_from(properties: &HashMap<String, PropertyValue>) -> MixerEditor {
-        let mut editor = MixerEditor::new(
-            FlowId::new_v4(),
-            "b0".to_string(),
-            2,
-            ApiClient::new_with_auth("http://example.com", None),
-        );
-        editor.load_from_properties(properties);
-        editor
+    #[test]
+    fn a_save_keeps_the_return_properties() {
+        let api = ApiClient::new_with_auth("http://127.0.0.1:9", None);
+        let mut editor = MixerEditor::new(FlowId::default(), "mix".to_string(), 2, api);
+        let stored = HashMap::from([
+            ("ch1_return".to_string(), PropertyValue::Bool(true)),
+            (
+                "ch1_return_include_own".to_string(),
+                PropertyValue::Bool(true),
+            ),
+        ]);
+        editor.load_from_properties(&stored);
+
+        let saved = editor.collect_properties();
+        for name in ["ch1_return", "ch1_return_include_own"] {
+            assert!(
+                matches!(saved.get(name), Some(PropertyValue::Bool(true))),
+                "{name} lost by a save"
+            );
+        }
+
+        editor.reset_to_defaults();
+        let reset = editor.collect_structural_properties();
+        assert!(matches!(
+            reset.get("ch1_return"),
+            Some(PropertyValue::Bool(true))
+        ));
+        assert!(!reset.contains_key("ch1_return_include_own"));
     }
 
     #[test]
-    fn saves_keep_build_config_the_editor_does_not_edit() {
-        let loaded = HashMap::from([
-            ("num_channels".to_string(), PropertyValue::Int(2)),
-            ("direct_outs".to_string(), PropertyValue::Bool(true)),
+    fn a_save_keeps_the_settings_the_editor_has_no_controls_for() {
+        let api = ApiClient::new_with_auth("http://127.0.0.1:9", None);
+        let mut editor = MixerEditor::new(FlowId::default(), "mix".to_string(), 2, api);
+        let stored = HashMap::from([
             (
                 "dsp_backend".to_string(),
-                PropertyValue::String("lv2".into()),
+                PropertyValue::String("lv2".to_string()),
             ),
-            ("latency".to_string(), PropertyValue::UInt(30)),
+            ("force_live".to_string(), PropertyValue::Bool(false)),
+            ("latency".to_string(), PropertyValue::UInt(50)),
             ("internal_bus_latency".to_string(), PropertyValue::UInt(20)),
+            ("min_upstream_latency".to_string(), PropertyValue::UInt(40)),
+            ("direct_outs".to_string(), PropertyValue::Bool(true)),
             (
                 "sample_rate".to_string(),
-                PropertyValue::String("44100".into()),
+                PropertyValue::String("44100".to_string()),
             ),
         ]);
-        let editor = editor_from(&loaded);
-        // A save replaces the block's properties, so a key missing here
-        // reverts to its default on the next build: direct_out pads vanish
-        // and the flow's next save deletes their links.
-        for saved in [
-            editor.collect_properties(),
-            editor.collect_structural_properties(),
-        ] {
-            for key in [
-                "direct_outs",
-                "dsp_backend",
-                "latency",
-                "internal_bus_latency",
-                "sample_rate",
-            ] {
-                assert_eq!(
-                    format!("{:?}", saved.get(key)),
-                    format!("{:?}", loaded.get(key)),
-                    "{key} not carried"
-                );
-            }
-            assert!(!saved.contains_key("force_live"), "unset keys stay unset");
+        editor.load_from_properties(&stored);
+
+        let saved = editor.collect_properties();
+        editor.reset_to_defaults();
+        let reset = editor.collect_structural_properties();
+        for (name, value) in &stored {
+            let value = format!("{:?}", Some(value));
+            assert_eq!(format!("{:?}", saved.get(name)), value, "{name} on save");
+            assert_eq!(format!("{:?}", reset.get(name)), value, "{name} on reset");
+        }
+
+        // A setting the block does not store stays on the backend's default.
+        editor.load_from_properties(&HashMap::new());
+        let saved = editor.collect_properties();
+        for name in stored.keys() {
+            assert!(!saved.contains_key(name), "{name} written by a save");
         }
     }
 }

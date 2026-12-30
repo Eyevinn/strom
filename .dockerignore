@@ -61,3 +61,6 @@ gst-debug.log
 # Test and development scripts (except setup scripts)
 *.sh
 !scripts/setup/**/*.sh
+
+# Browser test dependencies (backend/static/tests)
+backend/static/tests/node_modules/

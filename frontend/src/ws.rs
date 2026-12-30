@@ -12,6 +12,19 @@ pub struct WebSocketClient {
     url: String,
     /// Optional auth token for authentication
     auth_token: Option<String>,
+    /// Native connection task. Aborted on drop so a replaced or discarded client
+    /// stops reconnecting. WASM reloads the page instead and keeps no handle.
+    #[cfg(not(target_arch = "wasm32"))]
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for WebSocketClient {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl WebSocketClient {
@@ -30,6 +43,7 @@ impl WebSocketClient {
         Self {
             url: url.into(),
             auth_token,
+            task: None,
         }
     }
 
@@ -38,6 +52,9 @@ impl WebSocketClient {
     ///
     /// The `tx` sender will be used to send messages to the main UI thread.
     /// The `ctx` is used to request repaints when events are received.
+    ///
+    /// On native, the connection task ends when this client is dropped. Calling
+    /// `connect` again on the same client stops the previous task first.
     pub fn connect(&mut self, tx: Sender<AppMessage>, ctx: egui::Context) {
         tracing::info!("Connecting to WebSocket: {}", self.url);
 
@@ -62,9 +79,12 @@ impl WebSocketClient {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            tokio::spawn(async move {
+            if let Some(old) = self.task.take() {
+                old.abort();
+            }
+            self.task = Some(tokio::spawn(async move {
                 Self::native_connection_loop(url, tx, ctx).await;
-            });
+            }));
         }
     }
 }
@@ -273,5 +293,92 @@ impl WebSocketClient {
 
             attempt += 1;
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::time::Duration;
+
+    /// A URL on a local port with nothing listening, so every attempt fails at once.
+    fn closed_port_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("ws://127.0.0.1:{port}/api/ws")
+    }
+
+    /// Dropping the client must end its reconnect loop (#913). The first backoff is
+    /// 1 s, so after the drop a live loop would send `Reconnecting { attempt: 2 }`
+    /// within the 2.5 s wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_client_stops_reconnecting() {
+        let (tx, rx) = channel();
+        let mut client = WebSocketClient::new_with_auth(closed_port_url(), None);
+        client.connect(tx, egui::Context::default());
+
+        let first = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first attempt");
+        assert!(matches!(
+            first,
+            AppMessage::ConnectionStateChanged(ConnectionState::Reconnecting { attempt: 1 })
+        ));
+
+        drop(client);
+        // Anything already queued before the drop is not a failure.
+        while rx.try_recv().is_ok() {}
+
+        let got = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_millis(2500)))
+            .await
+            .unwrap();
+        assert!(
+            matches!(got, Err(RecvTimeoutError::Disconnected)),
+            "loop kept running after the client was dropped"
+        );
+    }
+
+    /// A second `connect` on the same client must stop the first task (#913). The first
+    /// task owns the only sender of `rx1`, so once it is aborted `rx1` is disconnected.
+    /// Without the abort the first loop keeps running, sends `Reconnecting { attempt: 2 }`
+    /// after its 1 s backoff and `rx1` never reports `Disconnected`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn second_connect_stops_previous_loop() {
+        let (tx1, rx1) = channel();
+        let (tx2, rx2) = channel();
+        let mut client = WebSocketClient::new_with_auth(closed_port_url(), None);
+        client.connect(tx1, egui::Context::default());
+
+        let first = rx1
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first attempt");
+        assert!(matches!(
+            first,
+            AppMessage::ConnectionStateChanged(ConnectionState::Reconnecting { attempt: 1 })
+        ));
+
+        client.connect(tx2, egui::Context::default());
+        // Anything already queued before the second connect is not a failure.
+        while rx1.try_recv().is_ok() {}
+
+        let wait = Duration::from_millis(2500);
+        let got = tokio::task::spawn_blocking(move || rx1.recv_timeout(wait))
+            .await
+            .unwrap();
+        assert!(
+            matches!(got, Err(RecvTimeoutError::Disconnected)),
+            "previous loop kept running after a second connect"
+        );
+
+        // The replacement task is alive and reports its own first attempt.
+        let second = rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("replacement attempt");
+        assert!(matches!(
+            second,
+            AppMessage::ConnectionStateChanged(ConnectionState::Reconnecting { attempt: 1 })
+        ));
     }
 }

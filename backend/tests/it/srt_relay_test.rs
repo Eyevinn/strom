@@ -4,8 +4,10 @@
 //! streamid. Each test builds the real block.
 
 use crate::common;
+use crate::common::srt_debug::DebugCapture;
 
 use std::collections::HashMap;
+use std::time::Duration;
 use strom::blocks::builtin::get_builder;
 use strom::blocks::{BlockBuildContext, BlockBuildError};
 use strom::relay::Relays;
@@ -239,16 +241,44 @@ fn relay_input_flow(srt_uri: &str) -> strom_types::Flow {
     flow
 }
 
+/// The longest one call on the flow may take.
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Await `call`, failing with its name if it takes longer than [`CALL_TIMEOUT`].
+async fn bounded<T>(what: &str, call: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(CALL_TIMEOUT, call)
+        .await
+        .unwrap_or_else(|_| panic!("{what}: not done within {CALL_TIMEOUT:?}"))
+}
+
 /// Start `flow` on `state` and return the `uri` its `relay_in` srtsrc got.
+///
+/// A failed start carries the SRT debug output: the start error alone says only
+/// that the resource could not be opened (#1756). The caller holds `serial(srt)`.
 async fn started_srtsrc_uri(state: &strom::state::AppState, flow: strom_types::Flow) -> String {
     let flow_id = flow.id;
-    state.upsert_flow(flow).await.unwrap();
-    state.start_flow(&flow_id).await.expect("start_flow");
-    let props = state
-        .get_element_properties(&flow_id, "relay_in:srtsrc")
+    bounded("upsert_flow", state.upsert_flow(flow))
         .await
-        .expect("srtsrc properties");
-    state.stop_flow(&flow_id).await.unwrap();
+        .unwrap();
+    let capture = DebugCapture::start();
+    match tokio::time::timeout(CALL_TIMEOUT, state.start_flow(&flow_id)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => panic!("start_flow: {e:?}\n{}", capture.report()),
+        Err(_) => panic!(
+            "start_flow: not done within {CALL_TIMEOUT:?}\n{}",
+            capture.report()
+        ),
+    }
+    drop(capture);
+    let props = bounded(
+        "get_element_properties",
+        state.get_element_properties(&flow_id, "relay_in:srtsrc"),
+    )
+    .await
+    .expect("srtsrc properties");
+    bounded("stop_flow", state.stop_flow(&flow_id))
+        .await
+        .unwrap();
     match props.get("uri") {
         Some(PropertyValue::String(uri)) => uri.clone(),
         other => panic!("srtsrc has no uri: {other:?}"),
@@ -257,10 +287,7 @@ async fn started_srtsrc_uri(state: &strom::state::AppState, flow: strom_types::F
 
 /// A local UDP address nobody answers on: an SRT caller just keeps retrying.
 fn silent_udp_address() -> String {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|s| s.local_addr())
-        .map(|a| a.to_string())
-        .unwrap()
+    format!("127.0.0.1:{}", common::listener_port())
 }
 
 fn configure(state: &strom::state::AppState, relays: Vec<RelayTarget>) {
@@ -269,6 +296,7 @@ fn configure(state: &strom::state::AppState, relays: Vec<RelayTarget>) {
 
 /// The relay configured on the server reaches the blocks of a flow it starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn a_started_flow_dials_the_configured_relay() {
     common::init_static_plugins();
     let relay = silent_udp_address();
@@ -287,6 +315,7 @@ async fn a_started_flow_dials_the_configured_relay() {
 /// With an internal address set, Strom dials it and the public one is only
 /// shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn a_started_flow_dials_the_internal_relay_address() {
     common::init_static_plugins();
     let internal = silent_udp_address();
@@ -303,6 +332,7 @@ async fn a_started_flow_dials_the_internal_relay_address() {
 /// A flow picks the relay its URI names, and dials that relay's internal
 /// address when it has one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn a_started_flow_dials_the_named_relay() {
     common::init_static_plugins();
     let default = silent_udp_address();

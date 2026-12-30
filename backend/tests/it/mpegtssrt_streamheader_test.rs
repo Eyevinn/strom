@@ -79,7 +79,7 @@ fn caps_reaching_srtsink() -> CapsSeen {
         "srt_uri".to_string(),
         PropertyValue::String(format!(
             "srt://127.0.0.1:{}?mode=listener",
-            common::free_udp_port()
+            common::listener_port()
         )),
     );
     props.insert(
@@ -193,7 +193,7 @@ fn caps_reaching_srtsink() -> CapsSeen {
         if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(200)) {
             match msg.view() {
                 gst::MessageView::Error(err) => {
-                    // Name the element: common::free_udp_port() races with the host, so a
+                    // Name the element: common::listener_port() races with the host, so a
                     // failure to bind the listener must not read as the
                     // regression this test guards.
                     let src = err
@@ -230,6 +230,7 @@ fn caps_reaching_srtsink() -> CapsSeen {
 /// The guard. Reverting the strip puts `streamheader` back in these caps, and
 /// `srtsink` starts replaying a frozen PAT/PMT to every later caller.
 #[test]
+#[serial_test::serial(srt)]
 fn srtsink_receives_no_streamheader() {
     gst::init().unwrap();
     if !common::plugins_available(REQUIRED) {
