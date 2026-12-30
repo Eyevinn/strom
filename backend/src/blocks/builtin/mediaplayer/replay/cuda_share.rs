@@ -166,9 +166,8 @@ impl Joined {
                     Arc::clone(slot)
                 };
                 // No lock of ours is held but the slot's, which waiting frees.
-                if let Some(context) = slot.get_or_claim(self.id) {
-                    element.set_context(&context);
-                }
+                // REVERT CHECK: the decoder is not handed the shared context.
+                let _ = slot.get_or_claim(self.id);
             }
             gst::MessageView::HaveContext(m) => {
                 let context = m.context();
