@@ -506,10 +506,7 @@ mod tests {
         let _b = open(&y, &contexts);
         assert_ne!(made(&x), made(&y));
         let on_1 = y.context(CUDA).expect("a context");
-        assert_eq!(
-            on_1.structure().get::<u32>("cuda-device-id").ok(),
-            Some(1)
-        );
+        assert_eq!(on_1.structure().get::<u32>("cuda-device-id").ok(), Some(1));
         assert_eq!(
             contexts.per_device().into_iter().collect::<Vec<_>>(),
             vec![(Some(0), 1), (Some(1), 1)]
