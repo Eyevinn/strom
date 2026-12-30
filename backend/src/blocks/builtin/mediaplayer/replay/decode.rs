@@ -28,6 +28,7 @@
 
 use super::super::pcr::bridge_pcr_holes;
 use super::audio::TrackPieces;
+use super::cuda_contexts::{CudaContexts, SessionContexts};
 use super::grid::FrameGrid;
 use super::source::Segment;
 use super::track_ids::{free_index, pid_from_pad_name, TrackIds};
@@ -553,6 +554,8 @@ pub struct SegmentDecoder {
     session: Option<DecoderSession>,
     /// Where the open session's pool is counted (#1939).
     pool: WorkerPool,
+    /// Where the sessions' CUDA contexts are counted (#2116).
+    cuda_contexts: CudaContexts,
 }
 
 impl Drop for SegmentDecoder {
@@ -581,6 +584,7 @@ impl SegmentDecoder {
             threads: PipelineThreads::Outside,
             session: None,
             pool: WorkerPool::default(),
+            cuda_contexts: CudaContexts::default(),
         }
     }
 
@@ -593,6 +597,12 @@ impl SegmentDecoder {
     /// Count its decoder's pool in `pool`.
     pub fn with_pool_count(mut self, pool: WorkerPool) -> Self {
         self.pool = pool;
+        self
+    }
+
+    /// Count the CUDA contexts its decoder makes in `contexts`.
+    pub fn with_cuda_count(mut self, contexts: CudaContexts) -> Self {
+        self.cuda_contexts = contexts;
         self
     }
 
@@ -656,6 +666,7 @@ impl SegmentDecoder {
                 self.memory,
                 anchor.as_ref(),
                 &self.threads,
+                &self.cuda_contexts,
             )?);
             if let Some(s) = &self.session {
                 self.pool.open(&s.pool);
@@ -897,6 +908,9 @@ fn collect_counted(
     );
 }
 
+/// Sees each message of a bus before it is dropped.
+type MessageNoter = Box<dyn Fn(&gst::Message) + Send + Sync>;
+
 /// The first error a pipeline posted and nobody has taken yet.
 #[derive(Clone, Default)]
 struct ErrorSlot(Arc<Mutex<Option<String>>>);
@@ -914,8 +928,13 @@ impl ErrorSlot {
     ///
     /// A bus has one sync handler, so this one also forwards the GL context
     /// messages to the flow `gl_anchor` is in, as
-    /// [`crate::gst::context_forward::install`] would.
-    fn install(pipeline: &gst::Pipeline, gl_anchor: Option<&gst::Element>) -> Result<Self, String> {
+    /// [`crate::gst::context_forward::install`] would. `cuda` sees each
+    /// message first, to count CUDA contexts (#2116).
+    fn install(
+        pipeline: &gst::Pipeline,
+        gl_anchor: Option<&gst::Element>,
+        cuda: Option<MessageNoter>,
+    ) -> Result<Self, String> {
         let slot = Self::default();
         let keep = slot.clone();
         let stream_status = gst::glib::Quark::from_str("stream-status");
@@ -924,6 +943,9 @@ impl ErrorSlot {
             .bus()
             .ok_or("no bus")?
             .set_sync_handler(move |bus, msg| {
+                if let Some(cuda) = &cuda {
+                    cuda(msg);
+                }
                 if let Some(anchor) = &gl_anchor {
                     crate::gst::context_forward::forward(msg, anchor);
                 }
@@ -1078,7 +1100,7 @@ fn run_once(
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
             .ok_or("no appsink")?;
         sink.set_caps(sink_caps);
-        let errors = ErrorSlot::install(&pipeline, None)?;
+        let errors = ErrorSlot::install(&pipeline, None, None)?;
         let out: SharedOut = Arc::default();
         collect_into(&sink, &out, false);
         let first_pts = probe_first_pts(&pipeline);
@@ -1199,6 +1221,9 @@ pub struct DecoderSession {
     caps: Option<gst::Caps>,
     /// Whether a segment went through (the next one starts with a flush).
     used: bool,
+    /// The decoder's CUDA contexts in the count, while the session lives:
+    /// dropped after [`Drop::drop`] has taken the pipeline to NULL.
+    _cuda_contexts: SessionContexts,
 }
 
 impl DecoderSession {
@@ -1209,6 +1234,7 @@ impl DecoderSession {
         memory: FrameMemory,
         flow_anchor: Option<&gst::Element>,
         threads: &PipelineThreads,
+        cuda_contexts: &CudaContexts,
     ) -> Result<Self, String> {
         let dec = gst::ElementFactory::make(decoder)
             .build()
@@ -1220,7 +1246,7 @@ impl DecoderSession {
             // surfaces exported instead, it would hold the decoder's few.
             dec.set_property("num-output-surfaces", 1u32);
         }
-        let session = Self::with_decoder(dec, memory, flow_anchor, threads)?;
+        let session = Self::with_decoder(dec, memory, flow_anchor, threads, cuda_contexts)?;
         #[cfg(test)]
         if decoder == "vtdec_hw" {
             let src = session
@@ -1241,6 +1267,7 @@ impl DecoderSession {
         memory: FrameMemory,
         flow_anchor: Option<&gst::Element>,
         threads: &PipelineThreads,
+        cuda_contexts: &CudaContexts,
     ) -> Result<Self, String> {
         let decoder = dec
             .factory()
@@ -1287,7 +1314,9 @@ impl DecoderSession {
         // GL memory is only usable in the GL context that made it, or one
         // shared with it: the decoder takes the flow's.
         let gl_anchor = flow_anchor.filter(|_| memory == FrameMemory::Gl);
-        let errors = ErrorSlot::install(&pipeline, gl_anchor)?;
+        let cuda_contexts = cuda_contexts.session();
+        let errors =
+            ErrorSlot::install(&pipeline, gl_anchor, Some(Box::new(cuda_contexts.noter())))?;
         threads.install(&pipeline);
         let session = Self {
             pipeline,
@@ -1298,6 +1327,7 @@ impl DecoderSession {
             sink_caps,
             caps: None,
             used: false,
+            _cuda_contexts: cuda_contexts,
         };
         session
             .pipeline
@@ -1767,7 +1797,7 @@ fn demux_object(
             .by_name("sink")
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
             .ok_or("no appsink")?;
-        let errors = ErrorSlot::install(&pipeline, None)?;
+        let errors = ErrorSlot::install(&pipeline, None, None)?;
         let out: SharedOut = Arc::default();
         collect_into(&sink, &out, false);
         let video_out = match video_caps {
@@ -2024,7 +2054,7 @@ pub fn decode_audio(
         .downcast::<gst::Pipeline>()
         .map_err(|_| "not a pipeline".to_string())?;
     let result = (|| -> Result<Vec<TrackPieces>, DecodeError> {
-        let errors = ErrorSlot::install(&pipeline, None)?;
+        let errors = ErrorSlot::install(&pipeline, None, None)?;
         let mut branches = Vec::new();
         for (i, k) in live.iter().enumerate() {
             let src = pipeline
@@ -2379,9 +2409,14 @@ pub(super) mod tests {
             .property("sleep-time", 5_000_000u32)
             .build()
             .unwrap();
-        let mut session =
-            DecoderSession::with_decoder(dec, FrameMemory::System, None, &PipelineThreads::Outside)
-                .expect("session");
+        let mut session = DecoderSession::with_decoder(
+            dec,
+            FrameMemory::System,
+            None,
+            &PipelineThreads::Outside,
+            &CudaContexts::default(),
+        )
+        .expect("session");
         let caps = gst::Caps::builder("video/x-raw")
             .field("format", "NV12")
             .field("width", 64i32)
@@ -2460,6 +2495,66 @@ pub(super) mod tests {
         }
     }
 
+    /// The stand-in for what a CUDA decoder says when it makes a context,
+    /// posted from the decoder of an open session.
+    fn post_context(decoder: &SegmentDecoder, context_type: &str, context: &gst::Context) {
+        assert_eq!(context.context_type(), context_type);
+        let session = decoder.session.as_ref().expect("an open session");
+        let element = session
+            .feed
+            .peer()
+            .and_then(|p| p.parent_element())
+            .expect("decoder element");
+        element
+            .post_message(
+                gst::message::HaveContext::builder(context.clone())
+                    .src(&element)
+                    .build(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn the_cuda_contexts_of_open_sessions_are_counted() {
+        gst::init().unwrap();
+        const CUDA: &str = "gst.cuda.context";
+        let cuda_context = || {
+            let mut context = gst::Context::new(CUDA, true);
+            context
+                .get_mut()
+                .unwrap()
+                .structure_mut()
+                .set("cuda-device-id", 0u32);
+            context
+        };
+        let contexts = CudaContexts::default();
+        let bytes = Arc::new(test_ts("x264enc", 10));
+        let open = || {
+            let mut dec = SegmentDecoder::new(pick_decoder()).with_cuda_count(contexts.clone());
+            dec.decode(Arc::clone(&bytes), None, Duration::from_secs(10))
+                .expect("decode");
+            dec
+        };
+        let first = open();
+        let second = open();
+        let count = || contexts.per_device().get(&Some(0)).copied().unwrap_or(0);
+
+        let (a, b) = (cuda_context(), cuda_context());
+        post_context(&first, CUDA, &a);
+        post_context(&first, CUDA, &a);
+        assert_eq!(count(), 1, "one context said twice is one");
+        post_context(&second, CUDA, &b);
+        assert_eq!(count(), 2);
+        let other = gst::Context::new("gst.d3d11.device.handle", true);
+        post_context(&second, "gst.d3d11.device.handle", &other);
+        assert_eq!(contexts.per_device().len(), 1, "only CUDA is counted");
+
+        drop(second);
+        assert_eq!(count(), 1, "a closed session's context is not counted");
+        drop(first);
+        assert!(contexts.per_device().is_empty());
+    }
+
     #[test]
     fn a_session_leaves_nothing_queued_on_its_bus() {
         // Each segment posts end of stream, latency and reset-time on the
@@ -2470,6 +2565,7 @@ pub(super) mod tests {
             FrameMemory::System,
             None,
             &PipelineThreads::Outside,
+            &CudaContexts::default(),
         )
         .expect("session");
         let bytes = Arc::new(test_ts("x264enc", 10));
@@ -2528,6 +2624,7 @@ pub(super) mod tests {
             FrameMemory::System,
             None,
             &block_threads(&registry),
+            &CudaContexts::default(),
         )
         .expect("session");
         let deadline = Instant::now() + Duration::from_secs(5);
