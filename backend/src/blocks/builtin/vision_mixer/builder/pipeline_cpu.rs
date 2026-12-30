@@ -166,6 +166,11 @@ pub(super) fn build_cpu_pipeline(
             // with alpha; the converter behind the front brings other formats
             // (such as a decoded A420 clip) to that, and passes RGBA-family
             // input straight through. `vc_id_dsk` then feeds the compositor.
+            //
+            // This runs while the DSK is off air too. `compositor` repeats the
+            // last buffer a pad got, so skipping at pad alpha 0 would put an
+            // unconverted frame on air at DSK on, for good if the source has
+            // stopped delivering.
             if !unpremultiply::register() {
                 return Err(BlockBuildError::ElementCreation(format!(
                     "DSK{} is premultiplied but {} could not be registered",

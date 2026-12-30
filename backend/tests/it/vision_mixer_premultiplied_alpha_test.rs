@@ -367,6 +367,63 @@ async fn cpu_default_mode_leaves_the_source_alone() {
     run.stop();
 }
 
+/// The DSK is converted while off air, so the frame the mixer holds is ready
+/// when it is switched on. `compositor` repeats a pad's last buffer: a source
+/// that delivers nothing more would otherwise go on air unconverted and stay
+/// that way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
+async fn cpu_dsk_switched_on_shows_a_converted_frame_it_already_held() {
+    let block_id = "vmp_cpu_held";
+    let run = Running::start(
+        "cpu",
+        block_id,
+        Some("premultiplied"),
+        DskSource::TestPattern,
+    );
+    let pipeline = run.manager.pipeline();
+
+    let unpremultiply = pipeline
+        .by_name(&format!("{block_id}:unpremultiply_dsk_0"))
+        .expect("unpremultiply element");
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    unpremultiply.static_pad("src").expect("src pad").add_probe(
+        gstreamer::PadProbeType::BUFFER,
+        move |_, info| {
+            if let Some(buffer) = info.buffer() {
+                let map = buffer.map_readable().expect("map DSK buffer");
+                let _ = tx.try_send(map[..4].to_vec());
+            }
+            gstreamer::PadProbeReturn::Ok
+        },
+    );
+    let off_air = run.settle_on(64.0, 3.0);
+    assert_near("DSK off", off_air, 64.0, 3.0);
+    let px = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("no DSK frame reached the mixer while off air");
+    assert_eq!(px, [255, 255, 255, 128], "off-air frame is not converted");
+
+    // Nothing more arrives, as from a stalled source: only the held frame is
+    // left to show.
+    pipeline
+        .by_name("gfxcaps")
+        .expect("gfxcaps")
+        .static_pad("src")
+        .expect("src pad")
+        .add_probe(gstreamer::PadProbeType::BUFFER, |_, _| {
+            gstreamer::PadProbeReturn::Drop
+        });
+    std::thread::sleep(Duration::from_millis(500));
+
+    run.manager
+        .set_dsk_enabled(block_id, 0, NUM_INPUTS, true)
+        .expect("enable DSK 0");
+    let got = run.settle_on(CORRECT_FULL, 3.0);
+    assert_near("held frame switched on", got, CORRECT_FULL, 3.0);
+    run.stop();
+}
+
 /// Write a premultiplied 50 % white clip, encoded as A420 so the decoded
 /// frames are YUV with alpha and have to be converted before unpremultiplying.
 fn write_premultiplied_clip(path: &std::path::Path) -> Result<(), String> {
