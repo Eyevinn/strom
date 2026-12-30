@@ -436,16 +436,10 @@ fn write_premultiplied_clip(path: &std::path::Path) -> Result<(), String> {
         "videotestsrc num-buffers=30 pattern=solid-color foreground-color=0x80808080 \
          ! video/x-raw,format=BGRA,width={W},height={H},framerate=30/1 \
          ! videoconvert ! video/x-raw,format=A420 ! avenc_ffv1 ! matroskamux \
-         ! filesink name=out"
+         ! filesink location={}",
+        path.display()
     ))
     .map_err(|e| e.to_string())?;
-    // As a property: a Windows path does not survive the launch-string parser.
-    pipeline
-        .downcast_ref::<gstreamer::Bin>()
-        .ok_or("clip pipeline is not a bin")?
-        .by_name("out")
-        .ok_or("clip pipeline has no filesink")?
-        .set_property("location", path.to_str().ok_or("clip path is not UTF-8")?);
     pipeline
         .set_state(gstreamer::State::Playing)
         .map_err(|e| e.to_string())?;
