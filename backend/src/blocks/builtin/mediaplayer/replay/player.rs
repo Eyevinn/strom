@@ -443,6 +443,9 @@ impl ReplayPlayer {
         if let Some((n, d)) = output_rate {
             stats.set_output_rate(n, d);
         }
+        let holding = Holding::default();
+        let stored = Arc::clone(&holding.stored);
+        stats.set_picture_count(Box::new(move || stored.figures()));
         timeline.register_player(&stats);
         if !clips.is_empty() {
             timeline.use_counter();
@@ -495,7 +498,7 @@ impl ReplayPlayer {
                 .unwrap_or(DEFAULT_DECODED_BUDGET_MB)
                 .saturating_mul(1 << 20),
             transition_bytes: Arc::default(),
-            holding: Holding::default(),
+            holding,
             releaser: Mutex::default(),
             output_rate,
             clips,

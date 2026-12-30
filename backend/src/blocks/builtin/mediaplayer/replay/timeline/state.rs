@@ -380,6 +380,7 @@ impl ReplayTimeline {
         let decodes = p.decodes.load(Ordering::Relaxed);
         let o = p.offset_ns();
         let wanted = p.wanted_tai.load(Ordering::Relaxed);
+        let figures = p.picture_figures();
         ReplayAngleDiagnostics {
             block: p.block_id.clone(),
             output_fps: p.output_rate().map(|(n, d)| format!("{}/{}", n, d)),
@@ -407,6 +408,9 @@ impl ReplayTimeline {
             gone_segments: p.gone_segments.load(Ordering::Relaxed),
             last_fetch_ms: p.last_fetch_ms.load(Ordering::Relaxed),
             cached_segments: p.cached_segments.load(Ordering::Relaxed),
+            pictures: figures.map(|f| f.pictures),
+            pool_buffers: figures.map(|f| f.pool_buffers),
+            spare_buffers: figures.map(|f| f.spare_buffers),
             decodes,
             last_decode_ms: p.last_decode_ms.load(Ordering::Relaxed),
             decode_failures: p.decode_failures.load(Ordering::Relaxed),
