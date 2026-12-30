@@ -1,6 +1,8 @@
 //! ProRes 4444 as a stinger clip, in a binary of its own: on macOS it
 //! decodes through VideoToolbox, which shares GL with the process, and a GPU
-//! flow being torn down in a neighbouring test can stall it.
+//! flow being torn down in a neighbouring test can stall it. Where
+//! VideoToolbox refuses ProRes, it decodes in software
+//! (`gst/software_decoder.rs`).
 
 use crate::common;
 use crate::stinger as rig;
@@ -11,12 +13,15 @@ use rig::*;
 /// A ProRes 4444 graphic keeps its alpha on the way to the GPU mixer: the
 /// program shows through its transparent half, and every frame arrives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn prores_4444_keeps_its_alpha() {
+    // Runs on the Linux CI job. macOS skips it, and the Windows job does not
+    // require GL.
     if common::skip_known_ci_failure(
-        &["macos", "linux"],
-        "ProRes decode fails on the macOS runner (no VideoToolbox ProRes) \
-         and lands frames late on the loaded Linux runner",
+        &["macos"],
+        "on the macOS runner the ProRes take had 0 of 30 frames in time (-5417 ms, 24698433), \
+         cause unknown, #1838",
     ) {
         return;
     }
@@ -44,12 +49,15 @@ async fn prores_4444_keeps_its_alpha() {
 /// does not take ProRes's format as it is; that input adapts, and each clip's
 /// graphic airs with every frame, whichever came before it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_prores_clip_after_another_format_still_airs() {
+    // Runs on the Linux CI job. macOS skips it, and the Windows job does not
+    // require GL.
     if common::skip_known_ci_failure(
-        &["macos", "linux"],
-        "ProRes decode fails on the macOS runner (no VideoToolbox ProRes) \
-         and lands frames late on the loaded Linux runner",
+        &["macos"],
+        "on the macOS runner the ProRes take had 0 of 30 frames in time (-480 ms, 522a5591), \
+         cause not known, not shown to be a runner limit, #1825",
     ) {
         return;
     }
@@ -84,15 +92,42 @@ async fn a_prores_clip_after_another_format_still_airs() {
 /// [`a_prores_clip_after_another_format_still_airs`] the other way round:
 /// ProRes first, then the PNG clip, then ProRes again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn another_format_after_a_prores_clip_still_airs() {
+    // Runs on the Linux CI job. macOS skips it, and the Windows job does not
+    // require GL.
     if common::skip_known_ci_failure(
-        &["macos", "linux"],
-        "ProRes decode fails on the macOS runner (no VideoToolbox ProRes) \
-         and lands frames late on the loaded Linux runner",
+        &["macos"],
+        "on the macOS runner the ProRes take had 3 of 30 frames in time (-324 ms, 522a5591), \
+         cause not known, not shown to be a runner limit, #1825",
     ) {
         return;
     }
+    prores_first("switchback", stinger_also_on_an_input).await;
+}
+
+/// [`another_format_after_a_prores_clip_still_airs`] with the stinger source
+/// feeding the stinger input only, to tell whether the second consumer is
+/// what makes the ProRes take late (#1825).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
+#[serial_test::serial(stinger)]
+async fn another_format_after_a_prores_clip_still_airs_without_an_input() {
+    // Runs on the Linux CI job. macOS skips it, and the Windows job does not
+    // require GL.
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "on the macOS runner the ProRes take had 11 of 30 frames in time (-185 ms, 522a5591), \
+         cause not known, not shown to be a runner limit, #1825",
+    ) {
+        return;
+    }
+    prores_first("switchbackalone", |_| {}).await;
+}
+
+/// ProRes, the PNG clip, ProRes again, on a flow changed by `edit`.
+async fn prores_first(tag: &str, edit: fn(&mut strom_types::Flow)) {
     if !common::gl_available(GL_ELEMENTS)
         || !common::plugins_available(CODEC_ELEMENTS)
         || !common::plugins_available(&["avenc_prores_ks", "avdec_prores"])
@@ -104,14 +139,7 @@ async fn another_format_after_a_prores_clip_still_airs() {
     let png = dir.path().join("classic.mov");
     prores_classic_clip(&prores);
     classic_clip(&png);
-    let r = start_edited(
-        "switchback",
-        "gpu",
-        dir,
-        vec![prores, png],
-        stinger_also_on_an_input,
-    )
-    .await;
+    let r = start_edited(tag, "gpu", dir, vec![prores, png], edit).await;
 
     classic_take_of(&r, 0, Colour::Red, Colour::Blue).await;
     r.wait_until_parked().await;
@@ -125,15 +153,9 @@ async fn another_format_after_a_prores_clip_still_airs() {
 /// output. The next cue of a clip it can take starts the output again: that
 /// clip airs with every frame, not only after a flow restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn the_stinger_source_recovers_after_a_clip_a_consumer_refused() {
-    if common::skip_known_ci_failure(
-        &["macos", "linux"],
-        "ProRes decode fails on the macOS runner (no VideoToolbox ProRes); \
-         the cut lands a few frames late on the Linux runner",
-    ) {
-        return;
-    }
     if !common::gl_available(GL_ELEMENTS)
         || !common::plugins_available(CODEC_ELEMENTS)
         || !common::plugins_available(&["avenc_prores_ks", "avdec_prores"])

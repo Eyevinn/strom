@@ -1,9 +1,11 @@
 //! Property parsing helpers for vision mixer block.
 
+use super::layout::MultiviewLayout;
 use std::collections::HashMap;
 use strom_types::vision_mixer::{
     Source, DEFAULT_DSK_INPUTS, DEFAULT_NUM_INPUTS, DEFAULT_NUM_PIPS, DEFAULT_SHOW_VU_METERS,
-    MAX_DSK_INPUTS, MAX_NUM_INPUTS, MAX_NUM_PIPS, MIN_NUM_INPUTS,
+    MAX_DSK_INPUTS, MAX_NUM_INPUTS, MAX_NUM_PIPS, MIN_NUM_INPUTS, MULTIVIEW_LAYOUT_FILL,
+    MULTIVIEW_LAYOUT_PROPERTY,
 };
 use strom_types::FlowId;
 use strom_types::PropertyValue;
@@ -238,6 +240,15 @@ pub fn parse_resolution(
 /// Parse the `show_vu_meters` flag from block properties.
 pub fn parse_show_vu_meters(properties: &HashMap<String, PropertyValue>) -> bool {
     parse_bool(properties, "show_vu_meters", DEFAULT_SHOW_VU_METERS)
+}
+
+/// Parse the multiview layout. Anything but [`MULTIVIEW_LAYOUT_FILL`], a
+/// missing value included, is the standard layout.
+pub fn parse_multiview_layout(properties: &HashMap<String, PropertyValue>) -> MultiviewLayout {
+    match properties.get(MULTIVIEW_LAYOUT_PROPERTY) {
+        Some(PropertyValue::String(s)) if s == MULTIVIEW_LAYOUT_FILL => MultiviewLayout::Fill,
+        _ => MultiviewLayout::Standard,
+    }
 }
 
 /// Parse a boolean property with a default.

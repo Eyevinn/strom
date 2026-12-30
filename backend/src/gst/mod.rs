@@ -1,5 +1,6 @@
 //! GStreamer integration.
 
+pub(crate) mod aac_delay;
 pub(crate) mod aggregator_start;
 pub mod audio_bridge;
 mod block_expansion;
@@ -9,10 +10,15 @@ pub(crate) mod control_bindings;
 pub(crate) mod crop;
 pub mod discovery;
 pub mod download_front;
+pub(crate) mod error_text;
+pub mod flow_error;
+pub mod frame_rate;
+pub mod gl_context_threads;
 pub mod gl_input_front;
 pub mod gl_link;
 pub mod ice_preflight;
 pub mod intel_qsv;
+pub mod intel_qsv_battlemage;
 pub mod keyframe_request;
 pub mod latency;
 pub mod latency_diagnosis;
@@ -42,6 +48,12 @@ pub mod whep_probe;
 /// feature). Call once, after `gst::init()`, before any flow is built. Panics
 /// when a plugin fails to register: the blocks that use it could not work.
 ///
+/// Order matters for RTP. The webrtc plugin builds its table of codecs, each
+/// with the payloader it will use, the first time its elements are registered,
+/// and never again. `rtpav1pay` exists only in the RTP plugin here, so that
+/// plugin is registered first; otherwise webrtcsink finds no AV1 payloader and
+/// refuses AV1 input with "Unsupported caps" (#1252).
+///
 /// isobmff is the exception. GStreamer 1.28 installs its own `isobmff` plugin
 /// with the same element names as Strom's fork (`isofmp4mux`, `cmafmux`, ...).
 /// Registering the fork statically replaces those registry entries, so the
@@ -50,9 +62,9 @@ pub mod whep_probe;
 /// then provides the elements, which is not a reason to stop the server.
 pub fn register_static_plugins() {
     gstwebrtchttp::plugin_register_static().expect("Could not register webrtchttp plugins");
+    gstrsrtp::plugin_register_static().expect("Could not register rtp plugins");
     gstrswebrtc::plugin_register_static().expect("Could not register webrtc plugins");
     gstrsinter::plugin_register_static().expect("Could not register inter plugins");
-    gstrsrtp::plugin_register_static().expect("Could not register rtp plugins");
     gstrsaudiofx::plugin_register_static().expect("Could not register audiofx plugins");
     if let Err(err) = gstisobmff::plugin_register_static() {
         tracing::warn!(
@@ -75,6 +87,17 @@ pub fn register_dsp_plugins() {
     ONCE.call_once(|| {
         gst_plugin_stromdsp::plugin_register_static()
             .expect("Could not register strom-dsp plugins");
+    });
+}
+
+/// Register the linked-in RTP plugin, once per process, for tests of this crate:
+/// they run in parallel, see [`register_dsp_plugins`]. The result is ignored,
+/// as a system copy of the plugin may already be loaded.
+#[cfg(test)]
+pub(crate) fn register_rtp_plugin() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = gstrsrtp::plugin_register_static();
     });
 }
 
@@ -103,6 +126,7 @@ pub fn start_glib_main_loop() {
 
 pub use discovery::ElementDiscovery;
 pub use intel_qsv::{demote_qsv_plugin, qsv_refusal, QSV_ENCODERS};
+pub use intel_qsv_battlemage::promote_qsv_h264_on_battlemage;
 pub use pipeline::{PipelineError, PipelineManager};
 pub use thread_priority::{
     setup_thread_priority_handler, SessionThreadConfig, ThreadPriorityState,

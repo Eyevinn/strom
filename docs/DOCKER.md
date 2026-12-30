@@ -105,8 +105,12 @@ provides GStreamer 1.28 with the nvcodec fix:
 3. **Runtime** — minimal Ubuntu with the GStreamer runtime plugins and the GL/EGL libraries
    required for CUDA-GL interop.
 
+4. **Full** — the runtime image plus HTML rendering (CEF, Xvfb), published as `strom-full`.
+   It is the last stage, so a build without `--target` produces it.
+
 ```bash
-docker build -t strom:local .
+docker build --target runtime -t strom:local .       # strom
+docker build -t strom-full:local .                    # strom-full
 docker run -p 8080:8080 -v "$(pwd)/data:/data" strom:local
 ```
 
@@ -148,6 +152,20 @@ logging:
     max-size: "50m"
     max-file: "5"
 ```
+
+### Stop grace period
+
+On `docker stop` (SIGTERM) Strom lets the blocks of running flows finish their output, such
+as a recorder's open fragment, for at most 10 s, while in-flight HTTP requests finish. Docker
+kills the container after its default 10 s `stop_grace_period`, which can cut such a drain off.
+Hosts that record should give Strom at least 15 s:
+
+```yaml
+stop_grace_period: 15s
+```
+
+With `docker run`, use `--stop-timeout 15`; in Kubernetes, `terminationGracePeriodSeconds: 15`
+(the default there is 30 s). A second SIGINT or SIGTERM makes Strom exit at once.
 
 ### Backup
 

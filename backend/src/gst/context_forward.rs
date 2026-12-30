@@ -39,26 +39,33 @@ use gstreamer::prelude::*;
 /// `flow_element` has no parent yet reaches no bin, and the internal pipeline
 /// makes its own context, as it would without this.
 ///
-/// Installs `internal`'s bus sync handler. A bus has only one, so `internal`
-/// must not need another.
+/// Installs `internal`'s bus sync handler. A bus has only one: a pipeline
+/// whose bus needs a sync handler of its own calls [`forward`] from it instead.
 pub fn install(internal: &gst::Pipeline, flow_element: &impl IsA<gst::Element>) {
     let Some(bus) = internal.bus() else {
         return;
     };
     let target = flow_element.as_ref().downgrade();
     bus.set_sync_handler(move |_, msg| {
-        let gl = match msg.view() {
-            gst::MessageView::NeedContext(m) => is_gl_context_type(m.context_type()),
-            gst::MessageView::HaveContext(m) => is_gl_context_type(m.context().context_type()),
-            _ => false,
-        };
-        if gl {
-            if let Some(target) = target.upgrade() {
-                let _ = target.post_message(msg.clone());
-            }
-        }
+        forward(msg, &target);
         gst::BusSyncReply::Pass
     });
+}
+
+/// What [`install`]'s sync handler does with each message, for a sync handler
+/// of another's: post `msg` again from `target` when it is a GL context
+/// request or a GL context.
+pub fn forward(msg: &gst::Message, target: &gst::glib::WeakRef<gst::Element>) {
+    let gl = match msg.view() {
+        gst::MessageView::NeedContext(m) => is_gl_context_type(m.context_type()),
+        gst::MessageView::HaveContext(m) => is_gl_context_type(m.context().context_type()),
+        _ => false,
+    };
+    if gl {
+        if let Some(target) = target.upgrade() {
+            let _ = target.post_message(msg.clone());
+        }
+    }
 }
 
 /// The context types GStreamer's GL library asks for and posts: the GL

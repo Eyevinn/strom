@@ -62,6 +62,7 @@ gio.workspace = true
 gstreamer-controller.workspace = true
 gstreamer-net.workspace = true
 gstreamer-rtp.workspace = true
+gstreamer-tag.workspace = true
 gstreamer-gl.workspace = true
 gstreamer-video.workspace = true
 gstreamer-webrtc.workspace = true
@@ -76,6 +77,9 @@ gst-plugin-efp = { git = "https://github.com/Eyevinn/efp", tag = "v0.4.1", packa
 
 # Encoding
 base64 = "0.22"
+# Time-limited TURN credentials are HMAC-SHA1 (see src/turn_credentials.rs)
+hmac = "0.12"
+sha1 = "0.10"
 
 # Error handling
 anyhow = "1.0"
@@ -161,6 +165,19 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSProcessInfo",
     "NSString",
 ] }
+# Keeps headless Strom out of the Dock: see backend/src/macos_dock.rs. Also
+# already in the tree via eframe/winit.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSResponder",
+    "NSRunningApplication",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFRunLoop",
+] }
 
 [target.'cfg(windows)'.dependencies]
 # Intel graphics driver version via DXGI (gst::demote_qsv_plugin, #1163).
@@ -170,7 +187,18 @@ windows = { version = "0.62", features = ["Win32_Graphics_Dxgi"] }
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
+# The access violation report of the tests, tests/common/crash_trace_windows.rs
+# (#1918). Extra features of the dependency above, for test builds only.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = [
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
+# AudioClippingMeta, read by a test (#1571). Already built: gst-plugin-isobmff uses it.
+gstreamer-audio = { version = "0.25", features = ["v1_22"] }
 tempfile = "3.27"
 tokio = { version = "1.52", features = ["full", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
@@ -205,6 +233,18 @@ path = "tests/api_tests.rs"
 name = "bus_signal_watch_balance_test"
 path = "tests/bus_signal_watch_balance_test.rs"
 
+# CEF initialises once per process and starts Chromium, and these tests count
+# the process's threads and CEF subprocesses, which other tests in a shared
+# process would change. They also need the CEF environment.
+[[test]]
+name = "cefsrc_test"
+path = "tests/cefsrc_test.rs"
+
+# Registers a cudadownload stand-in under the real name.
+[[test]]
+name = "gpu_session_bus_error_test"
+path = "tests/gpu_session_bus_error_test.rs"
+
 # The GStreamer floor job (check-floor) builds and runs only this one.
 [[test]]
 name = "gst_floor_smoke_test"
@@ -220,6 +260,28 @@ path = "tests/ice_preflight_test.rs"
 name = "isobmff_plugin_test"
 path = "tests/isobmff_plugin_test.rs"
 
+# Counts the open file descriptors of the whole process, which other tests in a shared
+# process open and close while it counts (#1044).
+[[test]]
+name = "media_player_fd_test"
+path = "tests/media_player_fd_test.rs"
+
+# Ends the process with a watchdog if the player hangs (#963, #1422): in the shared `it` binary
+# that would take every other test down with it.
+[[test]]
+name = "media_player_control_test"
+path = "tests/media_player_control_test.rs"
+
+# Registers a stand-in H.264 decoder ranked above the real decoders.
+[[test]]
+name = "mpegtssrt_decoder_caps_test"
+path = "tests/mpegtssrt_decoder_caps_test.rs"
+
+# Sets GST_TRACERS=leaks, which GStreamer reads once in gst::init() for the whole process.
+[[test]]
+name = "media_player_stream_leak_test"
+path = "tests/media_player_stream_leak_test.rs"
+
 # Registers stand-ins under the real ndisrc and ndisrcdemux names.
 [[test]]
 name = "ndi_input_native_video_test"
@@ -230,12 +292,6 @@ path = "tests/ndi_input_native_video_test.rs"
 name = "ndi_output_input_memory_test"
 path = "tests/ndi_output_input_memory_test.rs"
 
-# Its raw-video refusal never fires in the shared process (Windows 3/3, Linux
-# 2/4), though it passes on its own. The cause is not found: #1254.
-[[test]]
-name = "mpegtssrt_multi_video_test"
-path = "tests/mpegtssrt_multi_video_test.rs"
-
 # Counts every GStreamer critical in the process.
 [[test]]
 name = "qos_probe_criticals_test"
@@ -245,6 +301,17 @@ path = "tests/qos_probe_criticals_test.rs"
 [[test]]
 name = "stinger_software_decode_test"
 path = "tests/stinger_software_decode_test.rs"
+
+# Registers a failing-start stand-in under the real nvh264enc name.
+[[test]]
+name = "start_error_gpu_cause_test"
+path = "tests/start_error_gpu_cause_test.rs"
+
+# Replaces GStreamer's log function and raises debug thresholds, both process-wide, so that a
+# negotiation failure names its cause (#1938).
+[[test]]
+name = "strip_switcher_size_change_test"
+path = "tests/strip_switcher_size_change_test.rs"
 
 # Registers a cudadownload stand-in under the real name.
 [[test]]
@@ -296,10 +363,72 @@ path = "tests/vision_mixer_input_format_cuda_test.rs"
 name = "vision_mixer_input_format_test"
 path = "tests/vision_mixer_input_format_test.rs"
 
+# Aborts the process when the containment it guards fails: a buffer that reaches the
+# multiview compositor without a segment trips an assertion in GstVideoAggregator
+# (g_assert, SIGABRT), which ended the shared `it` binary on unrelated PRs (#1568).
+[[test]]
+name = "vision_mixer_multiview_containment_test"
+path = "tests/vision_mixer_multiview_containment_test.rs"
+
+# Sets the process-wide tracing subscriber, to catch a warning logged from the
+# system clock's thread, and measures its own process's CPU use (#1992).
+[[test]]
+name = "audio_mixer_stalled_bus_test"
+path = "tests/audio_mixer_stalled_bus_test.rs"
+
+# Measures the CPU use of its own process and threads (#1876).
+[[test]]
+name = "srt_output_cpu_bench"
+path = "tests/srt_output_cpu_bench.rs"
+
 # Measures its own process's CPU use.
 [[test]]
 name = "whep_fanout_bench"
 path = "tests/whep_fanout_bench.rs"
+
+# Counts the memory, threads and open file descriptors of the whole process, which other
+# tests in a shared process change while it counts, and shortens the reconnect schedule of
+# every WHEP Input in its process (#1356).
+[[test]]
+name = "whep_input_failed_attempts_test"
+path = "tests/whep_input_failed_attempts_test.rs"
+
+# The acceptance guard of #1356 (media returns after two server restarts). It shortens the
+# reconnect schedule of every WHEP Input in its process, and it has to report on its own:
+# the shared `it` binary was ended by its 300 s watchdog before this late-sorting test
+# printed a result (#1422). Maintainers decided on #1356 (2026-12-18) that it gets its own
+# target until #1422 is settled. It also installs a process-wide tracing
+# subscriber, to read what a WHEP Input in a flow logs on any thread (#1990).
+[[test]]
+name = "whep_input_reconnect_test"
+path = "tests/whep_input_reconnect_test.rs"
+
+# The acceptance guard of #1357 and #1358 (a WHIP Output's session is rebuilt after the
+# server restarts, for whipsink and for whipclientsink). It shortens the reconnect schedule
+# of every WebRTC block in its process, so it gets its own target, as the WHEP Input guard
+# does (#1356).
+[[test]]
+name = "whip_output_reconnect_test"
+path = "tests/whip_output_reconnect_test.rs"
+
+# Errors from a rebuilt WHIP Output session are warnings, from the first one errors (#1564).
+# It starts the process-wide GLib main loop and posts on a started manager's bus, so it
+# has its own target.
+[[test]]
+name = "whip_output_session_error_test"
+path = "tests/whip_output_session_error_test.rs"
+
+# Aborts the process if its guard regresses (#1283); an abort would end every
+# test in its binary and not name this one.
+[[test]]
+name = "whep_output_repeated_ice_complete_test"
+path = "tests/whep_output_repeated_ice_complete_test.rs"
+
+# Aborts the process if its guard regresses (#1289); an abort would end every
+# test in its binary and not name this one.
+[[test]]
+name = "whip_input_repeated_ice_complete_test"
+path = "tests/whip_input_repeated_ice_complete_test.rs"
 
 # Re-ranks a factory to NONE and counts every GStreamer critical in the process.
 [[test]]

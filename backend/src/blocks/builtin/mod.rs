@@ -8,6 +8,7 @@ pub mod audioformat;
 pub mod audiogain;
 pub mod audioprocessor;
 pub mod audiorouter;
+pub(crate) mod branch_guard;
 pub mod compositor;
 pub mod decklink;
 pub(crate) mod decode_chain;
@@ -31,11 +32,13 @@ pub mod mpegtssrt;
 pub mod mpegtssrt_input;
 pub mod ndi;
 pub mod recorder;
+pub mod reference_timestamp;
 pub(crate) mod refusal;
 pub mod rtmp;
 pub mod spectrum;
 pub(crate) mod srt_sink;
 pub(crate) mod srt_uri_check;
+pub mod strip_switcher;
 pub mod tams_output;
 pub mod thumbnail;
 pub mod time_offset;
@@ -43,6 +46,7 @@ pub mod videoenc;
 pub mod videoformat;
 pub mod vision_mixer;
 pub(crate) mod webrtc_props;
+pub mod webrtc_reconnect;
 pub(crate) mod webrtcsink_keyframe_gate;
 pub(crate) mod webrtcsink_profile_filter;
 pub(crate) mod webrtcsink_pt_restore;
@@ -93,6 +97,7 @@ pub fn get_all_builtin_blocks() -> Vec<BlockDefinition> {
 
     // Add Compositor blocks (unified CPU/GPU)
     blocks.extend(compositor::get_blocks());
+    blocks.extend(strip_switcher::get_blocks());
 
     // Add DeckLink blocks
     blocks.extend(decklink::get_blocks());
@@ -155,6 +160,9 @@ pub fn get_all_builtin_blocks() -> Vec<BlockDefinition> {
     // Add Thumbnail blocks
     blocks.extend(thumbnail::get_blocks());
 
+    // Add Reference Timestamp block (capture-time meta, optional burn-in)
+    blocks.extend(reference_timestamp::get_blocks());
+
     // Add Time Offset block (generic timestamp shifter)
     blocks.extend(time_offset::get_blocks());
 
@@ -200,6 +208,7 @@ pub fn get_builder(block_definition_id: &str) -> Option<Arc<dyn BlockBuilder>> {
         "builtin.audiorouter" => Some(Arc::new(audiorouter::AudioRouterBuilder)),
         "builtin.liveaudiorouter" => Some(Arc::new(liveaudiorouter::LiveAudioRouterBuilder)),
         "builtin.compositor" => Some(Arc::new(compositor::CompositorBuilder)),
+        "builtin.strip_switcher" => Some(Arc::new(strip_switcher::StripSwitcherBuilder)),
         "builtin.decklink_input" => Some(Arc::new(decklink::DeckLinkInputBuilder)),
         "builtin.decklink_output" => Some(Arc::new(decklink::DeckLinkOutputBuilder)),
         "builtin.local_input" => Some(Arc::new(devicesrc::LocalInputBuilder)),
@@ -228,6 +237,9 @@ pub fn get_builder(block_definition_id: &str) -> Option<Arc<dyn BlockBuilder>> {
         "builtin.spectrum" => Some(Arc::new(spectrum::SpectrumBuilder)),
         "builtin.tams_output" => Some(Arc::new(tams_output::TamsOutputBuilder)),
         "builtin.thumbnail" => Some(Arc::new(thumbnail::ThumbnailBuilder)),
+        reference_timestamp::BLOCK_ID => {
+            Some(Arc::new(reference_timestamp::ReferenceTimestampBuilder))
+        }
         "builtin.time_offset" => Some(Arc::new(time_offset::TimeOffsetBuilder)),
         "builtin.videoenc" => Some(Arc::new(videoenc::VideoEncBuilder)),
         "builtin.videoformat" => Some(Arc::new(videoformat::VideoFormatBuilder)),

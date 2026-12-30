@@ -29,8 +29,10 @@ pub mod mediaplayer;
 pub mod mixer;
 pub mod network;
 pub mod ports;
+pub mod process_threads;
 pub mod property_condition;
 pub mod relay;
+pub mod replay;
 pub mod routing;
 pub mod srt_relay;
 pub mod srt_uri;
@@ -38,6 +40,7 @@ pub mod state;
 pub mod stats;
 pub mod stinger;
 pub mod system_monitor;
+pub mod tai;
 pub mod tams;
 pub mod thread_stats;
 pub mod videoenc;
@@ -61,8 +64,11 @@ pub use block::{
     DEFAULT_TS_ARRIVAL_MARGIN_MS, DEFAULT_TS_ARRIVAL_RETIMING,
 };
 pub use element::{Element, ElementId, Link, MediaType, PropertyValue};
-pub use events::StromEvent;
-pub use flow::{CpuAffinity, Flow, FlowId, ThreadPriority, ThreadPriorityStatus};
+pub use events::{AudioOutputMapping, ContainedFailure, StromEvent, WhipSessionEndReason};
+pub use flow::{
+    BlockHealth, BlockHealthCause, BlockHealthStatus, CpuAffinity, Flow, FlowId, ThreadPriority,
+    ThreadPriorityStatus, WhipStallFault, WhipStallMedium,
+};
 pub use network::{
     Ipv4AddressInfo, Ipv6AddressInfo, NetworkInterfaceInfo, NetworkInterfacesResponse,
 };
@@ -70,6 +76,7 @@ pub use ports::{
     AssignPortsRequest, CreateReservationRequest, PortEntry, PortInUse, PortPoolStatus,
     PortReservation, PortSpan, PortState, RenewReservationRequest,
 };
+pub use process_threads::{ProcessThreadCpu, ProcessThreadStats};
 pub use state::PipelineState;
 pub use stats::{
     BlockStats, BlockStatsResponse, FlowStats, FlowStatsAvailability, RtpJitterbufferStats,

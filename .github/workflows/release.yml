@@ -351,3 +351,14 @@ jobs:
           make_latest: ${{ !contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: release-assets/*
+
+  # Sync the OSC fork once the release exists. Stable releases only: a tag with
+  # a suffix (v0.8.0-alpha.1) is a prerelease and is not synced.
+  sync-fork:
+    name: Sync OSC fork
+    needs: create-release
+    if: ${{ !contains(github.ref_name, '-') }}
+    uses: ./.github/workflows/sync-fork.yml
+    with:
+      environment: prod
+    secrets: inherit

@@ -407,10 +407,7 @@ const WHIP_OUTPUT: &str = "out";
 /// A standalone `whipserversrc` on a free local port, draining what it
 /// receives into fakesinks.
 fn start_server() -> (gst::Pipeline, String) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("free port")
-        .port();
+    let port = common::tcp_listener_port();
     let pipeline = gst::Pipeline::new();
     let src = gst::ElementFactory::make("whipserversrc").build().unwrap();
     src.set_property("stun-server", None::<&str>);

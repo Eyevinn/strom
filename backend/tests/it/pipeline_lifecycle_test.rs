@@ -142,6 +142,130 @@ async fn test_leak_detection_catches_circular_reference() {
     );
 }
 
+/// A Strip Switcher with two buses and track pads (#1674): a selector per bus
+/// and track, each with an event probe, and tees. It starts, is cut, stops, and
+/// nothing of it survives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_strip_switcher_with_audio_tracks_is_released() {
+    use gstreamer::prelude::*;
+    use strom_types::PropertyValue as PV;
+
+    gstreamer::init().unwrap();
+    if !common::plugins_available(&[
+        "videotestsrc",
+        "audiotestsrc",
+        "compositor",
+        "input-selector",
+        "videoconvert",
+        "videoscale",
+        "videorate",
+        "audioconvert",
+        "audioresample",
+    ]) {
+        return;
+    }
+
+    let properties: HashMap<String, PV> = [
+        ("num_inputs", PV::UInt(2)),
+        ("buses", PV::UInt(2)),
+        ("backend", PV::String("cpu".to_string())),
+        ("audio", PV::Bool(true)),
+        ("audio_out_tracks", PV::UInt(2)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let computed_external_pads = strom::blocks::builtin::get_builder("builtin.strip_switcher")
+        .and_then(|builder| builder.get_external_pads(&properties));
+    let pads = computed_external_pads.clone().expect("external pads");
+
+    let mut flow = Flow::new("strip_switcher_lifecycle_test");
+    flow.blocks.push(strom_types::BlockInstance {
+        id: "sw".to_string(),
+        block_definition_id: "builtin.strip_switcher".to_string(),
+        name: None,
+        properties,
+        position: strom_types::block::Position { x: 0.0, y: 0.0 },
+        runtime_data: None,
+        computed_external_pads,
+    });
+    let element = |id: String, element_type: &str, live: bool| strom_types::Element {
+        id,
+        element_type: element_type.to_string(),
+        properties: live
+            .then(|| ("is-live".to_string(), PV::Bool(true)))
+            .into_iter()
+            .collect(),
+        position: [0.0, 0.0].into(),
+        pad_properties: HashMap::new(),
+    };
+    // A live source on every input pad and a sink on every output pad.
+    for pad in &pads.inputs {
+        let source = if pad.name.starts_with("video") {
+            "videotestsrc"
+        } else {
+            "audiotestsrc"
+        };
+        let id = format!("src_{}", pad.name);
+        flow.links.push(Link {
+            from: format!("{id}:src"),
+            to: format!("sw:{}", pad.name),
+        });
+        flow.elements.push(element(id, source, true));
+    }
+    for pad in &pads.outputs {
+        let id = format!("sink_{}", pad.name);
+        flow.links.push(Link {
+            from: format!("sw:{}", pad.name),
+            to: format!("{id}:sink"),
+        });
+        flow.elements.push(element(id, "fakesink", false));
+    }
+
+    let mut manager = common::manager::build(&flow).expect("Failed to create PipelineManager");
+    manager.start().expect("Failed to start pipeline");
+    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+    {
+        let selector = manager
+            .pipeline()
+            .by_name("sw:selector")
+            .expect("program selector");
+        strom::blocks::builtin::strip_switcher::set_program(
+            &selector,
+            strom::blocks::builtin::strip_switcher::ACTIVE_INPUT_PROPERTY,
+            &PV::UInt(1),
+        )
+        .expect("a live property of the switcher")
+        .expect("cut");
+    }
+    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+
+    let pipeline_weak = manager.pipeline_weak();
+    let element_weak_refs = manager.element_weak_refs();
+    assert!(
+        element_weak_refs
+            .iter()
+            .any(|(name, _)| name == "sw:audio_selector_prv_1"),
+        "the flow should have the track selectors"
+    );
+    manager.stop().expect("Failed to stop pipeline");
+    drop(manager);
+
+    assert!(
+        pipeline_weak.upgrade().is_none(),
+        "Pipeline still alive after drop"
+    );
+    let leaked: Vec<_> = element_weak_refs
+        .iter()
+        .filter_map(|(name, weak)| weak.upgrade().map(|_| name.clone()))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "Elements still alive after drop: {:?}",
+        leaked
+    );
+}
+
 /// Regression test for the delete-without-stop leak: deleting a flow that has
 /// an active pipeline must fully release the pipeline (encoders, sockets,
 /// element refs). Before the fix in delete_flow, the PipelineManager stayed

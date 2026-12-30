@@ -3,7 +3,6 @@
 use clap::Parser;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Duration;
 use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, layer::SubscriberExt, reload, util::SubscriberInitExt, EnvFilter};
 
@@ -416,6 +415,9 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(1);
     });
 
+    // Before any pipeline or connection takes file descriptors.
+    strom::server_hardening::raise_fd_limit();
+
     match soup_http {
         strom::gst::soup_http::SoupHttp::Http1 => {
             info!("libsoup HTTP sources use HTTP/1.1 (STROM_SOUP_HTTP2=on allows HTTP/2)")
@@ -576,6 +578,10 @@ fn run_with_gui(
         // Promote VA-API plugin ranks (gstva plugins have rank=0 by default)
         promote_va_plugin_ranks();
 
+        // vah264enc gives wrong colours on Intel Battlemage (#1719). Before the
+        // demotion, so that STROM_QSV=off has the last word.
+        strom::gst::promote_qsv_h264_on_battlemage();
+
         // Intel QSV encoders corrupt the heap on Windows (#1163). Before the
         // static plugins: webrtcsink reads encoder ranks when it registers.
         strom::gst::demote_qsv_plugin();
@@ -644,11 +650,15 @@ fn run_with_gui(
         state.set_reachability(strom::capabilities::ReachabilitySettings {
             inbound_reachable: config.inbound_reachable,
         });
+        state.set_fault_injection(config.debug_fault_injection);
         state
             .media_downloads()
             .configure(config.media_download_settings());
         state.configure_relays(config.relays.clone());
+        state.set_turn_auth(config.turn_auth.clone());
         strom::media_download::spawn_temp_file_sweeper(state.media_path().clone());
+        strom::tams::park::init(&config.data_dir);
+        strom::tams::drain::start(state.events().clone());
         state
             .load_from_storage()
             .await
@@ -707,11 +717,13 @@ fn run_with_gui(
         // Graceful shutdown via axum_server::Handle
         let handle = axum_server::Handle::new();
         let handle_for_signal = handle.clone();
+        let state_for_signal = state.clone();
         tokio::spawn(async move {
-            wait_for_shutdown_signal().await;
+            // The GUI closes only after the shutdown: the process exits right
+            // after, and the flows' blocks must finish their output first.
+            strom::shutdown::shutdown_on_signal(handle_for_signal, state_for_signal).await;
             info!("Signaling GUI to close...");
             shutdown_flag.store(true, Ordering::SeqCst);
-            handle_for_signal.graceful_shutdown(Some(Duration::from_secs(10)));
         });
 
         serve_with_tls(addr, app, handle, tls_config)
@@ -768,6 +780,10 @@ fn run_headless_entry(
         // thread -- it takes that thread for the CFRunLoop and calls us on a
         // thread it creates itself, which gets the raw pthread default stack
         // (512 KB on macOS) rather than the main thread's 8 MB.
+        //
+        // GL contexts set the Regular activation policy; put it back on the
+        // main run loop that `gst_macos_main` is about to run (#1279).
+        strom::macos_dock::keep_headless_out_of_dock();
         gstreamer::macos_main(move || {
             run_headless_on_own_thread(
                 config,
@@ -854,6 +870,10 @@ async fn run_headless(
     // Promote VA-API plugin ranks (gstva plugins have rank=0 by default)
     promote_va_plugin_ranks();
 
+    // vah264enc gives wrong colours on Intel Battlemage (#1719). Before the
+    // demotion, so that STROM_QSV=off has the last word.
+    strom::gst::promote_qsv_h264_on_battlemage();
+
     // Intel QSV encoders corrupt the heap on Windows (#1163). Before the
     // static plugins: webrtcsink reads encoder ranks when it registers.
     strom::gst::demote_qsv_plugin();
@@ -918,11 +938,15 @@ async fn run_headless(
     state.set_reachability(strom::capabilities::ReachabilitySettings {
         inbound_reachable: config.inbound_reachable,
     });
+    state.set_fault_injection(config.debug_fault_injection);
     state
         .media_downloads()
         .configure(config.media_download_settings());
     state.configure_relays(config.relays.clone());
+    state.set_turn_auth(config.turn_auth.clone());
     strom::media_download::spawn_temp_file_sweeper(state.media_path().clone());
+    strom::tams::park::init(&config.data_dir);
+    strom::tams::drain::start(state.events().clone());
     state.load_from_storage().await?;
 
     // Store the log reload handle so log levels can be changed at runtime
@@ -972,16 +996,24 @@ async fn run_headless(
         info!("Auto-restart disabled by --no-auto-restart flag");
     }
 
-    // Graceful shutdown via axum_server::Handle
+    // Graceful shutdown via axum_server::Handle. The flows' stop drains run
+    // alongside the HTTP shutdown, bounded by STOP_DRAIN_TIMEOUT, so blocks
+    // finish their output (a recorder's open fragment) before the process exits.
     let handle = axum_server::Handle::new();
-    let handle_for_signal = handle.clone();
-    tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
-        info!("Server shutting down");
-        handle_for_signal.graceful_shutdown(Some(Duration::from_secs(10)));
-    });
+    let shutdown_task = tokio::spawn(strom::shutdown::shutdown_on_signal(
+        handle.clone(),
+        state.clone(),
+    ));
 
     let serve_result = serve_with_tls(addr, app, handle, tls_config).await;
+    if serve_result.is_ok() {
+        // The server only returns Ok after a shutdown signal: wait for the drains.
+        if let Err(e) = shutdown_task.await {
+            error!("Shutdown task failed: {}", e);
+        }
+    } else {
+        shutdown_task.abort();
+    }
 
     // Must run before library destructors; see `shutdown_overlay_timers`.
     strom::blocks::builtin::vision_mixer::overlay::shutdown_overlay_timers();
@@ -1066,35 +1098,6 @@ async fn serve_with_tls(
             .await?;
     }
     Ok(())
-}
-
-/// Wait for SIGINT or SIGTERM shutdown signal.
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-
-        let mut sigterm =
-            signal(SignalKind::terminate()).expect("Failed to install SIGTERM handler");
-        let mut sigint = signal(SignalKind::interrupt()).expect("Failed to install SIGINT handler");
-
-        tokio::select! {
-            _ = sigterm.recv() => {
-                info!("Received SIGTERM, shutting down gracefully...");
-            }
-            _ = sigint.recv() => {
-                info!("Received SIGINT (Ctrl+C), shutting down gracefully...");
-            }
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("Failed to install Ctrl+C handler");
-        info!("Received Ctrl+C, shutting down gracefully...");
-    }
 }
 
 async fn restart_flows(state: &AppState) {
