@@ -360,7 +360,11 @@ impl ReplayPlayer {
                 lane.halt();
                 return Err(None);
             }
-            match switch_ready(&lane, Some(aim)) {
+            let ready = match switch_ready(&lane, Some(aim)) {
+                Ok(false) => short_ready(&lane, aim, self.decode_ahead_ns),
+                other => other,
+            };
+            match ready {
                 Ok(true) => {
                     self.commit(&lane);
                     return Ok(());
@@ -523,6 +527,27 @@ fn switch_ready(p: &Lane, want: Option<i64>) -> Result<bool, String> {
         .hold()
         .filter(|h| h.holds(t))
         .is_some_and(|h| held_in(&decoded, &h.seg).is_some()))
+}
+
+/// Offline only, when [`switch_ready`] says no: whether lane `p` has decoded
+/// what covers `want`, got fewer frames than the timerange holds, and has the
+/// picture the offline tick shows instead (see [`held_in_short`], as
+/// `wait_frame` uses it on a clip's first tick). An error when every segment
+/// listed is decoded and there is no picture to show.
+fn short_ready(p: &Lane, want: i64, ahead_ns: i64) -> Result<bool, String> {
+    let stats = p.stats();
+    let Some(grid) = stats.grid() else {
+        return Ok(false);
+    };
+    let t = want.saturating_sub(stats.offset_ns());
+    let listed = p.store().segments_in(t, t.saturating_add(ahead_ns));
+    let floor = t.saturating_sub(grid.frame_ns().ceil() as i64);
+    let decoded = lock(&p.decoded);
+    match held_in_short(&decoded, &listed, t, floor, None) {
+        Some(ShortPick::Show(..)) => Ok(true),
+        Some(ShortPick::NoPicture(segment)) => Err(no_picture_to_show(segment, t)),
+        None => Ok(false),
+    }
 }
 
 impl SourceControl for ReplayPlayer {

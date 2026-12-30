@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- Strom replay page, version 11 (replay API v2) -->
+<!-- Strom replay page, version 12 (replay API v2) -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -1288,9 +1288,10 @@ function mvThumbRects(cw, ch, nIn, nPip, aspect, fillGrid) {
   const [cols, rows] = fillGrid ? [fillGrid.columns, fillGrid.rows] : best || [Math.max(total, 1), 1];
   const colW = Math.max((gw - gap * (cols - 1)) / cols, 1);
   const stdH = Math.round(ch * 0.235);
-  const maxH = fillGrid ? Math.max(colW / aspect / (1 - 0.10 * 1.6), stdH) : stdH;
+  const maxH = fillGrid ? Math.max(colW / aspect, stdH) : stdH;
   const rowH = Math.max(Math.min(Math.max(gh - gap * (rows - 1), 0) / rows, maxH), 1);
-  const lab = Math.max(rowH * 0.10, 1) * 1.6;
+  // A fill multiview draws the names on the pictures: no label band.
+  const lab = fillGrid ? 0 : Math.max(rowH * 0.10, 1) * 1.6;
   const [vw, vh] = fit(colW, Math.max(rowH - lab, 1));
   const slotH = vh + lab;
   const x0 = gap + Math.max((gw - (vw * cols + gap * (cols - 1))) / 2, 0);
