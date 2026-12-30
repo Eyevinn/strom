@@ -523,6 +523,11 @@ impl Input {
             "\n  out: {}",
             difference(&sent_frames, &out_frames)
         ));
+        // Which stream the output carried, from which buffer on.
+        report.push_str(&format!(
+            "\n  out stream-ids, with the buffers before each: {:?}",
+            self.encoded[k].starts.lock().unwrap()
+        ));
         Err(report)
     }
 
