@@ -556,20 +556,20 @@ impl ReplayPlayer {
             let pool = self.holding.worker_pool(w);
             let me = Arc::clone(self);
             let rx = Arc::clone(&rx);
-            std::thread::Builder::new()
-                .name(format!("replay-dec-{}-{}", self.block_id, w))
-                .spawn(move || me.decode_worker(rx, pool))
+            let name = format!("replay-dec-{}-{}", self.block_id, w);
+            self.threads
+                .spawn_thread(name, move || me.decode_worker(rx, pool))
                 .ok();
         }
         let me = Arc::clone(self);
-        std::thread::Builder::new()
-            .name(format!("replay-sched-{}", self.block_id))
-            .spawn(move || me.scheduler(tx))
+        let name = format!("replay-sched-{}", self.block_id);
+        self.threads
+            .spawn_thread(name, move || me.scheduler(tx))
             .ok();
         let me = Arc::clone(self);
-        std::thread::Builder::new()
-            .name(format!("replay-tick-{}", self.block_id))
-            .spawn(move || {
+        let name = format!("replay-tick-{}", self.block_id);
+        self.threads
+            .spawn_thread(name, move || {
                 if me.clips.is_empty() {
                     Arc::clone(&me).tick_loop();
                     // However the loop ended.
