@@ -45,7 +45,8 @@ pub use command::{parse_command, take_client_ref, Command, CommandError, Request
 pub use edge::EdgeTracker;
 pub use queue::{AudioLine, QueueItem};
 pub use stats::{
-    DecodeRecord, IndexView, PlayerConfig, PlayerStats, SourceIdent, StartMode, READY_TICKS,
+    DecodeRecord, IndexView, PictureFigures, PlayerConfig, PlayerStats, SourceIdent, StartMode,
+    READY_TICKS,
 };
 #[cfg(test)]
 pub(crate) use switch::tests as switch_tests;

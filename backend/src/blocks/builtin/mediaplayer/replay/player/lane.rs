@@ -7,6 +7,7 @@
 //! for the angle it names, else the source shown), and the tick shows it
 //! from the tick the queue starts the clip on.
 
+use super::holding::Parked;
 use super::release::Counted;
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::timeline::SourceMedia;
@@ -216,18 +217,27 @@ impl ReplayPlayer {
             // The source shown stays; only the stretch of it changed.
             self.stats.set_pending_source(None);
         }
-        // Taken, so that it is freed outside every lock.
-        let store = std::mem::take(&mut *lock_waits::lock(Waited::Decoded, &old.decoded));
+        // Taken, so that it is freed outside every lock. Listed first, so
+        // that its pictures are not read as spare buffers meanwhile.
+        let parked = Arc::new(Mutex::new(FrameStore::default()));
+        self.holding.note_waiting(&parked);
+        *lock(&parked) = std::mem::take(&mut *lock_waits::lock(Waited::Decoded, &old.decoded));
+        let (pictures, bytes) = {
+            let store = lock(&parked);
+            let bytes: u64 = store.segments.values().map(|d| d.bytes).sum();
+            (store.frames.len(), bytes)
+        };
         // An export is not in real time: it frees them here.
-        if !self.clips.is_empty() || store.frames.is_empty() {
+        if !self.clips.is_empty() || pictures == 0 {
             return 0;
         }
         // A playing player commits on its output tick: the release thread
         // frees them.
-        let pictures = store.frames.len();
-        let bytes = store.segments.values().map(|d| d.bytes).sum();
         let counted = Counted::new(&self.transition_bytes, bytes);
-        self.hand_over(vec![Box::new((store, counted))]);
+        self.hand_over(vec![Box::new(Parked {
+            store: parked,
+            _counted: counted,
+        })]);
         pictures
     }
 

@@ -821,7 +821,7 @@ impl PoolBuffers {
                 ..Self::default()
             };
         }
-        if self.buffers.insert(b.as_ptr() as usize) {
+        if self.buffers.insert(picture_address(b)) {
             self.bytes += b.size() as u64;
         }
     }
@@ -850,6 +850,24 @@ impl WorkerPool {
         let counted = lock(&tally);
         (counted.buffers.len(), counted.bytes)
     }
+}
+
+/// The address a picture is counted and compared by.
+pub(super) fn picture_address(b: &gst::BufferRef) -> usize {
+    b.as_ptr() as usize
+}
+
+/// The buffers in the open decoders' `pools`, and the spare ones of them:
+/// those at none of the `held` pictures' addresses (#2117).
+pub(super) fn pool_and_spare(pools: &[WorkerPool], held: &HashSet<usize>) -> (usize, usize) {
+    let (mut buffers, mut spare) = (0, 0);
+    for pool in pools {
+        let tally = Arc::clone(&lock(&pool.0));
+        let counted = lock(&tally);
+        buffers += counted.buffers.len();
+        spare += counted.buffers.difference(held).count();
+    }
+    (buffers, spare)
 }
 
 /// The buffer to keep of an appsink's `b`: a copy when `own_pooled` and
@@ -2876,6 +2894,72 @@ pub(super) mod tests {
         assert_eq!(counted.figures(), (0, 0));
 
         for pool in [unbounded, next, bounded] {
+            pool.set_active(false).unwrap();
+        }
+    }
+
+    /// The spare count of #2117: the buffers of the open pools that no held
+    /// picture is in.
+    #[test]
+    fn a_pool_buffer_with_no_stored_picture_is_spare() {
+        use std::collections::BTreeMap;
+        use std::io::Write as _;
+        gst::init().unwrap();
+        const SIZE: u32 = 4096;
+        const N: usize = 400;
+        const GONE: usize = 30;
+        // Device caps over system memory: the copy rule reads only the caps.
+        let caps = FrameMemory::Cuda.nv12();
+        let unbounded = || {
+            let pool = gst::BufferPool::new();
+            let mut config = pool.config();
+            config.set_params(Some(&caps), SIZE, 0, 0);
+            pool.set_config(config).unwrap();
+            pool.set_active(true).unwrap();
+            pool
+        };
+        let (own, other) = (unbounded(), unbounded());
+        let pools = [WorkerPool::default(), WorkerPool::default()];
+        let tally = PoolTally::default();
+        pools[0].open(&tally);
+        let mut stored: BTreeMap<usize, gst::Buffer> = (0..N)
+            .map(|i| {
+                let b = own.acquire_buffer(None).unwrap();
+                let kept = keep(b, Some(caps.as_ref()), true, Some(&tally)).unwrap();
+                (i, kept)
+            })
+            .collect();
+        let held = |stored: &BTreeMap<usize, gst::Buffer>| -> HashSet<usize> {
+            stored.values().map(|b| picture_address(b)).collect()
+        };
+        // Every buffer holds a picture.
+        assert_eq!(pool_and_spare(&pools, &held(&stored)), (N, 0));
+
+        // Some are let go: their buffers stay in the pool.
+        stored.retain(|i, _| *i >= GONE);
+        assert_eq!(pool_and_spare(&pools, &held(&stored)), (N, GONE));
+
+        // A stored picture from another pool takes nothing off.
+        stored.insert(N, other.acquire_buffer(None).unwrap());
+        assert_eq!(pool_and_spare(&pools, &held(&stored)), (N, GONE));
+
+        let started = Instant::now();
+        let figures = pool_and_spare(&pools, &held(&stored));
+        let took = started.elapsed();
+        assert_eq!(figures, (N, GONE));
+        writeln!(
+            std::io::stderr(),
+            "spare count of {} stored pictures over {N} pool buffers: {took:?}",
+            stored.len()
+        )
+        .unwrap();
+
+        // The decoder closes: its pool is gone.
+        pools[0].close();
+        assert_eq!(pool_and_spare(&pools, &held(&stored)), (0, 0));
+
+        drop(stored);
+        for pool in [own, other] {
             pool.set_active(false).unwrap();
         }
     }

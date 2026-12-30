@@ -10,7 +10,7 @@ use super::super::source_offsets;
 use super::switch::SourceControl;
 use super::{lock, TimeDomain, UNKNOWN};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use strom_types::replay::{ReplayJogGrid, ReplayReady};
 use strom_types::FlowId;
 
@@ -127,6 +127,21 @@ pub struct DecodeRecord {
 /// queued clip brought it.
 type Incoming = (SourceIdent, (i64, i64), bool);
 
+/// The pictures a player stores and its decoders' pool buffers (#2117).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureFigures {
+    /// Pictures stored.
+    pub pictures: u64,
+    /// Buffers in the decode workers' pools.
+    pub pool_buffers: u64,
+    /// Those of them that hold no picture of the player.
+    pub spare_buffers: u64,
+}
+
+/// Counts a player's [`PictureFigures`] when asked. It must hold no strong
+/// reference to a GStreamer object.
+pub type PictureCount = Box<dyn Fn() -> PictureFigures + Send + Sync>;
+
 /// State and telemetry of one player in the group.
 pub struct PlayerStats {
     pub block_id: String,
@@ -222,6 +237,9 @@ pub struct PlayerStats {
     /// The player, for a source switch; `None` for a player that cannot
     /// switch (an export, a test).
     control: Mutex<Option<Weak<dyn SourceControl>>>,
+    /// Set by the player; empty for stats no player counts for (a source
+    /// being switched to, a test).
+    picture_count: OnceLock<PictureCount>,
 }
 
 impl PlayerStats {
@@ -264,6 +282,7 @@ impl PlayerStats {
             pending_source: Mutex::new(None),
             incoming: Mutex::new(None),
             control: Mutex::new(None),
+            picture_count: OnceLock::new(),
             config,
             start_tai: AtomicI64::new(UNKNOWN),
             end_tai: AtomicI64::new(UNKNOWN),
@@ -306,6 +325,16 @@ impl PlayerStats {
             segment_ns: AtomicI64::new(UNKNOWN),
             index_view: Mutex::new(IndexView::default()),
         }
+    }
+
+    /// Who counts this player's pictures.
+    pub fn set_picture_count(&self, count: PictureCount) {
+        let _ = self.picture_count.set(count);
+    }
+
+    /// The player's pictures and pool buffers now.
+    pub fn picture_figures(&self) -> Option<PictureFigures> {
+        self.picture_count.get().map(|count| count())
     }
 
     /// The trim, ns: source time + offset = group time.
