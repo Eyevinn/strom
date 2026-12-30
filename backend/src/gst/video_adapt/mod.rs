@@ -30,7 +30,7 @@
 //! | [`Consumer::SystemMemory`] | raw video in system memory | none |
 //! | [`Consumer::SystemMemory`] | raw video in GL memory only | [`Adapter::GlDownload`] |
 //! | [`Consumer::SystemMemory`] | raw video in CUDA, D3D12 or D3D11 memory only | [`Adapter::CudaDownload`], [`Adapter::D3d12Download`] or [`Adapter::D3d11Download`] |
-//! | [`Consumer::SystemMemory`] | raw video in DMABuf only, which `glupload` takes | [`Adapter::GlUpload`], [`Adapter::GlDownload`], [`Adapter::SystemMemoryPin`] |
+//! | [`Consumer::SystemMemory`] | raw video in DMABuf only, which `glupload` takes | [`Adapter::GlUpload`], [`Adapter::GlTo2dNv12`] ([`Adapter::GlTo2d`] before GStreamer 1.24), [`Adapter::GlDownload`], [`Adapter::SystemMemoryPin`] |
 //! | [`Consumer::SystemMemory`] | raw video in any other memory | [`Refusal::UnsupportedMemory`] |
 //! | [`Consumer::SystemMemory`] | encoded video, audio, anything but raw video | [`Refusal::NotRawVideo`] |
 //! | [`Consumer::OtherPipeline`] | raw video in GL memory only | [`Adapter::GlDownload`], [`Adapter::SystemMemoryPin`] |
@@ -286,6 +286,10 @@ fn decide_with(
             if offers_only(producer, DMABUF_MEMORY_FEATURE) {
                 let uploaded = dmabuf_upload(producer, &available, templates)?;
                 let mut adapters = vec![Adapter::GlUpload];
+                // `glupload` can hand out external-oes textures, which
+                // `gldownload` cannot map: convert to 2D in between.
+                let (major, minor, _, _) = gst::version();
+                adapters.extend(require(dmabuf_gl_conversion(major, minor), &available)?);
                 adapters.extend(pinned_download(
                     Adapter::GlDownload,
                     &uploaded,
@@ -308,6 +312,18 @@ fn decide_with(
             pinned_download(Adapter::GlDownload, producer, available, templates)
         }
         Consumer::OtherPipeline => Ok(Vec::new()),
+    }
+}
+
+/// The GL conversion between `glupload` and `gldownload` for DMABuf, on
+/// GStreamer `major.minor`. It makes NV12 where GL converts RGB to YUV with
+/// the right matrix, so no RGBA crosses the bus; before that it keeps the
+/// format.
+fn dmabuf_gl_conversion(major: u32, minor: u32) -> Adapter {
+    if gl_rgb_to_yuv_is_correct(major, minor) {
+        Adapter::GlTo2dNv12
+    } else {
+        Adapter::GlTo2d
     }
 }
 

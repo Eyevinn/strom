@@ -198,6 +198,24 @@ workaround can go once we move past that version.
   flow's GL inputs; not yet confirmed on the L4. The way out (`glcolorconvert ! cudaupload`) is
   unchanged: the failing runs did not get that far.
 
+### `glupload` hands out external-oes textures for tiled DMABuf, which `gldownload` cannot map
+- **Seen on:** GStreamer 1.28.2, Intel VA (Arc Pro B60, iHD 1.24.0, Mesa 26.2.4), Linux `xe`.
+- **Symptom:** measured on hardware: `vah264dec ! video/x-raw(memory:DMABuf),format=DMA_DRM`
+  (`drm-format=NV12:0x0100000000000009`) into `glupload ! gldownload` gives
+  `format=RGBA, texture-target=external-oes`, and every frame fails with "Cannot map External OES
+  textures"; a `videoconvert` behind it warns "invalid video buffer received" and the picture is
+  solid green. Chains with `glcolorconvert` after `glupload` showed
+  the source picture on the same host.
+- **Repro:** `gst-launch-1.0 filesrc location=in.h264 ! h264parse ! vah264dec ! 'video/x-raw(memory:DMABuf),format=DMA_DRM' ! glupload ! gldownload ! videoconvert ! fakesink`.
+  Untested as written; measured inside a Strom flow.
+- **Hint:** a guess: `glupload` imports this modifier only as an external-only EGLImage, and
+  `gldownload` passes the texture on without a conversion, so nothing can read it back.
+- **Tests:** `dmabuf_is_converted_to_2d_before_its_download` (the chain only; CI has no real
+  DMABuf).
+- **Upstream:** not searched, not reported.
+- **Found in:** [#2036](https://github.com/Eyevinn/strom/issues/2036),
+  [#2095](https://github.com/Eyevinn/strom/pull/2095).
+
 ### `gldownload` of RGBA is slow on Mesa's Intel driver
 - **Seen on:** GStreamer 1.28.2, Mesa 26.2.4, Intel Arc Pro B60 (Battlemage) SR-IOV virtual
   function, `xe` kernel driver, Ubuntu 26.04. Measured by the reporter of #1718; other GPUs not

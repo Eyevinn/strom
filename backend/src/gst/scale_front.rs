@@ -271,8 +271,10 @@ fn on_input_query(front: &Front, pad: &gst::Pad, query: &mut gst::QueryRef) -> g
 /// 320x240 in the first format it lists, `A444_16LE`, which `videoscale`
 /// then pillarboxes into a 16:9 output (#1156, #1157).
 ///
-/// DMABuf comes last, when `glupload` takes it: a producer that could link
-/// without it keeps what it picked.
+/// DMABuf comes last, when `glupload` takes it. Coming last does not keep a
+/// producer off it: `vah264dec` picks DMABuf whenever it is offered (measured
+/// on Intel VA), and its frames are then uploaded and scaled on the GPU.
+/// Maintainers accepted that on 2026-12-30 (#2036).
 fn takes(output_takes: &gst::CapsRef, available: impl Fn(&str) -> bool) -> gst::Caps {
     let mut direct = gst::Caps::new_empty();
     let mut downloaded = gst::Caps::new_empty();

@@ -786,6 +786,39 @@ mod tests {
         assert!(!answer.can_intersect(&dmabuf), "{answer}");
     }
 
+    /// DMABuf the sink does not take is converted to 2D textures on the GPU
+    /// before its download (#2036).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_is_converted_to_2d_before_its_download() {
+        use std::io::Write;
+        let dmabuf = caps(
+            "video/x-raw(memory:DMABuf), format=DMA_DRM, \
+             drm-format=NV12:0x0100000000000009, width=320, height=240",
+        );
+        let (major, minor, _, _) = gst::version();
+        if !Adapter::GlUpload.sink_takes(&dmabuf)
+            || !video_adapt::factory_available(video_adapt::GL_DOWNLOAD_FACTORY)
+            || !video_adapt::gl_rgb_to_yuv_is_correct(major, minor)
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIP: no glupload with DMA_DRM, nothing is checked"
+            );
+            return;
+        }
+        let plan = plan(&dmabuf, None, || false, all).expect("plan");
+        assert_eq!(
+            plan.memory,
+            [
+                Adapter::GlUpload,
+                Adapter::GlTo2dNv12,
+                Adapter::GlDownload,
+                Adapter::SystemMemoryPin
+            ]
+        );
+    }
+
     /// 8-bit 4:2:0: NV12 is what the hardware encoders take, I420 what the VP9
     /// and AV1 software encoders take.
     #[test]
@@ -1105,6 +1138,7 @@ mod tests {
     fn a_chain_that_is_already_pinned_gets_no_second_pin() {
         let _ = gst::init();
         if !video_adapt::factory_available("glupload")
+            || !video_adapt::factory_available("glcolorconvert")
             || !video_adapt::factory_available("gldownload")
         {
             return;
@@ -1113,6 +1147,7 @@ mod tests {
             &Plan {
                 memory: vec![
                     Adapter::GlUpload,
+                    Adapter::GlTo2dNv12,
                     Adapter::GlDownload,
                     Adapter::SystemMemoryPin,
                 ],
@@ -1123,7 +1158,13 @@ mod tests {
         .expect("adapters");
         assert_eq!(
             factories(&adapters),
-            ["glupload", "gldownload", "capsfilter"]
+            [
+                "glupload",
+                "glcolorconvert",
+                "capsfilter",
+                "gldownload",
+                "capsfilter"
+            ]
         );
     }
 
