@@ -865,7 +865,7 @@ pub(super) fn pool_and_spare(pools: &[WorkerPool], held: &HashSet<usize>) -> (us
         let tally = Arc::clone(&lock(&pool.0));
         let counted = lock(&tally);
         buffers += counted.buffers.len();
-        spare += counted.buffers.difference(held).count();
+        spare = buffers.saturating_sub(held.len());
     }
     (buffers, spare)
 }
