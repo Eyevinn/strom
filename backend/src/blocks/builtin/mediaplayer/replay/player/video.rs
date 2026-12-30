@@ -692,7 +692,7 @@ fn out_point_tai(clip: &Clip) -> Option<i64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::blocks::builtin::mediaplayer::replay::decode::PipelineThreads;
     use crate::blocks::builtin::mediaplayer::replay::source::{self, SourceSpec};
@@ -701,8 +701,9 @@ mod tests {
 
     const BASE: i64 = 1_800_000_000_000_000_000;
 
-    /// Two 1 s segments of 100 fps H.264 with B-frames in `root/fast`.
-    fn write_fast_source(root: &std::path::Path) {
+    /// `count` 1 s segments of 100 fps H.264 with B-frames in `root/fast`,
+    /// from [`BASE`].
+    pub(in super::super) fn write_fast_source(root: &std::path::Path, count: i64) {
         let p = gst::parse::launch(
             "videotestsrc num-buffers=100 ! video/x-raw,width=320,height=240,framerate=100/1 ! \
              x264enc bframes=2 key-int-max=100 ! h264parse ! mpegtsmux ! \
@@ -725,7 +726,7 @@ mod tests {
         let dir = root.join("fast");
         std::fs::create_dir_all(&dir).unwrap();
         let mut segments = Vec::new();
-        for i in 0..2i64 {
+        for i in 0..count {
             let name = format!("seg_{}.ts", i);
             std::fs::write(dir.join(&name), &ts).unwrap();
             segments.push(serde_json::json!({
@@ -751,7 +752,7 @@ mod tests {
     fn a_transition_keeps_the_pictures_the_output_shows() {
         gst::init().unwrap();
         let root = tempfile::tempdir().unwrap();
-        write_fast_source(root.path());
+        write_fast_source(root.path(), 2);
         let index = source::open(
             &SourceSpec::Local(root.path().join("fast")),
             AuthMethod::None,
@@ -844,7 +845,7 @@ mod tests {
     fn a_transition_read_waits_for_room_in_the_budget() {
         gst::init().unwrap();
         let root = tempfile::tempdir().unwrap();
-        write_fast_source(root.path());
+        write_fast_source(root.path(), 2);
         let index = source::open(
             &SourceSpec::Local(root.path().join("fast")),
             AuthMethod::None,
