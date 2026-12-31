@@ -120,9 +120,9 @@ const NV12_TAIL: &str = "! video/x-raw,format=NV12 ";
 
 /// The unpinned tail: a real VideoToolbox encoder, left to state its own
 /// format preference. Strom's Video Encoder block builds exactly this when no
-/// format has been pinned upstream, and neither converter picks NV12 from the
-/// menu it offers — both expand to a 16-bit intermediate. This experiment
-/// exists to show the change does not make that path worse.
+/// format has been pinned upstream. From RGBA neither converter picks NV12 from
+/// the menu it offers: `videoconvert` expands to 16-bit AYUV64, and the vImage
+/// element converts to 8-bit UYVY.
 const VTENC_TAIL: &str = "! vtenc_h264_hw ! h264parse ";
 
 /// Shared setup: initialise GStreamer, register the element, and resolve the
@@ -192,8 +192,8 @@ fn ab_stock() {
     );
 }
 
-/// The unpinned encoder path, where neither converter reaches vImage. Guards
-/// against the change regressing what it cannot speed up.
+/// The unpinned encoder path. The two arms hand the encoder different formats
+/// (see [`VTENC_TAIL`]), so this times the converter and encoder together.
 #[test]
 #[ignore = "measurement harness, not a test; see the module docs to run it"]
 fn ab_vtenc() {
