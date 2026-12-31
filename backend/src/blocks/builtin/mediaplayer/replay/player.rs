@@ -519,6 +519,12 @@ impl ReplayPlayer {
         player
     }
 
+    /// Let the player's CUDA decoders share a context with those of the other
+    /// players of `flow` (#2116). Before `start`.
+    pub(super) fn share_cuda_contexts(&self, flow: strom_types::FlowId) {
+        self.holding.cuda_contexts.share_in(flow);
+    }
+
     /// Count a lane for the log (see [`holding`]).
     fn note_lane(&self, lane: &Arc<Lane>) {
         self.holding.note_lane(lane);
