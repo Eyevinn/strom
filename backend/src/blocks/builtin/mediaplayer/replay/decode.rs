@@ -611,6 +611,16 @@ impl SegmentDecoder {
         self.session.is_some()
     }
 
+    /// Give up the open decoder, for the caller to drop. The next decode makes
+    /// a new one.
+    pub fn take_session(&mut self) -> Option<DecoderSession> {
+        let session = self.session.take();
+        if session.is_some() {
+            self.pool.close();
+        }
+        session
+    }
+
     /// Decode one segment held in memory. Fails on a pipeline error, or when
     /// the stream has not ended within `timeout`.
     pub fn decode(
