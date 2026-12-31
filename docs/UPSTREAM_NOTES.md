@@ -1070,7 +1070,7 @@ workaround can go once we move past that version.
   [#1356](https://github.com/Eyevinn/strom/issues/1356).
 
 ### `whepsrc`: SIGSEGV on the last unref of a connected element after NULL
-- **Seen on:** gst-plugin-webrtc 0.15.4, GStreamer 1.28.2 (Linux CI image). Seen once, on a
+- **Seen on:** gst-plugin-webrtchttp 0.15.4, GStreamer 1.28.2 (Linux CI image). Seen once, on a
   `main` push run
   ([job](https://github.com/Eyevinn/strom/actions/runs/52913114419/job/163815296093)). Other
   platforms and 1.22 not checked.

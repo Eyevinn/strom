@@ -54,12 +54,17 @@ pub(crate) fn assert_versions_and_native_frames(stderr: &str) {
     let versions = format!("Runtime versions: GStreamer {major}.{minor}.{micro}, GLib 2.");
     assert!(stderr.contains(&versions), "no `{versions}` in:\n{stderr}");
 
-    // glibc: `object(+0x1a2b)[0x7f...]`, or `object(symbol+0x1a)[0x7f...]`.
+    // glibc: `object(+0x1a2b) [0x7f...]`, or `object(symbol+0x1a) [0x7f...]`,
+    // with or without the space before `[`.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     assert!(
-        stderr
-            .lines()
-            .any(|line| line.contains("+0x") && line.contains(")[0x")),
+        stderr.lines().any(|line| {
+            line.split_once('(').is_some_and(|(object, frame)| {
+                !object.is_empty()
+                    && frame.contains("+0x")
+                    && (frame.contains(")[0x") || frame.contains(") [0x"))
+            })
+        }),
         "no native frame with an object and an offset in:\n{stderr}"
     );
     // macOS: `0   object   0x000000010... symbol + 123`.
