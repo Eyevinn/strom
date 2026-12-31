@@ -2,9 +2,33 @@ use super::PipelineManager;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
+use std::sync::RwLock;
 use strom_types::flow::ThreadPriorityStatus;
 use strom_types::{FlowId, PipelineState};
 use tracing::info;
+
+pub(super) fn pipeline_state_of(state: gst::State) -> PipelineState {
+    match state {
+        gst::State::Null => PipelineState::Null,
+        gst::State::Ready => PipelineState::Ready,
+        gst::State::Paused => PipelineState::Paused,
+        gst::State::Playing => PipelineState::Playing,
+        _ => PipelineState::Null,
+    }
+}
+
+/// Set the cached state to the state the pipeline is in now.
+///
+/// Every writer of the cache that follows a running pipeline goes through here.
+/// A `state-changed` message is dispatched after the fact, by the main loop, and
+/// may be handled after `start()` returned: writing the state it names would
+/// take the cache back to READY while the pipeline is PLAYING (#2141). The
+/// pipeline is read under the write lock, so that a slower writer cannot put an
+/// older reading over a newer one.
+pub(super) fn refresh_cached_state(cached: &RwLock<PipelineState>, pipeline: &gst::Pipeline) {
+    let mut cached = cached.write().unwrap();
+    *cached = pipeline_state_of(pipeline.current_state());
+}
 
 impl PipelineManager {
     /// Get the current cached state of the pipeline.

@@ -107,6 +107,7 @@ pub mod mpegtssrt_output_pid_order_test;
 pub mod mpegtssrt_streamheader_test;
 pub mod openapi_test;
 pub mod output_refusal_test;
+pub mod pipeline_cached_state_test;
 pub mod pipeline_lifecycle_test;
 pub mod pipeline_start_failure_test;
 pub mod pipeline_thread_reset_test;
