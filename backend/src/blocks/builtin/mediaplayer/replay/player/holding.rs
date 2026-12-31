@@ -1,10 +1,11 @@
-//! What a player holds, said in one log line when it goes idle and when its
-//! output stops (#1939): decoded pictures per live lane, pictures held for
+//! What a player holds, said in one log line when it goes idle, when it has
+//! freed its window after playback ended (see `ended`) and when its output
+//! stops (#1939): decoded pictures per live lane, pictures held for
 //! transitions, batches waiting on the release thread, GL pipelines, open
 //! decoders, what their pools gave the frame store uncopied, and the CUDA
 //! contexts the decoders made (#2116). Idle is no video transition and no
-//! request for one held: a clip may still be playing, and the decoded window
-//! is kept.
+//! request for one held: a clip may still be playing, cued or paused, and the
+//! decoded window is kept.
 //!
 //! The stored pictures, the pool buffers and the spare ones are also read on
 //! demand, for the group's diagnostics (#2117, [`Stored::figures`]).
@@ -20,7 +21,7 @@ use std::sync::atomic::AtomicUsize;
 
 /// How long a player is idle before the line, so that what a transition
 /// leaves has been freed.
-const SETTLE: Duration = Duration::from_secs(1);
+pub(super) const SETTLE: Duration = Duration::from_secs(1);
 
 /// Where a player's pictures are, and its decoders' pools. It can be read
 /// apart from the player, and keeps no picture and no GStreamer object alive.

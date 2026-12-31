@@ -1,6 +1,7 @@
 //! What a playing player is done with after a video transition (its pictures,
-//! a replaced GL blender or fitter) or a clip change (the old lane's decoded
-//! pictures) is freed on a thread of its own. Freeing them on the output tick
+//! a replaced GL blender or fitter), a clip change (the old lane's decoded
+//! pictures) or the end of playback (its window and its workers' decoders, see
+//! `ended`) is freed on a thread of its own. Freeing them on the output tick
 //! is what a late tick at the end of a transition pointed to: hundreds of
 //! pictures in device memory go at once (#1865).
 //!
@@ -170,7 +171,7 @@ impl Releaser {
                     let took = started.elapsed();
                     if took >= SLOW {
                         info!(
-                            "Replay {}: freeing after a transition took {} ms",
+                            "Replay {}: freeing pictures or decoders took {} ms",
                             id,
                             took.as_millis()
                         );

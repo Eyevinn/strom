@@ -1,11 +1,14 @@
 //! What a running player holds once nothing plays, round after round of
-//! different clips and two picture sizes with 1000 ms mixes (#1939). The
-//! frames are in system memory: CI has no GPU, so the GL blender and fitter
-//! are never made here, and no GL or CUDA release is shown.
+//! different clips and two picture sizes with 1000 ms mixes, and what it
+//! frees once playback has ended (#1939). The frames are in system memory: CI
+//! has no GPU, so the GL blender and fitter are never made here, and no GL or
+//! CUDA release is shown.
 
 use super::live_load::{log_players, take_held_lines};
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::player::lane_watch;
+use crate::blocks::builtin::mediaplayer::replay::source_offsets;
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,17 +18,19 @@ const FRAME: u64 = 40 * MS;
 /// The block's id: the log and the lane watch find the player by it.
 const BLOCK: &str = "held_rounds";
 const ROUNDS: usize = 3;
-/// A round: each clip's source and in point (ms), each [`CLIP_MS`] long.
-/// "big" is 640x480, the rest 320x240.
+/// A round: each clip's source and in point (ms), each [`CLIP_MS`] long but
+/// the last. "big" is 640x480, the rest 320x240.
 const CLIPS: [(&str, u64); 6] = [
     ("a", 1000),
     ("b", 1000),
     ("c", 500),
     ("big", 1000),
     ("d", 1500),
-    ("a", 2000),
+    ("a", 500),
 ];
 const CLIP_MS: u64 = 1500;
+/// The last clip is longer, so that the idle line is said before it ends.
+const LAST_CLIP_MS: u64 = 3000;
 /// The default decoded budget of a player.
 const BUDGET: u64 = 768 << 20;
 /// The decode workers of a player.
@@ -69,14 +74,20 @@ fn held_lines() -> Vec<String> {
 }
 
 /// Cue the first clip, queue the rest with a mix each, and play them out.
-/// Then the line the player logs once it is idle.
+/// Then the line the player logged once it was idle, while the last clip still
+/// played: once it has ended the window is freed.
 fn play_round(tl: &timeline::ReplayTimeline, sink: &gst_app::AppSink) -> String {
     let cmd = |v: serde_json::Value| {
         tl.apply(timeline::parse_command(v).unwrap()).unwrap();
     };
     for (n, (source, from)) in CLIPS.iter().enumerate() {
+        let length = if n + 1 == CLIPS.len() {
+            LAST_CLIP_MS
+        } else {
+            CLIP_MS
+        };
         let mut clip = serde_json::json!({"cmd": "cue", "source": source,
-            "in": {"t": at(*from)}, "out": {"t": at(from + CLIP_MS)}});
+            "in": {"t": at(*from)}, "out": {"t": at(from + length)}});
         if n > 0 {
             clip["cmd"] = "cue_next".into();
             clip["video_transition"] = serde_json::json!({"type": "mix", "duration_ms": 1000});
@@ -92,9 +103,8 @@ fn play_round(tl: &timeline::ReplayTimeline, sink: &gst_app::AppSink) -> String 
         .command;
     tl.apply_at(play, play_rt).unwrap();
     // The picture that stays: the last clip is left on the instant before its
-    // out point, and pictures are every FRAME from BASE. CLIP_MS is not a
-    // whole number of them.
-    let out = (CLIPS[CLIPS.len() - 1].1 + CLIP_MS) * MS;
+    // out point, and pictures are every FRAME from BASE.
+    let out = (CLIPS[CLIPS.len() - 1].1 + LAST_CLIP_MS) * MS;
     let last = BASE + (out - 1) / FRAME * FRAME;
     let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
     let started = Instant::now();
@@ -127,8 +137,9 @@ fn play_round(tl: &timeline::ReplayTimeline, sink: &gst_app::AppSink) -> String 
     assert!(planned > 0, "no transition was made:\n{}", lines.join("\n"));
     lines
         .iter()
-        .rev()
-        .find(|l| l.contains("held (idle)"))
+        .take_while(|l| !l.contains("held (ended)"))
+        .filter(|l| l.contains("held (idle)"))
+        .last()
         .unwrap_or_else(|| panic!("no idle line:\n{}", lines.join("\n")))
         .clone()
 }
@@ -268,7 +279,7 @@ fn what_a_player_holds_does_not_grow_from_round_to_round() {
         assert!(line.contains(" per_lane=[current "), "{line}");
         assert!(line.contains(" gl_list=["), "{line}");
         let held = (field(&line, "pictures"), field(&line, "picture_bytes"));
-        assert!(held.0 > 0 && held.1 > 0 && held.1 <= BUDGET, "{line}");
+        assert!(held.0 > 1 && held.1 > 0 && held.1 <= BUDGET, "{line}");
         match first {
             None => first = Some(held),
             Some((pictures, bytes)) => {
@@ -301,4 +312,283 @@ fn what_a_player_holds_does_not_grow_from_round_to_round() {
         std::thread::sleep(Duration::from_millis(20));
     }
     disconnect();
+}
+
+/// The clip of the tests of the end: source "a", in and out (ms). Its last
+/// picture is the one at [`LAST_MS`].
+const IN_MS: u64 = 600;
+const OUT_MS: u64 = 2600;
+const LAST_MS: u64 = 2560;
+
+fn send(tl: &timeline::ReplayTimeline, command: serde_json::Value) {
+    tl.apply(timeline::parse_command(command).unwrap()).unwrap();
+}
+
+fn cue_the_clip(tl: &timeline::ReplayTimeline) {
+    send(
+        tl,
+        serde_json::json!({"cmd": "cue", "source": "a",
+            "in": {"t": at(IN_MS)}, "out": {"t": at(OUT_MS)}}),
+    );
+}
+
+/// The source time of the next picture, ms from [`BASE`].
+fn pull_ms(sink: &gst_app::AppSink) -> u64 {
+    let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
+    let s = sink
+        .try_pull_sample(gst::ClockTime::from_seconds(10))
+        .expect("no picture");
+    let tai = s
+        .buffer()
+        .unwrap()
+        .iter_meta::<gst::ReferenceTimestampMeta>()
+        .find(|m| m.reference().can_intersect(&tai_caps))
+        .map(|m| m.timestamp().nseconds())
+        .unwrap();
+    (tai - BASE) / MS
+}
+
+/// Read pictures until `done` says so.
+fn pull_until(sink: &gst_app::AppSink, what: &str, mut done: impl FnMut(u64) -> bool) {
+    let started = Instant::now();
+    loop {
+        let ms = pull_ms(sink);
+        if done(ms) {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{what}: last picture at {ms} ms"
+        );
+    }
+}
+
+/// The first picture that is not the clip's last one, and how long it took.
+fn next_picture(sink: &gst_app::AppSink) -> (u64, Duration) {
+    let asked = Instant::now();
+    loop {
+        let ms = pull_ms(sink);
+        if ms != LAST_MS {
+            return (ms, asked.elapsed());
+        }
+        assert!(
+            asked.elapsed() < Duration::from_secs(10),
+            "no picture but the clip's last"
+        );
+    }
+}
+
+/// Wait for the clip to stop on its last picture and for the line after the
+/// frees. Every picture meanwhile is that one.
+fn wait_freed(sink: &gst_app::AppSink) -> String {
+    wait_freed_on(sink, LAST_MS)
+}
+
+/// Wait for the picture at `shown` and for the line after the frees. Every
+/// picture from then on is that one.
+fn wait_freed_on(sink: &gst_app::AppSink, shown: u64) -> String {
+    let what = format!("no picture at {shown} ms");
+    pull_until(sink, &what, |ms| ms == shown);
+    let started = Instant::now();
+    loop {
+        assert_eq!(pull_ms(sink), shown, "the picture left the screen");
+        let line = held_lines()
+            .into_iter()
+            .find(|l| l.contains("held (ended)"));
+        if let Some(line) = line {
+            return line;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "no held (ended) line: the window was not freed"
+        );
+    }
+}
+
+fn stored_pictures(tl: &timeline::ReplayTimeline) -> u64 {
+    tl.diagnostics().angles[0].pictures.expect("no figures")
+}
+
+/// Once a clip has stopped at its out with nothing queued, the player keeps
+/// the picture shown and nothing else: no window, no decoder, no refill. A
+/// play or a seek then decodes again and shows the right pictures.
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn an_ended_player_frees_its_window_and_decodes_again() {
+    gst::init().unwrap();
+    log_players();
+    let root = sources();
+    let (pipeline, sink, tl, disconnect) = start(BLOCK, root.path());
+    held_lines();
+    cue_the_clip(&tl);
+    send(&tl, serde_json::json!({"cmd": "play"}));
+    let line = wait_freed(&sink);
+    assert!(field(&line, "pictures") <= 1, "{line}");
+    assert_eq!(field(&line, "worker_decoders"), 0, "{line}");
+    assert_eq!(field(&line, "pool_buffers"), 0, "{line}");
+    assert_eq!(field(&line, "release_waiting"), 0, "{line}");
+    assert_eq!(field(&line, "transition_bytes"), 0, "{line}");
+
+    // Not filled again, and the picture stays.
+    let freed = Instant::now();
+    while freed.elapsed() < Duration::from_secs(3) {
+        assert_eq!(pull_ms(&sink), LAST_MS);
+    }
+    assert!(stored_pictures(&tl) <= 1, "the window was filled again");
+
+    // A play starts from the in point. Slow, so that its picture is still the
+    // one to show when the decode is done.
+    send(&tl, serde_json::json!({"cmd": "play", "speed": 0.01}));
+    let (ms, took) = next_picture(&sink);
+    assert_eq!(ms, IN_MS, "play after the end");
+    let line = format!("idle_holds: play after the end: first picture after {took:?}");
+    writeln!(std::io::stderr(), "{line}").unwrap();
+
+    // It plays on to the end, also through the segment of the picture that was
+    // kept, and frees again.
+    send(&tl, serde_json::json!({"cmd": "play"}));
+    let mut in_kept_segment = 0;
+    pull_until(&sink, "the clip did not play again", |ms| {
+        in_kept_segment += u32::from((2000..2500).contains(&ms));
+        ms == LAST_MS
+    });
+    assert!(
+        in_kept_segment > 0,
+        "the segment of the kept picture was not decoded again"
+    );
+    held_lines();
+    let line = wait_freed(&sink);
+    assert!(field(&line, "pictures") <= 1, "{line}");
+
+    // A seek into the freed range shows the frame sought.
+    send(
+        &tl,
+        serde_json::json!({"cmd": "seek", "to": {"t": at(1000)}}),
+    );
+    let (ms, took) = next_picture(&sink);
+    assert_eq!(ms, 1000, "seek after the end");
+    let line = format!("idle_holds: seek after the end: first picture after {took:?}");
+    writeln!(std::io::stderr(), "{line}").unwrap();
+
+    pipeline.set_state(gst::State::Null).unwrap();
+    disconnect();
+}
+
+/// A trim of the source's time while the player has ended moves the cursor to
+/// another picture of the segment whose picture was kept: it is decoded again
+/// and that picture goes out, and the window is freed again.
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn a_trim_while_ended_shows_the_trimmed_picture() {
+    gst::init().unwrap();
+    log_players();
+    let root = sources();
+    let (pipeline, sink, tl, disconnect) = start(BLOCK, root.path());
+    let flow_id = timeline::running(None)
+        .into_iter()
+        .find(|(_, _, t)| Arc::ptr_eq(t, &tl))
+        .expect("the player's timeline does not run")
+        .0;
+    held_lines();
+    cue_the_clip(&tl);
+    send(&tl, serde_json::json!({"cmd": "play"}));
+    wait_freed(&sink);
+
+    // The source's media later on the group's axis: the cursor shows an
+    // earlier picture than the one kept. Then sooner: a later one.
+    for (offset_ms, shown) in [(200, LAST_MS - 200), (-200, LAST_MS + 200)] {
+        held_lines();
+        source_offsets::set_flow(flow_id, &[("a".to_string(), offset_ms)].into());
+        let line = wait_freed_on(&sink, shown);
+        assert!(tl.ended(), "offset {offset_ms} ms");
+        assert!(field(&line, "pictures") <= 1, "{line}");
+    }
+
+    pipeline.set_state(gst::State::Null).unwrap();
+    source_offsets::remove_flow(flow_id);
+    disconnect();
+}
+
+/// Run `act` on a fresh player, wait past the settle time, and check that it
+/// still has its window and its decoders.
+fn keeps_its_window(
+    case: &str,
+    root: &std::path::Path,
+    act: impl FnOnce(&timeline::ReplayTimeline, &gst_app::AppSink),
+) {
+    let (pipeline, sink, tl, disconnect) = start(BLOCK, root);
+    held_lines();
+    act(&tl, &sink);
+    // The settle time of 1 s, and 2 s more.
+    let waited = Instant::now();
+    while waited.elapsed() < Duration::from_secs(3) {
+        pull_ms(&sink);
+    }
+    assert!(!tl.ended(), "{case}");
+    assert!(stored_pictures(&tl) > 1, "{case}: the window is gone");
+    pipeline.set_state(gst::State::Null).unwrap();
+    let mut lines = Vec::new();
+    let started = Instant::now();
+    let line = loop {
+        lines.extend(held_lines());
+        if let Some(l) = lines.iter().find(|l| l.contains("held (at output stop)")) {
+            break l.clone();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{case}: no line at output stop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        !lines.iter().any(|l| l.contains("held (ended)")),
+        "{case}: {}",
+        lines.join("\n")
+    );
+    assert!(field(&line, "pictures") > 1, "{case}: {line}");
+    assert!(field(&line, "worker_decoders") > 0, "{case}: {line}");
+    disconnect();
+}
+
+/// A cued or paused player, and one sent to the end, has not ended: its window
+/// and decoders stay.
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn a_cued_or_paused_player_keeps_its_window() {
+    gst::init().unwrap();
+    log_players();
+    let root = sources();
+    let play = serde_json::json!({"cmd": "play"});
+    let play_to_the_middle = |tl: &timeline::ReplayTimeline, sink: &gst_app::AppSink| {
+        cue_the_clip(tl);
+        send(tl, play.clone());
+        pull_until(sink, "the clip did not play", |ms| {
+            (1200..LAST_MS).contains(&ms)
+        });
+    };
+    keeps_its_window("cued on its in point", root.path(), |tl, _| {
+        cue_the_clip(tl);
+    });
+    keeps_its_window("paused mid-way", root.path(), |tl, sink| {
+        play_to_the_middle(tl, sink);
+        send(tl, serde_json::json!({"cmd": "pause"}));
+    });
+    keeps_its_window("paused on the last frame", root.path(), |tl, sink| {
+        cue_the_clip(tl);
+        let command = |v: serde_json::Value| timeline::parse_command(v).unwrap().command;
+        let play_rt = timeline::tick_rt(tl.now_rt() / FRAME as i64 + 15, 25, 1);
+        tl.apply_at(command(play.clone()), play_rt).unwrap();
+        pull_until(sink, "the clip did not play", |ms| {
+            (1200..LAST_MS).contains(&ms)
+        });
+        // Given ahead of time, for the running time of the last frame.
+        let last_rt = play_rt + ((LAST_MS - IN_MS) * MS) as i64;
+        tl.apply_at(command(serde_json::json!({"cmd": "pause"})), last_rt)
+            .unwrap();
+        pull_until(sink, "no last frame", |ms| ms == LAST_MS);
+    });
+    keeps_its_window("sent to the end", root.path(), |tl, sink| {
+        play_to_the_middle(tl, sink);
+        send(tl, serde_json::json!({"cmd": "end"}));
+    });
 }
