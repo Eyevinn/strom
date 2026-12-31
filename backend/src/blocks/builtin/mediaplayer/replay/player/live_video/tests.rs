@@ -1265,3 +1265,219 @@ fn a_late_read_says_when_each_step_ended() {
     }
     assert!(!text.contains("incoming"), "a step not reached: {text}");
 }
+
+/// A [`Group`] with a cue of `secs` and a 1000 ms mix into a queued clip
+/// "clip-b", playing from tick 10. At 25 fps and 2 s the boundary is at tick
+/// 60 and the mix takes its frames -12 to 12.
+fn mix_group(secs: i64) -> Group {
+    let group = Group::new(25);
+    group.cue(json!({"out": {"t": (BASE + secs * S).to_string()}}));
+    group.cue_next(
+        10 * S,
+        2 * S,
+        json!({"client_ref": "clip-b",
+            "video_transition": {"type": "mix", "duration_ms": 1000}}),
+    );
+    group.cmd(10, json!({"cmd": "play"}));
+    group
+}
+
+/// Tick `k` as the player takes it, changed by `change`, with the pictures
+/// asked for already there.
+fn take(video: &mut LiveVideo, group: &Group, k: i64, change: impl FnOnce(&mut VideoTick)) {
+    let mut t = group.video_tick(k);
+    change(&mut t);
+    video.plan_ahead(
+        &t,
+        &group.camera,
+        &AtomicUsize::new(0),
+        || Some("cam".into()),
+        |_, request| answer(request),
+    );
+    video.shaper_tick(&t, &group.camera);
+}
+
+/// The lines of `text` that have `what`.
+fn lines_with<'a>(text: &'a str, what: &str) -> Vec<&'a str> {
+    text.lines().filter(|l| l.contains(what)).collect()
+}
+
+/// Why a tick ends a mix, and the change to the tick that does it.
+type Case = (&'static str, fn(&mut VideoTick));
+
+/// A mix that has begun and ends because a source switch waits, or because
+/// the incoming clip has no picture at the crossing, is a warning that names
+/// the clip, and is counted (#2107).
+#[test]
+fn a_mix_cut_part_way_by_late_pictures_warns_and_is_counted() {
+    let cases: [Case; 2] = [
+        ("a source switch was waiting", |t| t.switching = true),
+        ("the incoming clip had no picture", |t| {
+            t.has_picture = false
+        }),
+    ];
+    for (reason, change) in cases {
+        let group = mix_group(2);
+        let mut video = LiveVideo::default();
+        let (logs, _guard) = crate::redact::test_logs::capture();
+        for k in 10..60 {
+            take(&mut video, &group, k, |_| {});
+        }
+        assert_eq!(transitions_given_up(&group), 0);
+        for k in 60..=62 {
+            take(&mut video, &group, k, change);
+        }
+        let text = logs.text();
+        let lines = lines_with(&text, "ended early");
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(lines[0].contains(" WARN "), "not a warning: {}", lines[0]);
+        let want = format!(
+            "transition into queued clip 1 (client_ref \"clip-b\") ended early, {reason}: \
+             drawn on 12 of 25 planned ticks, ended at frame -1"
+        );
+        assert!(lines[0].contains(&want), "no `{want}`: {}", lines[0]);
+        assert_eq!(transitions_given_up(&group), 1);
+    }
+}
+
+/// A mix the operator ends is said at info level and not counted (#2107).
+#[test]
+fn a_mix_the_operator_ends_says_why_and_is_not_counted() {
+    let cases: [Case; 5] = [
+        ("a seek", |t| t.tai -= S),
+        ("another clip or cue", |t| t.seq = 9),
+        ("the speed changed", |t| t.speed = 0.5),
+        ("the queued clip was removed or changed", |t| {
+            t.line.next = None
+        }),
+        ("the out moved", |t| {
+            t.line.region = Some(region(BASE + S / 2, None, None))
+        }),
+    ];
+    for (reason, change) in cases {
+        let group = mix_group(2);
+        let mut video = LiveVideo::default();
+        let (logs, _guard) = crate::redact::test_logs::capture();
+        for k in 10..59 {
+            take(&mut video, &group, k, |_| {});
+        }
+        take(&mut video, &group, 59, change);
+        let text = logs.text();
+        let lines = lines_with(&text, "ended early");
+        assert_eq!(lines.len(), 1, "{reason}: {text}");
+        assert!(lines[0].contains(" INFO "), "not info: {}", lines[0]);
+        let want = format!("(client_ref \"clip-b\") ended early, {reason}: drawn on ");
+        assert!(lines[0].contains(&want), "no `{want}`: {}", lines[0]);
+        assert_eq!(transitions_given_up(&group), 0, "{reason}");
+    }
+}
+
+/// The line at the end of a transition says how many of its planned ticks
+/// were drawn, and how many of those without the other picture (#2107).
+#[test]
+fn the_end_of_a_transition_says_its_planned_and_drawn_ticks() {
+    // (The tick a switch waits from, whether the incoming pictures are lost,
+    // what the line says.)
+    for (cut_at, lost, want) in [
+        (None, false, "25 of 25 planned ticks, 0 without"),
+        (Some(60), false, "12 of 25 planned ticks, 0 without"),
+        (None, true, "25 of 25 planned ticks, 12 without"),
+    ] {
+        let group = mix_group(2);
+        let mut video = LiveVideo::default();
+        let (logs, _guard) = crate::redact::test_logs::capture();
+        for k in 10..80 {
+            take(&mut video, &group, k, |t| {
+                t.switching = cut_at.is_some_and(|c| k >= c);
+            });
+            // Planned before its first frame: take the incoming pictures
+            // away, and keep their layout.
+            if lost && k == 20 {
+                assert_eq!(video.shaper.joins.len(), 1, "not planned");
+                video.shaper.joins[0].incoming.pictures.frames.clear();
+            }
+        }
+        video.cost.report("counted");
+        let text = logs.text();
+        let lines = lines_with(&text, "transitions drawn on");
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(lines[0].contains(want), "no `{want}`: {}", lines[0]);
+    }
+}
+
+/// A request replaced part way through its lead says why, once; one made in
+/// time says nothing (#2107).
+#[test]
+fn a_replaced_ask_says_why() {
+    // The boundary is at tick 160, and the full lead 100 ticks before it.
+    let group = mix_group(6);
+    let mut video = LiveVideo::default();
+    let (logs, _guard) = crate::redact::test_logs::capture();
+    for k in 10..110 {
+        let mut t = group.video_tick(k);
+        // The end moves a second earlier, mid-lead.
+        if k >= 100 {
+            t.line.out = t.line.out.map(|o| o - S);
+        }
+        video.plan_ahead(
+            &t,
+            &group.camera,
+            &AtomicUsize::new(0),
+            || Some("cam".into()),
+            // Never answered, so that the request stays undecided.
+            |_, _| {},
+        );
+        if k == 99 {
+            let text = logs.text();
+            assert!(video.request.is_some(), "nothing asked");
+            assert!(lines_with(&text, " asked ").is_empty(), "{text}");
+        }
+    }
+    let text = logs.text();
+    let lines = lines_with(&text, " asked again");
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains(" INFO "), "{}", lines[0]);
+    assert!(
+        lines[0].contains("queued clip 1 (client_ref \"clip-b\") asked again")
+            && lines[0].ends_with(": the end time changed"),
+        "{}",
+        lines[0]
+    );
+}
+
+/// A first ask made with less than the full lead says why, once (#2107).
+#[test]
+fn a_late_ask_says_why() {
+    // A clip queued 2 s before the boundary at tick 160.
+    let queued_late = |switch_until: i64| {
+        let group = Group::new(25);
+        group.cue(json!({"out": {"t": (BASE + 6 * S).to_string()}}));
+        group.cmd(10, json!({"cmd": "play"}));
+        let mut video = LiveVideo::default();
+        let (logs, _guard) = crate::redact::test_logs::capture();
+        for k in 10..130 {
+            if k == 110 {
+                group.cmd(
+                    k,
+                    json!({"cmd": "cue_next", "in": {"t": (BASE + 10 * S).to_string()},
+                        "out": {"t": (BASE + 12 * S).to_string()},
+                        "video_transition": {"type": "mix", "duration_ms": 1000}}),
+                );
+            }
+            take(&mut video, &group, k, |t| {
+                t.switching = (110..switch_until).contains(&k)
+            });
+        }
+        logs.text()
+    };
+    for (switch_until, reason) in [
+        (110, "the next clip was queued late"),
+        (115, "a source switch was under way"),
+    ] {
+        let text = queued_late(switch_until);
+        let lines = lines_with(&text, " asked late");
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(lines[0].contains(" INFO "), "{}", lines[0]);
+        assert!(lines[0].ends_with(reason), "no `{reason}`: {}", lines[0]);
+    }
+}
