@@ -122,8 +122,9 @@ async fn mid_ramp_update_continues_smoothly() {
     let mgr = VolumeRampManager::new();
 
     assert!(mgr.apply_volume_ramp(&p.volume, "v", 0.0, 100));
-    // Halfway through the first ramp (volume should be ~0.5)
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Halfway through the first ramp (volume should be ~0.5), which starts
+    // 50 ms late.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(mgr.apply_volume_ramp(&p.volume, "v", 0.7, 100));
     // Wait for the second ramp to settle.
     settle(150).await;
