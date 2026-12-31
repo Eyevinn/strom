@@ -88,13 +88,6 @@ extern "C" {
     static glib_micro_version: libc::c_uint;
 }
 
-// `execinfo.h`, which glibc and macOS have.
-#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
-extern "C" {
-    fn backtrace(buffer: *mut *mut c_void, size: libc::c_int) -> libc::c_int;
-    fn backtrace_symbols_fd(buffer: *const *mut c_void, size: libc::c_int, fd: libc::c_int);
-}
-
 /// How long the handler may take before SIGALRM ends the process: a handler
 /// stuck on a lock must not turn an abort into a job that runs to its timeout.
 #[cfg(unix)]
@@ -130,9 +123,8 @@ pub(super) fn watch_this_thread() {
     INSTALL.call_once(|| {
         #[cfg(unix)]
         {
-            // Both before the handlers that need them are installed.
+            // Before the handlers that need it are installed.
             let _ = VERSIONS.set(versions_line());
-            load_backtrace();
             let handler = report as extern "C" fn(libc::c_int) as *const () as libc::sighandler_t;
             // SAFETY: `handler` has the signature `signal` expects and lives
             // for the whole process.
@@ -165,37 +157,6 @@ fn versions_line() -> String {
         "Runtime versions: GStreamer {major}.{minor}.{micro}, \
          GLib {glib_major}.{glib_minor}.{glib_micro}\n"
     )
-}
-
-/// glibc loads libgcc on the first `backtrace` call, which allocates. Make that
-/// call now, so the one in the handler does not.
-#[cfg(unix)]
-fn load_backtrace() {
-    #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
-    {
-        let mut frame = [std::ptr::null_mut::<c_void>(); 1];
-        // SAFETY: `frame` has room for the one entry asked for.
-        unsafe { backtrace(frame.as_mut_ptr(), 1) };
-    }
-}
-
-/// Write every frame of this thread to stderr as object file and offset,
-/// without allocating. Nothing where there is no `execinfo.h`.
-#[cfg(unix)]
-fn write_native_frames() {
-    #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
-    {
-        const HEADER: &str = "Native frames (object and offset):\n";
-        let mut frames = [std::ptr::null_mut::<c_void>(); 128];
-        // SAFETY: `write` gets a constant and its length; `backtrace` fills at
-        // most `frames.len()` entries and returns how many, which is what
-        // `backtrace_symbols_fd` then reads.
-        unsafe {
-            libc::write(libc::STDERR_FILENO, HEADER.as_ptr().cast(), HEADER.len());
-            let count = backtrace(frames.as_mut_ptr(), frames.len() as libc::c_int);
-            backtrace_symbols_fd(frames.as_ptr(), count, libc::STDERR_FILENO);
-        }
-    }
 }
 
 /// [`RUNNING`], or `None` when it is locked: never waits.
@@ -330,9 +291,6 @@ extern "C" fn report(signal: libc::c_int) {
             );
         }
     }
-    // Before anything that allocates: the offsets are what survives a corrupt
-    // heap.
-    write_native_frames();
     // Each further part is built first and written with one call: GLib and GStreamer
     // write to stderr without its Rust lock and would split a line written in
     // pieces. Written to the stream itself, as the test harness captures
