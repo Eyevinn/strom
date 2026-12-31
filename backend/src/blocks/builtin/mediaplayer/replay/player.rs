@@ -74,6 +74,7 @@ use tracing::{debug, info, warn};
 
 mod ended;
 mod holding;
+mod jobs;
 mod lane;
 #[cfg(test)]
 pub(super) mod lane_watch;
@@ -572,7 +573,7 @@ impl ReplayPlayer {
         }
         self.current().spawn();
         let (tx, rx) = mpsc::channel::<DecodeJob>();
-        let rx = Arc::new(Mutex::new(rx));
+        let rx = Arc::new(jobs::JobQueue::new(rx));
         for w in 0..self.workers {
             let pool = self.holding.worker_pool(w);
             let me = Arc::clone(self);
@@ -645,7 +646,7 @@ impl ReplayPlayer {
 
     // --- decoding -----------------------------------------------------------
 
-    fn decode_worker(self: Arc<Self>, rx: Arc<Mutex<mpsc::Receiver<DecodeJob>>>, pool: WorkerPool) {
+    fn decode_worker(self: Arc<Self>, rx: Arc<jobs::JobQueue<DecodeJob>>, pool: WorkerPool) {
         // One long-lived decoder per worker, kept across segments.
         let anchor = self.appsrc.upgrade().map(|a| a.upcast::<gst::Element>());
         let mut decoder =
@@ -663,8 +664,7 @@ impl ReplayPlayer {
                 closes = asked;
                 self.close_ended_decoder(&mut decoder, &mut open);
             }
-            let job = lock(&rx).recv_timeout(Duration::from_millis(100));
-            let (lane, seg) = match job {
+            let (lane, seg) = match jobs::next_job(&rx) {
                 Ok(j) => j,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
