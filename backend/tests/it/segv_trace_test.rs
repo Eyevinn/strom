@@ -12,6 +12,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::sync::mpsc;
 use std::thread;
 
+use crate::abort_trace_test::assert_versions_and_native_frames;
 use crate::common;
 use crate::common::abort_trace::{run_until_abort, BUS_HEADER, SEGV_HEADER};
 
@@ -48,6 +49,7 @@ fn a_segfault_names_the_running_tests_and_prints_a_backtrace() {
     ] {
         assert!(stderr.contains(expected), "no `{expected}` in:\n{stderr}");
     }
+    assert_versions_and_native_frames(&stderr);
 }
 
 #[test]
