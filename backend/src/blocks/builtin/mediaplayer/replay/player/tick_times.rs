@@ -16,6 +16,14 @@ pub(super) struct PictureTimes {
     pub shaper: Duration,
     /// Fitting and blending.
     pub render: Duration,
+    /// Of `render`: fitting.
+    pub fit: Duration,
+    /// Of `render`: blending.
+    pub blend: Duration,
+    /// Of `render`: making a GL fitter or blender on this tick.
+    pub gl_setup: Duration,
+    /// This was the first rendered tick of a transition or fade.
+    pub first_tick: bool,
     /// Handing what is done with to the release thread.
     pub hand_over: Duration,
 }
@@ -33,7 +41,7 @@ pub(super) struct CursorSteps {
     pub held: Duration,
     /// Checking and counting the picture.
     pub checks: Duration,
-    /// Keeping it, which drops the one before.
+    /// Keeping it, which lets the one before go.
     pub last_picture: Duration,
     /// Its layout.
     pub caps: Duration,
@@ -90,6 +98,8 @@ pub(super) struct TickTimes {
     /// A lane was committed on this tick (part of `cursor`), with this many
     /// pictures handed to the release thread.
     pub commit: Option<usize>,
+    /// Shown pictures replaced on this tick and handed to the release thread.
+    pub handed_over: usize,
     pub audio: Duration,
     pub picture: PictureTimes,
     /// New caps, if any, and the push.
@@ -110,6 +120,7 @@ impl TickTimes {
             #[cfg(target_os = "linux")]
             usage: ThreadUsage::now(),
             commit: None,
+            handed_over: 0,
             audio: Duration::ZERO,
             picture: PictureTimes::default(),
             push: Duration::ZERO,
@@ -172,9 +183,10 @@ impl TickTimes {
         let waits = &self.waits;
         info!(
             "Replay {}: a slow output tick of {} ms: cursor {} ms{}, audio {} ms, read ahead {} ms, \
-             transitions {} ms, render {} ms, hand-over {} ms, push {} ms; in cursor: \
+             transitions {} ms, render {} ms (fit {} ms, blend {} ms, GL setup {} ms, \
+             first tick of a transition: {}), hand-over {} ms, push {} ms; in cursor: \
              timeline {} ms, switch {} ms, pick {} ms, held {} ms, checks {} ms, \
-             last picture {} ms, caps {} ms, stall {} ms; lock waits: lanes {} ms, \
+             last picture {} ms ({} handed over), caps {} ms, stall {} ms; lock waits: lanes {} ms, \
              decoded {} ms, anchor {} ms, queue {} ms; {}",
             block_id,
             total.as_millis(),
@@ -184,6 +196,10 @@ impl TickTimes {
             self.picture.read_ahead.as_millis(),
             self.picture.shaper.as_millis(),
             self.picture.render.as_millis(),
+            self.picture.fit.as_millis(),
+            self.picture.blend.as_millis(),
+            self.picture.gl_setup.as_millis(),
+            if self.picture.first_tick { "yes" } else { "no" },
             self.picture.hand_over.as_millis(),
             self.push.as_millis(),
             steps.timeline.as_millis(),
@@ -192,6 +208,7 @@ impl TickTimes {
             steps.held.as_millis(),
             steps.checks.as_millis(),
             steps.last_picture.as_millis(),
+            self.handed_over,
             steps.caps.as_millis(),
             steps.stall.as_millis(),
             waits.lanes.as_millis(),
@@ -248,6 +265,11 @@ mod tests {
             drop(lock_waits::lock(Waited::Decoded, &held));
             times.steps.pick = times.lap();
             times.end_cursor();
+            times.handed_over = 1;
+            times.picture.fit = Duration::from_millis(2);
+            times.picture.blend = Duration::from_millis(3);
+            times.picture.gl_setup = Duration::from_millis(4);
+            times.picture.first_tick = true;
             assert!(
                 times.waits.decoded >= Duration::from_millis(100),
                 "{:?}",
@@ -262,6 +284,8 @@ mod tests {
             "a slow output tick",
             "in cursor: timeline ",
             "lock waits: lanes 0 ms",
+            "(fit 2 ms, blend 3 ms, GL setup 4 ms, first tick of a transition: yes)",
+            " ms (1 handed over), caps ",
         ] {
             assert!(line.contains(part), "{part}: {line}");
         }

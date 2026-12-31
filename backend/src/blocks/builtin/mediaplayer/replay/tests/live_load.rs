@@ -562,6 +562,14 @@ fn pgm_keeps_playing_while_both_players_free_through_one_lock() {
     let period_ms = FRAME / MS;
     for line in &lines {
         assert!(longest_lock_wait(line) <= period_ms, "{line}{rest}");
+        for field in [
+            " ms (fit ",
+            " ms, GL setup ",
+            "first tick of a transition: ",
+            " handed over), caps ",
+        ] {
+            assert!(line.contains(field), "{field}: {line}{rest}");
+        }
     }
 }
 

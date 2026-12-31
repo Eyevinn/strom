@@ -11,6 +11,7 @@ use super::holding::Parked;
 use super::release::Counted;
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::timeline::SourceMedia;
+use std::collections::VecDeque;
 
 /// Longest a source switch waits for the new source's first picture before
 /// it gives up and stays on the old source.
@@ -22,6 +23,50 @@ pub const SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// one stays, so a switch that fails goes back to it at once. Each has its
 /// own frame store; while there are two, each gets half the decoded budget
 /// (and at least [`MIN_DECODED_SEGMENTS`]).
+/// How many ended decodes a lane remembers, for the log of a standstill.
+const ENDED_KEPT: usize = 8;
+
+/// The decode of one segment, for the log of a standstill (#1865).
+#[derive(Clone, Copy)]
+pub(super) struct Decode {
+    /// Where the segment ends.
+    end_ns: i64,
+    asked: Instant,
+    /// When a worker took it.
+    started: Option<Instant>,
+    ended: Option<Instant>,
+}
+
+impl Decode {
+    /// Sent to the workers at `asked`.
+    pub(super) fn asked(end_ns: i64, asked: Instant) -> Self {
+        Self {
+            end_ns,
+            asked,
+            started: None,
+            ended: None,
+        }
+    }
+
+    fn describe(&self, now: Instant) -> String {
+        let ago = |at: Instant| now.saturating_duration_since(at).as_millis();
+        match (self.started, self.ended) {
+            (None, _) => format!("queued for a worker, asked {} ms ago", ago(self.asked)),
+            (Some(started), None) => format!(
+                "decoding for {} ms, asked {} ms ago",
+                ago(started),
+                ago(self.asked)
+            ),
+            (Some(started), Some(ended)) => format!(
+                "decode ended {} ms ago, begun {} ms ago, asked {} ms ago",
+                ago(ended),
+                ago(started),
+                ago(self.asked)
+            ),
+        }
+    }
+}
+
 pub(super) struct Lane {
     pub(super) fetcher: Arc<Fetcher>,
     /// Stops this lane's fetcher (the player's stop stops every lane).
@@ -30,7 +75,11 @@ pub(super) struct Lane {
     /// Signalled when frames are added to `decoded` (an offline tick waits
     /// on it).
     pub(super) frame_ready: Condvar,
-    pub(super) inflight: Mutex<HashSet<i64>>,
+    /// The segments sent to the workers, by start.
+    pub(super) inflight: Mutex<HashMap<i64, Decode>>,
+    /// The latest [`ENDED_KEPT`] decodes that ended. Locked after
+    /// `inflight`.
+    ended: Mutex<VecDeque<(i64, Decode)>>,
     /// Segments whose decode failed (or gave no frames), retried with backoff.
     pub(super) failed: Mutex<Backoff<i64>>,
     /// The URI as given (may carry credentials: never shown or logged).
@@ -78,7 +127,8 @@ impl Lane {
             stop: Arc::new(AtomicBool::new(false)),
             decoded: Mutex::new(FrameStore::default()),
             frame_ready: Condvar::new(),
-            inflight: Mutex::new(HashSet::new()),
+            inflight: Mutex::new(HashMap::new()),
+            ended: Mutex::new(VecDeque::new()),
             failed: Mutex::new(Backoff::new(
                 Duration::from_millis(250),
                 Duration::from_secs(10),
@@ -95,6 +145,47 @@ impl Lane {
             extra_tracks_logged: AtomicBool::new(false),
             audio_ids_logged: AtomicBool::new(false),
         })
+    }
+
+    /// A worker took the segment starting at `start_ns`.
+    pub(super) fn decode_started(&self, start_ns: i64, at: Instant) {
+        if let Some(d) = lock(&self.inflight).get_mut(&start_ns) {
+            d.started = Some(at);
+        }
+    }
+
+    /// The decode of the segment starting at `start_ns` is over.
+    pub(super) fn decode_ended(&self, start_ns: i64, at: Instant) {
+        let mut inflight = lock(&self.inflight);
+        let Some(mut d) = inflight.remove(&start_ns) else {
+            return;
+        };
+        d.ended = Some(at);
+        let mut ended = lock(&self.ended);
+        if ended.len() == ENDED_KEPT {
+            ended.pop_front();
+        }
+        ended.push_back((start_ns, d));
+    }
+
+    /// For the log: where the decode of the segment holding `t`, in the
+    /// source's own time, stands.
+    pub(super) fn doing(&self, t: i64, now: Instant) -> String {
+        let inflight = lock(&self.inflight);
+        let ended = lock(&self.ended);
+        let holds = |(start, d): &(i64, Decode)| *start <= t && t < d.end_ns;
+        let found = inflight
+            .iter()
+            .map(|(start, d)| (*start, *d))
+            .find(holds)
+            .or_else(|| ended.iter().rev().copied().find(holds));
+        match found {
+            Some((_, d)) => format!("its segment: {}", d.describe(now)),
+            None => format!(
+                "its segment: not asked for, or not among the last {} decodes",
+                ENDED_KEPT
+            ),
+        }
     }
 
     pub(super) fn store(&self) -> &SegmentStore {
