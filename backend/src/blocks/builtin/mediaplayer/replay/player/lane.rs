@@ -17,12 +17,6 @@ use std::collections::VecDeque;
 /// it gives up and stays on the old source.
 pub const SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// One source behind the player: its index and fetched bytes, and the
-/// frames decoded from it. A player has one, and a second while it switches
-/// source: the new one is fetched and decoded at the cursor while the old
-/// one stays, so a switch that fails goes back to it at once. Each has its
-/// own frame store; while there are two, each gets half the decoded budget
-/// (and at least [`MIN_DECODED_SEGMENTS`]).
 /// How many ended decodes a lane remembers, for the log of a standstill.
 const ENDED_KEPT: usize = 8;
 
@@ -67,6 +61,12 @@ impl Decode {
     }
 }
 
+/// One source behind the player: its index and fetched bytes, and the
+/// frames decoded from it. A player has one, and a second while it switches
+/// source: the new one is fetched and decoded at the cursor while the old
+/// one stays, so a switch that fails goes back to it at once. Each has its
+/// own frame store; while there are two, each gets half the decoded budget
+/// (and at least [`MIN_DECODED_SEGMENTS`]).
 pub(super) struct Lane {
     pub(super) fetcher: Arc<Fetcher>,
     /// Stops this lane's fetcher (the player's stop stops every lane).
