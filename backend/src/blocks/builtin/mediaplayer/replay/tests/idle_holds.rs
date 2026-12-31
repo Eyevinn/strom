@@ -7,6 +7,7 @@
 use super::live_load::{log_players, take_held_lines};
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::player::lane_watch;
+use crate::blocks::builtin::mediaplayer::replay::source_offsets;
 use std::io::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -380,10 +381,17 @@ fn next_picture(sink: &gst_app::AppSink) -> (u64, Duration) {
 /// Wait for the clip to stop on its last picture and for the line after the
 /// frees. Every picture meanwhile is that one.
 fn wait_freed(sink: &gst_app::AppSink) -> String {
-    pull_until(sink, "the clip did not play out", |ms| ms == LAST_MS);
+    wait_freed_on(sink, LAST_MS)
+}
+
+/// Wait for the picture at `shown` and for the line after the frees. Every
+/// picture from then on is that one.
+fn wait_freed_on(sink: &gst_app::AppSink, shown: u64) -> String {
+    let what = format!("no picture at {shown} ms");
+    pull_until(sink, &what, |ms| ms == shown);
     let started = Instant::now();
     loop {
-        assert_eq!(pull_ms(sink), LAST_MS, "the last picture left the screen");
+        assert_eq!(pull_ms(sink), shown, "the picture left the screen");
         let line = held_lines()
             .into_iter()
             .find(|l| l.contains("held (ended)"));
@@ -463,6 +471,41 @@ fn an_ended_player_frees_its_window_and_decodes_again() {
     writeln!(std::io::stderr(), "{line}").unwrap();
 
     pipeline.set_state(gst::State::Null).unwrap();
+    disconnect();
+}
+
+/// A trim of the source's time while the player has ended moves the cursor to
+/// another picture of the segment whose picture was kept: it is decoded again
+/// and that picture goes out, and the window is freed again.
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn a_trim_while_ended_shows_the_trimmed_picture() {
+    gst::init().unwrap();
+    log_players();
+    let root = sources();
+    let (pipeline, sink, tl, disconnect) = start(BLOCK, root.path());
+    let flow_id = timeline::running(None)
+        .into_iter()
+        .find(|(_, _, t)| Arc::ptr_eq(t, &tl))
+        .expect("the player's timeline does not run")
+        .0;
+    held_lines();
+    cue_the_clip(&tl);
+    send(&tl, serde_json::json!({"cmd": "play"}));
+    wait_freed(&sink);
+
+    // The source's media later on the group's axis: the cursor shows an
+    // earlier picture than the one kept. Then sooner: a later one.
+    for (offset_ms, shown) in [(200, LAST_MS - 200), (-200, LAST_MS + 200)] {
+        held_lines();
+        source_offsets::set_flow(flow_id, &[("a".to_string(), offset_ms)].into());
+        let line = wait_freed_on(&sink, shown);
+        assert!(tl.ended(), "offset {offset_ms} ms");
+        assert!(field(&line, "pictures") <= 1, "{line}");
+    }
+
+    pipeline.set_state(gst::State::Null).unwrap();
+    source_offsets::remove_flow(flow_id);
     disconnect();
 }
 
