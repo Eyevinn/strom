@@ -7,6 +7,8 @@
 //! for the angle it names, else the source shown), and the tick shows it
 //! from the tick the queue starts the clip on.
 
+use super::holding::Parked;
+use super::release::Counted;
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::timeline::SourceMedia;
 
@@ -122,7 +124,8 @@ impl Lane {
 pub(super) struct SourceFacts {
     /// The layout (size, format, memory) its pictures decode to.
     pub(super) caps: gst::Caps,
-    /// The audio tracks of the first segment; 0 when none or not asked for.
+    /// The source's audio tracks (see `preflight_audio_tracks`); 0 when it
+    /// has none or they were not asked for.
     pub(super) audio_tracks: usize,
 }
 
@@ -137,8 +140,9 @@ pub(super) struct Lanes {
 pub(super) enum Settle {
     /// No switch.
     None,
-    /// The new source has the picture: it is shown from this tick on.
-    Committed,
+    /// The new source has the picture: it is shown from this tick on. With
+    /// the number of the old lane's pictures handed to the release thread.
+    Committed(usize),
     /// Waiting for the new source's picture: hold the last one.
     Waiting,
 }
@@ -154,13 +158,12 @@ impl ReplayPlayer {
     /// the queue plays that clip (`item`), with whatever it has decoded by
     /// then; until then the current lane is shown.
     pub(super) fn settle_switch(&self, want: Option<i64>, item: u64) -> Settle {
-        let Some(p) = lock(&self.lanes).pending.clone() else {
+        let Some(p) = self.lanes().1 else {
             return Settle::None;
         };
         if p.item != 0 {
             if p.item == item {
-                self.commit(&p);
-                return Settle::Committed;
+                return Settle::Committed(self.commit(&p));
             }
             if let Err(e) = usable(&p) {
                 self.abandon(&p, e);
@@ -168,10 +171,7 @@ impl ReplayPlayer {
             return Settle::None;
         }
         match switch_ready(&p, want) {
-            Ok(true) => {
-                self.commit(&p);
-                Settle::Committed
-            }
+            Ok(true) => Settle::Committed(self.commit(&p)),
             Ok(false) => Settle::Waiting,
             Err(e) => {
                 self.abandon(&p, e);
@@ -180,12 +180,13 @@ impl ReplayPlayer {
         }
     }
 
-    /// Show lane `p` from now on, and let the old one go.
-    fn commit(&self, p: &Arc<Lane>) {
+    /// Show lane `p` from now on, and let the old one go. Returns the number
+    /// of the old lane's pictures handed to the release thread.
+    fn commit(&self, p: &Arc<Lane>) -> usize {
         let old = {
-            let mut lanes = lock(&self.lanes);
+            let mut lanes = lock_waits::lock(Waited::Lanes, &self.lanes);
             if !lanes.pending.as_ref().is_some_and(|q| Arc::ptr_eq(q, p)) {
-                return;
+                return 0;
             }
             lanes.pending = None;
             std::mem::replace(&mut lanes.current, Arc::clone(p))
@@ -216,15 +217,34 @@ impl ReplayPlayer {
             // The source shown stays; only the stretch of it changed.
             self.stats.set_pending_source(None);
         }
-        // Freed outside every lock.
-        let doomed = std::mem::take(&mut *lock(&old.decoded));
-        drop(doomed);
+        // Taken, so that it is freed outside every lock. Listed first, so
+        // that its pictures are not read as spare buffers meanwhile.
+        let parked = Arc::new(Mutex::new(FrameStore::default()));
+        self.holding.note_waiting(&parked);
+        *lock(&parked) = std::mem::take(&mut *lock_waits::lock(Waited::Decoded, &old.decoded));
+        let (pictures, bytes) = {
+            let store = lock(&parked);
+            let bytes: u64 = store.segments.values().map(|d| d.bytes).sum();
+            (store.frames.len(), bytes)
+        };
+        // An export is not in real time: it frees them here.
+        if !self.clips.is_empty() || pictures == 0 {
+            return 0;
+        }
+        // A playing player commits on its output tick: the release thread
+        // frees them.
+        let counted = Counted::new(&self.transition_bytes, bytes);
+        self.hand_over(vec![Box::new(Parked {
+            store: parked,
+            _counted: counted,
+        })]);
+        pictures
     }
 
     /// Give up the switch to lane `p`: the old source stays.
     fn abandon(&self, p: &Arc<Lane>, error: String) {
         {
-            let mut lanes = lock(&self.lanes);
+            let mut lanes = lock_waits::lock(Waited::Lanes, &self.lanes);
             if !lanes.pending.as_ref().is_some_and(|q| Arc::ptr_eq(q, p)) {
                 return;
             }
@@ -351,7 +371,11 @@ impl ReplayPlayer {
                 lane.halt();
                 return Err(None);
             }
-            match switch_ready(&lane, Some(aim)) {
+            let ready = match switch_ready(&lane, Some(aim)) {
+                Ok(false) => short_ready(&lane, aim, self.decode_ahead_ns),
+                other => other,
+            };
+            match ready {
                 Ok(true) => {
                     self.commit(&lane);
                     return Ok(());
@@ -368,16 +392,17 @@ impl ReplayPlayer {
     /// Offline preflight: open the source `uri` as a lane at group time
     /// `aim` (the in point of the first clip that plays from it), wait until
     /// its first segment is decoded, and report what was found; the lane is
-    /// then dropped, never shown. With `want_audio` (the block has an audio
-    /// output) it also waits for the audio of that segment, so the number of
-    /// tracks is known. `Err(None)` when the player stops; `Err(Some(why))`
-    /// when the source cannot be played or gives no picture in time.
+    /// then dropped, never shown. With `audio`, the part of a clip that names
+    /// audio tracks, it also counts the source's tracks there
+    /// ([`Self::preflight_audio_tracks`]). `Err(None)` when the player stops;
+    /// `Err(Some(why))` when the source cannot be played or gives no picture
+    /// in time.
     pub(super) fn preflight_source(
         &self,
         open: &OpenSource,
         uri: &str,
         aim: i64,
-        want_audio: bool,
+        audio: Option<(i64, i64)>,
     ) -> Result<SourceFacts, Option<String>> {
         let opened = open(uri).map_err(Some)?;
         let lane = self.new_lane(opened, None, 0, false);
@@ -392,15 +417,7 @@ impl ReplayPlayer {
             // source of another size is seen here, not as an error.
             let caps = lock(&lane.caps).clone();
             if let Some(caps) = caps {
-                let audio_known = !want_audio
-                    || lane.error().is_some()
-                    || !lock(&lane.decoded).audio_done.is_empty();
-                if audio_known {
-                    break Ok(SourceFacts {
-                        caps,
-                        audio_tracks: lock(&lane.stats().audio_track_labels).len(),
-                    });
-                }
+                break Ok(caps);
             } else if let Err(e) = usable(&lane) {
                 break Err(Some(e));
             }
@@ -412,14 +429,106 @@ impl ReplayPlayer {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
+        let result = match (result, audio) {
+            (Ok(caps), Some((from, to))) => self
+                .preflight_audio_tracks(&lane, from, to)
+                .map(|audio_tracks| SourceFacts { caps, audio_tracks }),
+            (Ok(caps), None) => Ok(SourceFacts {
+                caps,
+                audio_tracks: 0,
+            }),
+            (Err(e), _) => Err(e),
+        };
         self.drop_pending(&lane, "preflight done");
         result
+    }
+
+    /// Offline preflight: the audio tracks of the source `lane` reads, counted
+    /// in `[from, to)` (group time), the part of a clip that names tracks, as
+    /// the first segment there with sound has them. A segment without sound
+    /// says nothing about the source, so the lane is aimed on past it (#2106).
+    /// When no segment of the part has sound, or the part has no media, the
+    /// count is that of what the lane decoded elsewhere: 0 when nothing it
+    /// decoded had sound. The lane is left aimed at the segment counted, so
+    /// that an export starting there does not decode it again.
+    pub(super) fn preflight_audio_tracks(
+        &self,
+        lane: &Arc<Lane>,
+        from: i64,
+        to: i64,
+    ) -> Result<usize, Option<String>> {
+        let offset = lane.stats().offset_ns();
+        // In the source's own time.
+        let mut at = from.saturating_sub(offset);
+        let end = to.saturating_sub(offset);
+        let mut deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
+        loop {
+            if !self.alive() {
+                return Err(None);
+            }
+            // Nothing left to look at. A source that failed (or changed to a
+            // layout the output refuses) gives no more segments either.
+            let done = at >= end
+                || lane
+                    .stats()
+                    .source_extent()
+                    .is_some_and(|(s, e)| at >= e || end <= s)
+                || lane.error().is_some();
+            if !done {
+                let listed = lane.store().segments_in(at, end);
+                // A segment that failed to decode is passed over, as in
+                // `wait_audio`.
+                let next = {
+                    let failed = lock(&lane.failed);
+                    listed
+                        .iter()
+                        .find(|s| failed.attempts(&s.start_ns) == 0)
+                        .cloned()
+                };
+                let aim = next.as_ref().map_or(at, |s| s.start_ns.max(at));
+                lane.fetcher.set_aim(Some(aim.saturating_add(offset)));
+                let skip_to = match next {
+                    Some(s) => match lock(&lane.decoded).audio_done.get(&s.start_ns) {
+                        Some(0) => Some(s.end_ns),
+                        Some(found) => return Ok(*found),
+                        None => None,
+                    },
+                    // Only failed segments, or a hole of the recording.
+                    None => match listed.last() {
+                        Some(s) => Some(s.end_ns),
+                        None => lane
+                            .store()
+                            .hold()
+                            .filter(|h| h.holds(at))
+                            .map(|h| h.hole.1),
+                    },
+                };
+                if let Some(t) = skip_to {
+                    at = t;
+                    deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
+                    continue;
+                }
+            }
+            let known = lock(&lane.stats().audio_track_labels).len();
+            let any_decoded = known > 0 || !lock(&lane.decoded).audio_done.is_empty();
+            let late = Instant::now() > deadline;
+            if any_decoded && (done || late) {
+                return Ok(known);
+            }
+            if late {
+                return Err(Some(format!(
+                    "no audio from the source after {:?}",
+                    OFFLINE_FRAME_TIMEOUT
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Drop the pending lane `p` without showing it.
     fn drop_pending(&self, p: &Arc<Lane>, why: &str) {
         {
-            let mut lanes = lock(&self.lanes);
+            let mut lanes = lock_waits::lock(Waited::Lanes, &self.lanes);
             if !lanes.pending.as_ref().is_some_and(|q| Arc::ptr_eq(q, p)) {
                 return;
             }
@@ -514,6 +623,27 @@ fn switch_ready(p: &Lane, want: Option<i64>) -> Result<bool, String> {
         .hold()
         .filter(|h| h.holds(t))
         .is_some_and(|h| held_in(&decoded, &h.seg).is_some()))
+}
+
+/// Offline only, when [`switch_ready`] says no: whether lane `p` has decoded
+/// what covers `want`, got fewer frames than the timerange holds, and has the
+/// picture the offline tick shows instead (see [`held_in_short`], as
+/// `wait_frame` uses it on a clip's first tick). An error when every segment
+/// listed is decoded and there is no picture to show.
+fn short_ready(p: &Lane, want: i64, ahead_ns: i64) -> Result<bool, String> {
+    let stats = p.stats();
+    let Some(grid) = stats.grid() else {
+        return Ok(false);
+    };
+    let t = want.saturating_sub(stats.offset_ns());
+    let listed = p.store().segments_in(t, t.saturating_add(ahead_ns));
+    let floor = t.saturating_sub(grid.frame_ns().ceil() as i64);
+    let decoded = lock(&p.decoded);
+    match held_in_short(&decoded, &listed, t, floor, None) {
+        Some(ShortPick::Show(..)) => Ok(true),
+        Some(ShortPick::NoPicture(segment)) => Err(no_picture_to_show(segment, t)),
+        None => Ok(false),
+    }
 }
 
 impl SourceControl for ReplayPlayer {

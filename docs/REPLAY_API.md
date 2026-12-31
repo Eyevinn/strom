@@ -160,7 +160,7 @@ Every command may carry `client_ref` (a string of at most 64 characters). It is 
 
 ### Cue and bounded play
 
-- `out` is exclusive. `freeze` holds the last frame that starts before `out` (or `in` when playing in reverse) and sends an `ended` event.
+- `out` is exclusive. `freeze` holds the last frame that starts before `out` (or `in` when playing in reverse) and sends an `ended` event. When a clip has stopped at its `out` with nothing queued, each player frees its decoded pictures except the one shown and closes its decoders after about a second; the next command decodes again, so the first new picture after it takes longer.
 - `loop` wraps to the other end. `live` goes live at the margin, drops the cue, and sends a `live` event.
 - On media that no longer grows, an `out` past the media ends play where the media does (cause `media_end`). While the media grows, play holds at the edge until the media reaches `out`.
 
@@ -207,6 +207,7 @@ With the feature `video_transitions`, `cue_next` takes a `video_transition` (the
 - A pause holds the picture and `play` goes on with the transition.
 - A `seek`, a new `cue`, another speed, a source switch or removing the queued clip ends a transition with a cut. Queuing the same clip and transition in its place (`replace: true`) does not interrupt it. None starts while a `ramp` is changing the speed.
 - The pictures a transition needs are read ahead of the boundary. The transition is shortened when the recording has too little media beyond the clip's points or the read is late, and is a cut with none, or when the incoming clip has no picture in time.
+- A transition's pictures must fit in the player's decoded budget, `STROM_REPLAY_DECODED_MB` (MiB, default 768, per player; GPU memory when frames are decoded there). The read waits for room, and a transition that does not get it in time is shortened or becomes a cut, with a warning that names the clip. Estimates from the picture size, not measured: a 1000 ms mix at an output of 50 fps keeps about 51 pictures a side, about 160 MB at 1080p50 (320 MB for both sides) and 630 MB at 2160p50 (1.3 GB for both). Both sides must fit together, beside an old clip's pictures not yet freed, so 2160p needs a higher value than the default.
 - Between clips of different picture sizes (`layout_changes` on) the output keeps the outgoing clip's size for the whole transition, with the incoming picture scaled into it, proportions kept and black borders. It changes to the incoming clip's size on the first frame after the transition. Interlaced pictures of different sizes cut, as do pictures in different memory or formats.
 - A group that follows another cuts.
 
@@ -322,7 +323,7 @@ The result is the group's motion after the command, the command's `client_ref`, 
 
 ### Diagnostics
 
-`GET .../diagnostics` (and `{"type": "diagnostics"}` with `?diagnostics=1`) gives the engine's figures: the host clock, command-to-push latency, the live edge's step, age and when it last stepped, and per angle the decoder and its workers, decode times and the latest decodes, fetches, `gone_segments` (segments a fetch found deleted from the store by retention: not fetch errors, not retried), cache, misses, late ticks, the indexed ranges, and the bitstrip and burned-in time checks of test material.
+`GET .../diagnostics` (and `{"type": "diagnostics"}` with `?diagnostics=1`) gives the engine's figures: the host clock, command-to-push latency, the live edge's step, age and when it last stepped, and per angle the decoder and its workers, decode times and the latest decodes, fetches, `gone_segments` (segments a fetch found deleted from the store by retention: not fetch errors, not retried), cache, `pictures` (decoded pictures stored), `pool_buffers` (picture buffers in the open decoders' pools; 0 where pictures are copied) and `spare_buffers` (those that hold no picture of the player), misses, late ticks, `transitions_given_up` (video transitions played as a cut because their pictures were late; each also logs a warning that names the clip by its `client_ref`), the indexed ranges, and the bitstrip and burned-in time checks of test material.
 
 ## Player properties
 

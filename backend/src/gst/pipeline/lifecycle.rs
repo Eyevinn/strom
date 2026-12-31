@@ -1,3 +1,4 @@
+use super::state::{pipeline_state_of, refresh_cached_state};
 use super::{start_errors, PipelineError, PipelineManager};
 use crate::blocks::StopDrainFn;
 use crate::gst::{rtp_hdrext, thread_priority};
@@ -322,6 +323,16 @@ impl PipelineManager {
         );
         self.thread_priority_state = Some(priority_state);
 
+        // GL context threads post no StreamStatus, so they are looked for.
+        self.gl_watch = self.thread_registry.clone().and_then(|registry| {
+            crate::gst::gl_context_threads::GlWatch::start(
+                &self.pipeline,
+                self.flow_id,
+                None,
+                registry,
+            )
+        });
+
         // Set up bus watch before starting
         info!("Setting up bus watch...");
         self.setup_bus_watch();
@@ -422,14 +433,8 @@ impl PipelineManager {
             )));
         }
 
-        let actual_state = match current_state {
-            gst::State::Null => PipelineState::Null,
-            gst::State::Ready => PipelineState::Ready,
-            gst::State::Paused => PipelineState::Paused,
-            gst::State::Playing => PipelineState::Playing,
-            _ => PipelineState::Null,
-        };
-        *self.cached_state.write().unwrap() = actual_state;
+        let actual_state = pipeline_state_of(current_state);
+        refresh_cached_state(&self.cached_state, &self.pipeline);
 
         // Attach automatic buffer age monitoring probes and start the
         // periodic broadcast task that reads probe slots off the hot path.
@@ -548,6 +553,10 @@ impl PipelineManager {
         // Drop cached volume control sources. The bindings themselves are
         // owned by the elements and released when the pipeline goes to NULL.
         self.volume_ramps.clear();
+
+        // Before set_state(Null): from here the watch holds nothing of the
+        // pipeline. It never waits for the GL thread.
+        self.gl_watch = None;
 
         // Run set_state on a dedicated OS thread to avoid "Cannot start a runtime
         // from within a runtime" panics. Some GStreamer elements (e.g. whipserversrc)

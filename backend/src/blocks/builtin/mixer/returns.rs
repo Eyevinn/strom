@@ -30,6 +30,7 @@ use strom_types::{MediaType, PropertyValue};
 use super::elements::{make_audiomixer, make_limiter_element};
 use super::properties::get_bool_prop;
 use super::MAX_GROUPS;
+use crate::blocks::builtin::srt_sink::bus_queue;
 use crate::blocks::BlockBuildError;
 
 /// The channels (0-based) that have a return.
@@ -160,7 +161,14 @@ pub(super) fn build_returns(
 
         for &r in returns {
             let queue_id = format!("{}:return_queue_{}_{}", instance_id, ch, r);
-            let queue = make("queue", &queue_id)?;
+            // Leaky: a stalled return consumer must not hold the channel's
+            // thread, and with it Main and the other returns (#1992).
+            let queue = bus_queue(
+                instance_id,
+                &format!("return_{}", r + 1),
+                ch + 1,
+                queue_id.clone(),
+            )?;
             elements.push((queue_id.clone(), queue));
 
             if ch == r {

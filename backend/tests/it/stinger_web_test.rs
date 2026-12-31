@@ -22,8 +22,8 @@ use gstreamer_app as gst_app;
 use serial_test::serial;
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use strom_types::stinger::{
     STINGER_MODE_PROPERTY, WEB_STINGER_CUT_POINT_PROPERTY, WEB_STINGER_DURATION_PROPERTY,
@@ -474,12 +474,7 @@ async fn watch_page_buffers(r: &Running) -> mpsc::Receiver<PageBuffer> {
                 if at == At::Cefsrc && buffer.n_memory() > 0 {
                     let memory = buffer.peek_memory(0).as_ptr() as usize;
                     fresh = last_memory.swap(memory, Ordering::Relaxed) != memory;
-                    let marker = (11 * W + 20) * 4;
-                    blue = buffer.map_readable().is_ok_and(|map| {
-                        // BGRA.
-                        map.get(marker..marker + 3)
-                            .is_some_and(|p| p[0] > 200 && p[1] < 60 && p[2] < 60)
-                    });
+                    blue = has_blue_marker(buffer);
                 }
                 if let Some(pts) = buffer.pts() {
                     let _ = tx.send(PageBuffer {
@@ -501,10 +496,9 @@ async fn watch_page_buffers(r: &Running) -> mpsc::Receiver<PageBuffer> {
 /// Print the page buffers around the output frame a take was planned from,
 /// which is the cut point before the cut, and when that frame left the mixer.
 /// Times are ms from that frame.
-fn print_page_buffers(buffers: &mpsc::Receiver<PageBuffer>, cut_ns: u64) {
+fn print_page_buffers(seen: &[PageBuffer], cut_ns: u64) {
     let planned = cut_ns as i64 - CUT_MS as i64 * 1_000_000;
     let ms = |t: u64| (t as i64 - planned) as f64 / 1e6;
-    let seen: Vec<_> = buffers.try_iter().collect();
     let on = |at: At| seen.iter().filter(move |b| b.at == at);
     let frame_ms = FRAME_NS as f64 / 1e6;
     let near = on(At::Cefsrc)
@@ -538,9 +532,107 @@ fn print_page_buffers(buffers: &mpsc::Receiver<PageBuffer>, cut_ns: u64) {
     );
 }
 
+/// Hold each take's first blue page frame back from the mixer's graphic pad
+/// until the mixer has put out the output frame its timestamp falls in, so that
+/// it goes on air later than its timestamp says (#1858). Without this that
+/// depends on where in an output frame gstcefsrc's clock happens to start.
+/// The resting page's frames before it are not held: the mixer has one to
+/// compose that output frame with.
+async fn hold_first_page_frames(r: &Running) {
+    let pipelines = bounded("pipelines_read", r.state.pipelines_read()).await;
+    let manager = pipelines.get(&r.flow_id).expect("the flow");
+    let cefsrc = manager
+        .find_gst_element("web:cefsrc")
+        .and_then(|e| e.static_pad("src"))
+        .expect("the page's cefsrc");
+    let fill = manager
+        .stinger_pads(VM)
+        .map(|pads| pads.fill)
+        .expect("the mixer's graphic pad");
+    let output = fill
+        .parent_element()
+        .and_then(|e| e.static_pad("src"))
+        .expect("the mixer's output pad");
+
+    // The timestamp of the first blue frame after one that is not blue.
+    let first_blue = Arc::new(AtomicU64::new(u64::MAX));
+    let found = Arc::clone(&first_blue);
+    let was_blue = AtomicBool::new(false);
+    let probe = cefsrc.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(buffer) = info.buffer() {
+            let blue = has_blue_marker(buffer);
+            if let (true, false, Some(pts)) =
+                (blue, was_blue.swap(blue, Ordering::Relaxed), buffer.pts())
+            {
+                found.store(pts.nseconds(), Ordering::Relaxed);
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+    assert!(probe.is_some(), "could not watch the page's buffers");
+
+    let newest_output = Arc::new(AtomicU64::new(0));
+    let newest = Arc::clone(&newest_output);
+    let probe = output.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(pts) = info.buffer().and_then(|b| b.pts()) {
+            newest.fetch_max(pts.nseconds(), Ordering::Relaxed);
+        }
+        gst::PadProbeReturn::Ok
+    });
+    assert!(probe.is_some(), "could not watch the mixer's output");
+
+    // Sleeps on the streaming thread of the queue ahead of the pad, until the
+    // output frame has left. Bounded, so a mixer that waits for this frame
+    // ends in a failed assertion, not a hang.
+    let probe = fill.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(pts) = info.buffer().and_then(|b| b.pts()) {
+            if pts.nseconds() == first_blue.load(Ordering::Relaxed) {
+                let until = Instant::now() + Duration::from_secs(1);
+                while newest_output.load(Ordering::Relaxed) + FRAME_NS <= pts.nseconds()
+                    && Instant::now() < until
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+    assert!(probe.is_some(), "could not hold the page's buffers");
+}
+
+/// Whether a take's first blue page frame reached the mixer's graphic pad
+/// after the output frame its timestamp falls in had left the mixer. `None`
+/// when one of the three was not seen.
+fn reached_the_mixer_late(seen: &[PageBuffer]) -> Option<bool> {
+    // As the hold finds it: blue after not blue, so that the end of the take
+    // before is not taken for it.
+    let mut page = seen.iter().filter(|b| b.at == At::Cefsrc);
+    page.find(|b| !b.blue)?;
+    let first = page.find(|b| b.blue)?;
+    let arrived = seen
+        .iter()
+        .find(|b| b.at == At::GraphicPad && b.pts == first.pts)?;
+    let left = seen
+        .iter()
+        .filter(|b| b.at == At::MixerOutput)
+        .find(|b| b.pts <= first.pts && first.pts < b.pts + FRAME_NS)?;
+    Some(left.seen < arrived.seen)
+}
+
+/// Whether a `cefsrc` buffer (BGRA) has the page's blue marker.
+fn has_blue_marker(buffer: &gst::BufferRef) -> bool {
+    let marker = (11 * W + 20) * 4;
+    buffer.map_readable().is_ok_and(|map| {
+        map.get(marker..marker + 3)
+            .is_some_and(|p| p[0] > 200 && p[1] < 60 && p[2] < 60)
+    })
+}
+
 /// The program changes on the frame the cut point names, counted from the
-/// page's first frame on air: 500 ms at 30 fps is 15 frames.
-async fn cuts_on_the_frame_its_cut_point_names(backend: &str, page_fps: u64) {
+/// page's first frame on air: 500 ms at 30 fps is 15 frames. With `late_page`
+/// the page's first frame reaches the mixer late, see
+/// [`hold_first_page_frames`].
+async fn cuts_on_the_frame_its_cut_point_names(backend: &str, page_fps: u64, late_page: bool) {
     const EXPECTED: i64 = 15;
     let r = start(
         &format!("web_stinger_cut_{backend}_{page_fps}"),
@@ -551,9 +643,14 @@ async fn cuts_on_the_frame_its_cut_point_names(backend: &str, page_fps: u64) {
     )
     .await;
     let blue = |p: [u8; 4]| p[2] > 200 && p[0] < 60 && p[1] < 60;
+    if late_page {
+        // Before the watch, so that it sees when a held frame arrives.
+        hold_first_page_frames(&r).await;
+    }
     let page_buffers = watch_page_buffers(&r).await;
     let mut landed = Vec::new();
     let mut reports = Vec::new();
+    let mut late = Vec::new();
     for _ in 0..takes() {
         let (frames, report) = take(&r).await;
         let first = frames.iter().position(|f| blue(f.marker));
@@ -573,9 +670,11 @@ async fn cuts_on_the_frame_its_cut_point_names(backend: &str, page_fps: u64) {
             );
             n
         });
+        let seen: Vec<_> = page_buffers.try_iter().collect();
         if let Some(c) = cut {
-            print_page_buffers(&page_buffers, frames[c].pts);
+            print_page_buffers(&seen, frames[c].pts);
         }
+        late.push(reached_the_mixer_late(&seen));
         landed.push(n);
         reports.push(report);
     }
@@ -598,6 +697,13 @@ async fn cuts_on_the_frame_its_cut_point_names(backend: &str, page_fps: u64) {
             rep.worst_margin_ms.map(|m| m.round())
         );
     }
+    if late_page {
+        assert!(
+            late.iter().all(|l| *l == Some(true)),
+            "the test did not make its case: every take's first page frame must reach the \
+             mixer after its output frame has left; got {late:?}"
+        );
+    }
     assert!(
         reports
             .iter()
@@ -617,14 +723,14 @@ async fn cpu_page_stinger_cuts_on_the_frame_its_cut_point_names() {
     if !cefsrc_available() {
         return;
     }
-    cuts_on_the_frame_its_cut_point_names("cpu", 30).await;
+    cuts_on_the_frame_its_cut_point_names("cpu", 30, false).await;
 }
 
 /// A 60 fps page on a 30 fps mixer paints at two phases half an output frame
 /// apart, so about half its takes start in the second half of an output
-/// frame. A page frame goes on air in the output frame it starts in, so a
-/// take planned from the nearest output frame would cut a frame late on
-/// those.
+/// frame. A page frame goes on air in the output frame it starts in at the
+/// earliest, so a take planned from the nearest output frame would cut a
+/// frame late on those.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(gl)]
 #[serial]
@@ -632,7 +738,7 @@ async fn cpu_page_stinger_faster_than_the_mixer_cuts_on_the_frame_its_cut_point_
     if !cefsrc_available() {
         return;
     }
-    cuts_on_the_frame_its_cut_point_names("cpu", 60).await;
+    cuts_on_the_frame_its_cut_point_names("cpu", 60, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -642,7 +748,19 @@ async fn gpu_page_stinger_cuts_on_the_frame_its_cut_point_names() {
     if !cefsrc_available() || !common::gl_available(rig::GL_ELEMENTS) {
         return;
     }
-    cuts_on_the_frame_its_cut_point_names("gpu", 30).await;
+    cuts_on_the_frame_its_cut_point_names("gpu", 30, false).await;
+}
+
+/// A page frame that reaches the mixer after its output frame has left goes
+/// on air in a later one, and the cut has to follow it (#1858).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
+#[serial]
+async fn gpu_page_stinger_cuts_on_time_when_the_page_reaches_the_mixer_late() {
+    if !cefsrc_available() || !common::gl_available(rig::GL_ELEMENTS) {
+        return;
+    }
+    cuts_on_the_frame_its_cut_point_names("gpu", 30, true).await;
 }
 
 /// A page URL can carry a key in its path, and the refusal of a page URL is
@@ -988,11 +1106,60 @@ fn page_stamps(
     )
 }
 
+/// The wall-clock ms at which the page's `cefsrc` last had its `url` set, 0
+/// before it has. A take triggers the page that way, so this splits the time
+/// from the take call to the page's `popstate` into Strom's part and
+/// Chromium's (#1856).
+async fn watch_url_sets(r: &Running) -> Arc<AtomicU64> {
+    let pipelines = bounded("pipelines_read", r.state.pipelines_read()).await;
+    let cefsrc = pipelines
+        .get(&r.flow_id)
+        .and_then(|m| m.find_gst_element("web:cefsrc"))
+        .expect("the page's cefsrc");
+    let set_at = Arc::new(AtomicU64::new(0));
+    let stamp = Arc::clone(&set_at);
+    cefsrc.connect_notify(Some("url"), move |_, _| {
+        stamp.store(wall_ms(), Ordering::Relaxed);
+    });
+    set_at
+}
+
+/// The page ms the marker of [`late_painting_page`] shows, if it shows one.
+fn late_page_ms(marker: [u8; 4]) -> Option<i64> {
+    let [red, g, b, _] = marker;
+    (b == 255 && g % 16 == 0).then(|| ((red as i64) << 4) + (g as i64) / 16)
+}
+
+/// Take the late page once, print its timing and its stamps under `label`, and
+/// return the page ms the cut landed on.
+async fn late_take(r: &Running, url_set: &AtomicU64, label: &str) -> Option<i64> {
+    url_set.store(0, Ordering::Relaxed);
+    let called_ns = running_time_ns(r).await;
+    let called_wall_ms = wall_ms();
+    let (frames, report) = take(r).await;
+    let timing = late_take_timing(called_ns, report.take_to_air_ms, &frames, late_page_ms);
+    let _ = writeln!(std::io::stderr(), "late page {label}: {timing}");
+    let stamps = page_stamps(r, called_wall_ms, late_page_ms);
+    let set_at = url_set.load(Ordering::Relaxed);
+    let set_after = (set_at != 0).then(|| set_at as i64 - called_wall_ms as i64);
+    let _ = writeln!(
+        std::io::stderr(),
+        "late page {label} stamps: {stamps}; url set on cefsrc {set_after:?} ms after the take call"
+    );
+    frames.last().and_then(|f| late_page_ms(f.marker))
+}
+
 /// A page whose animation opens without changing a pixel paints its first
 /// frame 300 ms in. Anchored on that frame the cut would land 300 ms late,
 /// so the take is timed from the trigger instead. The page stamps its own
 /// elapsed time, so the frame the program changes on says where by the
 /// page's clock the cut landed.
+///
+/// One warm-up take runs first and is not asserted. On the first take after
+/// the page loads, Chromium can be slow with the page's first navigation or
+/// animation frame, which a take timed from the trigger cannot see, so the
+/// cut lands early by the page's clock. That is accepted for such a page
+/// (#1856).
 #[test]
 #[serial_test::serial(gl)]
 #[serial]
@@ -1006,20 +1173,12 @@ async fn a_late_painting_page_is_timed_from_the_take_body() {
     }
     const TOLERANCE_MS: i64 = 67;
     let r = start("web_stinger_late", "cpu", &late_painting_page(), 1300, 30).await;
-    let page_ms = |p: [u8; 4]| {
-        let [red, g, b, _] = p;
-        (b == 255 && g % 16 == 0).then(|| ((red as i64) << 4) + (g as i64) / 16)
-    };
+    let url_set = watch_url_sets(&r).await;
+    // Printed, not asserted: see the doc comment above.
+    late_take(&r, &url_set, "warm-up take").await;
     let mut landed = Vec::new();
     for n in 1..=takes() {
-        let called_ns = running_time_ns(&r).await;
-        let called_wall_ms = wall_ms();
-        let (frames, report) = take(&r).await;
-        landed.push(frames.last().and_then(|f| page_ms(f.marker)));
-        let timing = late_take_timing(called_ns, report.take_to_air_ms, &frames, page_ms);
-        let _ = writeln!(std::io::stderr(), "late page take {n}: {timing}");
-        let stamps = page_stamps(&r, called_wall_ms, page_ms);
-        let _ = writeln!(std::io::stderr(), "late page take {n} stamps: {stamps}");
+        landed.push(late_take(&r, &url_set, &format!("take {n}")).await);
     }
     bounded("stop_flow", r.state.stop_flow(&r.flow_id))
         .await

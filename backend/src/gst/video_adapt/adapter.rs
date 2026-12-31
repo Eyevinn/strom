@@ -18,6 +18,9 @@ pub const CUDA_MEMORY_FEATURE: &str = "memory:CUDAMemory";
 /// block's vImage converter (Video Format, after its input needed another chain).
 pub const VIDEO_CONVERT_FACTORY: &str = "videoconvert";
 
+/// The element that takes system memory, GL memory or DMABuf into GL memory.
+pub const GL_UPLOAD_FACTORY: &str = "glupload";
+
 /// The element that downloads GL memory to system memory.
 pub const GL_DOWNLOAD_FACTORY: &str = "gldownload";
 
@@ -54,6 +57,9 @@ pub fn gl_rgb_to_yuv_is_correct(major: u32, minor: u32) -> bool {
 /// An element to put in front of the consumer, in link order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Adapter {
+    /// `glupload`: DMABuf to GL memory, in front of the GL scaler or a GL
+    /// conversion and `gldownload`.
+    GlUpload,
     /// `gldownload`: GL memory to system memory.
     GlDownload,
     /// `cudadownload`: CUDA memory to GL or system memory.
@@ -75,6 +81,12 @@ pub enum Adapter {
     /// memory: goes in front of a [`Adapter::GlDownload`], so less crosses the
     /// bus. See [`super::Consumer::ExactlySubsampled`].
     GlToNv12,
+    /// `glcolorconvert` and a `capsfilter` that pins its output to 2D
+    /// textures: goes between [`Adapter::GlUpload`] and
+    /// [`Adapter::GlDownload`], which cannot map external-oes textures.
+    GlTo2d,
+    /// [`Adapter::GlTo2d`] with the output also pinned to NV12.
+    GlTo2dNv12,
     /// `glshader ! gldownload ! capsfilter ! vapostproc ! capsfilter`: GL
     /// memory to VA memory through DMABuf. See [`super::GL_TO_VA_ENV`].
     GlToVa,
@@ -98,8 +110,9 @@ impl Adapter {
     pub fn factory(self) -> &'static str {
         match self {
             Adapter::VideoScale => "videoscale",
+            Adapter::GlUpload => GL_UPLOAD_FACTORY,
             Adapter::GlScale => "glcolorscale",
-            Adapter::GlToNv12 => GL_CONVERT_FACTORY,
+            Adapter::GlToNv12 | Adapter::GlTo2d | Adapter::GlTo2dNv12 => GL_CONVERT_FACTORY,
             Adapter::GlToVa => VA_POSTPROC_FACTORY,
             Adapter::CudaScale => "cudaconvertscale",
             Adapter::D3d12Scale => "d3d12convert",
@@ -117,7 +130,9 @@ impl Adapter {
     pub fn factories(self) -> &'static [&'static str] {
         match self {
             Adapter::GlScale => &[GL_CONVERT_FACTORY, "glcolorscale", GL_CONVERT_FACTORY],
-            Adapter::GlToNv12 => &[GL_CONVERT_FACTORY, "capsfilter"],
+            Adapter::GlToNv12 | Adapter::GlTo2d | Adapter::GlTo2dNv12 => {
+                &[GL_CONVERT_FACTORY, "capsfilter"]
+            }
             Adapter::GlToVa => &[
                 GL_SHADER_FACTORY,
                 GL_DOWNLOAD_FACTORY,
@@ -125,6 +140,7 @@ impl Adapter {
                 VA_POSTPROC_FACTORY,
                 "capsfilter",
             ],
+            Adapter::GlUpload => &[GL_UPLOAD_FACTORY],
             Adapter::GlDownload => &[GL_DOWNLOAD_FACTORY],
             Adapter::CudaDownload => &[CUDA_DOWNLOAD_FACTORY],
             Adapter::D3d12Download => &[D3D12_DOWNLOAD_FACTORY],
@@ -163,8 +179,11 @@ impl Adapter {
             Adapter::D3d11Download => Some(D3D11_MEMORY_FEATURE),
             Adapter::VideoConvert
             | Adapter::VideoScale
+            | Adapter::GlUpload
             | Adapter::GlScale
             | Adapter::GlToNv12
+            | Adapter::GlTo2d
+            | Adapter::GlTo2dNv12
             | Adapter::GlToVa
             | Adapter::CudaScale
             | Adapter::D3d12Scale
@@ -177,7 +196,12 @@ impl Adapter {
     /// that says what to install.
     pub fn plugin(self) -> &'static str {
         match self {
-            Adapter::GlDownload | Adapter::GlScale | Adapter::GlToNv12 => "opengl",
+            Adapter::GlUpload
+            | Adapter::GlDownload
+            | Adapter::GlScale
+            | Adapter::GlToNv12
+            | Adapter::GlTo2d
+            | Adapter::GlTo2dNv12 => "opengl",
             Adapter::CudaDownload | Adapter::CudaScale => "nvcodec",
             Adapter::D3d12Download | Adapter::D3d12Scale => "d3d12",
             Adapter::D3d11Download | Adapter::D3d11Scale => "d3d11",
@@ -188,7 +212,8 @@ impl Adapter {
     }
 
     /// Every adapter. `sink_template` caches one template per entry.
-    pub const ALL: [Adapter; 13] = [
+    pub const ALL: [Adapter; 16] = [
+        Adapter::GlUpload,
         Adapter::GlDownload,
         Adapter::CudaDownload,
         Adapter::D3d12Download,
@@ -197,6 +222,8 @@ impl Adapter {
         Adapter::VideoScale,
         Adapter::GlScale,
         Adapter::GlToNv12,
+        Adapter::GlTo2d,
+        Adapter::GlTo2dNv12,
         Adapter::GlToVa,
         Adapter::CudaScale,
         Adapter::D3d12Scale,
@@ -363,6 +390,25 @@ fn gl_nv12_pin(name_prefix: &str) -> Result<gst::Element, String> {
         .map_err(|e| format!("capsfilter could not be created: {}", e))
 }
 
+/// A capsfilter named `<name_prefix>_gl_2d` that pins what a
+/// `glcolorconvert` outputs to 2D textures, in `format` when one is given. The
+/// texture target keeps the converter from passing external-oes through.
+fn gl_2d_pin(name_prefix: &str, format: Option<&str>) -> Result<gst::Element, String> {
+    let builder = gst::Caps::builder("video/x-raw")
+        .features([GL_MEMORY_FEATURE])
+        .field("texture-target", "2D");
+    let caps = match format {
+        Some(format) => builder.field("format", format),
+        None => builder,
+    }
+    .build();
+    gst::ElementFactory::make("capsfilter")
+        .name(format!("{}_gl_2d", name_prefix))
+        .property("caps", caps)
+        .build()
+        .map_err(|e| format!("capsfilter could not be created: {}", e))
+}
+
 /// True when `name` can be created from the registry.
 pub fn factory_available(name: &str) -> bool {
     gst::ElementFactory::find(name).is_some()
@@ -384,6 +430,12 @@ pub fn build_elements(
         if *adapter == Adapter::GlToNv12 {
             elements.push(make(GL_CONVERT_FACTORY, name_prefix)?);
             elements.push(gl_nv12_pin(name_prefix)?);
+            continue;
+        }
+        if matches!(adapter, Adapter::GlTo2d | Adapter::GlTo2dNv12) {
+            let format = (*adapter == Adapter::GlTo2dNv12).then_some("NV12");
+            elements.push(make(GL_CONVERT_FACTORY, name_prefix)?);
+            elements.push(gl_2d_pin(name_prefix, format)?);
             continue;
         }
         if *adapter == Adapter::GlToVa {

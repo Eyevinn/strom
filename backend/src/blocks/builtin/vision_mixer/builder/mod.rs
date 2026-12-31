@@ -149,6 +149,7 @@ impl BlockBuilder for VisionMixerBuilder {
         );
 
         let num_dsk_inputs = properties::parse_num_dsk_inputs(props);
+        let dsk_alpha_modes = properties::parse_dsk_alpha_modes(props, num_dsk_inputs);
 
         let pip_bg_inputs: Vec<Option<usize>> = (0..num_pips)
             .map(|i| properties::parse_pip_bg(props, i, num_inputs))
@@ -171,6 +172,7 @@ impl BlockBuilder for VisionMixerBuilder {
         let enable_fx = properties::parse_bool(props, "enable_fx", vision_mixer::DEFAULT_ENABLE_FX);
         let swap_pvw_pgm =
             properties::parse_bool(props, "swap_pvw_pgm", vision_mixer::DEFAULT_SWAP_PVW_PGM);
+        let multiview_layout = properties::parse_multiview_layout(props);
         let enable_stinger =
             properties::parse_bool(props, strom_types::stinger::ENABLE_STINGER_PROPERTY, false);
 
@@ -184,10 +186,10 @@ impl BlockBuilder for VisionMixerBuilder {
         let backend = super::elements::select_backend(pref)?;
 
         info!(
-            "Building vision mixer: {} inputs, PGM={}x{}@{}/{}, MV={}x{}@{}/{}, backend={:?}, pgm={}, pvw={}",
+            "Building vision mixer: {} inputs, PGM={}x{}@{}/{}, MV={}x{}@{}/{}, backend={:?}, pgm={}, pvw={}, dsk_alpha={:?}",
             num_inputs, pgm_w, pgm_h, pgm_framerate.0, pgm_framerate.1,
             mv_w, mv_h, mv_framerate.0, mv_framerate.1,
-            backend, pgm_input, pvw_input
+            backend, pgm_input, pvw_input, dsk_alpha_modes
         );
 
         let p = PipelineParams {
@@ -195,6 +197,7 @@ impl BlockBuilder for VisionMixerBuilder {
             flow_id: properties::parse_flow_id(props),
             num_inputs,
             num_dsk_inputs,
+            dsk_alpha_modes: &dsk_alpha_modes,
             num_pips,
             pgm_input,
             pvw_input,
@@ -216,6 +219,7 @@ impl BlockBuilder for VisionMixerBuilder {
             show_vu_meters,
             enable_fx,
             swap_pvw_pgm,
+            multiview_layout,
             enable_stinger,
         };
 
@@ -234,6 +238,8 @@ pub(super) struct PipelineParams<'a> {
     pub(super) flow_id: strom_types::FlowId,
     pub(super) num_inputs: usize,
     pub(super) num_dsk_inputs: usize,
+    /// Alpha encoding of each DSK input, `num_dsk_inputs` long.
+    pub(super) dsk_alpha_modes: &'a [vision_mixer::AlphaMode],
     pub(super) num_pips: usize,
     pub(super) pgm_input: usize,
     pub(super) pvw_input: usize,
@@ -257,6 +263,8 @@ pub(super) struct PipelineParams<'a> {
     pub(super) enable_fx: bool,
     /// Mirror the multiview layout (PGM left, PVW right).
     pub(super) swap_pvw_pgm: bool,
+    /// How the multiview's thumbnail tiles are sized.
+    pub(super) multiview_layout: layout::MultiviewLayout,
     /// Build the stinger input: a graphic pad, and on the GPU a matte pad.
     pub(super) enable_stinger: bool,
 }
@@ -320,6 +328,11 @@ impl<'a> PipelineParams<'a> {
     /// Create a namespaced element ID.
     pub(super) fn id(&self, name: &str) -> String {
         format!("{}:{}", self.instance_id, name)
+    }
+
+    /// Whether DSK input `i` was declared premultiplied.
+    pub(super) fn dsk_premultiplied(&self, i: usize) -> bool {
+        self.dsk_alpha_modes.get(i) == Some(&vision_mixer::AlphaMode::Premultiplied)
     }
 
     /// Raw video caps with resolution, framerate and an optional pixel format.

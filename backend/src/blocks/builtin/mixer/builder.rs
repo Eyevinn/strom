@@ -1,3 +1,4 @@
+use crate::blocks::builtin::srt_sink::bus_queue;
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use crate::events::EventBroadcaster;
 use gstreamer as gst;
@@ -31,6 +32,40 @@ fn push_rate_pin(
         ElementPadRef::pad(&pin_id, "sink"),
     ));
     Ok(pin_id)
+}
+
+/// Link a send branch's `volume` to its `queue`, through a gate that starts
+/// closed when the send does.
+///
+/// For sends to a group or an aux bus. The solo (PFL and AFL) sends have no
+/// gate: with them gated, a Monitor consumer that waits starved the other
+/// buses of the channel (#1977, #1798).
+///
+/// Only a `force_live` mixer gets gates. A bus of a mixer that is not live
+/// waits for data on every pad, so a send with no buffers would stop it.
+fn link_send(
+    send_id: &str,
+    queue_id: &str,
+    open: bool,
+    force_live: bool,
+    elements: &mut Vec<(String, gst::Element)>,
+    internal_links: &mut Vec<(ElementPadRef, ElementPadRef)>,
+) -> Result<(), BlockBuildError> {
+    let mut from = send_id.to_string();
+    if force_live {
+        let gate_id = send_gate_id(send_id);
+        elements.push((gate_id.clone(), make_send_gate(&gate_id, open)?));
+        internal_links.push((
+            ElementPadRef::pad(send_id, "src"),
+            ElementPadRef::pad(&gate_id, "sink"),
+        ));
+        from = gate_id;
+    }
+    internal_links.push((
+        ElementPadRef::pad(&from, "src"),
+        ElementPadRef::pad(queue_id, "sink"),
+    ));
+    Ok(())
 }
 
 /// Mixer block builder.
@@ -1067,17 +1102,14 @@ impl BlockBuilder for MixerBuilder {
                 elements.push((aux_send_id.clone(), aux_send));
 
                 let aux_queue_id = format!("{}:aux_queue_{}_{}", instance_id, ch, aux);
-                let aux_queue = gst::ElementFactory::make("queue")
-                    .name(&aux_queue_id)
-                    .build()
-                    .map_err(|e| {
-                        BlockBuildError::ElementCreation(format!(
-                            "aux_queue ch{} aux{}: {}",
-                            ch_num,
-                            aux + 1,
-                            e
-                        ))
-                    })?;
+                // Leaky: a stalled aux consumer must not hold the channel's
+                // thread, and with it Main (#1992).
+                let aux_queue = bus_queue(
+                    instance_id,
+                    &format!("aux_out_{}", aux + 1),
+                    ch_num,
+                    aux_queue_id.clone(),
+                )?;
                 elements.push((aux_queue_id.clone(), aux_queue));
 
                 // Source tee depends on pre/post setting
@@ -1093,10 +1125,14 @@ impl BlockBuilder for MixerBuilder {
                     ElementPadRef::element(source_tee_id), // Request pad from tee
                     ElementPadRef::pad(&aux_send_id, "sink"),
                 ));
-                internal_links.push((
-                    ElementPadRef::pad(&aux_send_id, "src"),
-                    ElementPadRef::pad(&aux_queue_id, "sink"),
-                ));
+                link_send(
+                    &aux_send_id,
+                    &aux_queue_id,
+                    aux_send_level > 0.0,
+                    force_live,
+                    &mut elements,
+                    &mut internal_links,
+                )?;
                 internal_links.push((
                     ElementPadRef::pad(&aux_queue_id, "src"),
                     ElementPadRef::element(&aux_mixer_id), // Request pad from aux_mixer
@@ -1272,10 +1308,14 @@ impl BlockBuilder for MixerBuilder {
                     ElementPadRef::element(&routing_tee_id),
                     ElementPadRef::pad(&to_grp_vol_id, "sink"),
                 ));
-                internal_links.push((
-                    ElementPadRef::pad(&to_grp_vol_id, "src"),
-                    ElementPadRef::pad(&to_grp_queue_id, "sink"),
-                ));
+                link_send(
+                    &to_grp_vol_id,
+                    &to_grp_queue_id,
+                    to_grp_enabled,
+                    force_live,
+                    &mut elements,
+                    &mut internal_links,
+                )?;
                 internal_links.push((
                     ElementPadRef::pad(&to_grp_queue_id, "src"),
                     ElementPadRef::element(&sg_mixer_id),

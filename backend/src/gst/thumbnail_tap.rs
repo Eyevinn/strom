@@ -26,7 +26,8 @@
 //! whose scaler is missing, its download, then `videoscale ! videoconvert`;
 //! for system memory, `videoscale ! videoconvert`. What it cannot read (GPU
 //! memory nothing here downloads, anything but raw video) is refused before
-//! anything is attached to the tee.
+//! anything is attached to the tee. DMABuf goes through `glupload`; its branch
+//! answers the tee's ALLOCATION query itself, see [`offer_video_meta`].
 //!
 //! Frame rate is limited via a pad probe on the queue src pad that drops
 //! buffers arriving sooner than `update_interval`. This is invisible to
@@ -45,7 +46,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
 use crate::gst::thumbnail::ThumbnailError;
-use crate::gst::video_adapt::{self, Consumer};
+use crate::gst::video_adapt::{self, Consumer, DMABUF_MEMORY_FEATURE};
 
 /// Configuration for a thumbnail tap.
 #[derive(Debug, Clone)]
@@ -256,11 +257,15 @@ impl ThumbnailTap {
         // the CPU. What the CPU cannot read is refused here, before anything
         // is attached. A branch that cannot take the tee's caps would only
         // have its link refused.
-        let adapters = match video_adapt::decide(
+        let dmabuf = tee_caps
+            .features(0)
+            .is_some_and(|features| features.contains(DMABUF_MEMORY_FEATURE));
+        let decided = video_adapt::decide(
             &tee_caps,
             Consumer::ScaleConvert(&caps),
             video_adapt::factory_available,
-        ) {
+        );
+        let adapters = match decided {
             Ok(adapters) => {
                 state.refused_caps = None;
                 adapters
@@ -469,6 +474,10 @@ impl ThumbnailTap {
             let queue_sink = queue
                 .static_pad("sink")
                 .ok_or_else(|| ThumbnailError::PadNotFound("queue sink".to_string()))?;
+            // Before the link: linking is what makes the decoder ask again.
+            if dmabuf {
+                offer_video_meta(&queue_sink);
+            }
             tee_pad.link(&queue_sink).map_err(|e| {
                 ThumbnailError::FrameMapping(format!("Failed to link tee→queue: {}", e))
             })?;
@@ -561,6 +570,32 @@ impl std::fmt::Debug for ThumbnailTap {
             .field("config", &self.config)
             .finish()
     }
+}
+
+/// Answer ALLOCATION queries at the DMABuf branch's entry with `GstVideoMeta`.
+///
+/// Linking the branch to a running tee makes the decoder negotiate its
+/// allocation again. The tee keeps a meta only if every branch proposes it,
+/// and the new branch may not propose `GstVideoMeta` at this point; without it
+/// `vah264dec` stops its source on DMABuf (#1972). The cause on Intel VA is
+/// unverified, see `docs/UPSTREAM_NOTES.md`. `glupload` reads the meta, and
+/// the queue in between passes it on.
+///
+/// The probe fires per query, never per buffer, and lives as long as the pad.
+fn offer_video_meta(queue_sink: &gst::Pad) {
+    queue_sink.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+        if info.mask.contains(gst::PadProbeType::PULL) {
+            return gst::PadProbeReturn::Ok;
+        }
+        let Some(gst::PadProbeData::Query(ref mut query)) = info.data else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let gst::QueryViewMut::Allocation(allocation) = query.view_mut() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        allocation.add_allocation_meta::<gst_video::VideoMeta>(None);
+        gst::PadProbeReturn::Handled
+    });
 }
 
 /// The thumbnail's size for the tee's negotiated caps: see [`fit_size`].

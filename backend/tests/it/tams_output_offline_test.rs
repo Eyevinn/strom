@@ -95,6 +95,25 @@ pub(crate) struct Recorded {
     deletes: Arc<Mutex<Vec<Delete>>>,
 }
 
+impl Recorded {
+    /// The body of the last registration of flow `id`.
+    pub(crate) fn flow(&self, id: &str) -> Option<serde_json::Value> {
+        let flows = self.flows.lock().unwrap();
+        flows.iter().rev().find(|body| body["id"] == id).cloned()
+    }
+
+    /// The `ts_offset` the segment at `timerange` was registered with.
+    pub(crate) fn ts_offset(&self, timerange: &str) -> Option<String> {
+        let offsets = self.ts_offsets.lock().unwrap();
+        offsets
+            .iter()
+            .rev()
+            .find(|(tr, _)| tr == timerange)?
+            .1
+            .clone()
+    }
+}
+
 /// One segment deletion the stub was asked for.
 #[derive(Clone, Debug)]
 struct Delete {

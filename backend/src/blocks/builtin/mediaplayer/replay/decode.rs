@@ -28,6 +28,8 @@
 
 use super::super::pcr::bridge_pcr_holes;
 use super::audio::TrackPieces;
+use super::cuda_contexts::{CudaContexts, SessionContexts};
+use super::cuda_share::SessionShare;
 use super::grid::FrameGrid;
 use super::source::Segment;
 use super::track_ids::{free_index, pid_from_pad_name, TrackIds};
@@ -35,6 +37,7 @@ use crate::gst::SessionThreadConfig;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -427,6 +430,27 @@ impl PipelineThreads {
         }
     }
 
+    /// Start a thread the block runs itself, named `name`. `run` has the
+    /// flow's priority and CPUs there, and the thread is filed in the flow's
+    /// thread registry under the block, until `run` returns.
+    pub(super) fn spawn_thread(
+        &self,
+        name: String,
+        run: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<()> {
+        let threads = self.clone();
+        std::thread::Builder::new()
+            .name(name.clone())
+            .spawn(move || {
+                let _flow = match &threads {
+                    Self::Block { config, block_id } => config.enter_block_thread(&name, block_id),
+                    Self::Outside => None,
+                };
+                run();
+            })
+            .map(drop)
+    }
+
     /// Hand `pipeline`'s streaming threads their settings. Before it starts.
     fn install(&self, pipeline: &gst::Pipeline) {
         match self {
@@ -435,6 +459,88 @@ impl PipelineThreads {
                 config.install_on_internal_pipeline(pipeline, block_id)
             }
         }
+    }
+
+    /// [`PipelineThreads::install`] for a pipeline made and torn down for one
+    /// piece of one segment: every such pipeline of replay goes through here.
+    fn install_short_lived(&self, pipeline: &gst::Pipeline) {
+        #[cfg(test)]
+        if let Self::Block { block_id, .. } = self {
+            started::note(block_id, pipeline);
+        }
+        match self {
+            Self::Outside => crate::gst::thread_priority::reset_streaming_threads(pipeline),
+            Self::Block { config, block_id } => {
+                config.install_on_short_lived_pipeline(pipeline, block_id)
+            }
+        }
+    }
+}
+
+/// The short-lived pipelines started for each block, whichever thread started
+/// them (test builds only).
+#[cfg(test)]
+pub(super) mod started {
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct Counts {
+        pub video_demux: usize,
+        pub audio_demux: usize,
+        pub audio_decode: usize,
+    }
+
+    static STARTED: Mutex<Vec<(String, Counts)>> = Mutex::new(Vec::new());
+    /// The size of each object whose video was demuxed, with its block: a rig
+    /// that gives every segment a size of its own tells them apart by it.
+    static OBJECTS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
+    pub fn note_object(block_id: &str, size: usize) {
+        OBJECTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((block_id.to_string(), size));
+    }
+
+    /// The sizes [`note_object`] got for `block_id`, in order.
+    pub fn objects_of(block_id: &str) -> Vec<usize> {
+        OBJECTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(id, _)| id == block_id)
+            .map(|(_, size)| *size)
+            .collect()
+    }
+
+    /// Told apart by their elements: only the demuxing ones have `demux`, and
+    /// of those only the video's has `parse`.
+    pub fn note(block_id: &str, pipeline: &gst::Pipeline) {
+        let mut all = STARTED.lock().unwrap_or_else(|p| p.into_inner());
+        let at = match all.iter().position(|(id, _)| id == block_id) {
+            Some(at) => at,
+            None => {
+                all.push((block_id.to_string(), Counts::default()));
+                all.len() - 1
+            }
+        };
+        let counts = &mut all[at].1;
+        match (pipeline.by_name("demux"), pipeline.by_name("parse")) {
+            (Some(_), Some(_)) => counts.video_demux += 1,
+            (Some(_), None) => counts.audio_demux += 1,
+            _ => counts.audio_decode += 1,
+        }
+    }
+
+    pub fn of(block_id: &str) -> Counts {
+        STARTED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|(id, _)| id == block_id)
+            .map_or_else(Counts::default, |(_, c)| *c)
     }
 }
 
@@ -447,6 +553,16 @@ pub struct SegmentDecoder {
     flow_anchor: Option<gst::glib::WeakRef<gst::Element>>,
     threads: PipelineThreads,
     session: Option<DecoderSession>,
+    /// Where the open session's pool is counted (#1939).
+    pool: WorkerPool,
+    /// Where the sessions' CUDA contexts are counted (#2116).
+    cuda_contexts: CudaContexts,
+}
+
+impl Drop for SegmentDecoder {
+    fn drop(&mut self) {
+        self.pool.close();
+    }
 }
 
 impl SegmentDecoder {
@@ -468,6 +584,8 @@ impl SegmentDecoder {
             flow_anchor: flow_anchor.map(|e| e.downgrade()),
             threads: PipelineThreads::Outside,
             session: None,
+            pool: WorkerPool::default(),
+            cuda_contexts: CudaContexts::default(),
         }
     }
 
@@ -477,9 +595,31 @@ impl SegmentDecoder {
         self
     }
 
+    /// Count its decoder's pool in `pool`.
+    pub fn with_pool_count(mut self, pool: WorkerPool) -> Self {
+        self.pool = pool;
+        self
+    }
+
+    /// Count the CUDA contexts its decoder makes in `contexts`.
+    pub fn with_cuda_count(mut self, contexts: CudaContexts) -> Self {
+        self.cuda_contexts = contexts;
+        self
+    }
+
     /// Whether a decoder pipeline is kept for the next segment.
     pub fn is_open(&self) -> bool {
         self.session.is_some()
+    }
+
+    /// Give up the open decoder, for the caller to drop. The next decode makes
+    /// a new one.
+    pub fn take_session(&mut self) -> Option<DecoderSession> {
+        let session = self.session.take();
+        if session.is_some() {
+            self.pool.close();
+        }
+        session
     }
 
     /// Decode one segment held in memory. Fails on a pipeline error, or when
@@ -489,6 +629,35 @@ impl SegmentDecoder {
         bytes: Arc<Vec<u8>>,
         container: Option<&str>,
         timeout: Duration,
+    ) -> Result<Decoded, DecodeError> {
+        self.decode_segment(bytes, container, timeout, None, &mut None)
+    }
+
+    /// [`SegmentDecoder::decode`] that also gives the segment's AAC frames,
+    /// demuxed in the same pass as the video (see [`demux_av`], and there
+    /// for `ids`). No audio comes back when that pass did not make it: the
+    /// caller then demuxes the audio by itself, so audio that cannot be
+    /// demuxed never costs a picture.
+    pub fn decode_with_audio(
+        &mut self,
+        bytes: Arc<Vec<u8>>,
+        container: Option<&str>,
+        timeout: Duration,
+        ids: Option<Arc<TrackIds>>,
+    ) -> (Result<Decoded, DecodeError>, Option<DemuxedAudio>) {
+        let mut audio = None;
+        let decoded = self.decode_segment(bytes, container, timeout, Some(ids), &mut audio);
+        (decoded, audio)
+    }
+
+    /// `want_audio` (the audio's track ids) asks for the audio in `audio`.
+    fn decode_segment(
+        &mut self,
+        bytes: Arc<Vec<u8>>,
+        container: Option<&str>,
+        timeout: Duration,
+        want_audio: Option<Option<Arc<TrackIds>>>,
+        audio: &mut Option<DemuxedAudio>,
     ) -> Result<Decoded, DecodeError> {
         // decodebin has no sink pad to feed: one pipeline per segment.
         if self.decoder == "decodebin" {
@@ -508,7 +677,11 @@ impl SegmentDecoder {
                 self.memory,
                 anchor.as_ref(),
                 &self.threads,
+                &self.cuda_contexts,
             )?);
+            if let Some(s) = &self.session {
+                self.pool.open(&s.pool);
+            }
             let took = started.elapsed();
             if took >= SLOW_DECODER_STEP {
                 info!(
@@ -528,7 +701,25 @@ impl SegmentDecoder {
         }
         let session = self.session.as_mut().expect("made above");
         let started = Instant::now();
-        let units = demux_bytes(bytes, container, &session.sink_caps, timeout, &self.threads)?;
+        let both = want_audio.and_then(|ids| {
+            demux_av(
+                Arc::clone(&bytes),
+                container,
+                &session.sink_caps,
+                timeout,
+                &self.threads,
+                ids,
+            )
+            .map_err(|e| debug!("Replay: video and audio not demuxed in one pass: {}", e))
+            .ok()
+        });
+        let units = match both {
+            Some((units, demuxed)) => {
+                *audio = Some(demuxed);
+                units
+            }
+            None => demux_bytes(bytes, container, &session.sink_caps, timeout, &self.threads)?,
+        };
         let demux_ms = started.elapsed().as_millis();
         // A slow demux must not leave the decoder no time and get a healthy
         // session given up as wedged: it gets at least a share of its own.
@@ -541,6 +732,7 @@ impl SegmentDecoder {
             // Torn down on a thread of its own: a wedged decoder can block
             // its teardown too, and the worker must not wait for it.
             if let Some(s) = self.session.take() {
+                self.pool.close();
                 retire(s);
             }
         }
@@ -615,9 +807,110 @@ fn must_copy(b: &gst::BufferRef, caps: Option<&gst::CapsRef>) -> bool {
     }
 }
 
+/// The buffers of one decoder's pool that the frame store got uncopied
+/// (#1939). The pool keeps them after the store lets them go, until the
+/// decoder closes. Addresses only: a reference would itself keep memory alive.
+#[derive(Default)]
+struct PoolBuffers {
+    /// The pool counted, to see it change.
+    pool: Option<gst::glib::WeakRef<gst::BufferPool>>,
+    buffers: HashSet<usize>,
+    bytes: u64,
+}
+
+impl PoolBuffers {
+    /// Count `b` once, however often its pool hands it out. A buffer of no
+    /// pool is not counted; one of another pool starts the count again.
+    fn note(&mut self, b: &gst::BufferRef) {
+        let Some(pool) = pool_of(b) else {
+            return;
+        };
+        let known = self.pool.as_ref().and_then(|w| w.upgrade());
+        if known.as_ref() != Some(&pool) {
+            *self = Self {
+                pool: Some(pool.downgrade()),
+                ..Self::default()
+            };
+        }
+        if self.buffers.insert(picture_address(b)) {
+            self.bytes += b.size() as u64;
+        }
+    }
+}
+
+/// One session's count, shared with its appsink callback.
+type PoolTally = Arc<Mutex<PoolBuffers>>;
+
+/// The count of the session a decode worker has open. Each session has a
+/// tally of its own: a late sample of a retired one is not counted.
+#[derive(Clone, Default)]
+pub struct WorkerPool(Arc<Mutex<PoolTally>>);
+
+impl WorkerPool {
+    fn open(&self, tally: &PoolTally) {
+        *lock(&self.0) = Arc::clone(tally);
+    }
+
+    fn close(&self) {
+        *lock(&self.0) = PoolTally::default();
+    }
+
+    /// Buffers and bytes of the open decoder's pool.
+    pub fn figures(&self) -> (usize, u64) {
+        let tally = Arc::clone(&lock(&self.0));
+        let counted = lock(&tally);
+        (counted.buffers.len(), counted.bytes)
+    }
+}
+
+/// The address a picture is counted and compared by.
+pub(super) fn picture_address(b: &gst::BufferRef) -> usize {
+    b.as_ptr() as usize
+}
+
+/// The buffers in the open decoders' `pools`, and the spare ones of them:
+/// those at none of the `held` pictures' addresses (#2117).
+pub(super) fn pool_and_spare(pools: &[WorkerPool], held: &HashSet<usize>) -> (usize, usize) {
+    let (mut buffers, mut spare) = (0, 0);
+    for pool in pools {
+        let tally = Arc::clone(&lock(&pool.0));
+        let counted = lock(&tally);
+        buffers += counted.buffers.len();
+        spare += counted.buffers.difference(held).count();
+    }
+    (buffers, spare)
+}
+
+/// The buffer to keep of an appsink's `b`: a copy when `own_pooled` and
+/// [`must_copy`] says so, else `b` itself, counted in `tally`.
+fn keep(
+    b: gst::Buffer,
+    caps: Option<&gst::CapsRef>,
+    own_pooled: bool,
+    tally: Option<&PoolTally>,
+) -> Result<gst::Buffer, gst::glib::BoolError> {
+    if own_pooled && must_copy(&b, caps) {
+        return b.copy_deep();
+    }
+    if let Some(tally) = tally {
+        lock(tally).note(&b);
+    }
+    Ok(b)
+}
+
 /// Appsink callbacks that collect samples (copying pooled buffers when
 /// `own_pooled` and [`must_copy`] says so) and note the end of stream.
 fn collect_into(sink: &gst_app::AppSink, out: &SharedOut, own_pooled: bool) {
+    collect_counted(sink, out, own_pooled, None);
+}
+
+/// [`collect_into`] that counts in `tally` the pooled buffers kept uncopied.
+fn collect_counted(
+    sink: &gst_app::AppSink,
+    out: &SharedOut,
+    own_pooled: bool,
+    tally: Option<PoolTally>,
+) {
     let on_sample = Arc::clone(out);
     let on_eos = Arc::clone(out);
     sink.set_callbacks(
@@ -629,11 +922,8 @@ fn collect_into(sink: &gst_app::AppSink, out: &SharedOut, own_pooled: bool) {
                     o.caps = sample.caps_owned();
                 }
                 if let Some(b) = sample.buffer_owned() {
-                    let b = if own_pooled && must_copy(&b, sample.caps()) {
-                        b.copy_deep().map_err(|_| gst::FlowError::Error)?
-                    } else {
-                        b
-                    };
+                    let b = keep(b, sample.caps(), own_pooled, tally.as_ref())
+                        .map_err(|_| gst::FlowError::Error)?;
                     let pts = b.pts().map(|p| p.nseconds());
                     o.frames.push((pts.unwrap_or(u64::MAX), b));
                 }
@@ -646,6 +936,9 @@ fn collect_into(sink: &gst_app::AppSink, out: &SharedOut, own_pooled: bool) {
             .build(),
     );
 }
+
+/// Sees each message of a bus before it is dropped.
+type MessageNoter = Box<dyn Fn(&gst::Message) + Send + Sync>;
 
 /// The first error a pipeline posted and nobody has taken yet.
 #[derive(Clone, Default)]
@@ -664,8 +957,13 @@ impl ErrorSlot {
     ///
     /// A bus has one sync handler, so this one also forwards the GL context
     /// messages to the flow `gl_anchor` is in, as
-    /// [`crate::gst::context_forward::install`] would.
-    fn install(pipeline: &gst::Pipeline, gl_anchor: Option<&gst::Element>) -> Result<Self, String> {
+    /// [`crate::gst::context_forward::install`] would. `cuda` sees each
+    /// message first, to count CUDA contexts and to share them (#2116).
+    fn install(
+        pipeline: &gst::Pipeline,
+        gl_anchor: Option<&gst::Element>,
+        cuda: Option<MessageNoter>,
+    ) -> Result<Self, String> {
         let slot = Self::default();
         let keep = slot.clone();
         let stream_status = gst::glib::Quark::from_str("stream-status");
@@ -674,6 +972,9 @@ impl ErrorSlot {
             .bus()
             .ok_or("no bus")?
             .set_sync_handler(move |bus, msg| {
+                if let Some(cuda) = &cuda {
+                    cuda(msg);
+                }
                 if let Some(anchor) = &gl_anchor {
                     crate::gst::context_forward::forward(msg, anchor);
                 }
@@ -828,12 +1129,12 @@ fn run_once(
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
             .ok_or("no appsink")?;
         sink.set_caps(sink_caps);
-        let errors = ErrorSlot::install(&pipeline, None)?;
+        let errors = ErrorSlot::install(&pipeline, None, None)?;
         let out: SharedOut = Arc::default();
         collect_into(&sink, &out, false);
         let first_pts = probe_first_pts(&pipeline);
         let streams = record_streams(&pipeline);
-        threads.install(&pipeline);
+        threads.install_short_lived(&pipeline);
         feed_appsrc(&pipeline, bytes)?;
         let deadline = Instant::now() + timeout;
         pipeline
@@ -878,6 +1179,10 @@ pub fn demux_bytes(
     timeout: Duration,
     threads: &PipelineThreads,
 ) -> Result<Demuxed, DecodeError> {
+    #[cfg(test)]
+    if let PipelineThreads::Block { block_id, .. } = threads {
+        started::note_object(block_id, bytes.len());
+    }
     let (demux, src_caps) = demux_for(container).map_err(DecodeError::Unsupported)?;
     let bytes = bridged(demux, bytes);
     let desc = format!(
@@ -937,12 +1242,20 @@ pub struct DecoderSession {
     feed: gst::Pad,
     errors: ErrorSlot,
     out: SharedOut,
+    /// What the frame store got of the decoder's pool.
+    pool: PoolTally,
     /// What the decoder's sink pad takes: the demux stage's output caps.
     pub sink_caps: gst::Caps,
     /// Caps last sent to the decoder.
     caps: Option<gst::Caps>,
     /// Whether a segment went through (the next one starts with a flush).
     used: bool,
+    /// The decoder's CUDA contexts in the count, while the session lives:
+    /// dropped after [`Drop::drop`] has taken the pipeline to NULL.
+    _cuda_contexts: SessionContexts,
+    /// Holds the CUDA context shared with the flow's other sessions (CUDA
+    /// memory in a flow only), let go after the pipeline is at NULL.
+    cuda_share: Option<SessionShare>,
 }
 
 impl DecoderSession {
@@ -953,6 +1266,7 @@ impl DecoderSession {
         memory: FrameMemory,
         flow_anchor: Option<&gst::Element>,
         threads: &PipelineThreads,
+        cuda_contexts: &CudaContexts,
     ) -> Result<Self, String> {
         let dec = gst::ElementFactory::make(decoder)
             .build()
@@ -964,7 +1278,7 @@ impl DecoderSession {
             // surfaces exported instead, it would hold the decoder's few.
             dec.set_property("num-output-surfaces", 1u32);
         }
-        let session = Self::with_decoder(dec, memory, flow_anchor, threads)?;
+        let session = Self::with_decoder(dec, memory, flow_anchor, threads, cuda_contexts)?;
         #[cfg(test)]
         if decoder == "vtdec_hw" {
             let src = session
@@ -980,11 +1294,12 @@ impl DecoderSession {
     }
 
     /// A session around a decoder element made by the caller.
-    fn with_decoder(
+    pub(super) fn with_decoder(
         dec: gst::Element,
         memory: FrameMemory,
         flow_anchor: Option<&gst::Element>,
         threads: &PipelineThreads,
+        cuda_contexts: &CudaContexts,
     ) -> Result<Self, String> {
         let decoder = dec
             .factory()
@@ -1017,7 +1332,8 @@ impl DecoderSession {
         pipeline.add_many(&chain).map_err(|e| e.to_string())?;
         gst::Element::link_many(&chain).map_err(|e| e.to_string())?;
         let out: SharedOut = Arc::default();
-        collect_into(&sink, &out, true);
+        let pool = PoolTally::default();
+        collect_counted(&sink, &out, true, Some(Arc::clone(&pool)));
         let dec_sink = dec.static_pad("sink").ok_or("decoder has no sink pad")?;
         let sink_caps = dec_sink.query_caps(None);
         if sink_caps.is_empty() {
@@ -1030,21 +1346,40 @@ impl DecoderSession {
         // GL memory is only usable in the GL context that made it, or one
         // shared with it: the decoder takes the flow's.
         let gl_anchor = flow_anchor.filter(|_| memory == FrameMemory::Gl);
-        let errors = ErrorSlot::install(&pipeline, gl_anchor)?;
+        let cuda_share = cuda_contexts
+            .flow()
+            .filter(|_| memory == FrameMemory::Cuda)
+            .map(SessionShare::new);
+        let cuda_contexts = cuda_contexts.session();
+        let note = cuda_contexts.noter();
+        let answer = cuda_share.as_ref().map(SessionShare::answerer);
+        let cuda: MessageNoter = Box::new(move |msg: &gst::Message| {
+            note(msg);
+            if let Some(answer) = &answer {
+                answer(msg);
+            }
+        });
+        let errors = ErrorSlot::install(&pipeline, gl_anchor, Some(cuda))?;
         threads.install(&pipeline);
         let session = Self {
             pipeline,
             feed,
             errors,
             out,
+            pool,
             sink_caps,
             caps: None,
             used: false,
+            _cuda_contexts: cuda_contexts,
+            cuda_share,
         };
         session
             .pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| e.to_string())?;
+        if let Some(share) = &session.cuda_share {
+            share.opened();
+        }
         session
             .feed
             .set_active(true)
@@ -1270,18 +1605,20 @@ pub fn origin_pts<T>(frames: &[(u64, T)], first_pts: Option<u64>) -> Option<u64>
 // ---------------------------------------------------------------------------
 // Audio
 //
-// The camera's own AAC, from the same segment bytes as the video. Two short
-// pipelines, apart from the video's so that audio that cannot be decoded
-// never costs a picture:
-// - demux: `appsrc ! demux ! aacparse ! appsink`, the object's AAC frames as
-//   ADTS with their PTS;
+// The camera's own AAC, from the same segment bytes as the video:
+// - demux: `aacparse ! appsink` branches on the demuxer, the object's AAC
+//   frames as ADTS with their PTS. In the video's demux pipeline where
+//   possible ([`demux_av`]), in one of its own when that pass fails
+//   ([`demux_audio`]), so that audio that cannot be demuxed never costs a
+//   picture;
 // - decode: `appsrc ! avdec_aac ! audioconvert ! audioresample ! appsink`, to
 //   interleaved F32, 48 kHz, stereo. A decoder that starts on a segment has
 //   no previous frame to overlap with, so its first output is a ramp (the
 //   MDCT overlap is missing) and the previous segment's last output is a
 //   frame short. The decode therefore starts [`AUDIO_PREROLL`] frames before
-//   the segment, taken from the end of the segment before it when its bytes
-//   are at hand, and drops what the preroll decodes to.
+//   the segment, taken from the end of the segment before it (the frames
+//   kept from its demux, see [`preroll_tail`], or else its bytes when they
+//   are at hand), and drops what the preroll decodes to.
 
 /// AAC frames decoded before a segment's own and thrown away, to give the
 /// decoder the overlap its first frame needs.
@@ -1412,6 +1749,25 @@ fn link_extra_audio(
     Ok(())
 }
 
+/// The last [`AUDIO_PREROLL`] frames of each track: the preroll of the
+/// segment after the one `tracks` are of. Copies, so that keeping them keeps
+/// nothing else of the object alive.
+pub fn preroll_tail(tracks: &[Vec<CodedFrame>]) -> Vec<Vec<CodedFrame>> {
+    tracks
+        .iter()
+        .map(|frames| {
+            frames[frames.len().saturating_sub(AUDIO_PREROLL)..]
+                .iter()
+                .map(|f| CodedFrame {
+                    pts: f.pts,
+                    duration: f.duration,
+                    buffer: f.buffer.copy_deep().unwrap_or_else(|_| f.buffer.clone()),
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// The AAC frames of an object, a list per audio track; no tracks if it has
 /// no AAC audio.
 ///
@@ -1433,26 +1789,77 @@ pub fn demux_audio(
     threads: &PipelineThreads,
     ids: Option<Arc<TrackIds>>,
 ) -> Result<DemuxedAudio, DecodeError> {
+    demux_object(bytes, container, None, timeout, threads, ids).map(|(_, audio)| audio)
+}
+
+/// [`demux_bytes`] and [`demux_audio`] in one pipeline. Fails when the
+/// video does, and also on an error from an audio branch.
+pub fn demux_av(
+    bytes: Arc<Vec<u8>>,
+    container: Option<&str>,
+    sink_caps: &gst::Caps,
+    timeout: Duration,
+    threads: &PipelineThreads,
+    ids: Option<Arc<TrackIds>>,
+) -> Result<(Demuxed, DemuxedAudio), DecodeError> {
+    #[cfg(test)]
+    if let PipelineThreads::Block { block_id, .. } = threads {
+        started::note_object(block_id, bytes.len());
+    }
+    let (video, audio) = demux_object(bytes, container, Some(sink_caps), timeout, threads, ids)?;
+    Ok((video.ok_or("no access units demuxed")?, audio))
+}
+
+/// The audio tracks of an object ([`demux_audio`]) and, with `video_caps`,
+/// its video access units in those caps (`Some` then).
+fn demux_object(
+    bytes: Arc<Vec<u8>>,
+    container: Option<&str>,
+    video_caps: Option<&gst::Caps>,
+    timeout: Duration,
+    threads: &PipelineThreads,
+    ids: Option<Arc<TrackIds>>,
+) -> Result<(Option<Demuxed>, DemuxedAudio), DecodeError> {
     let (demux, src_caps) = demux_for(container).map_err(DecodeError::Unsupported)?;
     let bytes = bridged(demux, bytes);
+    // `async=false` on every appsink: one thread feeds them all, and a sink
+    // that waits for its preroll would hold the others back.
+    let video_branch = if video_caps.is_some() {
+        " demux. ! h264parse name=parse ! appsink name=video sync=false async=false"
+    } else {
+        ""
+    };
     let desc = format!(
         "appsrc name=src format=bytes is-live=false caps=\"{}\" ! {} name=demux \
          demux. ! aacparse ! audio/mpeg,mpegversion=(int)4,stream-format=(string)adts ! \
-         appsink name=sink sync=false async=false",
-        src_caps, demux
+         appsink name=sink sync=false async=false{}",
+        src_caps, demux, video_branch
     );
     let pipeline = gst::parse::launch(&desc)
         .map_err(|e| e.to_string())?
         .downcast::<gst::Pipeline>()
         .map_err(|_| "not a pipeline".to_string())?;
-    let result = (|| -> Result<DemuxedAudio, DecodeError> {
+    let result = (|| -> Result<(Option<Demuxed>, DemuxedAudio), DecodeError> {
         let sink = pipeline
             .by_name("sink")
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
             .ok_or("no appsink")?;
-        let errors = ErrorSlot::install(&pipeline, None)?;
+        let errors = ErrorSlot::install(&pipeline, None, None)?;
         let out: SharedOut = Arc::default();
         collect_into(&sink, &out, false);
+        let video_out = match video_caps {
+            Some(caps) => {
+                let sink = pipeline
+                    .by_name("video")
+                    .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+                    .ok_or("no appsink")?;
+                sink.set_caps(Some(caps));
+                let out: SharedOut = Arc::default();
+                collect_into(&sink, &out, false);
+                Some((out, probe_first_pts(&pipeline)))
+            }
+            None => None,
+        };
         // A stream with no audio never reaches the appsink's end of stream:
         // once the demuxer has exposed all its pads and none was audio, the
         // answer is "none".
@@ -1521,37 +1928,76 @@ pub fn demux_audio(
             let done = Arc::clone(&no_more_pads);
             d.connect_no_more_pads(move |_| done.store(true, Ordering::SeqCst));
         }
-        threads.install(&pipeline);
+        threads.install_short_lived(&pipeline);
         feed_appsrc(&pipeline, bytes)?;
         let deadline = Instant::now() + timeout;
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| e.to_string())?;
         let extras_done = || lock(&pads).extra.iter().all(|(_, o)| lock(&o.0).eos);
-        let got = {
-            let mut o = lock(&out.0);
-            loop {
-                if o.eos && extras_done() {
+        let video_linked = || {
+            pipeline
+                .by_name("parse")
+                .and_then(|p| p.static_pad("sink"))
+                .is_some_and(|p| p.is_linked())
+        };
+        // Woken by the end of the video when there is one, else of the audio.
+        let waker = video_out.as_ref().map_or(&out, |(v, _)| v);
+        let got = loop {
+            let video_eos = video_out.as_ref().is_some_and(|(v, _)| lock(&v.0).eos);
+            let exposed = no_more_pads.load(Ordering::SeqCst);
+            // Not held over `extras_done`, which takes the same lock.
+            let first_linked = lock(&pads).first.is_some();
+            {
+                let mut o = lock(&out.0);
+                if video_out.is_none() {
+                    if o.eos && extras_done() {
+                        break std::mem::take(&mut *o);
+                    }
+                    // Before the error check: an object with no audio leaves
+                    // every pad of the demuxer unlinked, and the demuxer may
+                    // report that as an error before or after it announces its
+                    // last pad.
+                    if exposed && !has_audio.load(Ordering::SeqCst) {
+                        break SinkOut::default();
+                    }
+                } else if video_eos && exposed && (!first_linked || o.eos) && extras_done() {
+                    // Only linked audio is waited for: audio that is not AAC
+                    // never reaches the end of its appsink.
                     break std::mem::take(&mut *o);
                 }
-                // Before the error check: an object with no audio leaves every
-                // pad of the demuxer unlinked, and the demuxer may report that
-                // as an error before or after it announces its last pad.
-                if no_more_pads.load(Ordering::SeqCst) && !has_audio.load(Ordering::SeqCst) {
-                    break SinkOut::default();
-                }
+            }
+            // No H.264 (no end of stream would ever come): fail now.
+            if video_out.is_some() && exposed && !video_linked() {
+                return Err("no H.264 video in the object".into());
+            }
+            if let Some(e) = errors.take() {
+                return Err(e.into());
+            }
+            if Instant::now() >= deadline {
+                return Err("no end of audio or video stream in time".into());
+            }
+            let guard = lock(&waker.0);
+            drop(
+                waker
+                    .1
+                    .wait_timeout(guard, Duration::from_millis(5))
+                    .unwrap_or_else(|p| p.into_inner()),
+            );
+        };
+        let video = match &video_out {
+            Some((v, first_pts)) => {
                 if let Some(e) = errors.take() {
                     return Err(e.into());
                 }
-                if Instant::now() >= deadline {
-                    return Err("no end of audio stream in time".into());
-                }
-                o = out
-                    .1
-                    .wait_timeout(o, Duration::from_millis(5))
-                    .unwrap_or_else(|p| p.into_inner())
-                    .0;
+                let got = std::mem::take(&mut *lock(&v.0));
+                Some(Demuxed {
+                    caps: got.caps.ok_or("no access units demuxed")?,
+                    units: got.frames.into_iter().map(|(_, b)| b).collect(),
+                    first_pts: Some(first_pts.load(Ordering::Relaxed)).filter(|p| *p != u64::MAX),
+                })
             }
+            None => None,
         };
         let to_frames = |s: SinkOut| -> Vec<CodedFrame> {
             s.frames
@@ -1589,12 +2035,13 @@ pub fn demux_audio(
         while tracks.last().is_some_and(|t| t.is_empty()) {
             tracks.pop();
         }
-        Ok(DemuxedAudio {
+        let audio = DemuxedAudio {
             tracks,
             discarded,
             extra_branches,
             unmatched,
-        })
+        };
+        Ok((video, audio))
     })();
     if result.is_ok() {
         let _ = pipeline.set_state(gst::State::Null);
@@ -1654,7 +2101,7 @@ pub fn decode_audio(
         .downcast::<gst::Pipeline>()
         .map_err(|_| "not a pipeline".to_string())?;
     let result = (|| -> Result<Vec<TrackPieces>, DecodeError> {
-        let errors = ErrorSlot::install(&pipeline, None)?;
+        let errors = ErrorSlot::install(&pipeline, None, None)?;
         let mut branches = Vec::new();
         for (i, k) in live.iter().enumerate() {
             let src = pipeline
@@ -1672,7 +2119,7 @@ pub fn decode_audio(
             src.set_max_bytes(total as u64 + 1);
             branches.push((*k, src, out, pre));
         }
-        threads.install(&pipeline);
+        threads.install_short_lived(&pipeline);
         let deadline = Instant::now() + timeout;
         pipeline
             .set_state(gst::State::Playing)
@@ -1757,7 +2204,9 @@ pub fn caps_frame_rate(caps: &gst::Caps) -> Option<(u32, u32)> {
 pub(super) mod tests {
     use super::*;
     use crate::blocks::builtin::mediaplayer::replay::audio;
+    use crate::blocks::builtin::mediaplayer::replay::known_ci_failure;
     use crate::blocks::builtin::mediaplayer::replay::source::Location;
+    use std::sync::mpsc::RecvTimeoutError;
 
     const BASE: i64 = 1_800_000_000_000_000_000;
 
@@ -2007,9 +2456,14 @@ pub(super) mod tests {
             .property("sleep-time", 5_000_000u32)
             .build()
             .unwrap();
-        let mut session =
-            DecoderSession::with_decoder(dec, FrameMemory::System, None, &PipelineThreads::Outside)
-                .expect("session");
+        let mut session = DecoderSession::with_decoder(
+            dec,
+            FrameMemory::System,
+            None,
+            &PipelineThreads::Outside,
+            &CudaContexts::default(),
+        )
+        .expect("session");
         let caps = gst::Caps::builder("video/x-raw")
             .field("format", "NV12")
             .field("width", 64i32)
@@ -2088,6 +2542,66 @@ pub(super) mod tests {
         }
     }
 
+    /// The stand-in for what a CUDA decoder says when it makes a context,
+    /// posted from the decoder of an open session.
+    fn post_context(decoder: &SegmentDecoder, context_type: &str, context: &gst::Context) {
+        assert_eq!(context.context_type(), context_type);
+        let session = decoder.session.as_ref().expect("an open session");
+        let element = session
+            .feed
+            .peer()
+            .and_then(|p| p.parent_element())
+            .expect("decoder element");
+        element
+            .post_message(
+                gst::message::HaveContext::builder(context.clone())
+                    .src(&element)
+                    .build(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn the_cuda_contexts_of_open_sessions_are_counted() {
+        gst::init().unwrap();
+        const CUDA: &str = "gst.cuda.context";
+        let cuda_context = || {
+            let mut context = gst::Context::new(CUDA, true);
+            context
+                .get_mut()
+                .unwrap()
+                .structure_mut()
+                .set("cuda-device-id", 0u32);
+            context
+        };
+        let contexts = CudaContexts::default();
+        let bytes = Arc::new(test_ts("x264enc", 10));
+        let open = || {
+            let mut dec = SegmentDecoder::new(pick_decoder()).with_cuda_count(contexts.clone());
+            dec.decode(Arc::clone(&bytes), None, Duration::from_secs(10))
+                .expect("decode");
+            dec
+        };
+        let first = open();
+        let second = open();
+        let count = || contexts.per_device().get(&Some(0)).copied().unwrap_or(0);
+
+        let (a, b) = (cuda_context(), cuda_context());
+        post_context(&first, CUDA, &a);
+        post_context(&first, CUDA, &a);
+        assert_eq!(count(), 1, "one context said twice is one");
+        post_context(&second, CUDA, &b);
+        assert_eq!(count(), 2);
+        let other = gst::Context::new("gst.d3d11.device.handle", true);
+        post_context(&second, "gst.d3d11.device.handle", &other);
+        assert_eq!(contexts.per_device().len(), 1, "only CUDA is counted");
+
+        drop(second);
+        assert_eq!(count(), 1, "a closed session's context is not counted");
+        drop(first);
+        assert!(contexts.per_device().is_empty());
+    }
+
     #[test]
     fn a_session_leaves_nothing_queued_on_its_bus() {
         // Each segment posts end of stream, latency and reset-time on the
@@ -2098,6 +2612,7 @@ pub(super) mod tests {
             FrameMemory::System,
             None,
             &PipelineThreads::Outside,
+            &CudaContexts::default(),
         )
         .expect("session");
         let bytes = Arc::new(test_ts("x264enc", 10));
@@ -2156,6 +2671,7 @@ pub(super) mod tests {
             FrameMemory::System,
             None,
             &block_threads(&registry),
+            &CudaContexts::default(),
         )
         .expect("session");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2352,6 +2868,131 @@ pub(super) mod tests {
         assert_eq!(pick_memory(Some("cuda"), only(Gl), all), System);
     }
 
+    /// The pool count of #1939: each uncopied buffer once, however often its
+    /// pool hands it out; copied ones not at all.
+    #[test]
+    fn a_pool_buffer_the_store_keeps_uncopied_is_counted_once() {
+        gst::init().unwrap();
+        const SIZE: u32 = 4096;
+        const N: usize = 5;
+        // Device caps over system memory: the copy rule reads only the caps.
+        let caps = FrameMemory::Cuda.nv12();
+        let pool_of_size = |max: u32| {
+            let pool = gst::BufferPool::new();
+            let mut config = pool.config();
+            config.set_params(Some(&caps), SIZE, 0, max);
+            pool.set_config(config).unwrap();
+            pool.set_active(true).unwrap();
+            pool
+        };
+        // N buffers out at once, kept as the appsink keeps them, then let go.
+        let round = |pool: &gst::BufferPool, tally: &PoolTally| {
+            let out: Vec<_> = (0..N)
+                .map(|_| {
+                    let b = pool.acquire_buffer(None).unwrap();
+                    keep(b, Some(caps.as_ref()), true, Some(tally)).unwrap()
+                })
+                .collect();
+            drop(out);
+        };
+        let counted = WorkerPool::default();
+        let tally = PoolTally::default();
+        counted.open(&tally);
+        let unbounded = pool_of_size(0);
+        round(&unbounded, &tally);
+        round(&unbounded, &tally);
+        assert_eq!(counted.figures(), (N, N as u64 * u64::from(SIZE)));
+
+        // Another pool: the count starts again.
+        let next = pool_of_size(0);
+        let b = next.acquire_buffer(None).unwrap();
+        let kept = keep(b, Some(caps.as_ref()), true, Some(&tally)).unwrap();
+        assert_eq!(counted.figures(), (1, u64::from(SIZE)));
+        drop(kept);
+
+        // The decoder closes: nothing, whatever its callback still gets.
+        counted.close();
+        round(&next, &tally);
+        assert_eq!(counted.figures(), (0, 0));
+
+        // Out of a bounded pool every buffer is copied, so none is counted.
+        let tally = PoolTally::default();
+        counted.open(&tally);
+        let bounded = pool_of_size(N as u32);
+        round(&bounded, &tally);
+        assert_eq!(counted.figures(), (0, 0));
+
+        for pool in [unbounded, next, bounded] {
+            pool.set_active(false).unwrap();
+        }
+    }
+
+    /// The spare count of #2117: the buffers of the open pools that no held
+    /// picture is in.
+    #[test]
+    fn a_pool_buffer_with_no_stored_picture_is_spare() {
+        use std::collections::BTreeMap;
+        use std::io::Write as _;
+        gst::init().unwrap();
+        const SIZE: u32 = 4096;
+        const N: usize = 400;
+        const GONE: usize = 30;
+        // Device caps over system memory: the copy rule reads only the caps.
+        let caps = FrameMemory::Cuda.nv12();
+        let unbounded = || {
+            let pool = gst::BufferPool::new();
+            let mut config = pool.config();
+            config.set_params(Some(&caps), SIZE, 0, 0);
+            pool.set_config(config).unwrap();
+            pool.set_active(true).unwrap();
+            pool
+        };
+        let (own, other) = (unbounded(), unbounded());
+        let pools = [WorkerPool::default(), WorkerPool::default()];
+        let tally = PoolTally::default();
+        pools[0].open(&tally);
+        let mut stored: BTreeMap<usize, gst::Buffer> = (0..N)
+            .map(|i| {
+                let b = own.acquire_buffer(None).unwrap();
+                let kept = keep(b, Some(caps.as_ref()), true, Some(&tally)).unwrap();
+                (i, kept)
+            })
+            .collect();
+        let held = |stored: &BTreeMap<usize, gst::Buffer>| -> HashSet<usize> {
+            stored.values().map(|b| picture_address(b)).collect()
+        };
+        // Every buffer holds a picture.
+        assert_eq!(pool_and_spare(&pools, &held(&stored)), (N, 0));
+
+        // Some are let go: their buffers stay in the pool.
+        stored.retain(|i, _| *i >= GONE);
+        assert_eq!(pool_and_spare(&pools, &held(&stored)), (N, GONE));
+
+        // A stored picture from another pool takes nothing off.
+        stored.insert(N, other.acquire_buffer(None).unwrap());
+        assert_eq!(pool_and_spare(&pools, &held(&stored)), (N, GONE));
+
+        let started = Instant::now();
+        let figures = pool_and_spare(&pools, &held(&stored));
+        let took = started.elapsed();
+        assert_eq!(figures, (N, GONE));
+        writeln!(
+            std::io::stderr(),
+            "spare count of {} stored pictures over {N} pool buffers: {took:?}",
+            stored.len()
+        )
+        .unwrap();
+
+        // The decoder closes: its pool is gone.
+        pools[0].close();
+        assert_eq!(pool_and_spare(&pools, &held(&stored)), (0, 0));
+
+        drop(stored);
+        for pool in [own, other] {
+            pool.set_active(false).unwrap();
+        }
+    }
+
     #[test]
     fn session_caps_fall_back_to_system_memory() {
         gst::init().unwrap();
@@ -2387,7 +3028,6 @@ pub(super) mod tests {
     /// vtdec_hw into a GL consumer: frames in GL memory, as many as in
     /// system memory (macOS only; skipped where vtdec_hw is missing).
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1495")]
     fn gl_memory_session_decodes_with_vtdec() {
         gst::init().unwrap();
         if gst::ElementFactory::find("vtdec_hw").is_none() {
@@ -2406,21 +3046,46 @@ pub(super) mod tests {
             .iter()
             .map(|s| s.decoded.load(Ordering::Relaxed))
             .collect();
+        // On the macOS CI runner a decode that comes up short is reported on
+        // one line and passes (#1495). It is still asserted on a Mac without
+        // STROM_SKIP_KNOWN_CI_FAILURES; in no CI job.
+        let report_only = known_ci_failure(&["macos"]);
+        let say = |report: &str| {
+            use std::io::Write as _;
+            let line = report.replace('\n', " ");
+            let _ = writeln!(std::io::stderr(), "#1495 {line}");
+        };
         let d = match got {
             Ok(Ok(d)) => d,
-            Ok(Err(e)) => panic!(
-                "decode failed after {} ms: {e}; buffers at the decoder's src pad {decoder_src:?}",
-                started.elapsed().as_millis()
-            ),
-            Err(e) => panic!(
-                "decode did not return ({e}); buffers at the decoder's src pad {decoder_src:?}"
-            ),
+            Ok(Err(e)) => {
+                let report = format!(
+                    "decode failed after {} ms: {e}; \
+                     buffers at the decoder's src pad {decoder_src:?}",
+                    started.elapsed().as_millis()
+                );
+                if report_only {
+                    say(&report);
+                    return;
+                }
+                panic!("{report}");
+            }
+            Err(e) => {
+                let report = format!(
+                    "decode did not return ({e}); buffers at the decoder's src pad {decoder_src:?}"
+                );
+                // Only a stall: a decode thread that panicked still fails.
+                if report_only && e == RecvTimeoutError::Timeout {
+                    say(&report);
+                    return;
+                }
+                panic!("{report}");
+            }
         };
         // A short count is one of two things: the decoder put out too few
         // frames, or it put out frames with no PTS that were dropped. The
         // message tells which (#1495).
-        assert!(
-            d.frames.len() >= 24,
+        let needed = 24;
+        let report = format!(
             "{} timed frames of 25, {} frames reached the appsink without a PTS, \
              {} in all, decode returned Ok after {} ms, \
              buffers at the decoder's src pad {decoder_src:?}",
@@ -2429,6 +3094,11 @@ pub(super) mod tests {
             d.frames.len() + d.untimed,
             started.elapsed().as_millis()
         );
+        if d.frames.len() < needed && report_only {
+            say(&report);
+        } else {
+            assert!(d.frames.len() >= needed, "{report}");
+        }
         assert!(in_device_memory(Some(d.caps.as_ref())), "caps {}", d.caps);
     }
 
@@ -2609,6 +3279,93 @@ pub(super) mod tests {
                 t0.elapsed()
             );
         }
+    }
+
+    /// A `tracing` writer that appends to a shared buffer.
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What is logged at the default level (info) when `count` streaming
+    /// threads of a pipeline installed by `install` enter, and setting their
+    /// priority answers `outcome`.
+    fn entry_log(
+        install: fn(&PipelineThreads, &gst::Pipeline),
+        outcome: Result<(), String>,
+        count: usize,
+    ) -> String {
+        use crate::gst::thread_priority::{test_outcome, ThreadPriorityState};
+        gst::init().unwrap();
+        let capture = LogCapture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // A second live dispatcher keeps another test's thread from caching
+        // the callsite as disabled.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        // On a thread of its own: its scheduling may really change.
+        std::thread::spawn(move || {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            test_outcome::set(outcome);
+            let config = SessionThreadConfig::new();
+            config.populate(
+                &ThreadPriorityState::new(strom_types::flow::ThreadPriority::High),
+                None,
+                strom_types::FlowId::new_v4(),
+                None,
+            );
+            let pipeline = gst::Pipeline::new();
+            let owner = gst::ElementFactory::make("identity").build().unwrap();
+            pipeline.add(&owner).unwrap();
+            install(&PipelineThreads::block(config, "log_level"), &pipeline);
+            let bus = pipeline.bus().unwrap();
+            for _ in 0..count {
+                bus.post(gst::message::StreamStatus::new(
+                    gst::StreamStatusType::Enter,
+                    &owner,
+                ))
+                .unwrap();
+            }
+        })
+        .join()
+        .unwrap();
+        let logged = lock(&capture.0);
+        String::from_utf8_lossy(&logged).into_owned()
+    }
+
+    /// The threads of replay's short-lived pipelines log nothing at the
+    /// default level when their priority is set, and still warn (once per
+    /// flow) when it is not (#1976). A long-lived decoder's thread is logged.
+    #[test]
+    fn a_short_lived_pipeline_logs_no_line_per_thread() {
+        const SET: &str = "priority for streaming thread";
+        let short = entry_log(PipelineThreads::install_short_lived, Ok(()), 20);
+        assert!(!short.contains(SET), "{short}");
+        let long = entry_log(PipelineThreads::install, Ok(()), 1);
+        assert_eq!(long.matches(SET).count(), 1, "{long}");
+        let failed = entry_log(
+            PipelineThreads::install_short_lived,
+            Err("not permitted".into()),
+            20,
+        );
+        assert_eq!(failed.matches(SET).count(), 1, "{failed}");
+        assert!(
+            failed.contains("WARN") && failed.contains("not permitted"),
+            "{failed}"
+        );
     }
 
     const TS: &str = "mpegtsmux";

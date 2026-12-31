@@ -1,12 +1,15 @@
 //! Property parsing helpers for vision mixer block.
 
+use super::layout::MultiviewLayout;
 use std::collections::HashMap;
 use strom_types::vision_mixer::{
-    Source, DEFAULT_DSK_INPUTS, DEFAULT_NUM_INPUTS, DEFAULT_NUM_PIPS, DEFAULT_SHOW_VU_METERS,
-    MAX_DSK_INPUTS, MAX_NUM_INPUTS, MAX_NUM_PIPS, MIN_NUM_INPUTS,
+    dsk_alpha_mode_property, AlphaMode, Source, DEFAULT_DSK_INPUTS, DEFAULT_NUM_INPUTS,
+    DEFAULT_NUM_PIPS, DEFAULT_SHOW_VU_METERS, MAX_DSK_INPUTS, MAX_NUM_INPUTS, MAX_NUM_PIPS,
+    MIN_NUM_INPUTS, MULTIVIEW_LAYOUT_FILL, MULTIVIEW_LAYOUT_PROPERTY,
 };
 use strom_types::FlowId;
 use strom_types::PropertyValue;
+use tracing::warn;
 
 /// Parse the owning flow id, injected as `_flow_id` by block expansion.
 ///
@@ -35,6 +38,29 @@ pub fn parse_num_dsk_inputs(properties: &HashMap<String, PropertyValue>) -> usiz
         })
         .unwrap_or(DEFAULT_DSK_INPUTS)
         .min(MAX_DSK_INPUTS)
+}
+
+/// Parse each DSK input's alpha mode. Missing or unrecognised values are
+/// straight, which is what the compositors assume; unrecognised ones are
+/// logged, since the only symptom on air is a graphic that is too dark.
+pub fn parse_dsk_alpha_modes(
+    properties: &HashMap<String, PropertyValue>,
+    num_dsk_inputs: usize,
+) -> Vec<AlphaMode> {
+    (0..num_dsk_inputs)
+        .map(|i| {
+            let name = dsk_alpha_mode_property(i);
+            let parsed = match properties.get(&name) {
+                None => return AlphaMode::default(),
+                Some(PropertyValue::String(s)) => s.parse().map_err(|e| format!("{s:?}: {e}")),
+                Some(other) => Err(format!("{other:?} is not a string")),
+            };
+            parsed.unwrap_or_else(|e| {
+                warn!("{name} = {e}; using straight");
+                AlphaMode::default()
+            })
+        })
+        .collect()
 }
 
 /// Parse the number of PiP tiles from block properties.
@@ -240,6 +266,15 @@ pub fn parse_show_vu_meters(properties: &HashMap<String, PropertyValue>) -> bool
     parse_bool(properties, "show_vu_meters", DEFAULT_SHOW_VU_METERS)
 }
 
+/// Parse the multiview layout. Anything but [`MULTIVIEW_LAYOUT_FILL`], a
+/// missing value included, is the standard layout.
+pub fn parse_multiview_layout(properties: &HashMap<String, PropertyValue>) -> MultiviewLayout {
+    match properties.get(MULTIVIEW_LAYOUT_PROPERTY) {
+        Some(PropertyValue::String(s)) if s == MULTIVIEW_LAYOUT_FILL => MultiviewLayout::Fill,
+        _ => MultiviewLayout::Standard,
+    }
+}
+
 /// Parse a boolean property with a default.
 pub fn parse_bool(properties: &HashMap<String, PropertyValue>, key: &str, default: bool) -> bool {
     properties
@@ -305,6 +340,28 @@ pub fn parse_u64(properties: &HashMap<String, PropertyValue>, key: &str, default
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dsk_alpha_modes_default_to_straight() {
+        let mut props = HashMap::new();
+        props.insert(
+            "dsk_1_alpha_mode".to_string(),
+            PropertyValue::String("premultiplied".to_string()),
+        );
+        props.insert(
+            "dsk_2_alpha_mode".to_string(),
+            PropertyValue::String("nonsense".to_string()),
+        );
+        assert_eq!(
+            parse_dsk_alpha_modes(&props, 4),
+            vec![
+                AlphaMode::Straight,
+                AlphaMode::Premultiplied,
+                AlphaMode::Straight,
+                AlphaMode::Straight,
+            ]
+        );
+    }
 
     #[test]
     fn parse_framerate_string_valid_fractions() {

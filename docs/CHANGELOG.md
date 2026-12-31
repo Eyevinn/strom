@@ -5,6 +5,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 ## [Unreleased]
 
 ### Added
+- MPEG-TS/SRT Input: an `encoded_audio_codec` property for the `encoded_audio_outputs`. `as_arrived`, the default, changes nothing. With `aac`, `audio_enc_out_k` is always AAC-LC 48 kHz: a stream that already is one passes unchanged, any other is encoded at 128 kbit/s. Known limitation: HE-AAC with a 48 kHz core (96 kHz output) reads as AAC-LC 48 kHz in ADTS and passes unchanged. Additive: one block property; no REST, schema or event change (#2033)
 - MPEG-TS/SRT Input: an `encoded_audio_outputs` property, off by default, that with `decode` on adds an output `audio_enc_out_k` beside each `audio_out_k`, carrying the same audio stream as it arrived, so a consumer that takes encoded sound need not encode it again. With it off, nothing changes. Additive: one block property and its pads; no REST, schema or event change (#1877)
 - `STROM_GL_TO_VA=on` hands GL video (a GPU Vision Mixer's output) to VA-API and Quick Sync encoders as DMABuf through `vapostproc`, with no copy through system memory. Off by default; needs GStreamer 1.24 or later. With it off, nothing changes (#1889)
 - Replay, offline export: with `layout_changes` on, a video transition between clips of different picture sizes blends instead of cutting. The output keeps the outgoing clip's size until the transition ends, with the incoming picture scaled into it and black borders (#1767)

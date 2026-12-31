@@ -234,6 +234,8 @@ pub struct PipelineManager {
     thread_priority_state: Option<ThreadPriorityState>,
     /// Thread registry for tracking streaming threads (optional, for CPU monitoring)
     thread_registry: Option<crate::thread_registry::ThreadRegistry>,
+    /// Files this pipeline's GL context threads in the registry, while started.
+    gl_watch: Option<crate::gst::gl_context_threads::GlWatch>,
     /// CPU set assigned by AffinityManager for SingleCore affinity (None for Off).
     /// Contains all logical CPUs (hyperthreads) of the allocated physical core.
     assigned_cpus: Option<Vec<usize>>,

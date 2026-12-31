@@ -41,6 +41,40 @@ const LOG_KEYFRAME_COUNT: usize = 12;
 /// −60 dB ≈ 0.001 in amplitude — well below audible for a fade target.
 const LOG_DB_FLOOR: f64 = -60.0;
 
+/// Unity gain as far as anyone can hear (-0.00001 dB), but not equal to the
+/// 1.0 at which the `volume` element passes buffers through.
+const NEAR_UNITY: f64 = 1.0 - 1e-6;
+
+/// How long past its fade-out a pending `mute=true` waits for the element to
+/// process the end of the ramp. A working stream is never this far behind: the
+/// element has stalled, so nothing is playing that the mute could cut.
+const MUTE_WAIT_LIMIT: Duration = Duration::from_secs(1);
+
+/// Longest pause between two looks at the position of a late element.
+const MUTE_POLL_MAX: Duration = Duration::from_millis(100);
+
+/// How long after its gate opens a send stays silent before its ramp starts.
+/// The first buffers through a reopened gate can miss the ramp: one may
+/// already be inside `volume` while the keyframes are written, and the bus may
+/// cut off the head of a late one. Silence takes both, so the lead is longer
+/// than a buffer of the usual 21 ms.
+const GATE_LEAD: gst::ClockTime = gst::ClockTime::from_mseconds(50);
+
+/// How long an unmuted element stays silent before its fade-in starts. Buffers
+/// past the position the fade is laid out from can leave silent: one already
+/// inside `volume` still muted, more while the keyframes are written. A fade
+/// started at that position is then partly over at the first audible buffer,
+/// which is a step (#2015). The same hazard as at a gate, so the same lead.
+const UNMUTE_LEAD: gst::ClockTime = GATE_LEAD;
+
+/// How long after its position an element's first ramp starts. The position is
+/// read before the keyframes are written, and the first write also attaches the
+/// binding. A buffer that passes `volume` in between keeps the old gain, and a
+/// 20 ms ramp laid out from that position has ended before the next one, so the
+/// whole change is one step (#2086). The same hazard as at a gate, so the same
+/// lead. Later ramps get none, so that live control has no added delay.
+const FIRST_RAMP_LEAD: gst::ClockTime = GATE_LEAD;
+
 /// Manages per-element volume control sources and pre-mute volume state.
 ///
 /// One instance per `PipelineManager`. Element IDs are unique within a flow,
@@ -49,8 +83,9 @@ pub struct VolumeRampManager {
     /// Active volume control sources keyed by element id. Kept alive while the
     /// binding is attached to the element.
     sources: Mutex<HashMap<String, InterpolationControlSource>>,
-    /// Pre-mute volume per element id, captured when entering mute so we can
-    /// restore it on unmute.
+    /// Pre-mute volume per element id (the level last asked for, not the one
+    /// the element is at), captured when entering mute so we can restore it on
+    /// unmute.
     pre_mute: Mutex<HashMap<String, f64>>,
     /// Per-element generation counter, bumped on every `apply_mute` call. The
     /// delayed `mute=true` toggle scheduled by `apply_mute(true, ramp_ms)`
@@ -58,6 +93,15 @@ pub struct VolumeRampManager {
     /// has been superseded — so a fast unmute cancels a still-pending mute.
     /// Wrapped in `Arc` so the spawned tokio task can own a handle.
     mute_gen: Arc<Mutex<HashMap<String, u64>>>,
+    /// Per-send generation counter for the send gates: a gate write supersedes
+    /// a close still waiting for its ramp to end.
+    gate_gen: Arc<Mutex<HashMap<String, u64>>>,
+    /// Sends whose gate was opened: the stream time before which their ramps
+    /// do not start, `None` until the first ramp after the opening sets it.
+    gate_hold: Mutex<HashMap<String, Option<gst::ClockTime>>>,
+    /// Elements whose latest ramp is their first, with the stream time at which
+    /// it ends: later than its length from the position, by [`FIRST_RAMP_LEAD`].
+    first_ramp_end: Mutex<HashMap<String, gst::ClockTime>>,
 }
 
 impl VolumeRampManager {
@@ -66,6 +110,9 @@ impl VolumeRampManager {
             sources: Mutex::new(HashMap::new()),
             pre_mute: Mutex::new(HashMap::new()),
             mute_gen: Arc::new(Mutex::new(HashMap::new())),
+            gate_gen: Arc::new(Mutex::new(HashMap::new())),
+            gate_hold: Mutex::new(HashMap::new()),
+            first_ramp_end: Mutex::new(HashMap::new()),
         }
     }
 
@@ -83,7 +130,8 @@ impl VolumeRampManager {
     /// Schedule a smooth interpolation of the `volume` property to `target`
     /// over `ramp_ms` milliseconds. Starts from the current interpolated
     /// value (or the property value on first call), so chained drag updates
-    /// don't produce hops. Returns `false` if the element does not yet have
+    /// don't produce hops. The first ramp on an element starts
+    /// [`FIRST_RAMP_LEAD`] later. Returns `false` if the element does not yet have
     /// a stream-time position — caller should fall back to a direct
     /// `set_property`.
     pub fn apply_volume_ramp(
@@ -93,26 +141,20 @@ impl VolumeRampManager {
         target: f64,
         ramp_ms: u32,
     ) -> bool {
-        self.apply_volume_ramp_inner(element, element_id, None, target, ramp_ms)
+        self.apply_volume_ramp_inner(
+            element,
+            element_id,
+            None,
+            target,
+            ramp_ms,
+            gst::ClockTime::ZERO,
+        )
+        .is_some()
     }
 
-    /// Same as `apply_volume_ramp` but forces the ramp to start from
-    /// `start_value` regardless of the current control-source state. Used by
-    /// `apply_mute(false)` to force `0.0 → target` even when the control
-    /// source already has keyframes at `target` from a fader change made
-    /// while muted (which would otherwise produce a step-on instead of a
-    /// fade-in).
-    pub fn apply_volume_ramp_from(
-        &self,
-        element: &gst::Element,
-        element_id: &str,
-        start_value: f64,
-        target: f64,
-        ramp_ms: u32,
-    ) -> bool {
-        self.apply_volume_ramp_inner(element, element_id, Some(start_value), target, ramp_ms)
-    }
-
+    /// Returns the stream time at which the ramp ends, or `None` if no ramp
+    /// was laid out. The ramp starts no sooner than `lead` after the element's
+    /// position, or [`FIRST_RAMP_LEAD`] if it is the element's first.
     fn apply_volume_ramp_inner(
         &self,
         element: &gst::Element,
@@ -120,17 +162,19 @@ impl VolumeRampManager {
         forced_start: Option<f64>,
         target: f64,
         ramp_ms: u32,
-    ) -> bool {
+        lead: gst::ClockTime,
+    ) -> Option<gst::ClockTime> {
         let Some(now) = element.query_position::<gst::ClockTime>() else {
             debug!(
                 "volume_ramp[{}]: no stream-time position, falling back to direct set",
                 element_id
             );
-            return false;
+            return None;
         };
         let duration = gst::ClockTime::from_mseconds(ramp_ms as u64);
 
         let mut sources = self.sources.lock().unwrap();
+        let first = !sources.contains_key(element_id);
         let cs = sources.entry(element_id.to_string()).or_insert_with(|| {
             let cs = InterpolationControlSource::new();
             cs.set_mode(InterpolationMode::Linear);
@@ -164,11 +208,42 @@ impl VolumeRampManager {
                 .unwrap_or_else(|| element.property::<f64>("volume"))
         });
 
+        // `volume` passes a buffer through untouched at 1.0, also with a binding
+        // just attached, so the first ramp away from 1.0 could be skipped up
+        // to the next buffer (#1993). A start just off 1.0 makes the element
+        // leave passthrough on its own streaming thread.
+        let start = if start == 1.0 { NEAR_UNITY } else { start };
+
+        // A send whose gate has just opened, an unmute and a first ramp start a
+        // little later.
+        let lead = if first {
+            lead.max(FIRST_RAMP_LEAD)
+        } else {
+            lead
+        };
+        let from = self.ramp_start(element_id, now).max(now + lead);
+
         // Reset accumulated keyframes to keep memory bounded across drags.
         cs.unset_all();
-        if !lay_out_keyframes(cs, now, duration, start, target, ramp_ms) {
+        // Hold `start` up to the ramp. Buffers being processed are older than
+        // `now`, and for samples before the first keyframe the control binding
+        // leaves the element's per-sample volumes unwritten.
+        if !cs.set(gst::ClockTime::ZERO, start) {
             warn!("volume_ramp[{}]: failed to set keyframes", element_id);
-            return false;
+            return None;
+        }
+        if !lay_out_keyframes(cs, from, duration, start, target, ramp_ms) {
+            warn!("volume_ramp[{}]: failed to set keyframes", element_id);
+            return None;
+        }
+
+        {
+            let mut ends = self.first_ramp_end.lock().unwrap();
+            if first {
+                ends.insert(element_id.to_string(), from + duration);
+            } else {
+                ends.remove(element_id);
+            }
         }
 
         // Mirror the new target onto pre_mute when the element is currently
@@ -192,14 +267,28 @@ impl VolumeRampManager {
                 "linear"
             }
         );
-        true
+        Some(from + duration)
+    }
+
+    /// The stream time at which a ramp asked for at `now` starts.
+    fn ramp_start(&self, element_id: &str, now: gst::ClockTime) -> gst::ClockTime {
+        match self.gate_hold.lock().unwrap().get_mut(element_id) {
+            Some(hold) => now.max(*hold.get_or_insert(now + GATE_LEAD)),
+            None => now,
+        }
     }
 
     /// Toggle `mute` with anti-click protection. Ramps `volume` toward zero
     /// before `mute=true` is applied (masking the discontinuity click), and
-    /// restores the pre-mute volume on unmute. `ramp_ms` controls both the
+    /// restores the pre-mute volume on unmute, [`UNMUTE_LEAD`] later.
+    /// `ramp_ms` controls both the
     /// pre-mute fade-out and the post-unmute fade-in — short values (≤50ms)
     /// behave like a click guard, longer values produce broadcast-style fades.
+    ///
+    /// `mute=true` follows the element's position and not the wall clock: the
+    /// element reads `mute` once per buffer, so setting it before the last
+    /// buffer of the fade has been processed silences that whole buffer, which
+    /// is a step in the audio (#2015).
     ///
     /// Falls back to a direct `set_property` if the pipeline doesn't have a
     /// running stream-time yet.
@@ -227,26 +316,35 @@ impl VolumeRampManager {
             // overwriting on repeat-mute).
             let already_muted = element.property::<bool>("mute");
             if !already_muted {
-                let current = element.property::<f64>("volume");
-                if current > 0.0 {
+                // Zero here is a fade-out still running, whose saved level
+                // stays, or a fader at zero.
+                let level = self.commanded_volume(element, element_id);
+                if level > 0.0 {
                     self.pre_mute
                         .lock()
                         .unwrap()
-                        .insert(element_id.to_string(), current);
+                        .insert(element_id.to_string(), level);
                 }
             }
 
             // Ramp to silence first.
-            if !self.apply_volume_ramp(element, element_id, 0.0, ramp_ms) {
+            let Some(end) = self.apply_volume_ramp_inner(
+                element,
+                element_id,
+                None,
+                0.0,
+                ramp_ms,
+                gst::ClockTime::ZERO,
+            ) else {
                 element.set_property("mute", true);
                 return true;
-            }
+            };
 
-            // Schedule the boolean toggle to land just after the ramp ends.
-            // Using tokio because the API path runs inside the tokio runtime.
-            // A small extra margin (5ms) ensures the volume control source
-            // has reached zero before mute kicks in — otherwise the hard
-            // zeroing of the volume array would still produce a click.
+            // Schedule the boolean toggle for when the element has processed
+            // the end of the ramp. Using tokio because the API path runs
+            // inside the tokio runtime. The first look is just after the ramp
+            // would end in real time; an element that is behind then is looked
+            // at again, with growing pauses.
             // The captured generation is checked on fire: if a newer
             // apply_mute call has bumped it, this scheduled toggle is stale
             // and must not run (e.g. unmute arrived mid-fade).
@@ -255,25 +353,48 @@ impl VolumeRampManager {
             let delay = Duration::from_millis(ramp_ms as u64 + 5);
             let mute_gen = self.mute_gen.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                let still_current =
-                    mute_gen.lock().unwrap().get(&element_id_owned).copied() == Some(current_gen);
-                if !still_current {
-                    debug!(
-                        "volume_ramp[{}]: scheduled mute=true superseded, skipping",
-                        element_id_owned
-                    );
-                    return;
-                }
-                if let Some(elem) = element_weak.upgrade() {
-                    elem.set_property("mute", true);
-                    debug!(
-                        "volume_ramp[{}]: mute=true applied after {}ms fade-out",
-                        element_id_owned, ramp_ms
-                    );
+                let deadline = tokio::time::Instant::now() + delay + MUTE_WAIT_LIMIT;
+                let mut pause = delay;
+                let mut next_pause = Duration::from_millis(5);
+                loop {
+                    tokio::time::sleep(pause).await;
+                    pause = next_pause;
+                    next_pause = (next_pause * 2).min(MUTE_POLL_MAX);
+                    let Some(elem) = element_weak.upgrade() else {
+                        return;
+                    };
+                    // The position moves once a buffer has been processed.
+                    let position = elem.query_position::<gst::ClockTime>();
+                    // Held while `mute` is set, so that an unmute cannot come
+                    // between the check and the write.
+                    let gens = mute_gen.lock().unwrap();
+                    if gens.get(&element_id_owned).copied() != Some(current_gen) {
+                        debug!(
+                            "volume_ramp[{}]: scheduled mute=true superseded, skipping",
+                            element_id_owned
+                        );
+                        return;
+                    }
+                    let faded = position.is_some_and(|position| position >= end);
+                    if faded || tokio::time::Instant::now() >= deadline {
+                        elem.set_property("mute", true);
+                        debug!(
+                            "volume_ramp[{}]: mute=true after {}ms fade-out (processed: {})",
+                            element_id_owned, ramp_ms, faded
+                        );
+                        return;
+                    }
                 }
             });
         } else {
+            // Only an element that is muted has silent buffers to wait out. An
+            // unmute during the fade-out, or a repeated one, gets no lead.
+            let lead = if element.property::<bool>("mute") {
+                UNMUTE_LEAD
+            } else {
+                gst::ClockTime::ZERO
+            };
+
             // Unmute: clear the boolean first so the controlled-volume path
             // in volume_transform_ip is not bypassed by the muted shortcut.
             element.set_property("mute", false);
@@ -290,11 +411,115 @@ impl VolumeRampManager {
             // and a normal apply_volume_ramp would produce a flat ramp
             // (instant unmute = click). Forcing start=0 guarantees a real
             // 0→target fade-in.
-            if !self.apply_volume_ramp_from(element, element_id, 0.0, target, ramp_ms) {
+            let start = Some(0.0);
+            if self
+                .apply_volume_ramp_inner(element, element_id, start, target, ramp_ms, lead)
+                .is_none()
+            {
                 element.set_property("volume", target);
             }
         }
         true
+    }
+
+    /// The level last asked for on `element`: where its latest ramp ends, or
+    /// the property if it never had one. The property follows the ramp, so it
+    /// reads 0 while an unmute holds silence and part of the level during a
+    /// fade.
+    fn commanded_volume(&self, element: &gst::Element, element_id: &str) -> f64 {
+        self.sources
+            .lock()
+            .unwrap()
+            .get(element_id)
+            // Past the last keyframe a control source holds its value.
+            .and_then(|cs| gstreamer::prelude::ControlSourceExt::value(cs, gst::ClockTime::MAX))
+            .unwrap_or_else(|| element.property::<f64>("volume"))
+    }
+
+    /// Open or close the gate of a send branch now, and cancel any close still
+    /// waiting for a ramp. A gate that was closed makes the send's next ramp
+    /// wait [`GATE_LEAD`].
+    pub fn set_send_gate(&self, gate: &gst::Element, send_id: &str, open: bool) {
+        let mut gens = self.gate_gen.lock().unwrap();
+        let g = gens.entry(send_id.to_string()).or_insert(0);
+        *g = g.wrapping_add(1);
+        let was_closed = gate.property::<bool>("drop");
+        set_gate_drop(gate, !open);
+        if open && was_closed {
+            self.gate_hold
+                .lock()
+                .unwrap()
+                .insert(send_id.to_string(), None);
+        }
+    }
+
+    /// Close the gate of a send branch once the ramp to zero just laid out on
+    /// `volume` has played. The ramp runs in stream time, so this follows the
+    /// element's position and not the wall clock: closing early would cut the
+    /// ramp off with a click. A channel that stalls keeps its gate open until
+    /// it moves again.
+    pub fn close_send_gate_after_ramp(
+        &self,
+        volume: &gst::Element,
+        gate: &gst::Element,
+        send_id: &str,
+        ramp_ms: u32,
+    ) {
+        let current_gen = {
+            let mut gens = self.gate_gen.lock().unwrap();
+            let g = gens.entry(send_id.to_string()).or_insert(0);
+            *g = g.wrapping_add(1);
+            *g
+        };
+        // Without a runtime or a position the gate stays open, which costs CPU
+        // and nothing else.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Some(now) = volume.query_position::<gst::ClockTime>() else {
+            return;
+        };
+        // A first ramp starts late, so it has recorded where it ends.
+        let end = self
+            .first_ramp_end
+            .lock()
+            .unwrap()
+            .get(send_id)
+            .copied()
+            .unwrap_or_else(|| now + gst::ClockTime::from_mseconds(u64::from(ramp_ms)));
+        let volume = volume.downgrade();
+        let gate = gate.downgrade();
+        let send_id = send_id.to_string();
+        let gate_gen = self.gate_gen.clone();
+        runtime.spawn(async move {
+            let mut delay = Duration::from_millis(u64::from(ramp_ms) + 5);
+            let mut poll = Duration::from_millis(10);
+            // The first position seen at or past the end of the ramp.
+            let mut reached: Option<gst::ClockTime> = None;
+            loop {
+                tokio::time::sleep(delay).await;
+                delay = poll;
+                poll = (poll * 2).min(Duration::from_millis(500));
+                let (Some(volume), Some(gate)) = (volume.upgrade(), gate.upgrade()) else {
+                    return;
+                };
+                let position = volume.query_position::<gst::ClockTime>();
+                let gens = gate_gen.lock().unwrap();
+                if gens.get(&send_id).copied() != Some(current_gen) {
+                    return;
+                }
+                let Some(position) = position.filter(|p| *p >= end) else {
+                    continue;
+                };
+                // The position may move before the buffer has left the element.
+                // Once it moves again, the buffer with the end of the ramp is
+                // past the gate.
+                if position > *reached.get_or_insert(position) {
+                    set_gate_drop(&gate, true);
+                    return;
+                }
+            }
+        });
     }
 
     /// Drop all cached control sources. Bindings are owned by the elements
@@ -304,9 +529,12 @@ impl VolumeRampManager {
     pub fn clear(&self) {
         self.sources.lock().unwrap().clear();
         self.pre_mute.lock().unwrap().clear();
-        let mut gens = self.mute_gen.lock().unwrap();
-        for v in gens.values_mut() {
-            *v = v.wrapping_add(1);
+        self.gate_hold.lock().unwrap().clear();
+        self.first_ramp_end.lock().unwrap().clear();
+        for generations in [&self.mute_gen, &self.gate_gen] {
+            for v in generations.lock().unwrap().values_mut() {
+                *v = v.wrapping_add(1);
+            }
         }
     }
 }
@@ -314,6 +542,32 @@ impl VolumeRampManager {
 impl Default for VolumeRampManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Set the `drop` property of a send gate without renegotiating the channel.
+///
+/// `valve` pushes a RECONFIGURE event upstream on every change of `drop`. It
+/// reaches the source of the channel, and the renegotiation that follows sends
+/// ALLOCATION queries which wait behind the buffers in each queue downstream.
+/// The channel stalls, the bus gets late audio and cuts off its start, ramp
+/// included (#1977). Nothing about the format changes with a gate, so the
+/// event is dropped. The probe sits on the pad only for the write.
+fn set_gate_drop(gate: &gst::Element, drop: bool) {
+    let probe = gate.static_pad("sink").and_then(|pad| {
+        let id = pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, info| {
+            if let Some(gst::PadProbeData::Event(ref event)) = info.data {
+                if event.type_() == gst::EventType::Reconfigure {
+                    return gst::PadProbeReturn::Drop;
+                }
+            }
+            gst::PadProbeReturn::Ok
+        })?;
+        Some((pad, id))
+    });
+    gate.set_property("drop", drop);
+    if let Some((pad, id)) = probe {
+        pad.remove_probe(id);
     }
 }
 
@@ -384,6 +638,7 @@ fn db_to_amp(db: f64) -> f64 {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+    use strom_types::mixer::MUTE_ANTICLICK_RAMP_MS;
 
     #[test]
     fn db_amp_round_trip() {
@@ -408,5 +663,223 @@ mod unit_tests {
         assert_eq!(amp_to_db(-0.5), LOG_DB_FLOOR);
         assert_eq!(db_to_amp(LOG_DB_FLOOR), 0.0);
         assert_eq!(db_to_amp(-100.0), 0.0);
+    }
+
+    const SAMPLES: usize = 480; // 10 ms at 48 kHz
+    const LEVEL: f32 = 0.25;
+
+    /// `appsrc ! volume ! appsink`, playing, with the buffers pushed by hand so
+    /// that no timing is involved. The closure sends buffer `index`, all
+    /// [`LEVEL`], through `volume` and returns what came out.
+    fn hand_fed(muted: bool) -> (gst::Pipeline, gst::Element, impl Fn(u64) -> Vec<f32>) {
+        gst::init().unwrap();
+        let caps = gst::Caps::builder("audio/x-raw")
+            .field("format", "F32LE")
+            .field("layout", "interleaved")
+            .field("rate", 48_000_i32)
+            .field("channels", 1_i32)
+            .build();
+        let src = gstreamer_app::AppSrc::builder()
+            .caps(&caps)
+            .format(gst::Format::Time)
+            .build();
+        let volume = gst::ElementFactory::make("volume")
+            .property("mute", muted)
+            .build()
+            .expect("volume");
+        let sink = gstreamer_app::AppSink::builder().sync(false).build();
+        let pipeline = gst::Pipeline::new();
+        pipeline
+            .add_many([src.upcast_ref(), &volume, sink.upcast_ref()])
+            .unwrap();
+        gst::Element::link_many([src.upcast_ref(), &volume, sink.upcast_ref()]).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let process = move |index: u64| -> Vec<f32> {
+            let bytes: Vec<u8> = std::iter::repeat_n(LEVEL.to_le_bytes(), SAMPLES)
+                .flatten()
+                .collect();
+            let mut buffer = gst::Buffer::from_mut_slice(bytes);
+            {
+                let buffer = buffer.get_mut().unwrap();
+                buffer.set_pts(gst::ClockTime::from_mseconds(10 * index));
+                buffer.set_duration(gst::ClockTime::from_mseconds(10));
+            }
+            src.push_buffer(buffer).expect("push");
+            let sample = sink
+                .try_pull_sample(gst::ClockTime::from_seconds(5))
+                .expect("a buffer out of volume");
+            let map = sample.buffer().unwrap().map_readable().unwrap();
+            let values = map.as_chunks::<4>().0.iter();
+            values.map(|b| f32::from_le_bytes(*b)).collect()
+        };
+        (pipeline, volume, process)
+    }
+
+    /// Two buffers past the position an unmute was laid out from leave silent,
+    /// as in the failing run of #2015. The audio after them must still fade in.
+    /// The two silent ones are written here and `volume` gets the ones after
+    /// them.
+    #[test]
+    fn an_unmute_that_buffers_outrun_makes_no_step() {
+        let (pipeline, volume, process) = hand_fed(true);
+
+        let mut heard: Vec<f32> = (0..3).flat_map(&process).collect();
+        let manager = VolumeRampManager::new();
+        assert!(manager.apply_mute(&volume, "v", false, 30));
+        // Buffers 3 and 4 left silent.
+        heard.extend(std::iter::repeat_n(0.0, 2 * SAMPLES));
+        heard.extend((5..20).flat_map(&process));
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        let step = heard
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(step < 0.01, "a step of {step} at the unmute");
+        let last = *heard.last().unwrap();
+        assert!((last - LEVEL).abs() < 0.001, "no fade-in, ends at {last}");
+    }
+
+    /// A fader written at a buffer start, which two buffers outrun before the
+    /// keyframes are in place, as in the failing run of #2086. The audio after
+    /// them must still ramp. The two are written here, unchanged, and `volume`
+    /// gets the ones after them.
+    #[test]
+    fn a_first_ramp_that_buffers_outrun_makes_no_step() {
+        let (pipeline, volume, process) = hand_fed(false);
+
+        let mut heard: Vec<f32> = (0..3).flat_map(&process).collect();
+        let manager = VolumeRampManager::new();
+        // The position is now the start of buffer 3.
+        assert!(manager.apply_volume_ramp(&volume, "v", 0.0, 20));
+        heard.extend(std::iter::repeat_n(LEVEL, 2 * SAMPLES));
+        heard.extend((5..20).flat_map(&process));
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        let step = heard
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(step < 0.01, "a step of {step} at the first ramp");
+        let last = *heard.last().unwrap();
+        assert!(last.abs() < 0.001, "no fade-out, ends at {last}");
+    }
+
+    /// A group mute as the first change after a start, outrun like the fader
+    /// above: it writes `mute` and not `volume`, and its fade-out is the
+    /// element's first ramp (#2086).
+    #[test]
+    fn a_first_mute_that_buffers_outrun_makes_no_step() {
+        // `apply_mute(true)` spawns the `mute=true` toggle. Nothing drives this
+        // runtime, so what is heard is the fade-out alone.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+
+        let (pipeline, volume, process) = hand_fed(false);
+
+        let mut heard: Vec<f32> = (0..3).flat_map(&process).collect();
+        let manager = VolumeRampManager::new();
+        assert!(manager.apply_mute(&volume, "v", true, MUTE_ANTICLICK_RAMP_MS));
+        // Buffers 3 and 4 left at the old level.
+        heard.extend(std::iter::repeat_n(LEVEL, 2 * SAMPLES));
+        heard.extend((5..20).flat_map(&process));
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        let step = heard
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(step < 0.01, "a step of {step} at the first mute");
+        let last = *heard.last().unwrap();
+        assert!(last.abs() < 0.001, "no fade-out, ends at {last}");
+    }
+
+    /// The gate of a send closed by its first ramp stays open until that ramp,
+    /// which starts late, has played.
+    #[test]
+    fn a_gate_waits_for_the_end_of_a_first_ramp() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        // Lets the close take several looks at the position.
+        let look = || runtime.block_on(tokio::time::sleep(Duration::from_millis(400)));
+
+        let (pipeline, volume, process) = hand_fed(false);
+        let gate = gst::ElementFactory::make("valve").build().expect("valve");
+        let manager = VolumeRampManager::new();
+        (0..3).for_each(|i| drop(process(i)));
+        assert!(manager.apply_volume_ramp(&volume, "v", 0.0, 20));
+        manager.close_send_gate_after_ramp(&volume, &gate, "v", 20);
+
+        // Position 70 ms, then 80: past 20 ms from the write, short of the
+        // ramp's end at 100 ms.
+        (3..7).for_each(|i| drop(process(i)));
+        look();
+        drop(process(7));
+        look();
+        let early = gate.property::<bool>("drop");
+
+        for i in 8..30 {
+            drop(process(i));
+            look();
+            if gate.property::<bool>("drop") {
+                break;
+            }
+        }
+        let closed = gate.property::<bool>("drop");
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        assert!(!early, "the gate closed before the ramp had played");
+        assert!(closed, "the gate never closed");
+    }
+
+    /// A mute while an unmute still holds silence finds the `volume` property
+    /// at 0. The next unmute must return to the fader's level, not to unity.
+    #[test]
+    fn a_mute_during_the_unmute_hold_keeps_the_fader_level() {
+        const FADER: f64 = 0.4;
+
+        // `apply_mute(true)` spawns the `mute=true` toggle. Nothing drives this
+        // runtime, so the second unmute always comes before it.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+
+        let (pipeline, volume, process) = hand_fed(false);
+        volume.set_property("volume", FADER);
+        let manager = VolumeRampManager::new();
+        (0..3).for_each(|i| drop(process(i)));
+        assert!(manager.apply_mute(&volume, "v", true, 30));
+        // As the toggle would have left it.
+        volume.set_property("mute", true);
+        (3..8).for_each(|i| drop(process(i)));
+
+        assert!(manager.apply_mute(&volume, "v", false, 30));
+        drop(process(8));
+        let held = volume.property::<f64>("volume");
+        assert!(held < 0.3, "not inside the unmute, volume is {held}");
+        assert!(manager.apply_mute(&volume, "v", true, 30));
+        assert!(manager.apply_mute(&volume, "v", false, 30));
+        let heard: Vec<f32> = (9..25).flat_map(&process).collect();
+        let restored = volume.property::<f64>("volume");
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        assert!(
+            (restored - FADER).abs() < 0.001,
+            "volume {restored}, not the fader's {FADER}"
+        );
+        let last = *heard.last().unwrap();
+        let expected = LEVEL * FADER as f32;
+        assert!(
+            (last - expected).abs() < 0.001,
+            "ends at {last}, not {expected}"
+        );
     }
 }

@@ -14,6 +14,7 @@
 use super::decode::{FrameMemory, PipelineThreads};
 use super::video_blend;
 use super::video_transition::{Blend, Composite};
+use crate::gst::gl_context_threads::GlWatch;
 use crate::gst::{shaders, thread_priority};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -142,20 +143,24 @@ fn sink(pipeline: &gst::Pipeline) -> Result<gst_app::AppSink, String> {
         .map_err(|_| "GL blend: not an appsink".to_string())
 }
 
-/// Share the GL context of `flow_element` with `pipeline`, and give its
-/// streaming threads what `threads` says.
+/// Share the GL context of `flow_element` with `pipeline`, give its
+/// streaming threads what `threads` says, and watch its GL context threads.
 fn attach(
     pipeline: &gst::Pipeline,
     flow_element: Option<&gst::Element>,
     threads: &PipelineThreads,
-) {
+) -> Option<GlWatch> {
     if let Some(anchor) = flow_element {
         crate::gst::context_forward::install(pipeline, anchor);
     }
     match threads {
-        PipelineThreads::Outside => thread_priority::reset_streaming_threads(pipeline),
+        PipelineThreads::Outside => {
+            thread_priority::reset_streaming_threads(pipeline);
+            None
+        }
         PipelineThreads::Block { config, block_id } => {
-            config.install_on_internal_pipeline(pipeline, block_id)
+            config.install_on_internal_pipeline(pipeline, block_id);
+            config.watch_gl_threads(pipeline, block_id)
         }
     }
 }
@@ -217,6 +222,7 @@ pub struct GlBlender {
     frames: u64,
     /// Gone after the pipeline: fields drop after [`Drop::drop`].
     listed: Option<Listed>,
+    _gl_watch: Option<GlWatch>,
 }
 
 impl GlBlender {
@@ -252,7 +258,7 @@ impl GlBlender {
             .static_pad("sink_1")
             .ok_or("GL blend: no mixer pad")?;
         let sink = sink(&pipeline)?;
-        attach(&pipeline, flow_element, threads);
+        let gl_watch = attach(&pipeline, flow_element, threads);
         let blender = Self {
             pipeline,
             sources,
@@ -263,6 +269,7 @@ impl GlBlender {
             caps: caps.clone(),
             frames: 0,
             listed: None,
+            _gl_watch: gl_watch,
         };
         blender
             .pipeline
@@ -325,6 +332,7 @@ pub struct GlFitter {
     frames: u64,
     /// As [`GlBlender`]'s.
     listed: Option<Listed>,
+    _gl_watch: Option<GlWatch>,
 }
 
 impl GlFitter {
@@ -366,7 +374,7 @@ impl GlFitter {
         pad.set_property("width", rect.width as i32);
         pad.set_property("height", rect.height as i32);
         let sink = sink(&pipeline)?;
-        attach(&pipeline, flow_element, threads);
+        let gl_watch = attach(&pipeline, flow_element, threads);
         let fitter = Self {
             pipeline,
             source: appsrc,
@@ -375,6 +383,7 @@ impl GlFitter {
             to: to.clone(),
             frames: 0,
             listed: None,
+            _gl_watch: gl_watch,
         };
         fitter
             .pipeline
@@ -621,5 +630,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The GL context thread of a block's own blend pipeline is filed under
+    /// the flow and the block, for as long as the blender lives (#1978).
+    #[test]
+    #[serial_test::serial(gl)]
+    fn a_blenders_gl_thread_is_filed_under_its_block() {
+        if !gl_ready() {
+            return;
+        }
+        let flow_id = uuid::Uuid::new_v4();
+        let registry = crate::thread_registry::ThreadRegistry::new();
+        let flow = gst::Pipeline::new();
+        let state = thread_priority::setup_thread_priority_handler(
+            &flow,
+            Default::default(),
+            None,
+            flow_id,
+            Some(registry.clone()),
+        );
+        let config = crate::gst::SessionThreadConfig::new();
+        config.populate(&state, None, flow_id, Some(registry.clone()));
+        let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, 64, 32)
+            .fps(gst::Fraction::new(25, 1))
+            .build()
+            .unwrap();
+        let mut blender = GlBlender::new(
+            &info.to_caps().unwrap(),
+            FrameMemory::System,
+            None,
+            &PipelineThreads::block(config, "replay_gl"),
+        )
+        .unwrap();
+        let picture = gst::Buffer::from_mut_slice(vec![120u8; info.size()]);
+        blender
+            .blend(&picture, &picture, &Composite::default())
+            .unwrap();
+
+        let filed = || {
+            registry.get_all().into_iter().any(|t| {
+                t.flow_id == flow_id
+                    && t.block_id.as_deref() == Some("replay_gl")
+                    && is_gl_thread(t.thread_id())
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !filed() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no GL context thread filed: {:?}",
+                registry.labels()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        drop(blender);
+        assert!(!filed(), "the entry outlived the blender");
+    }
+
+    /// Whether thread `id` is a GL context thread. Only Linux can tell.
+    fn is_gl_thread(id: u64) -> bool {
+        !cfg!(target_os = "linux")
+            || std::fs::read_to_string(format!("/proc/self/task/{id}/comm"))
+                .is_ok_and(|name| name.trim() == "gstglcontext")
     }
 }

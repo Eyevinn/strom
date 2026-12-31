@@ -9890,6 +9890,38 @@
           "Video"
         ]
       },
+      "MultiviewGrid": {
+        "type": "object",
+        "description": "The thumbnail grid under PVW and PGM in a vision mixer's multiview. Tiles\nare placed row by row, left to right: the inputs first, then the PiPs.",
+        "required": [
+          "rows",
+          "columns",
+          "inputs",
+          "pips"
+        ],
+        "properties": {
+          "columns": {
+            "type": "integer",
+            "description": "Number of tile columns. The last row may be only partly filled.",
+            "minimum": 0
+          },
+          "inputs": {
+            "type": "integer",
+            "description": "Number of input tiles.",
+            "minimum": 0
+          },
+          "pips": {
+            "type": "integer",
+            "description": "Number of PiP tiles.",
+            "minimum": 0
+          },
+          "rows": {
+            "type": "integer",
+            "description": "Number of tile rows.",
+            "minimum": 0
+          }
+        }
+      },
       "NdiDiscoveryStatus": {
         "type": "object",
         "description": "NDI discovery status response.",
@@ -11149,6 +11181,7 @@
           "skipped_frames",
           "misses",
           "late_ticks",
+          "transitions_given_up",
           "index_segments",
           "fetched_segments",
           "fetches",
@@ -11270,6 +11303,24 @@
               "null"
             ]
           },
+          "pictures": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Decoded pictures the player stores, counted when read.",
+            "minimum": 0
+          },
+          "pool_buffers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Picture buffers in the pools of the open decode workers' decoders\nthat were stored without a copy; 0 where pictures are copied.",
+            "minimum": 0
+          },
           "recent_decodes": {
             "type": "array",
             "items": {
@@ -11284,6 +11335,15 @@
           "skipped_frames": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "spare_buffers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Those of `pool_buffers` that hold no picture of the player. Pictures\nof a segment still being decoded are counted here.",
             "minimum": 0
           },
           "strip_frame": {
@@ -11304,6 +11364,12 @@
           "time_errors": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "transitions_given_up": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Video transitions played as a cut because their pictures were late.",
             "minimum": 0
           },
           "wanted": {
@@ -18819,6 +18885,17 @@
           "master_effect": {
             "$ref": "#/components/schemas/VideoEffect",
             "description": "Current master (PGM) video effect."
+          },
+          "multiview_grid": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MultiviewGrid",
+                "description": "Thumbnail grid of the multiview, fixed when the pipeline is built."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "overlay_alpha": {
             "type": "number",

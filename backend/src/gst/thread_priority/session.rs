@@ -2,6 +2,7 @@
 //! blocks run of their own.
 
 use super::{ThreadPriorityState, ThreadSetup};
+use crate::gst::gl_context_threads::GlWatch;
 use crate::thread_handle::ThreadHandle;
 use crate::thread_registry::ThreadRegistry;
 use gstreamer as gst;
@@ -142,6 +143,15 @@ impl SessionThreadConfig {
         })
     }
 
+    /// File the GL context threads of `pipeline`, a pipeline block `block_id`
+    /// runs of its own, under the flow and the block, until what is returned
+    /// is dropped. `None` when the flow keeps no thread registry.
+    pub fn watch_gl_threads(&self, pipeline: &gst::Pipeline, block_id: &str) -> Option<GlWatch> {
+        let setup = self.setup()?;
+        let registry = setup.thread_registry.clone()?;
+        GlWatch::start(pipeline, setup.flow_id, Some(block_id), registry)
+    }
+
     /// Returns true if thread priority or registration is configured.
     pub fn is_active(&self) -> bool {
         self.setup().is_some_and(|setup| setup.is_active())
@@ -158,6 +168,17 @@ impl SessionThreadConfig {
     ///
     /// Call it once per pipeline, before the pipeline starts.
     pub fn install_on_internal_pipeline(&self, pipeline: &gst::Pipeline, block_id: &str) {
+        self.install_internal(pipeline, block_id, false);
+    }
+
+    /// [`SessionThreadConfig::install_on_internal_pipeline`] for a pipeline
+    /// made and torn down for one piece of work, many of them a second: what
+    /// is set on its threads is logged at debug, failures as always (#1976).
+    pub fn install_on_short_lived_pipeline(&self, pipeline: &gst::Pipeline, block_id: &str) {
+        self.install_internal(pipeline, block_id, true);
+    }
+
+    fn install_internal(&self, pipeline: &gst::Pipeline, block_id: &str, short_lived: bool) {
         let Some(bus) = pipeline.bus() else {
             warn!(
                 "Internal pipeline '{}' of block {} has no bus - its threads keep normal priority",
@@ -174,7 +195,7 @@ impl SessionThreadConfig {
         let block_id: Arc<str> = block_id.into();
         let pipeline_name: Arc<str> = pipeline.name().as_str().into();
         bus.connect_sync_message(Some("stream-status"), move |_bus, msg| {
-            config.on_internal_stream_status(msg, &block_id, &pipeline_name);
+            config.on_internal_stream_status(msg, &block_id, &pipeline_name, short_lived);
         });
         debug!(
             "Flow thread settings installed on internal pipeline '{}'",
@@ -190,6 +211,7 @@ impl SessionThreadConfig {
         msg: &gst::Message,
         block_id: &Arc<str>,
         pipeline: &Arc<str>,
+        short_lived: bool,
     ) {
         let gst::MessageView::StreamStatus(status) = msg.view() else {
             return;
@@ -221,7 +243,9 @@ impl SessionThreadConfig {
             return;
         }
         match kind {
-            gst::StreamStatusType::Enter => setup.enter(&owner.name(), Some(block_id), pipeline),
+            gst::StreamStatusType::Enter => {
+                setup.enter_from(&owner.name(), Some(block_id), pipeline, short_lived)
+            }
             gst::StreamStatusType::Leave => setup.leave(&owner.name(), pipeline),
             _ => {}
         }

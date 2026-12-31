@@ -1,25 +1,100 @@
-//! What a player holds, said in one log line when it goes idle and when its
-//! output stops (#1939): decoded pictures per live lane, pictures held for
-//! transitions, batches waiting on the release thread, GL pipelines and open
-//! decoders. Idle is no video transition and no request for one held: a clip
-//! may still be playing, and the decoded window is kept.
+//! What a player holds, said in one log line when it goes idle, when it has
+//! freed its window after playback ended (see `ended`) and when its output
+//! stops (#1939): decoded pictures per live lane, pictures held for
+//! transitions, batches waiting on the release thread, GL pipelines, open
+//! decoders, what their pools gave the frame store uncopied, and the CUDA
+//! contexts the decoders made (#2116). Idle is no video transition and no
+//! request for one held: a clip may still be playing, cued or paused, and the
+//! decoded window is kept.
+//!
+//! The stored pictures, the pool buffers and the spare ones are also read on
+//! demand, for the group's diagnostics (#2117, [`Stored::figures`]).
 
 use super::*;
+use crate::blocks::builtin::mediaplayer::replay::cuda_contexts::CudaContexts;
+use crate::blocks::builtin::mediaplayer::replay::decode::{
+    picture_address, pool_and_spare, WorkerPool,
+};
+use crate::blocks::builtin::mediaplayer::replay::timeline::PictureFigures;
 use crate::blocks::builtin::mediaplayer::replay::video_gl::GlList;
 use std::sync::atomic::AtomicUsize;
 
 /// How long a player is idle before the line, so that what a transition
 /// leaves has been freed.
-const SETTLE: Duration = Duration::from_secs(1);
+pub(super) const SETTLE: Duration = Duration::from_secs(1);
+
+/// Where a player's pictures are, and its decoders' pools. It can be read
+/// apart from the player, and keeps no picture and no GStreamer object alive.
+#[derive(Default)]
+pub(super) struct Stored {
+    /// Every lane made, while something holds it.
+    lanes: Mutex<Vec<Weak<Lane>>>,
+    /// The frame stores of old lanes that wait to be freed.
+    waiting: Mutex<Vec<Weak<Mutex<FrameStore>>>>,
+    /// Each decode worker's decoder pool.
+    worker_pools: [WorkerPool; DECODE_WORKERS],
+}
+
+impl Stored {
+    fn live_lanes(&self) -> Vec<Arc<Lane>> {
+        lock(&self.lanes).iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// The pictures the lanes store, the buffers in the decode workers'
+    /// pools, and those of them that hold no picture of the player. The
+    /// pictures read for transitions come from decoders of their own, so
+    /// none is in these pools. A lane's lock is held only to copy its
+    /// pictures' addresses.
+    pub(super) fn figures(&self) -> PictureFigures {
+        let mut held = Vec::new();
+        for lane in self.live_lanes() {
+            let decoded = lock(&lane.decoded);
+            held.extend(decoded.frames.values().map(|b| picture_address(b)));
+        }
+        let pictures = held.len();
+        // After the lanes: a store is listed here before it leaves its lane.
+        let waiting: Vec<_> = lock(&self.waiting)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for store in waiting {
+            held.extend(lock(&store).frames.values().map(|b| picture_address(b)));
+        }
+        let held: HashSet<usize> = held.into_iter().collect();
+        let (pool_buffers, spare_buffers) = pool_and_spare(&self.worker_pools, &held);
+        PictureFigures {
+            pictures: pictures as u64,
+            pool_buffers: pool_buffers as u64,
+            spare_buffers: spare_buffers as u64,
+        }
+    }
+}
+
+/// An old lane's frame store on its way to the release thread, counted in the
+/// decoded budget until freed.
+pub(super) struct Parked {
+    pub(super) store: Arc<Mutex<FrameStore>>,
+    pub(super) _counted: release::Counted,
+}
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        // Taken, so that it is freed outside the lock, and before the count.
+        let store = std::mem::take(&mut *lock(&self.store));
+        drop(store);
+    }
+}
 
 /// What a player keeps count of for the line.
 #[derive(Default)]
 pub(super) struct Holding {
-    /// Every lane made, while something holds it.
-    lanes: Mutex<Vec<Weak<Lane>>>,
+    /// Read by the diagnostics too.
+    pub(super) stored: Arc<Stored>,
     /// Set by the output tick: a video transition, or a request for one, is
     /// held.
     pub(super) busy: AtomicBool,
+    /// The times a transition's read waited for room in the decoded budget.
+    pub(super) budget_waits: std::sync::atomic::AtomicU64,
     /// Batches the release thread has not freed yet.
     pub(super) release_waiting: Arc<AtomicUsize>,
     /// The GL blenders and fitters alive.
@@ -28,17 +103,27 @@ pub(super) struct Holding {
     pub(super) worker_decoders: Arc<AtomicUsize>,
     /// Decoders the reads of transition pictures have open.
     pub(super) read_decoders: Arc<AtomicUsize>,
+    /// The CUDA contexts the decoders of both kinds made (#2116).
+    pub(super) cuda_contexts: CudaContexts,
 }
 
 impl Holding {
     pub(super) fn note_lane(&self, lane: &Arc<Lane>) {
-        let mut lanes = lock(&self.lanes);
+        let mut lanes = lock(&self.stored.lanes);
         lanes.retain(|l| l.strong_count() > 0);
         lanes.push(Arc::downgrade(lane));
     }
 
-    fn live_lanes(&self) -> Vec<Arc<Lane>> {
-        lock(&self.lanes).iter().filter_map(Weak::upgrade).collect()
+    /// Count the pictures of `store` as held while it waits to be freed.
+    pub(super) fn note_waiting(&self, store: &Arc<Mutex<FrameStore>>) {
+        let mut waiting = lock(&self.stored.waiting);
+        waiting.retain(|s| s.strong_count() > 0);
+        waiting.push(Arc::downgrade(store));
+    }
+
+    /// The pool count of decode worker `w`.
+    pub(super) fn worker_pool(&self, w: usize) -> WorkerPool {
+        self.stored.worker_pools.get(w).cloned().unwrap_or_default()
     }
 }
 
@@ -83,7 +168,7 @@ impl ReplayPlayer {
     /// Log what the player holds. `when` says at what moment.
     pub(super) fn log_holding(&self, when: &str) {
         let (current, pending) = self.lanes();
-        let lanes = self.holding.live_lanes();
+        let lanes = self.holding.stored.live_lanes();
         let (mut pictures, mut picture_bytes) = (0usize, 0u64);
         let per_lane: Vec<String> = lanes
             .iter()
@@ -106,10 +191,25 @@ impl ReplayPlayer {
             })
             .collect();
         let gl = self.holding.gl.lines();
+        let (mut pool_buffers, mut pool_bytes) = (0usize, 0u64);
+        let per_worker: Vec<String> = self
+            .holding
+            .stored
+            .worker_pools
+            .iter()
+            .enumerate()
+            .map(|(w, pool)| {
+                let (n, bytes) = pool.figures();
+                pool_buffers += n;
+                pool_bytes += bytes;
+                format!("{} {}/{}", w, n, bytes)
+            })
+            .collect();
         info!(
             "Replay {}: held ({}): lanes={} pictures={} picture_bytes={} per_lane=[{}] \
-             transition_bytes={} release_waiting={} gl={} gl_list=[{}] worker_decoders={} \
-             read_decoders={}",
+             transition_bytes={} budget_waits={} release_waiting={} gl={} gl_list=[{}] worker_decoders={} \
+             pool_buffers={} spare_buffers={} pool_bytes={} per_worker_pool=[{}] \
+             read_decoders={} {}",
             self.block_id,
             when,
             lanes.len(),
@@ -117,11 +217,17 @@ impl ReplayPlayer {
             picture_bytes,
             per_lane.join(", "),
             self.transition_bytes.load(Ordering::Relaxed),
+            self.holding.budget_waits.load(Ordering::Relaxed),
             self.holding.release_waiting.load(Ordering::Relaxed),
             gl.len(),
             gl.join("; "),
             self.holding.worker_decoders.load(Ordering::Relaxed),
-            self.holding.read_decoders.load(Ordering::Relaxed)
+            pool_buffers,
+            self.holding.stored.figures().spare_buffers,
+            pool_bytes,
+            per_worker.join(", "),
+            self.holding.read_decoders.load(Ordering::Relaxed),
+            self.holding.cuda_contexts.figures()
         );
     }
 }

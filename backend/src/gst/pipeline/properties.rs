@@ -116,17 +116,29 @@ impl PipelineManager {
                     _ => None,
                 };
                 if let Some(target) = target {
-                    if self.volume_ramps.apply_volume_ramp(
-                        element,
-                        element_id,
-                        target,
-                        ramp_ms.unwrap_or(DEFAULT_VOLUME_RAMP_MS),
-                    ) {
+                    let ramp_ms = ramp_ms.unwrap_or(DEFAULT_VOLUME_RAMP_MS);
+                    let gate = self.send_gate(element_id);
+                    // Open before the ramp is laid out, so none of it is lost.
+                    if let Some(gate) = gate.filter(|_| target > 0.0) {
+                        self.volume_ramps.set_send_gate(gate, element_id, true);
+                    }
+                    if self
+                        .volume_ramps
+                        .apply_volume_ramp(element, element_id, target, ramp_ms)
+                    {
+                        if let Some(gate) = gate.filter(|_| target <= 0.0) {
+                            self.volume_ramps
+                                .close_send_gate_after_ramp(element, gate, element_id, ramp_ms);
+                        }
                         return Ok(());
                     }
                 }
             } else if prop_name == "mute" {
                 if let PropertyValue::Bool(v) = prop_value {
+                    // Unmuting restores a volume, so the gate must let it by.
+                    if let Some(gate) = self.send_gate(element_id).filter(|_| !*v) {
+                        self.volume_ramps.set_send_gate(gate, element_id, true);
+                    }
                     if self.volume_ramps.apply_mute(
                         element,
                         element_id,
@@ -170,7 +182,22 @@ impl PipelineManager {
             }
         })?;
 
+        // A send volume written without a ramp takes its gate with it.
+        if prop_name == "volume" {
+            if let Some(gate) = self.send_gate(element_id) {
+                let open = element.property::<f64>("volume") > 0.0;
+                self.volume_ramps.set_send_gate(gate, element_id, open);
+            }
+        }
+
         Ok(())
+    }
+
+    /// The gate of the send branch whose `volume` element is `element_id`, if
+    /// that is a send of an audio mixer.
+    fn send_gate(&self, element_id: &str) -> Option<&gst::Element> {
+        self.elements
+            .get(&crate::blocks::builtin::mixer::send_gate_id(element_id))
     }
 
     /// Update a property on a live element in the pipeline.

@@ -819,6 +819,114 @@ fn play_freezes_on_the_last_frame_before_out() {
     assert_eq!((a.tai, a.speed), (BASE + 10 * S, 1.0));
 }
 
+/// A group whose clip [10 s, 12 s) has played to its out, nothing queued.
+fn ended_clip() -> (ReplayTimeline, Vec<Arc<PlayerStats>>) {
+    let (tl, p) = timeline_with(&[(BASE, BASE + 60 * S)]);
+    tl.apply_at(cue(BASE + 10 * S, BASE + 12 * S, None), 0)
+        .unwrap();
+    tl.apply_at(play(None, None, None), 0).unwrap();
+    tl.cursor_tai(S);
+    assert!(!tl.ended(), "ended while playing");
+    tl.cursor_tai(3 * S);
+    assert!(tl.ended(), "not ended at the out");
+    (tl, p)
+}
+
+#[test]
+fn a_clip_stopped_at_its_out_has_ended_until_the_next_command() {
+    let cue_next = format!(
+        r#"{{"cmd":"cue_next","in":{{"t":"{}"}},"out":{{"t":"{}"}}}}"#,
+        BASE + 30 * S,
+        BASE + 31 * S
+    );
+    let commands = [
+        play(None, None, None),
+        Command::Pause {},
+        seek_tai(BASE + 11 * S),
+        cue(BASE + 20 * S, BASE + 21 * S, None),
+        parse(&cue_next).unwrap(),
+        Command::Uncue {},
+    ];
+    for command in commands {
+        let (tl, _p) = ended_clip();
+        tl.apply_at(command.clone(), 4 * S).unwrap();
+        assert!(!tl.ended(), "still ended after {command:?}");
+    }
+    // A refused command changes nothing.
+    let (tl, _p) = ended_clip();
+    assert!(tl.apply_at(play(Some(0.0), None, None), 4 * S).is_err());
+    assert!(tl.ended());
+
+    // An out past media that no longer grows: the clip stops where it does.
+    let (tl, _p) = timeline_with(&[(BASE, BASE + 60 * S)]);
+    tl.apply_at(cue(BASE + 55 * S, BASE + 70 * S, None), 0)
+        .unwrap();
+    tl.apply_at(play(None, None, None), 0).unwrap();
+    tl.cursor_tai(11 * S);
+    assert!(tl.ended());
+}
+
+#[test]
+fn a_queued_clip_that_starts_is_not_an_end() {
+    let (tl, _p) = timeline_with(&[(BASE, BASE + 60 * S)]);
+    tl.apply_at(cue(BASE + 10 * S, BASE + 12 * S, None), 0)
+        .unwrap();
+    let cue_next = format!(
+        r#"{{"cmd":"cue_next","in":{{"t":"{}"}},"out":{{"t":"{}"}}}}"#,
+        BASE + 30 * S,
+        BASE + 32 * S
+    );
+    tl.apply_at(parse(&cue_next).unwrap(), 0).unwrap();
+    tl.apply_at(play(None, None, None), 0).unwrap();
+    assert_eq!(tl.tai_at(3 * S), Some(BASE + 31 * S));
+    assert!(!tl.ended());
+    // The queued one reaches its out with nothing behind it.
+    tl.cursor_tai(5 * S);
+    assert!(tl.ended());
+}
+
+#[test]
+fn a_stop_that_is_not_at_the_clips_out_is_not_an_end() {
+    let playing = |end_action: Option<EndAction>| {
+        let (tl, p) = timeline_with(&[(BASE, BASE + 60 * S)]);
+        tl.apply_at(cue(BASE + 10 * S, BASE + 12 * S, end_action), 0)
+            .unwrap();
+        tl.apply_at(play(None, None, None), 0).unwrap();
+        (tl, p)
+    };
+    // A pause on the last frame of a playing clip.
+    let (tl, _p) = playing(None);
+    tl.apply_at(Command::Pause {}, 1990 * MS).unwrap();
+    assert_eq!(tl.cursor_tai(5 * S), Some((BASE + 11_990 * MS, 0.0)));
+    assert!(!tl.ended());
+    // `end`.
+    let (tl, _p) = playing(None);
+    tl.apply_at(Command::End {}, S).unwrap();
+    tl.cursor_tai(5 * S);
+    assert!(!tl.ended());
+    // Loop and live at the out.
+    for action in [EndAction::Loop, EndAction::Live] {
+        let (tl, _p) = playing(Some(action));
+        tl.cursor_tai(5 * S);
+        assert!(!tl.ended(), "{action:?}");
+    }
+    // Reverse play stopped at the in.
+    let (tl, _p) = timeline_with(&[(BASE, BASE + 60 * S)]);
+    tl.apply_at(cue(BASE + 10 * S, BASE + 12 * S, None), 0)
+        .unwrap();
+    tl.apply_at(seek_tai(BASE + 11 * S), 0).unwrap();
+    tl.apply_at(play(Some(-1.0), None, None), 0).unwrap();
+    assert_eq!(tl.cursor_tai(3 * S), Some((BASE + 10 * S, 0.0)));
+    assert!(!tl.ended());
+    // Play without a clip, held where the media ends.
+    let (tl, _p) = timeline_with(&[(BASE, BASE + 60 * S)]);
+    tl.apply_at(Command::FollowLive { on: false }, 0).unwrap();
+    tl.apply_at(seek_tai(BASE + 55 * S), 0).unwrap();
+    tl.apply_at(play(None, None, None), 0).unwrap();
+    assert_eq!(tl.tai_at(20 * S), Some(BASE + 60 * S - 1));
+    assert!(!tl.ended());
+}
+
 #[test]
 fn reverse_play_freezes_at_in() {
     let (tl, _p) = timeline_with(&[(BASE, BASE + 60 * S)]);

@@ -99,6 +99,35 @@ workaround can go once we move past that version.
   1.28.10 result above agrees with it.
 - **Found in:** [#1338](https://github.com/Eyevinn/strom/issues/1338).
 
+### An IDLE pad probe's callback can run twice at once
+- **Seen on:** Strom's Linux and macOS CI (1.28.x).
+- **Symptom:** a probe that unlinks and relinks its pad and returns `Remove` logs `WasLinked`
+  from its own link, with the two pads already linked to each other.
+- **Repro:** none; it is a race.
+- **Hint:** guess, `gstpad.c` not traced: `gst_pad_add_probe` calls the callback on the calling
+  thread when the pad is idle, and the streaming thread calls it too as a push ends, before
+  either call has returned `Remove`.
+- **Tests:** `a_second_run_of_the_relink_probe_does_nothing` runs the body twice in turn; it
+  does not reproduce the race.
+- **Upstream:** not searched.
+- **Found in:** #1990.
+
+### `volume`: a newly attached control binding can step or leave volumes unwritten
+- **Seen on:** read in the GStreamer 1.28.0 sources. Strom saw the step on a beta build
+  (#1993); its GStreamer version was not recorded here.
+- **Symptom:** a step in the sound at the first ramp on a `volume` element. Later ramps make
+  none.
+- **Repro:** untested as `gst-launch`.
+- **Hint:** two things, both from reading. `volume_update_volume` (`gstvolume.c`) rules out
+  passthrough when a binding is attached, but only runs when volume or mute changes, so an
+  element at 1.0 stays in passthrough until a buffer syncs a different value.
+  `gst_direct_control_binding_get_value_array` returns TRUE and leaves entries unwritten for
+  samples before the first control point, and `volume_transform_ip` then uses what is in
+  `self->volumes`.
+- **Tests:** `the_first_change_after_a_start_makes_no_step` in `audio_mixer_returns_test`.
+- **Upstream:** not searched.
+- **Found in:** #1993. Worked around in `gst/volume_ramp.rs`.
+
 ## Clocks
 
 ### `GstSystemClock` with `clock-type=tai` reads monotonic time on macOS
@@ -120,6 +149,15 @@ workaround can go once we move past that version.
 
 ## Video
 
+### `h264parse` states field coding as `coded-picture-structure`, never as `interlace-mode`
+- **Seen on:** GStreamer 1.28 (source read); 1.28.2 on Linux with Intel VA-API (reporter's measurement, not repeated by us).
+- **Symptom:** `h264parse` writes `coded-picture-structure=frame` or `field` and adds no `interlace-mode`. From `tsdemux`, an interlaced stream's caps therefore have no `interlace-mode`, and code that reads a missing field as progressive (the rule for raw caps) takes it for progressive. Linked directly to `x264enc`, the encoder's `interlace-mode` passes through, which hides this. `field` follows `frame_mbs_only_flag=0`, so progressive pictures in MBAFF or PAFF coding are marked `field` too (read from source). `h265parse` writes neither field, so HEVC caps cannot say whether the stream is progressive. A test pins this for progressive input from `x265enc` through MPEG-TS.
+- **Repro:** `gst-launch-1.0 -v videotestsrc num-buffers=30 ! video/x-raw,format=I420 ! interlace field-pattern=2:2 ! x264enc interlaced=true ! video/x-h264,stream-format=byte-stream ! mpegtsmux ! tsdemux ! h264parse ! fakesink`, then read the `h264parse` source caps. Untested as a command line.
+- **Hint:** `gst_h264_parse_update_src_caps` in `gsth264parse.c`.
+- **Tests:** `an_interlaced_stream_from_h264parse_is_not_forwarded`, `a_progressive_stream_from_h264parse_is_forwarded` and `a_progressive_stream_from_h265parse_is_not_forwarded` in `decode_chain.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1971](https://github.com/Eyevinn/strom/issues/1971).
+
 ### `vah264dec` keeps system memory when `decodebin` links it downstream after its first negotiation
 - **Seen on:** GStreamer 1.28.2, iHD 26.4.4, Intel Arc Pro B60, Linux (reporter's measurement, not repeated by us).
 - **Symptom:** inside `decodebin` with nothing answering `autoplug-query`, `vah264dec` sees ANY downstream caps and outputs system-memory NV12. After the pad is linked to `glupload`, the RECONFIGURE does not move it to `memory:DMABuf`; the log says "Input state hasn't changed, no need to (re-)open the decoder".
@@ -128,6 +166,15 @@ workaround can go once we move past that version.
 - **Tests:** none runs VA-API. `mpegtssrt_decoder_caps_test` checks, with a stand-in decoder, that Strom forwards the query.
 - **Upstream:** not searched.
 - **Found in:** #1888.
+
+### `vah264dec` stops its source when a `glupload` branch is attached to a `tee` carrying its DMABuf
+- **Seen on:** GStreamer 1.28.2, iHD 1.24.0, Mesa 26.2.4, Intel Arc Pro B60 VF, Linux (reporter's measurement, not repeated by us).
+- **Symptom:** a branch with `glupload` is linked to a running `tee` that carries `memory:DMABuf` from `vah264dec`. The decoder logs "DMABuf caps negotiated without the mandatory support of VideoMeta", and the source stops with `not-negotiated`. The same chain built before the start runs (reporter's `gst-launch-1.0` control).
+- **Repro:** none without attaching at run time. In Strom before the fix: MPEG-TS/SRT Input (`decode=true`) → Video Thumbnail → GPU Vision Mixer, then request the thumbnail.
+- **Hint:** a guess, not traced: the new allocation query through the `tee` is answered without `GstVideoMeta` while the attached branch has not negotiated yet. It may be how Strom attaches rather than an upstream bug.
+- **Tests:** `test_dmabuf_is_refused_before_anything_is_attached` in `thumbnail_tap.rs` checks the refusal, not the decoder.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1972](https://github.com/Eyevinn/strom/issues/1972); a way to take DMABuf is [#2036](https://github.com/Eyevinn/strom/issues/2036).
 
 ### Replay transitions on CUDA frames fail with "Failed to convert video buffer" (NVIDIA L4)
 - **Seen on:** GStreamer 1.28.2, Linux, NVIDIA L4.
@@ -150,6 +197,24 @@ workaround can go once we move past that version.
 - **Found in:** #1846. Strom puts `glupload` between `cudadownload` and `glcolorconvert`, as on a
   flow's GL inputs; not yet confirmed on the L4. The way out (`glcolorconvert ! cudaupload`) is
   unchanged: the failing runs did not get that far.
+
+### `glupload` hands out external-oes textures for tiled DMABuf, which `gldownload` cannot map
+- **Seen on:** GStreamer 1.28.2, Intel VA (Arc Pro B60, iHD 1.24.0, Mesa 26.2.4), Linux `xe`.
+- **Symptom:** measured on hardware: `vah264dec ! video/x-raw(memory:DMABuf),format=DMA_DRM`
+  (`drm-format=NV12:0x0100000000000009`) into `glupload ! gldownload` gives
+  `format=RGBA, texture-target=external-oes`, and every frame fails with "Cannot map External OES
+  textures"; a `videoconvert` behind it warns "invalid video buffer received" and the picture is
+  solid green. Chains with `glcolorconvert` after `glupload` showed
+  the source picture on the same host.
+- **Repro:** `gst-launch-1.0 filesrc location=in.h264 ! h264parse ! vah264dec ! 'video/x-raw(memory:DMABuf),format=DMA_DRM' ! glupload ! gldownload ! videoconvert ! fakesink`.
+  Untested as written; measured inside a Strom flow.
+- **Hint:** a guess: `glupload` imports this modifier only as an external-only EGLImage, and
+  `gldownload` passes the texture on without a conversion, so nothing can read it back.
+- **Tests:** `dmabuf_is_converted_to_2d_before_its_download` (the chain only; CI has no real
+  DMABuf).
+- **Upstream:** not searched, not reported.
+- **Found in:** [#2036](https://github.com/Eyevinn/strom/issues/2036),
+  [#2095](https://github.com/Eyevinn/strom/pull/2095).
 
 ### `gldownload` of RGBA is slow on Mesa's Intel driver
 - **Seen on:** GStreamer 1.28.2, Mesa 26.2.4, Intel Arc Pro B60 (Battlemage) SR-IOV virtual
@@ -506,6 +571,24 @@ workaround can go once we move past that version.
   main run loop observer.
 - **Upstream:** not searched. Not reported.
 - **Found in:** [#1279](https://github.com/Eyevinn/strom/issues/1279).
+
+### `Xvfb` crashes at start on an NVIDIA GPU server when libglvnd picks NVIDIA's EGL
+- **Seen on:** the `strom-full` image (Ubuntu 26.04), NVIDIA L4, driver 580.196.11. Xvfb, Mesa
+  and `libnvidia-egl-gbm` versions not recorded.
+- **Symptom:** measured: `Xvfb :99 -screen 0 1920x1080x24` crashes at container start, with
+  `libnvidia-egl-gbm.so.1` frames under Mesa's `swrast_dri.so` in the backtrace, and `cefsrc`
+  cannot start. Without a GPU the same image runs Xvfb.
+- **Repro:** start the image with `--gpus all` on such a server and look for `Xvfb` in `ps`. Not
+  reproduced outside that server.
+- **Hint:** guess, read from the backtrace: the image has an NVIDIA EGL vendor file for
+  libglvnd (`10_nvidia.json`), so once the driver is mounted, the EGL that Xvfb's software GLX
+  loads is NVIDIA's, which crashes in its GBM platform library. Not confirmed, and it is not
+  known which of Mesa, libglvnd and the driver is at fault. The workaround, Mesa's vendor file
+  in `__EGL_VENDOR_LIBRARY_FILENAMES` for Xvfb only, is not yet verified on a GPU.
+- **Tests:** `xvfb_start_test` checks how Xvfb is started, with stand-ins; it cannot reproduce
+  the crash.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#2059](https://github.com/Eyevinn/strom/issues/2059).
 
 ## HTTP
 
@@ -1015,9 +1098,32 @@ workaround can go once we move past that version.
   noticed. `whep_input_reconnects_after_the_server_restarts_twice` requires only that the old
   session is NULL and out of the pipeline, and `whep_input_failed_attempts_test` measures what
   failed attempts against a server that is down cost in memory, threads and file descriptors.
+  A SIGSEGV seen when such an element's last reference was dropped is the next entry.
 - **Upstream:** not searched.
 - **Found in:** [#1414](https://github.com/Eyevinn/strom/pull/1414), for
   [#1356](https://github.com/Eyevinn/strom/issues/1356).
+
+### `whepsrc`: SIGSEGV on the last unref of a connected element after NULL
+- **Seen on:** gst-plugin-webrtchttp 0.15.4, GStreamer 1.28.2 (Linux CI image). Seen once, on a
+  `main` push run
+  ([job](https://github.com/Eyevinn/strom/actions/runs/52913114419/job/163815296093)). Other
+  platforms and 1.22 not checked.
+- **Symptom:** the test process died of SIGSEGV at flow teardown, after a WHEP Input had lost
+  its session, rebuilt it and received media again. The flow was stopped and then dropped. The
+  last reference to the block's wrapper bin went, `gst_bin_remove` finalized the current
+  session's `whepsrc`, and dropping that element's inner `Element` field ran a further
+  `g_object_unref`, `gst_bin_remove` and `g_object_unref`, which faulted in
+  `g_list_delete_link` under two nested `g_slist_foreach` calls. The frames between these are
+  `<unknown>`: the distribution libraries have no symbols. No Strom code is below the Rust
+  drop frames. The same test passed on the next push run.
+- **Repro:** none. Not tried as a `gst-launch` line, and not repeated.
+- **Hint:** a guess: the child being disposed is inside `webrtcbin` (perhaps `rtpbin`). Earlier
+  memory corruption by other code is not ruled out.
+- **Tests:** `whep_input_reconnect_test::whepsrc_in_a_flow_reconnects_without_an_auto_tee`,
+  intermittently. The test binaries' crash report gives object and offset for every frame and
+  the runtime versions, so a repeat can be resolved.
+- **Upstream:** not searched.
+- **Found in:** [#1691](https://github.com/Eyevinn/strom/issues/1691)
 
 ### webrtcsink fixes its payloader table at registration, so plugin order decides AV1
 - **Seen on:** gst-plugin-webrtc 0.15.4 and gst-plugin-rtp 0.15.4 linked statically,
@@ -1082,6 +1188,30 @@ workaround can go once we move past that version.
 - **Found in:** #1700.
 
 ## Data flow
+
+### Attaching a branch to a running DMABuf `tee` loses `GstVideoMeta`
+- **Seen on:** GStreamer 1.28.2, Intel VA (`vah264dec`, iHD 1.24.0), Linux `xe`. In CI, with
+  stand-ins for DMABuf, on the Linux image (GStreamer 1.28).
+- **Symptom:** measured on hardware by the reporter of #1972: linking `queue ! glupload ...` to
+  a running `tee` that carries `video/x-raw(memory:DMABuf), format=DMA_DRM` makes `vah264dec`
+  log "DMABuf caps negotiated without the mandatory support of VideoMeta", and the source stops
+  with `not-negotiated`. The same branch built before PLAYING runs. Measured in CI (run for
+  [#2097](https://github.com/Eyevinn/strom/pull/2097), Strom's answer on the branch removed):
+  with the branch attached, an ALLOCATION query through the `tee` returns `true` without
+  `GstVideoMeta`, although the other branch proposes it.
+- **Repro:** not with `gst-launch-1.0`, the attach has to be at runtime. CI has no real DMABuf:
+  it pushes a system-memory buffer under DMABuf caps and stands in for `glupload`'s CAPS answer.
+- **Hint:** a guess, not traced on the failing host. `tee` keeps a meta only if every branch
+  proposes it, so the new branch probably does not propose `GstVideoMeta` when the decoder asks
+  again. Why is not known. One reading, that the new `glupload` has no caps yet, fails the query
+  and so `tee` drops every meta, was not reproduced: in `gsttee.c` 1.28.2 a failing branch makes
+  the `tee` query return `false`, and in CI it returned `true`. Read in the source:
+  `decide_allocation` in `gstvabasedec.c` requires `GstVideoMeta` for DMA_DRM caps. Strom
+  answers the query on the branch's entry pad, which does not depend on the cause.
+- **Tests:** `a_dmabuf_tee_keeps_video_meta_with_the_thumbnail_attached`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1972](https://github.com/Eyevinn/strom/issues/1972),
+  [#2036](https://github.com/Eyevinn/strom/issues/2036).
 
 ### `matroskamux` writes a block before its cluster's time, and `matroskademux` plays one before zero at zero
 - **Seen on:** GStreamer on the macOS CI runner (Homebrew, version not recorded) and on the
@@ -1204,9 +1334,9 @@ workaround can go once we move past that version.
   Also measured: audio buffers 1 and 2 carry no clipping meta on either platform; the video buffers logged in the mp4 and mkv cases carry none; on macOS, audio buffer 0 into `matroskamux` carries the same two numbers, and that case passed.
 - **Repro:** untested. Sketch: `audiotestsrc is-live=true ! audioconvert ! audioresample ! avenc_aac ! aacparse ! isofmp4mux` with a video pad, on macOS.
 - **Hint:** guess, from reading `add_elst_info`. The function takes the buffer's `AudioClippingMeta` and, when the meta has an `end` value, computes `duration = buffer.end_pts - end` on `ClockTime`, which panics when `end` is larger than `end_pts`. For a clip in samples that is a duration to remove, not a position, so it looks like a mix-up of a trim length and a timestamp; it would underflow on any buffer whose end PTS is smaller than the clip, such as the first ones of a live stream. The measured `end` on macOS is far larger than any trim of one AAC frame, so the meta itself may be wrong too. A further guess: written as little-endian bytes, the two numbers are `DE 02 00 4C 61 76 63 36`, which looks like the start of an FFmpeg AAC fill element carrying "Lavc6", so the meta may hold payload bytes rather than a real trim. Which element attaches the meta is not established. Why only macOS is not known. No Strom-side input fix is known.
-- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the two Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`. `backend/tests/it/vision_mixer_bframe_join_srt_test.rs`, all four cases (skipped on macOS CI; job 157210314302 shows the same panic and no file recorded). `live_recorder_test::file_start_time::mp4_first_file_starts_at_the_earliest_track` is not skipped, and failed on macOS with this panic in job 160364382907.
+- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the four Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`. `backend/tests/it/vision_mixer_bframe_join_srt_test.rs`, all four cases (skipped on macOS CI; job 157210314302 shows the same panic and no file recorded). `live_recorder_test::file_start_time::mp4_first_file_starts_at_the_earliest_track` is not skipped, and failed on macOS with this panic in job 160364382907.
 - **Upstream:** not searched, not reported.
-- **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases described under **Tests** as skipped on macOS run on Linux. `mp4_first_file_starts_at_the_earliest_track` and, where they run, the two Live Recorder cases of `recorder_codec_change_test` log the muxer's input (lines starting `#1571`).
+- **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases described under **Tests** as skipped on macOS run on Linux. `mp4_first_file_starts_at_the_earliest_track` and, where they run, the four Live Recorder cases of `recorder_codec_change_test` log the muxer's input (lines starting `#1571`).
 
 ### `isofmp4mux` (gst-plugin-isobmff): releasing a request pad mid-stream stops all output
 - **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin); one beta run of the Live Recorder, GStreamer version not read.
@@ -1339,6 +1469,20 @@ workaround can go once we move past that version.
   branch (`backend/src/blocks/builtin/branch_guard.rs`), and a flow stop locks such a sink and sets it
   to `NULL` by itself (`set_pipeline_null` in `backend/src/gst/pipeline/lifecycle.rs`). Not yet
   repeated on a beta build.
+
+### `valve` renegotiates everything upstream on each change of `drop`
+- **Seen on:** read in the 1.28 sources; the step below in Strom's Linux CI.
+- **Symptom:** in a live audio mixer, opening a closed `valve` for the second time sometimes
+  gave a step from silence to near full level on the bus (measured: 0.29 and 0.46 of a 0.5
+  tone). That the event below is the cause of the step is a guess.
+- **Repro:** not tried with `gst-launch-1.0`.
+- **Hint:** `gst_valve_set_property` in `gstvalve.c` pushes `gst_event_new_reconfigure` out of
+  the sink pad whenever `drop` changes, also with `drop-mode=forward-sticky-events`. `tee` and
+  transform elements pass it on; they and the source then renegotiate on the next buffer, and a
+  serialized ALLOCATION query waits behind the data in each `queue` (`gstqueue.c`).
+- **Tests:** `audio_mixer_idle_send_test`, which checks that the event does not go upstream.
+- **Upstream:** not searched.
+- **Found in:** #1977.
 
 ## Switching
 

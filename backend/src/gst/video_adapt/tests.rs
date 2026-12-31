@@ -518,7 +518,7 @@ fn system_memory_cuda_memory_without_cudadownload_is_missing() {
 /// of being handed to a converter that would fail to negotiate.
 #[test]
 fn system_memory_other_gpu_memory_is_refused() {
-    for feature in ["memory:NVMM", "memory:VAMemory", "memory:DMABuf"] {
+    for feature in ["memory:NVMM", "memory:VAMemory"] {
         assert_eq!(
             decide(
                 &caps(&format!("video/x-raw({}), format=NV12", feature)),
@@ -773,7 +773,10 @@ fn every_adapter_is_listed_in_all() {
             | Adapter::D3d12Scale
             | Adapter::D3d11Scale
             | Adapter::GlToNv12
+            | Adapter::GlTo2d
+            | Adapter::GlTo2dNv12
             | Adapter::GlToVa
+            | Adapter::GlUpload
             | Adapter::SystemMemoryPin => {}
         }
     }
@@ -1179,4 +1182,210 @@ fn gl_to_va_is_off_unless_turned_on() {
             "{value:?}"
         );
     }
+}
+
+// --- DMABuf through glupload ----------------------------------------
+
+/// What `vah264dec` decodes to on GStreamer 1.24 and later.
+const DMA_DRM: &str = "video/x-raw(memory:DMABuf), format=DMA_DRM, \
+     drm-format=(string)NV12:0x0100000000000009, width=1920, height=1080";
+
+const THUMBNAIL: &str = "video/x-raw, format=RGBA, width=320, height=180";
+
+/// Stands in for the GL elements' sink templates, `glupload`'s as on
+/// GStreamer 1.24.
+fn gl_1_24(adapter: Adapter) -> Option<gst::Caps> {
+    match adapter {
+        Adapter::GlUpload => Some(caps("video/x-raw(memory:DMABuf), format=DMA_DRM")),
+        Adapter::GlScale | Adapter::GlDownload => Some(caps("video/x-raw(memory:GLMemory)")),
+        _ => None,
+    }
+}
+
+/// `glupload`'s DMABuf entry as before GStreamer 1.24: no `DMA_DRM`.
+fn gl_1_22(adapter: Adapter) -> Option<gst::Caps> {
+    match adapter {
+        Adapter::GlUpload => Some(caps(
+            "video/x-raw(memory:DMABuf), format=(string){ NV12, RGBA }",
+        )),
+        other => gl_1_24(other),
+    }
+}
+
+fn scaled_dmabuf(
+    output: &str,
+    available: impl Fn(&str) -> bool,
+    templates: SinkTemplates<'_>,
+) -> Result<Vec<Adapter>, Refusal> {
+    let output = caps(output);
+    decide_with(
+        &caps(DMA_DRM),
+        Consumer::ScaleConvert(&output),
+        available,
+        templates,
+    )
+}
+
+#[test]
+fn scale_convert_dmabuf_is_uploaded_scaled_then_downloaded() {
+    assert_eq!(
+        scaled_dmabuf(THUMBNAIL, all, &gl_1_24),
+        Ok(vec![
+            Adapter::GlUpload,
+            Adapter::GlScale,
+            Adapter::GlDownload,
+            Adapter::SystemMemoryPin,
+            Adapter::VideoConvert
+        ])
+    );
+}
+
+#[test]
+fn scale_convert_dmabuf_without_a_gl_scaler_downloads_first() {
+    assert_eq!(
+        scaled_dmabuf(THUMBNAIL, |f: &str| f != "glcolorscale", &gl_1_24),
+        Ok(vec![
+            Adapter::GlUpload,
+            Adapter::GlDownload,
+            Adapter::SystemMemoryPin,
+            Adapter::VideoScale,
+            Adapter::VideoConvert
+        ])
+    );
+}
+
+/// The scaler's src template is read from the registry.
+#[test]
+fn scale_convert_dmabuf_stays_on_the_gpu_for_a_gl_output() {
+    let _ = gst::init();
+    if Scaler::Gl.template(gst::PadDirection::Src).is_none() {
+        return;
+    }
+    assert_eq!(
+        scaled_dmabuf(
+            "video/x-raw(memory:GLMemory), format=RGBA, width=320, height=180",
+            all,
+            &gl_1_24
+        ),
+        Ok(vec![Adapter::GlUpload, Adapter::GlScale])
+    );
+}
+
+/// `gldownload` cannot map the external-oes textures `glupload` can hand out,
+/// so a GL conversion goes between them (#2036).
+#[test]
+fn system_memory_dmabuf_is_uploaded_converted_and_downloaded() {
+    let producer = caps(DMA_DRM);
+    let (major, minor, _, _) = gst::version();
+    let conversion = if gl_rgb_to_yuv_is_correct(major, minor) {
+        Adapter::GlTo2dNv12
+    } else {
+        Adapter::GlTo2d
+    };
+    assert_eq!(
+        decide_with(&producer, Consumer::SystemMemory, all, &gl_1_24),
+        Ok(vec![
+            Adapter::GlUpload,
+            conversion,
+            Adapter::GlDownload,
+            Adapter::SystemMemoryPin
+        ])
+    );
+    assert_eq!(
+        decide_with(
+            &producer,
+            Consumer::SystemMemory,
+            |f: &str| f != GL_CONVERT_FACTORY,
+            &gl_1_24
+        ),
+        Err(Refusal::MissingFactory {
+            factory: GL_CONVERT_FACTORY
+        })
+    );
+}
+
+/// Before GStreamer 1.24 GL converts RGB to YUV with the wrong matrix, so the
+/// DMABuf conversion does not ask for NV12 there.
+#[test]
+fn dmabuf_conversion_makes_nv12_from_gstreamer_1_24() {
+    assert_eq!(dmabuf_gl_conversion(1, 22), Adapter::GlTo2d);
+    assert_eq!(dmabuf_gl_conversion(1, 24), Adapter::GlTo2dNv12);
+}
+
+#[test]
+fn dmabuf_conversion_pins_2d_textures() {
+    let _ = gst::init();
+    if !factory_available(GL_CONVERT_FACTORY) {
+        return;
+    }
+    let pinned = |adapter| {
+        let elements = build_elements(&[adapter], "in").expect("elements");
+        elements[1].property::<gst::Caps>("caps")
+    };
+    assert_eq!(
+        pinned(Adapter::GlTo2d),
+        caps("video/x-raw(memory:GLMemory), texture-target=(string)2D")
+    );
+    assert_eq!(
+        pinned(Adapter::GlTo2dNv12),
+        caps("video/x-raw(memory:GLMemory), texture-target=(string)2D, format=(string)NV12")
+    );
+}
+
+#[test]
+fn dmabuf_without_glupload_is_missing() {
+    let missing = Err(Refusal::MissingFactory {
+        factory: GL_UPLOAD_FACTORY,
+    });
+    assert_eq!(scaled_dmabuf(THUMBNAIL, none, &gl_1_24), missing);
+    assert_eq!(
+        decide_with(&caps(DMA_DRM), Consumer::SystemMemory, none, &gl_1_24),
+        missing
+    );
+}
+
+#[test]
+fn dmabuf_glupload_does_not_take_is_refused() {
+    let refused = Err(Refusal::UnsupportedMemory {
+        feature: "memory:DMABuf".to_string(),
+    });
+    assert_eq!(scaled_dmabuf(THUMBNAIL, all, &gl_1_22), refused);
+    assert_eq!(
+        decide_with(&caps(DMA_DRM), Consumer::SystemMemory, all, &gl_1_22),
+        refused
+    );
+}
+
+#[test]
+fn build_elements_puts_glupload_before_the_scaler_and_the_download() {
+    let _ = gst::init();
+    let adapters = [
+        Adapter::GlUpload,
+        Adapter::GlScale,
+        Adapter::GlDownload,
+        Adapter::SystemMemoryPin,
+    ];
+    if !adapters
+        .iter()
+        .flat_map(|a| a.factories())
+        .all(|f| factory_available(f))
+    {
+        return;
+    }
+    let made: Vec<String> = build_elements(&adapters, "thumb")
+        .expect("elements")
+        .iter()
+        .filter_map(|e| e.factory().map(|f| f.name().to_string()))
+        .collect();
+    assert_eq!(
+        made,
+        [
+            "glupload",
+            "glcolorconvert",
+            "glcolorscale",
+            "glcolorconvert",
+            "gldownload",
+            "capsfilter"
+        ]
+    );
 }

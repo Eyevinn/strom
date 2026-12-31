@@ -8,17 +8,21 @@
 //! Chromium paints only when the page changes, so an idle page emits no
 //! buffers. Every page here animates something to keep frames coming.
 //!
+//! Pages are named and guarded here as they are in Strom: every test calls
+//! [`cef_ready`], which opens the debug port before the first `cefsrc` starts.
+//!
 //! CEF initialises once per process and is slow the first time, so every wait
 //! polls against a generous deadline, and the tests run serially.
 
 use base64::Engine;
+use futures::{SinkExt, StreamExt};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use serial_test::serial;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 use strom::state::AppState;
 use strom_types::{Flow, FlowId, Link, PropertyValue};
@@ -28,6 +32,70 @@ pub mod common;
 /// Budget for the first frame. CEF's first initialisation in a process takes
 /// several seconds on a CI runner.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Awaits `call` with a deadline, and names it if it does not come back.
+async fn within_deadline<T>(what: &str, call: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(FIRST_FRAME_TIMEOUT, call)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not return within {FIRST_FRAME_TIMEOUT:?}"))
+}
+
+/// What the process has logged. The guard of a page logs from a task of its
+/// own, so only a process-wide subscriber sees it.
+fn logs() -> &'static Arc<Mutex<Vec<u8>>> {
+    static LOGS: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+    LOGS.get_or_init(|| {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer = LogWriter(buffer.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("no other subscriber");
+        buffer
+    })
+}
+
+/// Keeps what is logged, and passes it on to the test's output.
+#[derive(Clone)]
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        std::io::Write::write_all(&mut std::io::stderr(), data)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What has been logged after the first `start` bytes.
+fn logs_since(start: usize) -> String {
+    String::from_utf8_lossy(&logs().lock().unwrap()[start..]).into_owned()
+}
+
+/// Whether `cefsrc` is here to test, with CEF set up as Strom sets it up: CEF
+/// reads its switches once per process, and these tests run in no fixed order.
+fn cef_ready() -> bool {
+    if !common::cef_available() {
+        return false;
+    }
+    logs();
+    static CONFIGURE: Once = Once::new();
+    CONFIGURE.call_once(|| {
+        strom::cef_flags::configure(strom::cef_flags::CefSetup {
+            cache_path: &std::env::temp_dir().join("strom-cefsrc-test"),
+            debug_port: None,
+            full_devtools: false,
+            auth_configured: false,
+        });
+    });
+    true
+}
 
 /// A `data:` URL for a transparent page covered by `body_css`, with a small
 /// corner square that changes every animation frame so Chromium keeps painting.
@@ -106,6 +174,20 @@ async fn running_element(state: &AppState, flow_id: &FlowId, name: &str) -> gst:
         .pipeline()
         .by_name(name)
         .unwrap_or_else(|| panic!("element {name} in pipeline"))
+}
+
+/// Looks up an element a block built, which its pipeline knows by id and not by
+/// GStreamer name. The caller drops it before stopping the flow, as above.
+async fn block_element(state: &AppState, flow_id: &FlowId, id: &str) -> gst::Element {
+    let pipelines = state.pipelines_read().await;
+    pipelines
+        .get(flow_id)
+        .expect("flow is running")
+        .element_weak_refs()
+        .into_iter()
+        .find(|(name, _)| name == id)
+        .and_then(|(_, element)| element.upgrade())
+        .unwrap_or_else(|| panic!("element {id} in pipeline"))
 }
 
 /// Pulls samples until `accept` returns true for one, or the deadline passes.
@@ -191,7 +273,7 @@ fn descendant_processes() -> Vec<(u32, String)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn cefsrc_flow_restarts_without_leaking() {
-    if !common::cef_available() {
+    if !cef_ready() {
         return;
     }
 
@@ -312,7 +394,7 @@ async fn cefsrc_flow_restarts_without_leaking() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn cefsrc_on_dsk_input_reaches_mixer() {
-    if !common::cef_available() {
+    if !cef_ready() {
         return;
     }
     // The vision mixer's converters ask for the detected GPU mode, which panics
@@ -451,7 +533,7 @@ async fn cefsrc_on_dsk_input_reaches_mixer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn cefsrc_emits_premultiplied_alpha() {
-    if !common::cef_available() {
+    if !cef_ready() {
         return;
     }
 
@@ -502,4 +584,367 @@ async fn cefsrc_emits_premultiplied_alpha() {
          Straight alpha would read 255,255,255,128; if cefsrc changed to that, anything \
          treating its output as premultiplied over-brightens translucent HTML graphics"
     );
+}
+
+/// `HTML Input -> appsink`, small enough to read pixels of.
+fn html_input_flow(name: &str, url: &str, strict: bool) -> Flow {
+    use strom::blocks::builtin::html_input;
+
+    let mut flow = Flow::new(name);
+    flow.blocks.push(strom_types::BlockInstance {
+        id: "web".to_string(),
+        block_definition_id: html_input::BLOCK_ID.to_string(),
+        name: None,
+        properties: HashMap::from([
+            ("url".to_string(), string(url)),
+            (
+                html_input::STRICT_NETWORK_PROPERTY.to_string(),
+                PropertyValue::Bool(strict),
+            ),
+            ("width".to_string(), PropertyValue::UInt(320)),
+            ("height".to_string(), PropertyValue::UInt(180)),
+            ("framerate".to_string(), PropertyValue::UInt(30)),
+        ]),
+        position: strom_types::block::Position { x: 0.0, y: 0.0 },
+        runtime_data: None,
+        computed_external_pads: None,
+    });
+    flow.elements.push(element(
+        "tap",
+        "appsink",
+        &[
+            ("caps", string("video/x-raw,format=BGRA")),
+            ("sync", PropertyValue::Bool(false)),
+            ("max-buffers", PropertyValue::UInt(2)),
+            ("drop", PropertyValue::Bool(true)),
+        ],
+    ));
+    flow.links.push(link("web:video_out", "tap:sink"));
+    flow
+}
+
+/// Alpha on a grid over a 320x180 frame, edges and centre included.
+fn grid_alpha(sample: &gst::Sample) -> Vec<u8> {
+    let mut alpha = Vec::new();
+    for x in [1, 80, 160, 240, 318] {
+        for y in [1, 45, 90, 135, 178] {
+            alpha.push(pixel(sample, x, y)[3]);
+        }
+    }
+    alpha
+}
+
+/// Waits for the warning that a page did not load, and asserts that what the
+/// source shows from then on is fully transparent.
+///
+/// The frames are asserted before the warning: Chromium paints only when the
+/// page changes, so an error page left on screen is the last frame there is.
+fn assert_transparent_after_failed_load(tap: &gst_app::AppSink, log_start: usize) {
+    let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+    let mut warned: Option<Instant> = None;
+    let mut last = None;
+    while Instant::now() < deadline {
+        if let Some(sample) = tap.try_pull_sample(gst::ClockTime::from_mseconds(200)) {
+            last = Some(sample);
+        }
+        if warned.is_none() && logs_since(log_start).contains("could not load") {
+            warned = Some(Instant::now());
+        }
+        // Time for the frames of the hidden page to come through.
+        if warned.is_some_and(|at| at.elapsed() > Duration::from_secs(5)) {
+            break;
+        }
+    }
+    let last = last.expect("the source delivered no frame");
+    assert!(
+        grid_alpha(&last).iter().all(|&a| a == 0),
+        "the source is not transparent after a failed load: alpha {:?}, centre BGRA {:?}",
+        grid_alpha(&last),
+        pixel(&last, 160, 90)
+    );
+    assert!(warned.is_some(), "no warning that the page could not load");
+
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        if let Some(sample) = tap.try_pull_sample(gst::ClockTime::from_mseconds(200)) {
+            assert!(
+                grid_alpha(&sample).iter().all(|&a| a == 0),
+                "a later frame is not transparent: alpha {:?}",
+                grid_alpha(&sample)
+            );
+        }
+    }
+}
+
+/// An address that cannot be reached leaves an HTML Input transparent instead
+/// of showing Chromium's white error page, and the log says why without the
+/// secrets in the address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn an_unreachable_address_is_transparent_and_warned_about() {
+    if !cef_ready() {
+        return;
+    }
+
+    let state = common::state::new();
+    // `.invalid` never resolves.
+    let flow = html_input_flow(
+        "cefsrc_unreachable",
+        "https://user:hunter2@no-such-host.invalid/?token=hunter2",
+        true,
+    );
+    let flow_id = flow.id;
+    within_deadline("upsert_flow", state.upsert_flow(flow))
+        .await
+        .expect("upsert_flow");
+    let log_start = logs().lock().unwrap().len();
+    within_deadline("start_flow", state.start_flow(&flow_id))
+        .await
+        .expect("start_flow");
+
+    let tap = within_deadline("running_element", running_element(&state, &flow_id, "tap"))
+        .await
+        .downcast::<gst_app::AppSink>()
+        .expect("tap is an appsink");
+    tokio::task::block_in_place(|| assert_transparent_after_failed_load(&tap, log_start));
+
+    drop(tap);
+    within_deadline("stop_flow", state.stop_flow(&flow_id))
+        .await
+        .expect("stop_flow");
+
+    let logs = logs_since(log_start);
+    let warning = logs
+        .lines()
+        .find(|line| line.contains("could not load"))
+        .expect("a warning");
+    for wanted in ["WARN", "\"web\"", "ERR_NAME_NOT_RESOLVED"] {
+        assert!(warning.contains(wanted), "no {wanted} in: {warning}");
+    }
+    assert!(!logs.contains("hunter2"), "secret logged:\n{logs}");
+}
+
+/// An address that could not be reached shows its page once it is loaded
+/// again, in the same running pipeline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn an_unreachable_page_shows_once_it_is_loaded_again() {
+    if !cef_ready() {
+        return;
+    }
+
+    const PAGE: &str = "<!doctype html><html><body style=\"margin:0\">\
+        <div style=\"position:fixed;left:40px;top:40px;width:240px;height:100px;\
+        background:#0f0\"></div>\
+        <div id=\"tick\" style=\"position:fixed;left:0;top:0;width:4px;height:4px\"></div>\
+        <script>let n = 0; const tick = document.getElementById('tick');\
+        (function frame() { tick.style.background = (n++ % 2) ? '#f00' : '#00f';\
+        requestAnimationFrame(frame); })();</script></body></html>";
+
+    // Nothing listens on it yet.
+    let port = common::tcp_listener_port();
+    let url = format!("http://127.0.0.1:{port}/");
+    let state = common::state::new();
+    // A page a test serves itself is on loopback, which a strict source refuses.
+    let flow = html_input_flow("cefsrc_reload", &url, false);
+    let flow_id = flow.id;
+    within_deadline("upsert_flow", state.upsert_flow(flow))
+        .await
+        .expect("upsert_flow");
+    let log_start = logs().lock().unwrap().len();
+    within_deadline("start_flow", state.start_flow(&flow_id))
+        .await
+        .expect("start_flow");
+
+    let tap = within_deadline("running_element", running_element(&state, &flow_id, "tap"))
+        .await
+        .downcast::<gst_app::AppSink>()
+        .expect("tap is an appsink");
+    let cefsrc = within_deadline(
+        "block_element",
+        block_element(&state, &flow_id, "web:cefsrc"),
+    )
+    .await;
+    tokio::task::block_in_place(|| assert_transparent_after_failed_load(&tap, log_start));
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("bind the page's port");
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::get(|| async { axum::response::Html(PAGE) }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let (_, rejected) = within_deadline(
+        "update_block_properties",
+        state.update_block_properties(
+            &flow_id,
+            "web",
+            HashMap::from([("url".to_string(), string(&url))]),
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("update_block_properties");
+    assert!(rejected.is_empty(), "the url was refused: {rejected:?}");
+
+    // A frame from a while after the first one: the background override is
+    // removed after the page has committed, and the corner is read after that.
+    let mut first_painted: Option<Instant> = None;
+    let shown = tokio::task::block_in_place(|| {
+        pull_until(&tap, Duration::from_secs(30), |sample| {
+            if pixel(sample, 160, 90) != [0, 255, 0, 255] {
+                return false;
+            }
+            let since = first_painted.get_or_insert_with(Instant::now);
+            since.elapsed() > Duration::from_secs(2)
+        })
+    });
+    let corner_alpha = shown.as_ref().map(|sample| pixel(sample, 318, 178)[3]);
+    let after = within_deadline(
+        "block_element",
+        block_element(&state, &flow_id, "web:cefsrc"),
+    )
+    .await;
+    let same_element = after == cefsrc;
+    drop(after);
+    let element_state = cefsrc.current_state();
+    let stored = within_deadline(
+        "get_block_properties",
+        state.get_block_properties(&flow_id, "web"),
+    )
+    .await
+    .expect("get_block_properties");
+
+    let painted = shown.is_some();
+    drop(shown);
+    drop(tap);
+    drop(cefsrc);
+    within_deadline("stop_flow", state.stop_flow(&flow_id))
+        .await
+        .expect("stop_flow");
+    server.abort();
+
+    assert!(painted, "the page did not show after it was loaded again");
+    assert_eq!(
+        corner_alpha,
+        Some(0),
+        "the page is no longer transparent where it paints nothing"
+    );
+    assert!(same_element, "the pipeline was rebuilt");
+    assert_eq!(element_state, gst::State::Playing);
+    assert!(
+        matches!(stored.get("url"), Some(PropertyValue::String(s)) if *s == url),
+        "the block's url no longer reads back as configured: {:?}",
+        stored.get("url")
+    );
+}
+
+/// A page that receives a message too large for a DevTools session of Strom's
+/// to read (over 16 MiB) keeps its guard: an address that cannot be reached,
+/// loaded afterwards, is still hidden and warned about.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_large_message_does_not_end_the_page_guard() {
+    if !cef_ready() {
+        return;
+    }
+
+    const MESSAGE_BYTES: usize = 17 * 1024 * 1024;
+    // Red until the whole message has arrived, then green.
+    const PAGE: &str = "<!doctype html><html><body style=\"margin:0;background:#f00\">\
+        <div id=\"tick\" style=\"position:fixed;left:0;top:0;width:4px;height:4px\"></div>\
+        <script>const socket = new WebSocket('SOCKET_URL');\
+        socket.onmessage = (message) => { if (message.data.length === MESSAGE_BYTES)\
+        document.body.style.background = '#0f0'; };\
+        let n = 0; const tick = document.getElementById('tick');\
+        (function frame() { tick.style.background = (n++ % 2) ? '#f00' : '#00f';\
+        requestAnimationFrame(frame); })();</script></body></html>";
+
+    let messages = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind the message server");
+    let socket_url = format!("ws://{}/", messages.local_addr().expect("local_addr"));
+    let message_server = tokio::spawn(async move {
+        use tokio_tungstenite::tungstenite::Message;
+        let (stream, _) = messages.accept().await.expect("accept");
+        let mut socket = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("WebSocket handshake");
+        let message = "x".repeat(MESSAGE_BYTES);
+        socket
+            .send(Message::Text(message.into()))
+            .await
+            .expect("send the message");
+        // Held open for as long as the page is.
+        while let Some(Ok(_)) = socket.next().await {}
+    });
+
+    let page = PAGE
+        .replace("SOCKET_URL", &socket_url)
+        .replace("MESSAGE_BYTES", &MESSAGE_BYTES.to_string());
+    let pages = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind the page server");
+    let url = format!("http://{}/", pages.local_addr().expect("local_addr"));
+    let serve_page = axum::routing::get(axum::response::Html(page));
+    let app = axum::Router::new().route("/", serve_page);
+    let page_server = tokio::spawn(async move { axum::serve(pages, app).await });
+
+    let state = common::state::new();
+    let flow = html_input_flow("cefsrc_large_message", &url, false);
+    let flow_id = flow.id;
+    within_deadline("upsert_flow", state.upsert_flow(flow))
+        .await
+        .expect("upsert_flow");
+    let log_start = logs().lock().unwrap().len();
+    within_deadline("start_flow", state.start_flow(&flow_id))
+        .await
+        .expect("start_flow");
+
+    let tap = within_deadline("running_element", running_element(&state, &flow_id, "tap"))
+        .await
+        .downcast::<gst_app::AppSink>()
+        .expect("tap is an appsink");
+    let received = tokio::task::block_in_place(|| {
+        pull_until(&tap, FIRST_FRAME_TIMEOUT, |sample| {
+            pixel(sample, 160, 90) == [0, 255, 0, 255]
+        })
+    });
+    assert!(received.is_some(), "the page did not get the large message");
+    drop(received);
+
+    let failed_from = logs().lock().unwrap().len();
+    let unreachable = string("https://no-such-host.invalid/");
+    let (_, rejected) = within_deadline(
+        "update_block_properties",
+        state.update_block_properties(
+            &flow_id,
+            "web",
+            HashMap::from([("url".to_string(), unreachable)]),
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("update_block_properties");
+    assert!(rejected.is_empty(), "the url was refused: {rejected:?}");
+    tokio::task::block_in_place(|| assert_transparent_after_failed_load(&tap, failed_from));
+
+    drop(tap);
+    within_deadline("stop_flow", state.stop_flow(&flow_id))
+        .await
+        .expect("stop_flow");
+    message_server.abort();
+    page_server.abort();
+
+    // The message did reach a DevTools session, and was too large for it.
+    let logs = logs_since(log_start);
+    assert!(
+        logs.contains("a DevTools message was too large"),
+        "no DevTools session was sent the large message:\n{logs}"
+    );
+    assert!(!logs.contains("lost its page guard"), "{logs}");
 }

@@ -4,8 +4,11 @@
 //! host the freeze was seen on.
 //!
 //! The two tests with a load guard no fix: they print how long the PGM picture
-//! stood still, and the players' log lines. The one with pictures that are
-//! slow to free guards that the output tick does not free them.
+//! stood still, and the players' log lines. Those with pictures that are slow
+//! to free guard that the output tick does not free them: a transition's
+//! pictures, and an old lane's decoded ones at a clip change. One more has
+//! two players whose slow frees share one lock, as a device's context would,
+//! and guards that the tick does not wait for a lock in its `cursor` step.
 
 use super::video_transitions::play;
 use super::*;
@@ -40,9 +43,13 @@ const LIMIT: u64 = if cfg!(target_os = "linux") {
 /// A log line with one of these is written out: what the players here log,
 /// what a decoder logs without a block id, and the teardown line of the
 /// export's block.
-const KEPT: [&str; 5] = [
+const KEPT: [&str; 9] = [
+    "Replay slow_cut: ",
+    "Replay slow_mix: ",
     "Replay pgm: ",
     "Replay prv: ",
+    "Replay shared_pgm: ",
+    "Replay shared_prv: ",
     "Replay slow: ",
     "Replay: ",
     "Replay video: tearing down",
@@ -52,6 +59,8 @@ const KEPT: [&str; 5] = [
 static MIX_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The `held` lines of `idle_holds`, for [`take_held_lines`].
 static HELD_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The slow-tick lines of the players that share a lock to free.
+static SLOW_TICKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Set when [`log_players`] could not set its subscriber.
 static NO_PLAYER_LOG: AtomicBool = AtomicBool::new(false);
 
@@ -72,6 +81,10 @@ impl std::io::Write for PlayerLines {
         let held = text.contains("Replay held_rounds: ");
         if held {
             let mut lines = HELD_LINES.lock().unwrap_or_else(|p| p.into_inner());
+            lines.push(text.trim_end().to_string());
+        }
+        if text.contains("Replay shared_") && text.contains("a slow output tick") {
+            let mut lines = SLOW_TICKS.lock().unwrap_or_else(|p| p.into_inner());
             lines.push(text.trim_end().to_string());
         }
         if mix_test || held || KEPT.iter().any(|kept| text.contains(kept)) {
@@ -165,13 +178,18 @@ struct Seen {
     freezes: u64,
     late_ticks: u64,
     misses: u64,
+    /// The stretches of mixed pictures: the mixes that played.
+    mixes: usize,
+    /// The waits of its reads for room in the decoded budget.
+    waits: usize,
 }
 
 impl Seen {
     fn line(&self, name: &str) -> String {
         format!(
             "{name}: {} of {} ticks, {} mixed; longest still picture {} ms (wall clock \
-             {} ms), {} over {} ms; largest PTS step {} ms; late_ticks={}, misses={}",
+             {} ms), {} over {} ms; largest PTS step {} ms; late_ticks={}, misses={}; \
+             {} mixes, {} waits for room",
             self.ticks,
             WINDOW / FRAME,
             self.mixed,
@@ -181,7 +199,9 @@ impl Seen {
             SEEN / MS,
             self.tick_gap / MS,
             self.late_ticks,
-            self.misses
+            self.misses,
+            self.mixes,
+            self.waits
         )
     }
 }
@@ -232,7 +252,10 @@ fn measure(samples: &[Sample], play_rt: u64, (late_ticks, misses): (u64, u64)) -
         freezes: 0,
         late_ticks,
         misses,
+        mixes: 0,
+        waits: 0,
     };
+    let mut in_mix = false;
     let mut last_pts = play_rt;
     // The picture on air: its TAI, first PTS and arrival.
     let mut on_air: Option<(u64, u64, Instant)> = None;
@@ -244,6 +267,8 @@ fn measure(samples: &[Sample], play_rt: u64, (late_ticks, misses): (u64, u64)) -
         if !past {
             seen.ticks += 1;
             seen.mixed += u64::from(s.mixed);
+            seen.mixes += usize::from(s.mixed && !in_mix);
+            in_mix = s.mixed;
         }
         match on_air {
             Some((tai, since, arrived)) if tai != s.tai || past => {
@@ -263,8 +288,21 @@ fn measure(samples: &[Sample], play_rt: u64, (late_ticks, misses): (u64, u64)) -
 }
 
 /// Cue the clips in one player for each of `ids`, all in one flow, and play
-/// them together. `load` runs beside the reading until the window is over.
+/// them together, with a 1000 ms mix at every clip change. `load` runs beside
+/// the reading until the window is over.
 fn play_live(root: &std::path::Path, ids: &[&str], load: Option<&(dyn Fn() + Sync)>) -> Vec<Seen> {
+    play_queue(root, ids, Some(mix()), load, &|| {})
+}
+
+/// [`play_live`] with `transition` at every clip change (`None`: cuts).
+/// `at_end` runs after the window, with the players still playing.
+fn play_queue(
+    root: &std::path::Path,
+    ids: &[&str],
+    transition: Option<serde_json::Value>,
+    load: Option<&(dyn Fn() + Sync)>,
+    at_end: &dyn Fn(),
+) -> Vec<Seen> {
     log_players();
     let flow_id = Uuid::new_v4();
     let pipeline = gst::Pipeline::new();
@@ -310,9 +348,12 @@ fn play_live(root: &std::path::Path, ids: &[&str], load: Option<&(dyn Fn() + Syn
         };
         cmd(serde_json::json!({"cmd": "cue", "in": {"t": at(1000)}, "out": {"t": at(2500)}}));
         for n in 1..CLIPS {
-            cmd(serde_json::json!({"cmd": "cue_next", "in": {"t": at(1000)},
-                "out": {"t": at(2500)}, "source": source_of(n),
-                "video_transition": mix()}));
+            let mut next = serde_json::json!({"cmd": "cue_next", "in": {"t": at(1000)},
+                "out": {"t": at(2500)}, "source": source_of(n)});
+            if let Some(transition) = &transition {
+                next["video_transition"] = transition.clone();
+            }
+            cmd(next);
         }
     }
     std::thread::sleep(std::time::Duration::from_secs(1));
@@ -325,6 +366,7 @@ fn play_live(root: &std::path::Path, ids: &[&str], load: Option<&(dyn Fn() + Syn
     }
     assert!(timelines[0].now_rt() < play_rt, "play was applied late");
     let play_rt = play_rt as u64;
+    let waited: Vec<_> = ids.iter().map(|id| slow_release::waits(id)).collect();
     let done = AtomicBool::new(false);
     let samples: Vec<Vec<Sample>> = std::thread::scope(|scope| {
         if let Some(load) = load {
@@ -347,15 +389,19 @@ fn play_live(root: &std::path::Path, ids: &[&str], load: Option<&(dyn Fn() + Syn
     let seen = samples
         .iter()
         .zip(&timelines)
-        .map(|(samples, tl)| {
+        .zip(ids.iter().zip(waited))
+        .map(|((samples, tl), (id, waited))| {
             let behind = tl
                 .diagnostics()
                 .angles
                 .iter()
                 .fold((0, 0), |(l, m), a| (l + a.late_ticks, m + a.misses));
-            measure(samples, play_rt, behind)
+            let mut seen = measure(samples, play_rt, behind);
+            seen.waits = slow_release::waits(id) - waited;
+            seen
         })
         .collect();
+    at_end();
     pipeline.set_state(gst::State::Null).unwrap();
     for handler in handlers {
         bus.disconnect(handler);
@@ -365,13 +411,34 @@ fn play_live(root: &std::path::Path, ids: &[&str], load: Option<&(dyn Fn() + Syn
 
 /// Print what was seen, then hold PGM to the limit.
 fn check_pgm(case: &str, pgm: &Seen, rest: &str) {
+    check_still(case, pgm, rest);
+    // A mix that falls on skipped ticks is not counted, and the macOS runner
+    // skips many (#1775). 29 macOS jobs measured 7 to 46 mixed frames (#2081):
+    // 7 in job 162630938428, 10 in 162640804371 and 162749543475, and 22, 30
+    // and 20 for the case that got 7, in jobs 162575819357, 162635125532 and
+    // 162640804371. Off Linux, any mixed frame counts.
+    let floor = if cfg!(target_os = "linux") { 10 } else { 1 };
+    assert!(pgm.mixed >= floor, "no transitions: {case}{rest}");
+}
+
+/// With a normal load no mix is lost to the wait for room (#2096): every
+/// player played each of its mixes as one, and none of its reads waited.
+fn check_every_mix(seen: &[Seen], rest: &str) {
+    for player in seen {
+        let report = format!("{}{rest}", player.line("player"));
+        assert_eq!(player.mixes, CLIPS - 1, "{report}");
+        assert_eq!(player.waits, 0, "{report}");
+    }
+}
+
+/// [`check_pgm`] without asking for transitions.
+fn check_still(case: &str, pgm: &Seen, rest: &str) {
     let report = format!("{case}: {}{rest}", pgm.line("PGM"));
     // Not `eprintln!`: the log of a passing test must show it (#1715).
     writeln!(std::io::stderr(), "{report}").unwrap();
     // The macOS runner skips ticks on a late wake-up (#1775).
     let floor = if cfg!(target_os = "linux") { 150 } else { 20 };
     assert!(pgm.ticks >= floor, "{report}");
-    assert!(pgm.mixed >= 10, "no transitions: {report}");
     assert!(pgm.still <= LIMIT, "PGM stood still: {report}");
     assert!(pgm.still_wall <= LIMIT, "PGM stood still: {report}");
 }
@@ -383,6 +450,7 @@ fn pgm_keeps_playing_while_a_second_player_mixes() {
     let seen = play_live(root.path(), &["pgm", "prv"], None);
     let rest = format!("; {}", seen[1].line("PRV"));
     check_pgm("two players", &seen[0], &rest);
+    check_every_mix(&seen, &rest);
 }
 
 #[test]
@@ -418,10 +486,83 @@ fn pgm_keeps_playing_while_an_export_mixes() {
     let exports = exports.into_inner().unwrap();
     let rest = format!("; exports (frames, mixed): {exports:?}");
     check_pgm("player and export", &seen[0], &rest);
+    check_every_mix(&seen, &rest);
     assert!(
         !exports.is_empty() && exports.iter().all(|(_, mixed)| *mixed > 0),
         "{rest}"
     );
+}
+
+/// Wait until `at_least` pictures are freed and no more are, and give the
+/// counts. The release thread may still be freeing when the play window ends:
+/// a batch took 4.6 to 6.0 s on the macOS runner against about 1.3 s on Linux
+/// and Windows (job 161272394590, PR #1893).
+fn wait_freed(freed: &slow_release::Freed, at_least: usize, name: &str) -> (usize, usize) {
+    let started = Instant::now();
+    let mut changed = started;
+    let (mut all, mut on_tick) = freed.counts();
+    while all < at_least || changed.elapsed() < std::time::Duration::from_secs(1) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "{name}: timed out waiting for the pictures to be freed \
+             ({all} freed, {on_tick} on the tick)"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let now = freed.counts();
+        if now.0 != all {
+            changed = Instant::now();
+        }
+        (all, on_tick) = now;
+    }
+    (all, on_tick)
+}
+
+/// The longest of the lock waits of a slow-tick line, in ms.
+fn longest_lock_wait(line: &str) -> u64 {
+    let (_, waits) = line.split_once("lock waits: ").expect("no lock waits");
+    let (waits, _) = waits.split_once(';').expect("no end of the lock waits");
+    waits
+        .split(", ")
+        .map(|wait| {
+            let ms = wait.split_whitespace().nth(1).expect("no figure");
+            ms.parse::<u64>().expect("not a figure")
+        })
+        .max()
+        .expect("no lock")
+}
+
+/// Two players as in [`pgm_keeps_playing_while_a_second_player_mixes`], whose
+/// pictures are slow to free through one lock of the process (#1865): what
+/// one player's release thread frees can then hold back any other free.
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn pgm_keeps_playing_while_both_players_free_through_one_lock() {
+    let root = sources();
+    let ids = ["shared_pgm", "shared_prv"];
+    let delay = std::time::Duration::from_millis(10);
+    let decoded_delay = std::time::Duration::from_millis(2);
+    let freed = ids.map(|id| slow_release::slow_shared(id, delay, decoded_delay));
+    // Read while the players run: ending them frees the lanes shown.
+    let counted = std::cell::Cell::new([(0, 0); 2]);
+    let seen = play_queue(root.path(), &ids, Some(mix()), None, &|| {
+        let name = "pgm_keeps_playing_while_both_players_free_through_one_lock";
+        counted.set([0, 1].map(|n| {
+            let (mixes, mixes_on_tick) = wait_freed(&freed[n].0, 100, name);
+            let (lanes, lanes_on_tick) = wait_freed(&freed[n].1, 300, name);
+            (mixes + lanes, mixes_on_tick + lanes_on_tick)
+        }));
+    });
+    let rest = format!(
+        "; {}; (freed, on the tick): {:?}",
+        seen[1].line("PRV"),
+        counted.get()
+    );
+    check_pgm("two players, one lock to free", &seen[0], &rest);
+    let lines = SLOW_TICKS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let period_ms = FRAME / MS;
+    for line in &lines {
+        assert!(longest_lock_wait(line) <= period_ms, "{line}{rest}");
+    }
 }
 
 /// A stand-in for GPU pictures, which take long to free in numbers: each
@@ -434,29 +575,78 @@ fn pictures_slow_to_free_do_not_hold_back_the_output() {
     let root = sources();
     let freed = slow_release::slow("slow", std::time::Duration::from_millis(25));
     let seen = play_live(root.path(), &["slow"], None);
-    // The release thread may still be freeing when the play window ends: a
-    // batch took 4.6 to 6.0 s on the macOS runner against about 1.3 s on Linux
-    // and Windows (job 161272394590, PR #1893). Wait until it has gone quiet.
-    let started = Instant::now();
-    let mut changed = started;
-    let (mut all, mut on_tick) = freed.counts();
-    while all < 100 || changed.elapsed() < std::time::Duration::from_secs(1) {
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(60),
-            "pictures_slow_to_free_do_not_hold_back_the_output: timed out waiting \
-             for the pictures to be freed ({all} freed, {on_tick} on the tick)"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let now = freed.counts();
-        if now.0 != all {
-            changed = Instant::now();
-        }
-        (all, on_tick) = now;
-    }
+    let name = "pictures_slow_to_free_do_not_hold_back_the_output";
+    let (all, on_tick) = wait_freed(&freed, 100, name);
     let case = format!("slow to free ({all} freed, {on_tick} on the tick)");
     check_pgm(&case, &seen[0], "");
     assert!(seen[0].tick_gap <= LIMIT, "ticks missing: {case}");
     // Three of the four mixes, at the least: the stand-in was in use.
     assert!(all >= 100, "{case}");
     assert_eq!(on_tick, 0, "{case}");
+}
+
+/// The same stand-in for the pictures the lanes decode. At a clip change the
+/// old lane is let go with all it decoded, here about 100 pictures of 8 ms
+/// each: 800 ms or more on the output tick, if it frees them. That is over
+/// [`LIMIT`] on Linux only; elsewhere `on_tick` is what catches it.
+fn clip_change(id: &'static str, transition: Option<serde_json::Value>) {
+    let root = sources();
+    let freed = slow_release::slow_decoded(id, std::time::Duration::from_millis(8));
+    let mixes = transition.is_some();
+    // Read while the player runs: ending it frees the lane shown.
+    let counted = std::cell::Cell::new((0, 0));
+    // Three of the four clip changes, at the least.
+    let seen = play_queue(root.path(), &[id], transition, None, &|| {
+        counted.set(wait_freed(&freed, 300, id));
+    });
+    let (all, on_tick) = counted.get();
+    let case = format!("{id}, slow to free ({all} freed, {on_tick} on the tick)");
+    if mixes {
+        check_pgm(&case, &seen[0], "");
+    } else {
+        check_still(&case, &seen[0], "");
+    }
+    assert!(seen[0].tick_gap <= LIMIT, "ticks missing: {case}");
+    assert_eq!(on_tick, 0, "{case}");
+}
+
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn an_old_lane_slow_to_free_does_not_hold_back_a_cut() {
+    clip_change("slow_cut", None);
+}
+
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn an_old_lane_slow_to_free_does_not_hold_back_a_mix() {
+    clip_change("slow_mix", Some(mix()));
+}
+
+/// Figures that pass every check of [`check_pgm`] but the one on `mixed`.
+fn steady(mixed: u64) -> Seen {
+    Seen {
+        ticks: WINDOW / FRAME,
+        mixed,
+        tick_gap: FRAME,
+        still: FRAME,
+        still_wall: FRAME,
+        freezes: 0,
+        late_ticks: 0,
+        misses: 0,
+        mixes: CLIPS - 1,
+        waits: 0,
+    }
+}
+
+#[test]
+#[should_panic(expected = "no transitions")]
+fn a_run_with_no_mixed_frame_fails() {
+    check_pgm("no mixed frame", &steady(0), "");
+}
+
+/// The lowest count measured on macOS (#2081).
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn seven_mixed_frames_pass_off_linux() {
+    check_pgm("seven mixed frames", &steady(7), "");
 }

@@ -11,7 +11,7 @@
 //!
 //! GPU pipeline (per input):
 //! ```text
-//! queue_i → glupload_i → glcolorconvert_i → tee_i
+//! queue_i → glupload_i → glcolorconvert_i → fx_look_i | capsfilter_gl2d_i → tee_i
 //!   tee_i.src_0 → dist_comp.sink_i
 //!   tee_i.src_1 → mv_comp.sink_i          (thumbnail)
 //!   tee_i.src_2 → mv_comp.sink_{N+i}      (PVW/PGM big display candidate)
@@ -26,7 +26,11 @@ pub(crate) mod activity;
 mod builder;
 mod definition;
 mod elements;
+#[cfg(test)]
+mod fill_layout_tests;
 pub(crate) mod geometry;
+#[cfg(test)]
+mod golden_layout_tests;
 pub(crate) mod layout;
 pub mod overlay;
 pub(crate) mod properties;

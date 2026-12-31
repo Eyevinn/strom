@@ -40,6 +40,12 @@
 //! `monitor_level`, `auxN_level`, `groupN_level`) sit on the bus output,
 //! post-master.
 //!
+//! The queues in front of the aux and return mixers are leaky, so a bus whose
+//! consumer stalls drops only its own sound (#1992).
+//!
+//! In a `force_live` mixer each send to a group or an aux bus has a
+//! `valve` between its `volume` and its queue, closed while the send is at 0.
+//!
 //! Every bus mixer (main, monitor, solo, aux, group) is followed by a
 //! `<mixer>_rate` capsfilter that pins it to the block's `sample_rate`
 //! property. The buses feed one another (aux and group AFL into solo, solo
@@ -89,6 +95,7 @@ const EQ_BAND_TYPE_BELL: i32 = 7;
 // Public API
 pub use builder::MixerBuilder;
 pub use definition::get_blocks;
+pub(crate) use elements::send_gate_id;
 pub use properties::{migrate_dsp_backend, translate_property_for_element};
 
 /// Block definition ID for the audio mixer. Used by state-layer hooks that
