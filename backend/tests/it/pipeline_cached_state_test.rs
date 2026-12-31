@@ -40,8 +40,8 @@ async fn late_state_changed_messages_leave_a_playing_flow_playing() {
     });
     let events = EventBroadcaster::with_capacity(256);
     let mut event_rx = events.subscribe();
-    let mut manager = common::manager::build_with(&flow, events, std::env::temp_dir())
-        .expect("build pipeline");
+    let mut manager =
+        common::manager::build_with(&flow, events, std::env::temp_dir()).expect("build pipeline");
 
     let context = gst::glib::MainContext::new();
     let started = context
