@@ -138,7 +138,9 @@ impl Rig {
         // Until the flow plays, the player has no clock and only prerolls.
         std::thread::sleep(Duration::from_secs(1));
 
-        bounded::stage(format!("{name}: looking up the player and probing its sinks"));
+        bounded::stage(format!(
+            "{name}: looking up the player and probing its sinks"
+        ));
         let player = MEDIA_PLAYER_REGISTRY
             .get(&MediaPlayerKey {
                 flow_id,
