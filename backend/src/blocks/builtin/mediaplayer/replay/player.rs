@@ -98,7 +98,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Default budget for one player's decoded frames (1080p NV12 is about
 /// 3 MB a frame), in the memory they are decoded into: GPU memory when the
 /// frames are in CUDA or GL memory. `STROM_REPLAY_DECODED_MB` overrides it.
-/// Per player, on top of the coded budget (see `cache.rs`).
+/// Per player, on top of the coded budget (see `cache.rs`). A live video
+/// transition's pictures come out of it too, and one that does not fit is
+/// shortened or cut: estimates per side of a 1000 ms mix, not measured, are
+/// 160 MB at 1080p50 and 630 MB at 2160p50, so 2160p needs a higher value.
 const DEFAULT_DECODED_BUDGET_MB: u64 = 768;
 /// Decode workers per player, each with its own long-lived decoder.
 const DECODE_WORKERS: usize = 2;
@@ -398,7 +401,7 @@ pub struct ReplayPlayer {
     holding: Holding,
     /// The one release thread, made when there is first something to free
     /// (see [`release`]).
-    releaser: Mutex<Option<release::Releaser>>,
+    releaser: Mutex<release::Release>,
     /// Output frame rate; `None` = the source's own rate.
     output_rate: Option<(u32, u32)>,
     /// Offline: the clips to play back to back, once, on the frame counter.

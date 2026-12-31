@@ -23,6 +23,20 @@ static SLOW: Players = Mutex::new(Vec::new());
 /// Players whose decoded pictures are slow.
 static SLOW_DECODED: Players = Mutex::new(Vec::new());
 
+/// The players whose reads for a transition waited for room, once a wait.
+static WAITS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub(super) fn note_wait(block_id: &str) {
+    let mut waits = WAITS.lock().unwrap_or_else(|p| p.into_inner());
+    waits.push(block_id.to_string());
+}
+
+/// How often the player of block `block_id` has waited, in this process.
+pub fn waits(block_id: &str) -> usize {
+    let waits = WAITS.lock().unwrap_or_else(|p| p.into_inner());
+    waits.iter().filter(|id| *id == block_id).count()
+}
+
 /// The pictures of one player that have been freed.
 pub struct Freed {
     delay: Duration,
