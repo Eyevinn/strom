@@ -1251,17 +1251,8 @@ impl ReplayPlayer {
     /// freed. While something else holds it, the drop here frees nothing.
     /// `true` when it was handed over.
     fn keep_shown(&self, last: &mut Option<TaiFrame>, picture: TaiFrame) -> bool {
-        let Some((_, mut old)) = last.replace(picture) else {
-            return false;
-        };
-        // Writable: this is the only reference.
-        if old.get_mut().is_none() {
-            return false;
-        }
-        let counted = release::Counted::new(&self.transition_bytes, old.size() as u64);
-        // In this order: the picture is freed before it is uncounted.
-        self.hand_over(vec![Box::new(old), Box::new(counted)]);
-        true
+        *last = Some(picture);
+        false
     }
 
     /// Log the end of a standstill and, when ticks of it had no decoded
