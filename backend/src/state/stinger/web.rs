@@ -410,12 +410,6 @@ impl AppState {
             "Stinger page {}: page started at {} ns, on air from output frame {} ns, cut at {:?} ns",
             source, anchor_ns, take.start, take.cut_at
         );
-        // The frame count starts when the take is programmed, after the
-        // page's first frames have reached the mixer, so only the frames from
-        // then on are expected.
-        let counted_from = cefsrc
-            .current_running_time()
-            .map_or(take.start, |t| t.nseconds().max(take.start));
         wait_while_held(&HELD_TAKES, *flow_id).await;
         let programmed = {
             let pipelines = self.inner.pipelines.read().await;
@@ -435,6 +429,14 @@ impl AppState {
             Ok((watch, _)) => watch,
             Err(e) => return Err(abort(e).await),
         };
+        // The frame count starts with the probes programming the take put
+        // in, after the page's first frames have reached the mixer, so only
+        // the frames stamped from now on are expected. Read any earlier and
+        // a frame that passes while the take is programmed is expected and
+        // never counted.
+        let counted_from = cefsrc
+            .current_running_time()
+            .map_or(take.start, |t| t.nseconds().max(take.start));
 
         let take_to_air_ms =
             (taken_at - requested).as_secs_f64() * 1000.0 + (start as f64 - taken_rt as f64) / 1e6;
