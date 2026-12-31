@@ -62,6 +62,7 @@ pub mod audio_tracks;
 pub mod backoff;
 pub mod cache;
 pub mod cuda_contexts;
+mod cuda_share;
 pub mod decode;
 pub mod grid;
 mod lock_waits;
@@ -778,6 +779,7 @@ pub fn build(
         },
         decode::PipelineThreads::block(thread_config, instance_id),
     );
+    player.share_cuda_contexts(flow_id);
 
     if let Some((_, audio_appsrc, ..)) = &audio {
         player.attach_audio(audio_appsrc);
