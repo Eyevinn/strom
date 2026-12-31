@@ -282,20 +282,57 @@ pub(super) fn fit_picture(
         };
         return video_blend::fit(picture, &info(from)?, &info(to)?);
     }
-    if gl.as_ref().is_none_or(|g| !g.takes(from, to)) {
-        let anchor = player
-            .appsrc
-            .upgrade()
-            .ok_or_else(|| "the output is gone".to_string())?;
-        let mut fitter =
-            GlFitter::new(from, to, memory, Some(anchor.upcast_ref()), &player.threads)?;
-        fitter.list_in(&player.holding.gl);
-        *gl = Some(fitter);
-    }
+    ready_fitter(gl, player, from, to)?;
     match gl.as_mut() {
         Some(gl) => gl.fit(picture),
         None => Err("no GL fitter".to_string()),
     }
+}
+
+/// Make the GL fitter [`fit_picture`] needs from `from` to `to`, if it needs
+/// one and `gl` is not it.
+pub(super) fn ready_fitter(
+    gl: &mut Option<GlFitter>,
+    player: &ReplayPlayer,
+    from: &gst::Caps,
+    to: &gst::Caps,
+) -> Result<(), String> {
+    let memory = caps_memory(to);
+    if same_layout(from, to)
+        || !fittable(from, to)
+        || memory == FrameMemory::System
+        || gl.as_ref().is_some_and(|g| g.takes(from, to))
+    {
+        return Ok(());
+    }
+    let anchor = player
+        .appsrc
+        .upgrade()
+        .ok_or_else(|| "the output is gone".to_string())?;
+    let mut fitter = GlFitter::new(from, to, memory, Some(anchor.upcast_ref()), &player.threads)?;
+    fitter.list_in(&player.holding.gl);
+    *gl = Some(fitter);
+    Ok(())
+}
+
+/// The same for the blender of [`blend_pictures`] in `caps`.
+pub(super) fn ready_blender(
+    gl: &mut Option<GlBlender>,
+    player: &ReplayPlayer,
+    caps: &gst::Caps,
+) -> Result<(), String> {
+    let memory = caps_memory(caps);
+    if memory == FrameMemory::System || gl.as_ref().is_some_and(|g| g.takes(caps)) {
+        return Ok(());
+    }
+    let anchor = player
+        .appsrc
+        .upgrade()
+        .ok_or_else(|| "the output is gone".to_string())?;
+    let mut blender = GlBlender::new(caps, memory, Some(anchor.upcast_ref()), &player.threads)?;
+    blender.list_in(&player.holding.gl);
+    *gl = Some(blender);
+    Ok(())
 }
 
 /// The picture `op` makes of `first` and `second`, both in `caps`: on the CPU
@@ -314,15 +351,7 @@ pub(super) fn blend_pictures(
             .map_err(|e| format!("video transition: {}", e))?;
         return video_blend::blend(first, second, &info, op);
     }
-    if gl.as_ref().is_none_or(|g| !g.takes(caps)) {
-        let anchor = player
-            .appsrc
-            .upgrade()
-            .ok_or_else(|| "the output is gone".to_string())?;
-        let mut blender = GlBlender::new(caps, memory, Some(anchor.upcast_ref()), &player.threads)?;
-        blender.list_in(&player.holding.gl);
-        *gl = Some(blender);
-    }
+    ready_blender(gl, player, caps)?;
     match gl.as_mut() {
         Some(gl) => gl.blend(first, second, op),
         None => Err("no GL blender".to_string()),

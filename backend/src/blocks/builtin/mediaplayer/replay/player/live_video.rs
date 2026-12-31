@@ -19,7 +19,10 @@
 use super::release::Retired;
 use super::tick_times::PictureTimes;
 use super::transitions::clip_ticks;
-use super::video::{blend_pictures, caps_memory, fit_picture, fits_into, BudgetWait, Pictures};
+use super::video::{
+    blend_pictures, caps_memory, fit_picture, fits_into, ready_blender, ready_fitter, BudgetWait,
+    Pictures,
+};
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::timeline::{AudioLine, EndAction, QueueItem};
 use crate::blocks::builtin::mediaplayer::replay::video_gl::{GlBlender, GlFitter};
@@ -935,6 +938,7 @@ impl LiveVideo {
             }
             return (shown.clone(), layout);
         }
+        self.times.first_tick = self.cost.ticks == 0;
         let started = Instant::now();
         let rendered = self.render(player, &shape, shown, shown_caps, &layout);
         self.times.render = started.elapsed();
@@ -982,13 +986,13 @@ impl LiveVideo {
     ) -> Result<gst::Buffer, String> {
         self.retire_replaced_gl(shape, shown_caps, layout);
         let started = Instant::now();
-        let shown = fit_picture(&mut self.fitter, player, shown_caps, layout, shown)?;
+        let shown = self.fit_timed(player, shown_caps, layout, shown)?;
         if shape.op == Composite::default() {
             self.cost.fit_max = self.cost.fit_max.max(started.elapsed());
             return Ok(shown);
         }
         let other = match shape.other.as_ref().zip(shape.other_caps.as_ref()) {
-            Some((b, from)) => Some(fit_picture(&mut self.fitter, player, from, layout, b)?),
+            Some((b, from)) => Some(self.fit_timed(player, from, layout, b)?),
             None => None,
         };
         let other = other.as_ref().unwrap_or(&shown);
@@ -999,9 +1003,30 @@ impl LiveVideo {
             None => (other, other),
         };
         let started = Instant::now();
+        ready_blender(&mut self.gl, player, layout)?;
+        self.times.gl_setup += started.elapsed();
+        let blending = Instant::now();
         let blended = blend_pictures(&mut self.gl, player, layout, first, second, &shape.op);
+        self.times.blend = blending.elapsed();
         self.cost.blend_max = self.cost.blend_max.max(started.elapsed());
         blended
+    }
+
+    /// [`fit_picture`], with making its fitter timed apart from the fit.
+    fn fit_timed(
+        &mut self,
+        player: &ReplayPlayer,
+        from: &gst::Caps,
+        to: &gst::Caps,
+        picture: &gst::Buffer,
+    ) -> Result<gst::Buffer, String> {
+        let started = Instant::now();
+        ready_fitter(&mut self.fitter, player, from, to)?;
+        self.times.gl_setup += started.elapsed();
+        let started = Instant::now();
+        let fitted = fit_picture(&mut self.fitter, player, from, to, picture);
+        self.times.fit += started.elapsed();
+        fitted
     }
 
     /// Retire the blender or fitter that rendering `shape` into `layout`
