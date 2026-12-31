@@ -1,7 +1,6 @@
 //! The decode workers' shared end of the job queue.
 
-use parking_lot::{Mutex, MutexGuard};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 /// How long a worker waits for a job before it looks around again.
@@ -15,10 +14,7 @@ pub(super) type JobQueue<T> = Mutex<mpsc::Receiver<T>>;
 /// again at once, and with no jobs the other one could wait for seconds: it
 /// did not see that playback had ended, and kept its decoder open (#1939).
 pub(super) fn next_job<T>(rx: &JobQueue<T>) -> Result<T, mpsc::RecvTimeoutError> {
-    let queue = rx.lock();
-    let job = queue.recv_timeout(WAIT);
-    MutexGuard::unlock_fair(queue);
-    job
+    rx.lock().unwrap().recv_timeout(WAIT)
 }
 
 #[cfg(test)]
