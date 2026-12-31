@@ -446,12 +446,40 @@ fn an_ended_player_frees_its_window_and_decodes_again() {
 
     // It plays on to the end, also through the segment of the picture that was
     // kept, and frees again.
+    let played = Instant::now();
     send(&tl, serde_json::json!({"cmd": "play"}));
     let mut in_kept_segment = 0;
+    // For #2159: the pictures pulled, as runs of one picture: its source time,
+    // how many, and when the first of them was pulled.
+    let mut runs: Vec<(u64, u32, Duration)> = Vec::new();
+    // At the first picture from 2000 ms on: when, and what was stored then.
+    let mut past_2000 = None;
     pull_until(&sink, "the clip did not play again", |ms| {
+        let since = played.elapsed();
+        match runs.last_mut() {
+            Some((last, n, _)) if *last == ms => *n += 1,
+            _ => runs.push((ms, 1, since)),
+        }
+        if ms >= 2000 && past_2000.is_none() {
+            past_2000 = Some((since, stored_pictures(&tl)));
+        }
         in_kept_segment += u32::from((2000..2500).contains(&ms));
         ms == LAST_MS
     });
+    let to_last = played.elapsed().as_millis();
+    let (to_2000, stored) = past_2000.expect("the last picture is past 2000 ms");
+    let to_2000 = to_2000.as_millis();
+    let runs: Vec<String> = runs
+        .iter()
+        .map(|(ms, n, since)| format!("{ms} x{n} @{}", since.as_millis()))
+        .collect();
+    let line = format!(
+        "idle_holds decode-again diag: first picture from 2000 ms after {to_2000} ms with \
+         {stored} pictures stored, first {LAST_MS} ms after {to_last} ms; runs (picture ms xN \
+         @ms since the play): {}",
+        runs.join(", ")
+    );
+    writeln!(std::io::stderr(), "{line}").unwrap();
     assert!(
         in_kept_segment > 0,
         "the segment of the kept picture was not decoded again"
