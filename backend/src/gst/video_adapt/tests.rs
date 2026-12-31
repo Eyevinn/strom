@@ -773,6 +773,8 @@ fn every_adapter_is_listed_in_all() {
             | Adapter::D3d12Scale
             | Adapter::D3d11Scale
             | Adapter::GlToNv12
+            | Adapter::GlTo2d
+            | Adapter::GlTo2dNv12
             | Adapter::GlToVa
             | Adapter::GlUpload
             | Adapter::SystemMemoryPin => {}
@@ -1269,15 +1271,64 @@ fn scale_convert_dmabuf_stays_on_the_gpu_for_a_gl_output() {
     );
 }
 
+/// `gldownload` cannot map the external-oes textures `glupload` can hand out,
+/// so a GL conversion goes between them (#2036).
 #[test]
-fn system_memory_dmabuf_is_uploaded_and_downloaded() {
+fn system_memory_dmabuf_is_uploaded_converted_and_downloaded() {
+    let producer = caps(DMA_DRM);
+    let (major, minor, _, _) = gst::version();
+    let conversion = if gl_rgb_to_yuv_is_correct(major, minor) {
+        Adapter::GlTo2dNv12
+    } else {
+        Adapter::GlTo2d
+    };
     assert_eq!(
-        decide_with(&caps(DMA_DRM), Consumer::SystemMemory, all, &gl_1_24),
+        decide_with(&producer, Consumer::SystemMemory, all, &gl_1_24),
         Ok(vec![
             Adapter::GlUpload,
+            conversion,
             Adapter::GlDownload,
             Adapter::SystemMemoryPin
         ])
+    );
+    assert_eq!(
+        decide_with(
+            &producer,
+            Consumer::SystemMemory,
+            |f: &str| f != GL_CONVERT_FACTORY,
+            &gl_1_24
+        ),
+        Err(Refusal::MissingFactory {
+            factory: GL_CONVERT_FACTORY
+        })
+    );
+}
+
+/// Before GStreamer 1.24 GL converts RGB to YUV with the wrong matrix, so the
+/// DMABuf conversion does not ask for NV12 there.
+#[test]
+fn dmabuf_conversion_makes_nv12_from_gstreamer_1_24() {
+    assert_eq!(dmabuf_gl_conversion(1, 22), Adapter::GlTo2d);
+    assert_eq!(dmabuf_gl_conversion(1, 24), Adapter::GlTo2dNv12);
+}
+
+#[test]
+fn dmabuf_conversion_pins_2d_textures() {
+    let _ = gst::init();
+    if !factory_available(GL_CONVERT_FACTORY) {
+        return;
+    }
+    let pinned = |adapter| {
+        let elements = build_elements(&[adapter], "in").expect("elements");
+        elements[1].property::<gst::Caps>("caps")
+    };
+    assert_eq!(
+        pinned(Adapter::GlTo2d),
+        caps("video/x-raw(memory:GLMemory), texture-target=(string)2D")
+    );
+    assert_eq!(
+        pinned(Adapter::GlTo2dNv12),
+        caps("video/x-raw(memory:GLMemory), texture-target=(string)2D, format=(string)NV12")
     );
 }
 

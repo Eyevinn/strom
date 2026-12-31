@@ -4,10 +4,15 @@
 //! message; one that is handed a context posts none. Each session notes what
 //! its own bus carries, and the figure goes when the session's note is
 //! dropped. Counting only: no context is kept, passed on or changed here.
+//!
+//! Sessions that share a context (`cuda_share`) post one `HAVE_CONTEXT`
+//! between them: it is counted with the session that made it, while that
+//! session is open.
 
 use gstreamer as gst;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
+use strom_types::FlowId;
 
 const CUDA_CONTEXT_TYPE: &str = "gst.cuda.context";
 
@@ -22,6 +27,8 @@ type Seen = BTreeMap<Device, usize>;
 struct Sessions {
     next: u64,
     open: HashMap<u64, Seen>,
+    /// The flow whose sessions share contexts.
+    flow: Option<FlowId>,
 }
 
 /// The CUDA contexts of the sessions that count here.
@@ -31,6 +38,17 @@ pub struct CudaContexts(Arc<Mutex<Sessions>>);
 impl CudaContexts {
     fn sessions(&self) -> MutexGuard<'_, Sessions> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Have the sessions that count here share CUDA contexts with the others
+    /// of `flow`.
+    pub(super) fn share_in(&self, flow: FlowId) {
+        self.sessions().flow = Some(flow);
+    }
+
+    /// The flow to share in, when there is one.
+    pub(super) fn flow(&self) -> Option<FlowId> {
+        self.sessions().flow
     }
 
     /// Start counting a session.
