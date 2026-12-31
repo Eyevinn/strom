@@ -385,6 +385,11 @@ const GL_WITHOUT_PROBE: &[(&str, &str, &str)] = &[
     ),
     (
         "stinger_test.rs",
+        "a_classic_take_with_no_graphic_says_what_it_read",
+        "formats synthetic frames, no GStreamer",
+    ),
+    (
+        "stinger_test.rs",
         "a_stalled_call_is_reported_with_its_name_and_deadline",
         "the deadline helper only, no GStreamer",
     ),
