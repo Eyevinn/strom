@@ -1,4 +1,3 @@
-use super::state::{pipeline_state_of, refresh_cached_state};
 use super::warning_gate::{mask_digits, WarningGate, WARNING_REPEAT_INTERVAL};
 use super::PipelineManager;
 use crate::blocks::builtin::branch_guard::{contain_branch_of, contained_failure_from_details};
@@ -12,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::Instant;
-use strom_types::StromEvent;
+use strom_types::{PipelineState, StromEvent};
 use tracing::{debug, error, info, trace, warn};
 
 impl PipelineManager {
@@ -77,8 +76,8 @@ impl PipelineManager {
         let events = self.events.clone();
         let cached_state = self.cached_state.clone();
         let qos_aggregator = self.qos_aggregator.clone();
-        // Weak: the bus handler is owned by the pipeline it reads the state of
-        // and redistributes latency for.
+        // Weak: the bus handler is owned by the pipeline it redistributes
+        // latency for.
         let pipeline_weak = self.pipeline.downgrade();
         let warning_gate = Mutex::new(WarningGate::default());
         let block_names: HashMap<String, String> = self
@@ -316,16 +315,20 @@ impl PipelineManager {
                                 pending_state
                             );
 
-                            // The message may be old by now: cache what the
-                            // pipeline is in, not what the message names.
-                            if let Some(pipeline) = pipeline_weak.upgrade() {
-                                refresh_cached_state(&cached_state, &pipeline);
-                            }
+                            // Update cached pipeline state
+                            let pipeline_state = match new_state {
+                                gst::State::Null => PipelineState::Null,
+                                gst::State::Ready => PipelineState::Ready,
+                                gst::State::Paused => PipelineState::Paused,
+                                gst::State::Playing => PipelineState::Playing,
+                                _ => PipelineState::Null,
+                            };
+                            *cached_state.write().unwrap() = pipeline_state;
 
                             // Broadcast state change so the frontend can update immediately
                             events.broadcast(StromEvent::FlowStateChanged {
                                 flow_id,
-                                state: format!("{:?}", pipeline_state_of(new_state)),
+                                state: format!("{:?}", pipeline_state),
                             });
                         } else {
                             // Log element state changes at debug level to avoid log spam
