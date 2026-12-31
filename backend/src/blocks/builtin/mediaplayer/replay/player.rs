@@ -1102,7 +1102,6 @@ impl ReplayPlayer {
 
     fn scheduler(self: Arc<Self>, tx: mpsc::Sender<DecodeJob>) {
         let mut idle = IdleEdge::default();
-        let mut ended = ended::EndedWindow::default();
         while self.alive() {
             // Playback only: an export says what it holds when it stops.
             let busy = self.holding.busy.load(Ordering::Acquire);
@@ -1111,10 +1110,6 @@ impl ReplayPlayer {
             }
             self.prepare_queued();
             let (current, pending) = self.lanes();
-            if self.rest_if_ended(&mut ended, &current, pending.is_some()) {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            }
             // The source switched to first: it is what the picture waits
             // for. Two sources share the budget.
             let lanes: Vec<Arc<Lane>> = pending.into_iter().chain([current]).collect();
