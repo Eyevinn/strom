@@ -1064,9 +1064,32 @@ workaround can go once we move past that version.
   noticed. `whep_input_reconnects_after_the_server_restarts_twice` requires only that the old
   session is NULL and out of the pipeline, and `whep_input_failed_attempts_test` measures what
   failed attempts against a server that is down cost in memory, threads and file descriptors.
+  A SIGSEGV seen when such an element's last reference was dropped is the next entry.
 - **Upstream:** not searched.
 - **Found in:** [#1414](https://github.com/Eyevinn/strom/pull/1414), for
   [#1356](https://github.com/Eyevinn/strom/issues/1356).
+
+### `whepsrc`: SIGSEGV on the last unref of a connected element after NULL
+- **Seen on:** gst-plugin-webrtchttp 0.15.4, GStreamer 1.28.2 (Linux CI image). Seen once, on a
+  `main` push run
+  ([job](https://github.com/Eyevinn/strom/actions/runs/52913114419/job/163815296093)). Other
+  platforms and 1.22 not checked.
+- **Symptom:** the test process died of SIGSEGV at flow teardown, after a WHEP Input had lost
+  its session, rebuilt it and received media again. The flow was stopped and then dropped. The
+  last reference to the block's wrapper bin went, `gst_bin_remove` finalized the current
+  session's `whepsrc`, and dropping that element's inner `Element` field ran a further
+  `g_object_unref`, `gst_bin_remove` and `g_object_unref`, which faulted in
+  `g_list_delete_link` under two nested `g_slist_foreach` calls. The frames between these are
+  `<unknown>`: the distribution libraries have no symbols. No Strom code is below the Rust
+  drop frames. The same test passed on the next push run.
+- **Repro:** none. Not tried as a `gst-launch` line, and not repeated.
+- **Hint:** a guess: the child being disposed is inside `webrtcbin` (perhaps `rtpbin`). Earlier
+  memory corruption by other code is not ruled out.
+- **Tests:** `whep_input_reconnect_test::whepsrc_in_a_flow_reconnects_without_an_auto_tee`,
+  intermittently. The test binaries' crash report gives object and offset for every frame and
+  the runtime versions, so a repeat can be resolved.
+- **Upstream:** not searched.
+- **Found in:** [#1691](https://github.com/Eyevinn/strom/issues/1691)
 
 ### webrtcsink fixes its payloader table at registration, so plugin order decides AV1
 - **Seen on:** gst-plugin-webrtc 0.15.4 and gst-plugin-rtp 0.15.4 linked statically,
