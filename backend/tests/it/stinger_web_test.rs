@@ -538,9 +538,38 @@ fn print_page_buffers(buffers: &mpsc::Receiver<PageBuffer>, cut_ns: u64) {
     );
 }
 
+/// Hold every page buffer back at the mixer's graphic pad until `delay_ns`
+/// after its timestamp, so that each reaches the mixer after the output frame
+/// its timestamp falls in has been composed. Without it that depends on where
+/// in an output frame gstcefsrc's clock happens to start (#1858).
+async fn delay_page_buffers(r: &Running, delay_ns: u64) {
+    let pipelines = bounded("pipelines_read", r.state.pipelines_read()).await;
+    let pad = pipelines
+        .get(&r.flow_id)
+        .and_then(|m| m.stinger_pads(VM))
+        .map(|pads| pads.fill)
+        .expect("the mixer's graphic pad");
+    // Sleeps on the streaming thread of the queue ahead of the pad. Waiting
+    // for a time, not for a length of time, keeps the frame rate.
+    let probe = pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        let now = pad.parent_element().and_then(|e| e.current_running_time());
+        if let (Some(pts), Some(now)) = (info.buffer().and_then(|b| b.pts()), now) {
+            let wait = (pts.nseconds() + delay_ns).saturating_sub(now.nseconds());
+            std::thread::sleep(Duration::from_nanos(wait.min(delay_ns)));
+        }
+        gst::PadProbeReturn::Ok
+    });
+    assert!(probe.is_some(), "could not delay the page's buffers");
+}
+
 /// The program changes on the frame the cut point names, counted from the
-/// page's first frame on air: 500 ms at 30 fps is 15 frames.
-async fn cuts_on_the_frame_its_cut_point_names(backend: &str, page_fps: u64) {
+/// page's first frame on air: 500 ms at 30 fps is 15 frames. With a delay the
+/// page's frames reach the mixer late, see [`delay_page_buffers`].
+async fn cuts_on_the_frame_its_cut_point_names(
+    backend: &str,
+    page_fps: u64,
+    delay_ns: Option<u64>,
+) {
     const EXPECTED: i64 = 15;
     let r = start(
         &format!("web_stinger_cut_{backend}_{page_fps}"),
@@ -551,6 +580,10 @@ async fn cuts_on_the_frame_its_cut_point_names(backend: &str, page_fps: u64) {
     )
     .await;
     let blue = |p: [u8; 4]| p[2] > 200 && p[0] < 60 && p[1] < 60;
+    if let Some(delay_ns) = delay_ns {
+        // Before the watch, so that it sees when the delayed buffers arrive.
+        delay_page_buffers(&r, delay_ns).await;
+    }
     let page_buffers = watch_page_buffers(&r).await;
     let mut landed = Vec::new();
     let mut reports = Vec::new();
@@ -617,14 +650,14 @@ async fn cpu_page_stinger_cuts_on_the_frame_its_cut_point_names() {
     if !cefsrc_available() {
         return;
     }
-    cuts_on_the_frame_its_cut_point_names("cpu", 30).await;
+    cuts_on_the_frame_its_cut_point_names("cpu", 30, None).await;
 }
 
 /// A 60 fps page on a 30 fps mixer paints at two phases half an output frame
 /// apart, so about half its takes start in the second half of an output
-/// frame. A page frame goes on air in the output frame it starts in, so a
-/// take planned from the nearest output frame would cut a frame late on
-/// those.
+/// frame. A page frame goes on air in the output frame it starts in at the
+/// earliest, so a take planned from the nearest output frame would cut a
+/// frame late on those.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(gl)]
 #[serial]
@@ -632,7 +665,7 @@ async fn cpu_page_stinger_faster_than_the_mixer_cuts_on_the_frame_its_cut_point_
     if !cefsrc_available() {
         return;
     }
-    cuts_on_the_frame_its_cut_point_names("cpu", 60).await;
+    cuts_on_the_frame_its_cut_point_names("cpu", 60, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -642,7 +675,21 @@ async fn gpu_page_stinger_cuts_on_the_frame_its_cut_point_names() {
     if !cefsrc_available() || !common::gl_available(rig::GL_ELEMENTS) {
         return;
     }
-    cuts_on_the_frame_its_cut_point_names("gpu", 30).await;
+    cuts_on_the_frame_its_cut_point_names("gpu", 30, None).await;
+}
+
+/// A page frame that reaches the mixer after its output frame has left goes
+/// on air one frame later, and the cut has to follow it (#1858). 50 ms is past
+/// the mixer composing that frame (about 30 ms after its start) and inside its
+/// deadline for a late input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
+#[serial]
+async fn gpu_page_stinger_cuts_on_time_when_the_page_reaches_the_mixer_late() {
+    if !cefsrc_available() || !common::gl_available(rig::GL_ELEMENTS) {
+        return;
+    }
+    cuts_on_the_frame_its_cut_point_names("gpu", 30, Some(50_000_000)).await;
 }
 
 /// A page URL can carry a key in its path, and the refusal of a page URL is

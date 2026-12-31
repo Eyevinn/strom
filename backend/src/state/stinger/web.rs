@@ -314,6 +314,15 @@ impl AppState {
             anchor.ready(Duration::from_millis(100)).await;
         }
         wait_while_held(&HELD_TRIGGERS, *flow_id).await;
+        // Watching before the trigger, so the page's first frame cannot go
+        // on air unseen.
+        let air = {
+            let pipelines = self.inner.pipelines.read().await;
+            pipelines
+                .get(flow_id)
+                .and_then(|m| m.stinger_pads(block))
+                .and_then(|pads| anchor.watch_air(&pads.fill))
+        };
         // A new fragment is a same-document navigation: the loaded page gets
         // `hashchange` and starts its animation, rather than reloading.
         let base = shown.split('#').next().unwrap_or_default().to_string();
@@ -361,7 +370,31 @@ impl AppState {
 
         // Program the take from the output frame the page goes on air in.
         let page_frame_ns = page.frame_ns(&pad);
-        let start = web_first_output_frame(anchor_ns, page_frame_ns, grid);
+        let mut start = web_first_output_frame(anchor_ns, page_frame_ns, grid);
+        // The page's own first frame can go on air later than its timestamp
+        // says, and the cut is counted from where it does. The mixer composes
+        // that frame within a few frames, long before the cut; give up in
+        // time to program the cut from the timestamp if it has not.
+        if let (true, Some(air)) = (prompt, air.as_ref()) {
+            let cut_ns = plan.cut_point_ms.unwrap_or(0) * 1_000_000;
+            let now_rt = cefsrc.current_running_time().map(|t| t.nseconds());
+            let wait_ns = now_rt.map_or(0, |now| {
+                (start + cut_ns).saturating_sub(now + 2 * grid.frame_ns())
+            });
+            let until = Instant::now() + Duration::from_nanos(wait_ns);
+            while air.output_frame_ns().is_none() && Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            match air.output_frame_ns() {
+                Some(frame) => start = frame,
+                None => debug!(
+                    "Stinger page {}: the mixer has not shown the page's first frame yet, \
+                     so the cut is timed from its timestamp",
+                    source
+                ),
+            }
+        }
+        drop(air);
         let take = take_on_grid(
             &grid,
             start,
