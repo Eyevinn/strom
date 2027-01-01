@@ -33,6 +33,10 @@
 //! failing return, once, after which the branch drops. Only a `FLUSHING` return
 //! reads the pipeline's state, which takes its object lock.
 //!
+//! A latched recording guard also fails its block in block health, which reads
+//! the latch ([`is_failed_recording_input`]). The recorder keeps its
+//! `PipelineError`; the health entry is in addition to it.
+//!
 //! State is per element, so per input: nothing is shared between blocks or
 //! flows. Like `FragmentFileSink`, the type is registered with GLib on first use
 //! and is not an element factory.
@@ -197,6 +201,22 @@ pub(crate) fn latch_input(element: &gst::Element) -> bool {
         Some(guard) => !guard.imp().latch(),
         None => true,
     }
+}
+
+/// Whether `element` is a recording block's input guard, made by
+/// [`branch_guard_input`], whose branch has failed. Block health reads this:
+/// the block is reported failed, because the latch lasts until the flow
+/// restarts (ADR-020).
+///
+/// `false` for the mixers' guards, latched or not: what they contain is
+/// reported as a `PipelineWarning` and does not fail the block.
+pub(crate) fn is_failed_recording_input(element: &gst::Element) -> bool {
+    element
+        .downcast_ref::<BranchGuard>()
+        .is_some_and(|guard| {
+            let imp = guard.imp();
+            imp.pass_flushing_on_stop.load(Ordering::Relaxed) && imp.is_latched()
+        })
 }
 
 /// Whether `element`, a guard, has latched. For tests only.
