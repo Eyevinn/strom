@@ -846,23 +846,6 @@ impl BlockBuilder for AES67OutputBuilder {
             .build()
             .map_err(|e| BlockBuildError::ElementCreation(format!("udpsink: {}", e)))?;
 
-        // A thread of its own for the synced sink (#926). `udpsink sync=true`
-        // holds each buffer until its time plus the pipeline latency, on the
-        // thread that pushed it. Strom links one block output to several
-        // blocks through a `tee` without queues, so with AES67 Output on a
-        // mixer's `main_out` that thread was the mixer's, and the mixer's
-        // monitor branch got Main too late and dropped it. The queue is leaky
-        // and bounded by time from the pipeline latency, like the SRT callers'
-        // (docs/BLOCK_GUIDELINES.md, "Sinks That Block"); `srt_sink::sink_queue`
-        // sets the limits, justifies them and counts and logs the drops.
-        let udpsink_queue_id = format!("{}:udpsink_queue", instance_id);
-        let udpsink_queue = super::srt_sink::sink_queue(
-            instance_id,
-            "AES67 output",
-            "udpsink",
-            udpsink_queue_id.clone(),
-        )?;
-
         // Define internal links
         let internal_links = vec![
             (
@@ -879,10 +862,6 @@ impl BlockBuilder for AES67OutputBuilder {
             ),
             (
                 ElementPadRef::pad(&payloader_id, "src"),
-                ElementPadRef::pad(&udpsink_queue_id, "sink"),
-            ),
-            (
-                ElementPadRef::pad(&udpsink_queue_id, "src"),
                 ElementPadRef::pad(&udpsink_id, "sink"),
             ),
         ];
@@ -893,7 +872,6 @@ impl BlockBuilder for AES67OutputBuilder {
                 (audioresample_id, audioresample),
                 (capsfilter_id, capsfilter),
                 (payloader_id, payloader),
-                (udpsink_queue_id, udpsink_queue),
                 (udpsink_id, udpsink),
             ],
             internal_links,
