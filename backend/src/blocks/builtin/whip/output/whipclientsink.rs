@@ -154,7 +154,6 @@ pub(super) fn build_whipclientsink(
     );
 
     let watch = SessionWatch::new();
-    ctx.register_session_watch(instance_id, Arc::clone(&watch));
     let config = Arc::new(SessionConfig {
         instance_id: instance_id.to_string(),
         whipclientsink_id: whipclientsink_id.clone(),
