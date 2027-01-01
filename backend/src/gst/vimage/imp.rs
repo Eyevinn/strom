@@ -241,16 +241,17 @@ impl BaseTransformImpl for VImageConvert {
         Some(result)
     }
 
-    /// Pin the other pad's caps, preferring no conversion at all.
+    /// Pin the other pad's caps, choosing what `videoconvert` would.
     ///
-    /// Format is chosen by the loss score in [`conversion_loss`], chroma
-    /// siting by [`fixate_chroma_site`], and a pixel aspect ratio the peer
-    /// constrains is pulled towards the input. A field the input leaves out
-    /// is written only when the peer asks for it; `set_info` passes frames
-    /// through when that field's value is the input's default.
+    /// As there: caps the input already satisfies win if the peer takes them,
+    /// the format is chosen by the loss score in [`conversion_loss`], and what
+    /// the peer leaves open of colorimetry and chroma siting comes from the
+    /// input ([`transfer_from_input`]). The two intended differences are that
+    /// an 8-bit source is not widened and that RGB to Y'CbCr is left-sited
+    /// ([`fixate_chroma_site`]).
     fn fixate_caps(
         &self,
-        _direction: gst::PadDirection,
+        direction: gst::PadDirection,
         caps: &gst::Caps,
         othercaps: gst::Caps,
     ) -> gst::Caps {
@@ -266,7 +267,15 @@ impl BaseTransformImpl for VImageConvert {
             .and_then(|f| f.parse::<VideoFormat>().ok());
 
         let candidates = othercaps.to_string();
-        let mut result = choose_format(&othercaps, in_format);
+        let accepted = othercaps.intersect(caps);
+        let mut result = choose_format(
+            if accepted.is_empty() {
+                &othercaps
+            } else {
+                &accepted
+            },
+            in_format,
+        );
 
         {
             let result = result.make_mut();
@@ -282,10 +291,18 @@ impl BaseTransformImpl for VImageConvert {
                         (par.numer(), par.denom()),
                     );
                 }
-                fixate_chroma_site(s, in_s, in_format);
+                fixate_chroma_site(s, in_format);
             }
         }
         result.fixate();
+
+        if direction == gst::PadDirection::Sink {
+            if caps.is_subset(&result) {
+                result = caps.clone();
+            } else {
+                transfer_from_input(caps, &mut result);
+            }
+        }
 
         gst::debug!(
             CAT,
@@ -519,20 +536,12 @@ fn choose_format(othercaps: &gst::Caps, in_format: Option<VideoFormat>) -> gst::
     caps
 }
 
-/// Choose the chroma siting of the output.
-///
-/// RGB to Y'CbCr writes left-sited chroma (`mpeg2`), at every size: several
-/// encoders, `vtenc` and `x265enc` among them, write no chroma location into
-/// the stream, and a player then assumes left. RGB has no chroma to site, so a
-/// `chroma-site` on RGB caps is ignored. A Y'CbCr input keeps its own siting,
-/// since the chroma is copied, not resampled. A siting the peer insists on is
-/// left alone; [`Plan::build`] takes vImage for `jpeg` and `mpeg2` and
-/// otherwise `GstVideoConverter` resamples to it.
-fn fixate_chroma_site(
-    s: &mut gst::StructureRef,
-    in_s: &gst::StructureRef,
-    in_format: Option<VideoFormat>,
-) {
+/// Site the chroma of an RGB to Y'CbCr conversion on the left (`mpeg2`), at
+/// every size: several encoders, `vtenc` and `x265enc` among them, write no
+/// chroma location into the stream, and a player then assumes left. A siting
+/// the peer insists on is left alone; [`Plan::build`] takes vImage for `jpeg`
+/// and `mpeg2` and otherwise `GstVideoConverter` resamples to it.
+fn fixate_chroma_site(s: &mut gst::StructureRef, in_format: Option<VideoFormat>) {
     let out_format = s
         .get::<&str>("format")
         .ok()
@@ -542,20 +551,69 @@ fn fixate_chroma_site(
     };
     let out = VideoFormatInfo::from_format(out_format);
     let subsampled = out.w_sub().iter().chain(out.h_sub()).any(|&n| n > 0);
-    if !out.is_yuv() || !subsampled {
+    if !VideoFormatInfo::from_format(in_format).is_rgb() || !out.is_yuv() || !subsampled {
         return;
     }
-    let target = if VideoFormatInfo::from_format(in_format).is_rgb() {
-        "mpeg2".to_owned()
-    } else if let Ok(site) = in_s.get::<&str>("chroma-site") {
-        site.to_owned()
+    if s.has_field("chroma-site") {
+        s.fixate_field_str("chroma-site", "mpeg2");
     } else {
+        s.set("chroma-site", "mpeg2");
+    }
+}
+
+/// Write the input's colorimetry and chroma siting into output caps that do
+/// not state their own, as `videoconvert`'s `transfer_colorimetry_from_input`
+/// does. Without it the output takes the default for its size, which relabels
+/// HDR as SDR and recalculates the pixels to match.
+///
+/// Within one colour family the colorimetry is copied whole. Between families
+/// the matrix and range stay the output's own, and only the primaries and
+/// transfer function follow the input. Chroma siting is copied between
+/// Y'CbCr formats with the same subsampling.
+fn transfer_from_input(in_caps: &gst::Caps, out_caps: &mut gst::Caps) {
+    let (Ok(input), Ok(output)) = (
+        VideoInfo::from_caps(in_caps),
+        VideoInfo::from_caps(out_caps),
+    ) else {
         return;
     };
-    if s.has_field("chroma-site") {
-        s.fixate_field_str("chroma-site", &target);
-    } else {
-        s.set("chroma-site", target);
+    let Some(in_s) = in_caps.structure(0) else {
+        return;
+    };
+    let Some(out_s) = out_caps.make_mut().structure_mut(0) else {
+        return;
+    };
+
+    if !out_s.has_field("colorimetry") {
+        if let Ok(colorimetry) = in_s.get::<&str>("colorimetry") {
+            let family = |i: &VideoInfo| (i.is_yuv(), i.is_rgb(), i.is_gray());
+            if family(&input) == family(&output) {
+                out_s.set("colorimetry", colorimetry);
+            } else {
+                let (from, to) = (input.colorimetry(), output.colorimetry());
+                let mixed = gst_video::VideoColorimetry::new(
+                    to.range(),
+                    to.matrix(),
+                    from.transfer(),
+                    from.primaries(),
+                );
+                out_s.set("colorimetry", mixed.to_string());
+            }
+        }
+    }
+
+    let sub = |i: &VideoInfo| {
+        let format = i.format_info();
+        (format.w_sub().to_vec(), format.h_sub().to_vec())
+    };
+    if !out_s.has_field("chroma-site")
+        && input.is_yuv()
+        && output.is_yuv()
+        && sub(&input) == sub(&output)
+    {
+        if let Ok(site) = in_s.get::<&str>("chroma-site") {
+            out_s.set("chroma-site", site);
+        }
     }
 }
 
@@ -574,41 +632,30 @@ fn formats_of(s: &gst::StructureRef) -> Vec<VideoFormat> {
     Vec::new()
 }
 
-/// Penalty for a candidate deeper than the input, set above every other
-/// penalty except [`SCORE_COLOR_LOSS`] combined, so that a same-or-shallower
-/// format always wins when one exists — while still allowing a deeper one when
-/// it is the only option.
+/// Penalty for widening an 8-bit source, set above every other penalty
+/// except [`SCORE_COLOR_LOSS`] combined, so that an 8-bit format wins when the
+/// peer takes one, while a deeper one is still chosen when it is all there is.
 ///
-/// This is the one place the scoring deliberately parts company with
-/// `videoconvert`. Feeding `vtenc_h264_hw` from RGBA, the encoder offers
+/// This is the one place the scoring parts company with `videoconvert`.
+/// Feeding `vtenc_h264_hw` from RGBA, the encoder offers
 /// `{ AYUV64, UYVY, NV12, I420, P010_10LE, ARGB64_BE, RGBA64_LE }` and
 /// `videoconvert` takes AYUV64 — sixteen bits per component for an eight-bit
 /// source, which the encoder then converts again. Measured over 40 pairs at
 /// 1080p, picking the deeper format cost 15.7% end to end against picking
-/// UYVY. Widening cannot add information, and it doubles the bytes touched on
-/// every frame.
-const SCORE_DEPTH_INCREASE: u32 = 128;
+/// UYVY. Widening an 8-bit source cannot add information. A deeper source is
+/// scored as `videoconvert` scores it: there, keeping the bits matters.
+const SCORE_WIDEN_8BIT: u32 = 256;
 
 /// Penalty for converting a colour input to greyscale, set above every other
-/// penalty combined, depth increase included.
-///
-/// A grey format has no chroma planes, so the subsampling terms read zero for
-/// it and would otherwise score RGBA to GRAY8 as cheaper than RGBA to I420.
-/// That is a real choice, not a corner case: `x264enc` under `profile=high`
-/// offers GRAY8 beside the 4:2:0 formats, because High permits 4:0:0.
-/// `videoconvert` weighs the same loss as `SCORE_COLOR_LOSS`, its largest.
+/// penalty combined, widening included: `x264enc` under `profile=high` offers
+/// GRAY8 beside the 4:2:0 formats, because High permits 4:0:0.
 const SCORE_COLOR_LOSS: u32 = 512;
 
-/// How much a conversion to `out` costs, in the spirit of `videoconvert`'s own
-/// scoring: identity is free, and each way the output can represent less than
-/// the input costs far more than the reverse.
-///
-/// This is deliberately a smaller model than `gst_video_convert`'s
-/// `score_value` — it ranks colour space, alpha, bit depth and chroma
-/// subsampling and stops there. The case that matters most, "the input format
-/// is on the menu, take it", is exact; beyond that the ordering only has to be
-/// sensible, and ties defer to the peer.
+/// How much a conversion to `out` costs: `videoconvert`'s `score_value`, term
+/// for term, plus [`SCORE_WIDEN_8BIT`].
 fn conversion_loss(in_format: Option<VideoFormat>, out: VideoFormat) -> u32 {
+    use gst_video::VideoFormatFlags as Flags;
+
     let Some(in_format) = in_format else {
         // Nothing to compare against, so let caps order decide alone.
         return 0;
@@ -619,44 +666,58 @@ fn conversion_loss(in_format: Option<VideoFormat>, out: VideoFormat) -> u32 {
 
     let i = VideoFormatInfo::from_format(in_format);
     let o = VideoFormatInfo::from_format(out);
+    let colorspace = Flags::YUV | Flags::RGB | Flags::GRAY;
 
     // Changing format at all costs something, so an identical format always
     // wins even against an otherwise lossless alternative.
     let mut loss = 1;
 
-    if i.is_rgb() != o.is_rgb() || i.is_yuv() != o.is_yuv() || i.is_gray() != o.is_gray() {
-        loss += 2;
-    }
-    if i.has_alpha() && !o.has_alpha() {
-        loss += 8;
-    } else if o.has_alpha() && !i.has_alpha() {
+    if o.flags() & Flags::PALETTE != i.flags() & Flags::PALETTE {
         loss += 1;
+        if o.has_palette() {
+            loss += 64;
+        }
     }
-    if o.has_palette() && !i.has_palette() {
-        loss += 64;
+    if o.flags() & colorspace != i.flags() & colorspace {
+        loss += 2;
+        if o.is_gray() {
+            loss += SCORE_COLOR_LOSS;
+        }
     }
-    if o.is_gray() && !i.is_gray() {
-        loss += SCORE_COLOR_LOSS;
+    if o.has_alpha() != i.has_alpha() {
+        loss += 1;
+        if i.has_alpha() {
+            loss += 8;
+        }
+    }
+
+    // Subsampling of the first chroma component; a grey format has none.
+    let chroma = |values: &[u32]| values.get(1).copied().unwrap_or(0);
+    let (in_h, out_h) = (chroma(i.h_sub()), chroma(o.h_sub()));
+    if in_h != out_h {
+        loss += 1;
+        if in_h < out_h {
+            loss += 32;
+        }
+    }
+    let (in_w, out_w) = (chroma(i.w_sub()), chroma(o.w_sub()));
+    if in_w != out_w {
+        loss += 1;
+        if in_w < out_w {
+            loss += 16;
+        }
+    }
+
+    if i.bits() != o.bits() {
+        loss += 1;
+        if i.bits() > o.bits() {
+            loss += 4;
+        }
     }
 
     let depth = |info: &VideoFormatInfo| info.depth().iter().copied().max().unwrap_or(8);
-    let (in_depth, out_depth) = (depth(&i), depth(&o));
-    if out_depth < in_depth {
-        loss += 4 * (in_depth - out_depth);
-    } else if out_depth > in_depth {
-        loss += SCORE_DEPTH_INCREASE;
-    }
-
-    let sub = |values: &[u32]| values.iter().copied().max().unwrap_or(0);
-    if sub(o.w_sub()) > sub(i.w_sub()) {
-        loss += 16;
-    } else if sub(o.w_sub()) < sub(i.w_sub()) {
-        loss += 1;
-    }
-    if sub(o.h_sub()) > sub(i.h_sub()) {
-        loss += 32;
-    } else if sub(o.h_sub()) < sub(i.h_sub()) {
-        loss += 1;
+    if depth(&i) <= 8 && depth(&o) > 8 {
+        loss += SCORE_WIDEN_8BIT;
     }
 
     loss

@@ -1185,3 +1185,157 @@ fn the_planner_decides_the_same_for_either_converter() {
     assert!(downloads > 0, "no case called for a download");
     assert!(gpu_nv12 > 0, "no case called for NV12 on the GPU");
 }
+
+/// The output `factory` negotiates for `in_caps` with a peer that accepts
+/// `peer`, or `None` if they do not agree. Caps only; no frame is converted.
+fn negotiated_output(factory: &str, in_caps: &gst::Caps, peer: &gst::Caps) -> Option<VideoInfo> {
+    let make = |name: &str| gst::ElementFactory::make(name).build().expect(name);
+    let (convert, filter, sink) = (make(factory), make("capsfilter"), make("fakesink"));
+    filter.set_property("caps", peer);
+    sink.set_property("async", false);
+    let pipeline = gst::Pipeline::new();
+    pipeline.add_many([&convert, &filter, &sink]).expect("add");
+    gst::Element::link_many([&convert, &filter, &sink]).expect("link");
+    pipeline.set_state(gst::State::Playing).expect("play");
+
+    let pad = convert.static_pad("sink").expect("sink pad");
+    pad.send_event(gst::event::StreamStart::new("negotiation"));
+    let accepted = pad.send_event(gst::event::Caps::new(in_caps));
+    let caps = accepted
+        .then(|| convert.static_pad("src").expect("src pad").current_caps())
+        .flatten();
+    pipeline.set_state(gst::State::Null).expect("null");
+    caps.map(|caps| VideoInfo::from_caps(&caps).expect("raw caps"))
+}
+
+/// Every source format, into a range of peers, must be given the output
+/// `videoconvert` would give it: format, colorimetry and chroma siting. This
+/// element replaces `videoconvert` on macOS, so any other choice changes what
+/// an encoder or a mixer is handed. The two intended differences are spelled
+/// out in the loop.
+#[test]
+fn output_choice_matches_videoconvert_for_every_source_format() {
+    init();
+    let peers: Vec<gst::Caps> = [
+        "",
+        // What vtenc, x264enc and x265enc offer.
+        "format={AYUV64,UYVY,NV12,I420,P010_10LE,ARGB64_BE,RGBA64_LE}",
+        "format={I420,YV12,Y42B,Y444,NV12,GRAY8}",
+        "format={I420,Y444,Y42B,I420_10LE,Y444_10LE,I422_10LE}",
+        "format={RGBA,BGRA}",
+        "format=NV12",
+        "format=I420",
+        "format=UYVY",
+        "format=P010_10LE",
+        "format=RGBA",
+        "format=BGRx",
+        "format=NV12,colorimetry=bt709",
+        "format=NV12,chroma-site=jpeg",
+    ]
+    .iter()
+    .map(|fields| {
+        let sep = if fields.is_empty() { "" } else { "," };
+        format!("video/x-raw{sep}{fields}")
+            .parse()
+            .expect("peer caps")
+    })
+    .collect();
+
+    let depth = |info: &VideoInfo| info.format_info().depth().iter().copied().max();
+    let family = |info: &VideoInfo| (info.is_rgb(), info.is_yuv(), info.is_gray());
+    let mut compared = 0;
+    let mut mismatches = Vec::new();
+
+    for format in VideoFormat::iter_raw() {
+        let format_info = gst_video::VideoFormatInfo::from_format(format);
+        let colorimetries: &[&str] = if format_info.is_yuv() {
+            &["", "bt601", "bt709", "bt2100-hlg", "1:3:5:1"]
+        } else if format_info.is_rgb() {
+            &["", "sRGB", "1:1:5:1"]
+        } else {
+            &[""]
+        };
+        for &colorimetry in colorimetries {
+            for (width, height) in [(1920, 1080), (640, 360)] {
+                let mut in_caps = gst::Caps::builder("video/x-raw")
+                    .field("format", format.to_str())
+                    .field("width", width)
+                    .field("height", height)
+                    .field("framerate", gst::Fraction::new(30, 1));
+                if !colorimetry.is_empty() {
+                    in_caps = in_caps.field("colorimetry", colorimetry);
+                }
+                let in_caps = in_caps.build();
+                let Ok(input) = VideoInfo::from_caps(&in_caps) else {
+                    continue;
+                };
+
+                for peer in &peers {
+                    let stock = negotiated_output("videoconvert", &in_caps, peer);
+                    let ours = negotiated_output(super::ELEMENT_NAME, &in_caps, peer);
+                    let (stock, ours) = match (stock, ours) {
+                        (Some(stock), Some(ours)) => (stock, ours),
+                        (None, None) => continue,
+                        (stock, ours) => {
+                            mismatches.push(format!(
+                                "{in_caps} -> {peer}: videoconvert negotiates {}, ours {}",
+                                stock.is_some(),
+                                ours.is_some()
+                            ));
+                            continue;
+                        }
+                    };
+                    compared += 1;
+
+                    // Difference 1: an 8-bit source is not widened when the
+                    // peer also takes 8 bits.
+                    let not_widened = depth(&input) <= Some(8)
+                        && depth(&stock) > Some(8)
+                        && depth(&ours) <= Some(8);
+                    // Difference 2: RGB to subsampled Y'CbCr is left-sited.
+                    let left_sited = input.is_rgb()
+                        && ours.is_yuv()
+                        && ours.format_info().w_sub().iter().any(|&n| n > 0)
+                        && ours.chroma_site() == gst_video::VideoChromaSite::MPEG2;
+
+                    let mut differs = Vec::new();
+                    if ours.format() != stock.format() && !not_widened {
+                        differs.push("format");
+                    }
+                    if ours.colorimetry() != stock.colorimetry() && family(&ours) == family(&stock)
+                    {
+                        differs.push("colorimetry");
+                    }
+                    if ours.chroma_site() != stock.chroma_site() && !left_sited && !not_widened {
+                        differs.push("chroma-site");
+                    }
+                    if !differs.is_empty() {
+                        mismatches.push(format!(
+                            "{in_caps} -> {peer}: {differs:?} videoconvert {:?} {} {:?}, \
+                             ours {:?} {} {:?}",
+                            stock.format(),
+                            stock.colorimetry(),
+                            stock.chroma_site(),
+                            ours.format(),
+                            ours.colorimetry(),
+                            ours.chroma_site(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(compared > 1000, "only {compared} negotiations compared");
+    assert!(
+        mismatches.is_empty(),
+        "{} of {compared} differ from videoconvert:\n{}",
+        mismatches.len(),
+        mismatches
+            .iter()
+            .step_by((mismatches.len() / 40).max(1))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
