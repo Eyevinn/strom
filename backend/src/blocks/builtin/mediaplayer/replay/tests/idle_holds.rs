@@ -203,7 +203,11 @@ impl Drop for RunningPlayer {
 fn start(
     block: &str,
     root: &std::path::Path,
-) -> (RunningPlayer, gst_app::AppSink, Arc<timeline::ReplayTimeline>) {
+) -> (
+    RunningPlayer,
+    gst_app::AppSink,
+    Arc<timeline::ReplayTimeline>,
+) {
     let flow_id = Uuid::new_v4();
     let props = props(&[
         ("_media_path", st(root.to_str().unwrap())),
