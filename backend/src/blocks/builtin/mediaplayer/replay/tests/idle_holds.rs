@@ -6,6 +6,9 @@
 
 use super::live_load::{log_players, take_held_lines};
 use super::*;
+use crate::blocks::builtin::mediaplayer::replay::player::idle_close::{
+    test_limits, Limits, SPARE_BOUND,
+};
 use crate::blocks::builtin::mediaplayer::replay::player::lane_watch;
 use crate::blocks::builtin::mediaplayer::replay::source_offsets;
 use std::io::Write as _;
@@ -575,17 +578,25 @@ fn keeps_its_window(
     );
     assert!(field(&line, "pictures") > 1, "{case}: {line}");
     assert!(field(&line, "worker_decoders") > 0, "{case}: {line}");
+    assert_eq!(field(&line, "idle_closes"), 0, "{case}: {line}");
     disconnect();
 }
 
 /// A cued or paused player, and one sent to the end, has not ended: its window
-/// and decoders stay.
+/// and decoders stay. Its workers are idle past the delay, shortened here, and
+/// their pools have no spare buffer (CI copies every picture), so no idle
+/// decoder is closed either (#2117).
 #[test]
 #[serial_test::serial(replay_real_time)]
 fn a_cued_or_paused_player_keeps_its_window() {
     gst::init().unwrap();
     log_players();
     let root = sources();
+    let short = Limits {
+        delay: Duration::from_secs(1),
+        bound: Some(SPARE_BOUND),
+    };
+    let _limits = test_limits::set(BLOCK, short);
     let play = serde_json::json!({"cmd": "play"});
     let play_to_the_middle = |tl: &timeline::ReplayTimeline, sink: &gst_app::AppSink| {
         cue_the_clip(tl);
@@ -619,4 +630,95 @@ fn a_cued_or_paused_player_keeps_its_window() {
         play_to_the_middle(tl, sink);
         send(tl, serde_json::json!({"cmd": "end"}));
     });
+}
+
+/// The idle decode workers of a paused player close their decoders when over
+/// the bound (#2117). The stored pictures stay, play goes on with the next
+/// picture, and a decode opens a new decoder. CI counts no pool buffer, so the
+/// test's limits put every idle worker over the bound.
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn an_idle_decoder_over_the_bound_is_closed_and_opened_again() {
+    gst::init().unwrap();
+    log_players();
+    let root = sources();
+    let (pipeline, sink, tl, disconnect) = start(BLOCK, root.path());
+    cue_the_clip(&tl);
+    send(&tl, serde_json::json!({"cmd": "play"}));
+    pull_until(&sink, "the clip did not play", |ms| {
+        (1200..2000).contains(&ms)
+    });
+    send(&tl, serde_json::json!({"cmd": "pause"}));
+    // Read up to the picture that stays: a second of the same one.
+    let (mut paused, mut same) = (0, 0);
+    pull_until(&sink, "the pause did not hold a picture", |ms| {
+        same = if ms == paused { same + 1 } else { 0 };
+        paused = ms;
+        same >= 25
+    });
+    let stored = stored_pictures(&tl);
+    assert!(stored > 1, "{stored} pictures stored");
+
+    held_lines();
+    let any_idle = Limits {
+        delay: Duration::from_secs(2),
+        bound: None,
+    };
+    let limits = test_limits::set(BLOCK, any_idle);
+    let started = Instant::now();
+    let mut lines = Vec::new();
+    let line = loop {
+        assert_eq!(pull_ms(&sink), paused, "the picture left the screen");
+        lines.extend(held_lines());
+        let closed = lines
+            .iter()
+            .find(|l| l.contains("held (idle close)") && field(l, "worker_decoders") == 0);
+        if let Some(l) = closed {
+            break l.clone();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the idle decoders were not closed:\n{}",
+            lines.join("\n")
+        );
+    };
+    assert!(field(&line, "idle_closes") > 0, "{line}");
+    assert_eq!(field(&line, "pool_buffers"), 0, "{line}");
+    assert!(stored_pictures(&tl) >= stored, "stored pictures are gone");
+    drop(limits);
+
+    // Slow, so that the next picture is not passed over.
+    send(&tl, serde_json::json!({"cmd": "play", "speed": 0.1}));
+    let mut next = paused;
+    pull_until(&sink, "play did not go on", |ms| {
+        next = ms;
+        ms != paused
+    });
+    assert_eq!(next, paused + FRAME / MS, "play after the close");
+
+    // Another source needs a decode.
+    send(
+        &tl,
+        serde_json::json!({"cmd": "cue", "source": "b",
+            "in": {"t": at(3000)}, "out": {"t": at(3800)}}),
+    );
+    pull_until(&sink, "the other source was not shown", |ms| ms == 3000);
+    held_lines();
+    pipeline.set_state(gst::State::Null).unwrap();
+    let started = Instant::now();
+    let line = loop {
+        let stop = held_lines()
+            .into_iter()
+            .find(|l| l.contains("held (at output stop)"));
+        if let Some(l) = stop {
+            break l;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no line at output stop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(field(&line, "worker_decoders") > 0, "{line}");
+    disconnect();
 }
