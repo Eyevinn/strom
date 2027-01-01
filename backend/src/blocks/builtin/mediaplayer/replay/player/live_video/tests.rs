@@ -938,7 +938,19 @@ fn a_transition_given_up_says_where_its_read_was() {
                 if asked == 1 {
                     let _ = tx.send(None);
                 } else {
-                    request.progress.enter(ReadStep::DecodeIncoming);
+                    // Both sides under way, one fetching and one decoding.
+                    for step in [
+                        ReadStep::OpenOutgoing,
+                        ReadStep::IndexOutgoing,
+                        ReadStep::DecodeOutgoing,
+                        ReadStep::OpenIncoming,
+                        ReadStep::IndexIncoming,
+                        ReadStep::DecodeIncoming,
+                    ] {
+                        request.progress.enter(step);
+                    }
+                    request.progress.segment(OUTGOING, Reading::Fetch);
+                    request.progress.segment(INCOMING, Reading::Decode);
                     under_way = Some(tx);
                 }
                 request.reading = Some(rx);
@@ -962,7 +974,10 @@ fn a_transition_given_up_says_where_its_read_was() {
         "0 read decoder(s) open",
         "asked 2 time(s), first 2000 ms before the boundary",
         "1 read(s) answered without pictures",
-        "a read was under way, decoding the incoming pictures for ",
+        "a read was under way, decoding the outgoing pictures for ",
+        " ms, decoding the incoming pictures for ",
+        "; outgoing segments: fetching ",
+        "; incoming segments: fetching 0 ms, decoding ",
     ] {
         assert!(lines[0].contains(want), "no `{want}`: {}", lines[0]);
     }
@@ -972,6 +987,15 @@ fn a_transition_given_up_says_where_its_read_was() {
 /// A player that reads transitions' pictures from 8 s of recording at
 /// [`BASE`], opened as for a source switch.
 fn reader(root: &std::path::Path, block_id: &str) -> Arc<ReplayPlayer> {
+    reader_opening(root, block_id, || {})
+}
+
+/// [`reader`], with `opening` run in each open of a side's source.
+fn reader_opening(
+    root: &std::path::Path,
+    block_id: &str,
+    opening: impl Fn() + Send + Sync + 'static,
+) -> Arc<ReplayPlayer> {
     write_fast_source(root, 8);
     let index = source::open(
         &SourceSpec::Local(root.join("fast")),
@@ -986,6 +1010,7 @@ fn reader(root: &std::path::Path, block_id: &str) -> Arc<ReplayPlayer> {
         .unwrap();
     let opened = Arc::clone(&index);
     let open: Arc<OpenSource> = Arc::new(move |uri: &str| -> Result<OpenedSource, String> {
+        opening();
         Ok(OpenedSource {
             index: Arc::clone(&opened),
             uri: uri.to_string(),
@@ -1162,6 +1187,112 @@ fn a_transition_shortened_by_the_wait_for_room_says_so() {
     waiting.player.shutdown();
 }
 
+/// The two sides of a transition are read at the same time (#2107): each
+/// side's open here waits for the other's, which sides read in turn never
+/// give it.
+#[test]
+fn the_two_sides_of_a_transition_are_read_at_once() {
+    gst::init().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&opens);
+    let player = reader_opening(root.path(), "atonce", move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let started = Instant::now();
+        while counted.load(Ordering::SeqCst) < 2 && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let group = Group::new(25);
+    group.cue(json!({}));
+    group.cue_next(
+        4 * S,
+        2 * S,
+        json!({"video_transition": {"type": "mix", "duration_ms": 400}}),
+    );
+    group.cmd(10, json!({"cmd": "play"}));
+    let mut video = LiveVideo {
+        block_id: player.block_id.clone(),
+        ..Default::default()
+    };
+    video.read_ahead(&player, &group.video_tick(10), &output_caps());
+    let request = video.request.as_ref().expect("nothing asked");
+    let progress = Arc::clone(&request.progress);
+    let answer = request.reading.as_ref().expect("no read thread");
+    let read = answer
+        .recv_timeout(Duration::from_secs(30))
+        .expect("no answer");
+    assert!(read.is_some(), "the read failed");
+    assert_eq!(opens.load(Ordering::SeqCst), 2, "opens");
+    let incoming = progress.began(ReadStep::OpenIncoming).expect("no open");
+    let outgoing = progress.ended(OUTGOING).expect("not ended");
+    assert!(
+        incoming < outgoing,
+        "the incoming side began at {incoming:?}, after the outgoing ended at {outgoing:?}"
+    );
+    // Each side's fetches and decodes are timed apart.
+    for side in [OUTGOING, INCOMING] {
+        let (fetching, decoding) = progress.spent(side);
+        assert!(!fetching.is_zero(), "side {side}: no fetch timed");
+        assert!(!decoding.is_zero(), "side {side}: no decode timed");
+    }
+    player.shutdown();
+}
+
+/// A request dropped while its two sides open their sources fetches and
+/// decodes none of their segments (#2107).
+#[test]
+fn a_read_of_a_dropped_request_fetches_no_segment() {
+    gst::init().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (counted, gate) = (Arc::clone(&opens), Arc::clone(&dropped));
+    let player = reader_opening(root.path(), "dropped", move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let started = Instant::now();
+        while !gate.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let group = Group::new(25);
+    group.cue(json!({}));
+    group.cue_next(
+        4 * S,
+        2 * S,
+        json!({"video_transition": {"type": "mix", "duration_ms": 400}}),
+    );
+    group.cmd(10, json!({"cmd": "play"}));
+    let mut video = LiveVideo {
+        block_id: player.block_id.clone(),
+        ..Default::default()
+    };
+    video.read_ahead(&player, &group.video_tick(10), &output_caps());
+    let request = video.request.as_ref().expect("nothing asked");
+    let progress = Arc::clone(&request.progress);
+    let started = Instant::now();
+    while opens.load(Ordering::SeqCst) < 2 {
+        assert!(started.elapsed() < Duration::from_secs(10), "no two opens");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    video.reset(&player);
+    dropped.store(true, Ordering::SeqCst);
+    while progress.ended(OUTGOING).is_none() || progress.ended(INCOMING).is_none() {
+        assert!(started.elapsed() < Duration::from_secs(30), "not ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Both got past their index, to where the segments are read.
+    for step in [ReadStep::DecodeOutgoing, ReadStep::DecodeIncoming] {
+        assert!(progress.began(step).is_some(), "{step:?} not reached");
+    }
+    for side in [OUTGOING, INCOMING] {
+        let (fetching, decoding) = progress.spent(side);
+        assert!(fetching.is_zero(), "side {side}: fetched {fetching:?}");
+        assert!(decoding.is_zero(), "side {side}: decoded {decoding:?}");
+    }
+    player.shutdown();
+}
+
 /// A request given up while its read is still pending changes nothing of the
 /// picture: on every tick, before and after the give-up, the shaper asks for
 /// the clip's own picture, in its own layout (#2107).
@@ -1264,6 +1395,51 @@ fn a_late_read_says_when_each_step_ended() {
         assert!(text.contains(want), "no `{want}`: {text}");
     }
     assert!(!text.contains("incoming"), "a step not reached: {text}");
+    assert!(
+        text.contains("; outgoing segments: fetching 0 ms, decoding 0 ms"),
+        "{text}"
+    );
+}
+
+/// With both sides under way, the late line has each side's steps and what
+/// its segments took to fetch and to decode, apart (#2107).
+#[test]
+fn a_late_read_gives_both_sides_with_fetching_apart_from_decoding() {
+    let progress = ReadProgress::new();
+    let pause = || std::thread::sleep(Duration::from_millis(20));
+    progress.enter(ReadStep::OpenOutgoing);
+    progress.enter(ReadStep::OpenIncoming);
+    progress.enter(ReadStep::DecodeOutgoing);
+    progress.enter(ReadStep::DecodeIncoming);
+    progress.segment(OUTGOING, Reading::Fetch);
+    progress.segment(INCOMING, Reading::Decode);
+    pause();
+    progress.end_side(OUTGOING);
+    progress.end_side(INCOMING);
+    // A side that has ended takes no more time.
+    pause();
+    let (out, into) = (progress.spent(OUTGOING), progress.spent(INCOMING));
+    assert!(out.0 >= Duration::from_millis(20), "{out:?}");
+    assert!(out.1.is_zero(), "{out:?}");
+    assert!(into.0.is_zero(), "{into:?}");
+    assert!(into.1 >= Duration::from_millis(20), "{into:?}");
+    let (logs, _guard) = crate::redact::test_logs::capture();
+    log_late_read("sides_test", 1, &progress);
+    let text = logs.text();
+    for want in [
+        "decoding the outgoing pictures ".to_string(),
+        "decoding the incoming pictures ".to_string(),
+        format!(
+            "; outgoing segments: fetching {} ms, decoding 0 ms",
+            out.0.as_millis()
+        ),
+        format!(
+            "; incoming segments: fetching 0 ms, decoding {} ms",
+            into.1.as_millis()
+        ),
+    ] {
+        assert!(text.contains(&want), "no `{want}`: {text}");
+    }
 }
 
 /// A [`Group`] with a cue of `secs` and a 1000 ms mix into a queued clip
@@ -1340,19 +1516,65 @@ fn a_mix_cut_part_way_by_late_pictures_warns_and_is_counted() {
     }
 }
 
+/// Change the clip queued, as tick `t` sees it.
+fn change_next(t: &mut VideoTick, change: impl FnOnce(&mut QueueItem)) {
+    let mut next = (**t.line.next.as_ref().expect("no clip queued")).clone();
+    change(&mut next);
+    t.line.next = Some(Arc::new(next));
+}
+
+/// A source other than the player's own, for a clip that names one.
+fn other_source() -> OpenedSource {
+    gst::init().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write_fast_source(root.path(), 1);
+    let index = source::open(
+        &SourceSpec::Local(root.path().join("fast")),
+        AuthMethod::None,
+        root.path(),
+    )
+    .unwrap();
+    OpenedSource {
+        index,
+        uri: "other".into(),
+        ident: Default::default(),
+        media: Default::default(),
+    }
+}
+
 /// A mix the operator ends is said at info level and not counted (#2107).
 #[test]
 fn a_mix_the_operator_ends_says_why_and_is_not_counted() {
-    let cases: [Case; 5] = [
+    let cases: [Case; 8] = [
         ("a seek", |t| t.tai -= S),
         ("another clip or cue", |t| t.seq = 9),
         ("the speed changed", |t| t.speed = 0.5),
-        ("the queued clip was removed or changed", |t| {
-            t.line.next = None
-        }),
+        (
+            "the queued clip was removed or changed (no clip queued; playing seq 0)",
+            |t| t.line.next = None,
+        ),
         ("the out moved", |t| {
             t.line.region = Some(region(BASE + S / 2, None, None))
         }),
+        (
+            "the queued clip was removed or changed (another clip queued, seq 7; playing seq 0)",
+            |t| {
+                change_next(t, |n| {
+                    n.seq = 7;
+                    n.end += S;
+                })
+            },
+        ),
+        (
+            "the queued clip was removed or changed (the same clip with a changed end; \
+             playing seq 0)",
+            |t| change_next(t, |n| n.end += S),
+        ),
+        (
+            "the queued clip was removed or changed (the same clip with a changed source; \
+             playing seq 0)",
+            |t| change_next(t, |n| n.source = Some(("cam".into(), other_source()))),
+        ),
     ];
     for (reason, change) in cases {
         let group = mix_group(2);
