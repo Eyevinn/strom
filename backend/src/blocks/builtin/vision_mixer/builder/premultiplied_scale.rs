@@ -44,9 +44,9 @@ pub(super) fn follow_input_caps(
 ) -> Result<(), BlockBuildError> {
     // Borders would be opaque; a rounded fit must not add a line of them.
     scale.set_property("add-borders", false);
-    let sink = scale
-        .static_pad("sink")
-        .ok_or_else(|| BlockBuildError::ElementCreation("videoscale has no sink pad".to_string()))?;
+    let sink = scale.static_pad("sink").ok_or_else(|| {
+        BlockBuildError::ElementCreation("videoscale has no sink pad".to_string())
+    })?;
     let filter = filter.downgrade();
     // Per CAPS event, before `videoscale` negotiates with it.
     sink.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {

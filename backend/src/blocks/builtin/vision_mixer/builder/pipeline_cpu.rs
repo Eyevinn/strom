@@ -7,9 +7,7 @@ use strom_types::element::ElementPadRef;
 use tracing::info;
 
 use super::super::{elements, layout};
-use super::{
-    audio_meter, pad_layout, premultiplied_scale, setup_overlay_renderer, PipelineParams,
-};
+use super::{audio_meter, pad_layout, premultiplied_scale, setup_overlay_renderer, PipelineParams};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult};
 use crate::gpu;
 use crate::gst::download_front;
