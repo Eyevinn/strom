@@ -9,13 +9,18 @@
 //! Also here: a caller that moves its stream to another PID, the sync of an
 //! encoded AC-3 source, the block's shape with `as_arrived`, and the property
 //! as `GET /api/blocks` lists it.
+//!
+//! Every pass runs under its own deadline and names its steps ([`Pass`]), so a
+//! call that never returns fails the test and says where (#2182).
 
 use crate::audioenc_delay_test::aac_encoder_available;
 use crate::common;
+use crate::common::bounded::{run_async_within, run_bounded, stage};
 use crate::mpegtssrt_input_aac_to_tams_test::{
     add_tams_output, assert_no_error, caller_with_audio, median, queue, read_back, tee_after,
     Caller, FPS, RATE, REQUIRED, SECONDS, TOLERANCE_NS,
 };
+use crate::mpegtssrt_input_encoded_audio_test::Pass;
 use crate::tams_output_offline_test::{runtime, start_gateway, x264_with_bframes};
 
 use axum::{body::Body, http::Request};
@@ -175,10 +180,13 @@ struct Sender {
     pipeline: gst::Pipeline,
     /// Per audio stream, the frames it gave the muxer.
     sent: Vec<Arc<Seen>>,
+    /// The pass it belongs to, for the stage of its stop.
+    what: String,
 }
 
 impl Drop for Sender {
     fn drop(&mut self) {
+        stage(format!("{}: stopping caller", self.what));
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
@@ -188,12 +196,13 @@ fn make(factory: &str) -> gst::Element {
 }
 
 /// A caller with one audio stream per source, on PIDs 0x41 upwards.
-fn sender(port: u16, sources: &[Source]) -> Sender {
-    sender_on(port, 0x41, sources)
+fn sender(pass: &Pass, port: u16, sources: &[Source]) -> Sender {
+    sender_on(pass, port, 0x41, sources)
 }
 
 /// [`sender`] with its first stream on PID `first_pid`.
-fn sender_on(port: u16, first_pid: usize, sources: &[Source]) -> Sender {
+fn sender_on(pass: &Pass, port: u16, first_pid: usize, sources: &[Source]) -> Sender {
+    pass.at("build caller");
     let mux = make("mpegtsmux");
     mux.set_property("alignment", 7i32);
     // Wait for every stream before the first stream list. A live muxer goes on
@@ -217,8 +226,14 @@ fn sender_on(port: u16, first_pid: usize, sources: &[Source]) -> Sender {
         .enumerate()
         .map(|(k, source)| add_stream(&pipeline, &mux, first_pid + k, *source))
         .collect();
+    pass.at("caller PLAYING");
     pipeline.set_state(gst::State::Playing).unwrap();
-    Sender { pipeline, sent }
+    let what = pass.what.clone();
+    Sender {
+        pipeline,
+        sent,
+        what,
+    }
 }
 
 /// Encode `source` into `mux` on PID `pid`.
@@ -288,16 +303,20 @@ struct Input {
     stages: Stages,
     /// Pads the demuxer added. The callers send no video.
     pads_added: Arc<AtomicUsize>,
+    /// The pass it belongs to, for the stage of its stop.
+    what: String,
 }
 
 impl Drop for Input {
     fn drop(&mut self) {
+        stage(format!("{}: stopping input", self.what));
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
 
 impl Input {
-    fn start(port: u16, by_pid: bool, tracks: usize, connect_encoded: bool) -> Self {
+    fn start(pass: &Pass, port: u16, by_pid: bool, tracks: usize, connect_encoded: bool) -> Self {
+        pass.at("build input");
         let properties = HashMap::from([
             (
                 "srt_uri".to_string(),
@@ -357,13 +376,17 @@ impl Input {
             added.fetch_add(1, Ordering::Relaxed);
         });
         common::block::run_setups(&ctx);
+        pass.report_on_timeout(&pipeline);
+        pass.at("input PLAYING");
         pipeline.set_state(gst::State::Playing).unwrap();
+        let what = pass.what.clone();
         Self {
             pipeline,
             encoded,
             decoded,
             stages,
             pads_added,
+            what,
         }
     }
 
@@ -639,19 +662,27 @@ fn every_source_comes_out_as_aac_lc_48k() {
     for by_pid in [false, true] {
         for &source in &sources {
             let what = format!("{source:?}, map_audio_by_pid={by_pid}");
-            let port = common::listener_port();
-            let input = Input::start(port, by_pid, 1, true);
-            let sender = sender(port, &[source]);
-            input.assert_flow(&sender, 50, &what);
-            input.assert_aac_lc_48k(&what);
-            if source == Source::Aac(48_000) {
-                assert_eq!(input.encoders(), 0, "{what}: it was to pass through");
-                if let Err(e) = input.passed_through(&sender, 0, by_pid, &what) {
-                    panic!("{e}");
+            run_bounded(move |progress| {
+                let pass = Pass::begin(progress, what.clone());
+                let port = common::listener_port();
+                let input = Input::start(&pass, port, by_pid, 1, true);
+                let sender = sender(&pass, port, &[source]);
+                pass.at("waiting for flow");
+                input.assert_flow(&sender, 50, &what);
+                pass.at("pass-through check");
+                input.assert_aac_lc_48k(&what);
+                if source == Source::Aac(48_000) {
+                    assert_eq!(input.encoders(), 0, "{what}: it was to pass through");
+                    if let Err(e) = input.passed_through(&sender, 0, by_pid, &what) {
+                        panic!("{e}");
+                    }
+                } else {
+                    assert_eq!(input.encoders(), 1, "{what}");
                 }
-            } else {
-                assert_eq!(input.encoders(), 1, "{what}");
-            }
+                drop(sender);
+                drop(input);
+                pass.done();
+            });
         }
     }
 }
@@ -674,26 +705,36 @@ fn each_output_carries_its_own_stream() {
                 [Source::Ac3, Source::Aac(48_000)],
             ] {
                 let what = format!("{sources:?}, map_audio_by_pid={by_pid}, round {round}");
-                let port = common::listener_port();
-                let input = Input::start(port, by_pid, 2, true);
-                let sender = sender(port, &sources);
-                input.assert_flow(&sender, 50, &what);
-                input.assert_aac_lc_48k(&what);
-                for (k, source) in sources.into_iter().enumerate() {
-                    let pid = format!("/{:08x}", 0x41 + k);
-                    for output in [&input.encoded[k], &input.decoded[k]] {
-                        let id = output.stream_id.lock().unwrap().clone();
-                        assert!(id.contains(&pid), "{what}, track {k}: stream-id {id}");
-                    }
-                    if source == Source::Aac(48_000) {
-                        if let Err(e) = input.passed_through(&sender, k, by_pid, &what) {
-                            // At once too: a later assertion may panic first.
-                            let _ = writeln!(std::io::stderr(), "{e}");
-                            failures.push(e);
+                failures.extend(run_bounded(move |progress| {
+                    let pass = Pass::begin(progress, what.clone());
+                    let mut failures = Vec::new();
+                    let port = common::listener_port();
+                    let input = Input::start(&pass, port, by_pid, 2, true);
+                    let sender = sender(&pass, port, &sources);
+                    pass.at("waiting for flow");
+                    input.assert_flow(&sender, 50, &what);
+                    pass.at("pass-through check");
+                    input.assert_aac_lc_48k(&what);
+                    for (k, source) in sources.into_iter().enumerate() {
+                        let pid = format!("/{:08x}", 0x41 + k);
+                        for output in [&input.encoded[k], &input.decoded[k]] {
+                            let id = output.stream_id.lock().unwrap().clone();
+                            assert!(id.contains(&pid), "{what}, track {k}: stream-id {id}");
+                        }
+                        if source == Source::Aac(48_000) {
+                            if let Err(e) = input.passed_through(&sender, k, by_pid, &what) {
+                                // At once too: a later assertion may panic first.
+                                let _ = writeln!(std::io::stderr(), "{e}");
+                                failures.push(e);
+                            }
                         }
                     }
-                }
-                assert_eq!(input.encoders(), 1, "{what}");
+                    assert_eq!(input.encoders(), 1, "{what}");
+                    drop(sender);
+                    drop(input);
+                    pass.done();
+                    failures
+                }));
             }
         }
     }
@@ -707,11 +748,20 @@ fn a_stream_nobody_takes_is_not_encoded() {
         return;
     }
     for by_pid in [false, true] {
-        let port = common::listener_port();
-        let input = Input::start(port, by_pid, 1, false);
-        let sender = sender(port, &[Source::Ac3]);
-        input.assert_flow(&sender, 50, "decoded only");
-        assert_eq!(input.encoders(), 0, "map_audio_by_pid={by_pid}");
+        run_bounded(move |progress| {
+            let what = format!("decoded only, map_audio_by_pid={by_pid}");
+            let pass = Pass::begin(progress, what);
+            let port = common::listener_port();
+            let input = Input::start(&pass, port, by_pid, 1, false);
+            let sender = sender(&pass, port, &[Source::Ac3]);
+            pass.at("waiting for flow");
+            input.assert_flow(&sender, 50, "decoded only");
+            pass.at("pass-through check");
+            assert_eq!(input.encoders(), 0, "map_audio_by_pid={by_pid}");
+            drop(sender);
+            drop(input);
+            pass.done();
+        });
     }
 }
 
@@ -722,18 +772,26 @@ fn both_outputs_survive_a_reconnect_with_another_codec() {
         return;
     }
     for by_pid in [false, true] {
-        let port = common::listener_port();
-        let input = Input::start(port, by_pid, 1, true);
-        let sources = [Source::Aac(48_000), Source::Ac3, Source::Aac(48_000)];
-        for (n, source) in sources.into_iter().enumerate() {
-            let what = format!("caller {n} ({source:?}), map_audio_by_pid={by_pid}");
-            let sender = sender(port, &[source]);
-            input.assert_flow(&sender, 50, &what);
-            input.assert_aac_lc_48k(&what);
-            drop(sender);
-            // Let the listener notice the caller is gone before the next dials.
-            std::thread::sleep(Duration::from_millis(700));
-        }
+        run_bounded(move |progress| {
+            let pass = Pass::begin(progress, format!("reconnect, map_audio_by_pid={by_pid}"));
+            let port = common::listener_port();
+            let input = Input::start(&pass, port, by_pid, 1, true);
+            let sources = [Source::Aac(48_000), Source::Ac3, Source::Aac(48_000)];
+            for (n, source) in sources.into_iter().enumerate() {
+                let what = format!("caller {n} ({source:?}), map_audio_by_pid={by_pid}");
+                let caller_pass = Pass::begin(progress, what.clone());
+                let sender = sender(&caller_pass, port, &[source]);
+                caller_pass.at("waiting for flow");
+                input.assert_flow(&sender, 50, &what);
+                caller_pass.at("pass-through check");
+                input.assert_aac_lc_48k(&what);
+                drop(sender);
+                // Let the listener notice the caller is gone before the next dials.
+                std::thread::sleep(Duration::from_millis(700));
+            }
+            drop(input);
+            pass.done();
+        });
     }
 }
 
@@ -747,39 +805,48 @@ fn a_program_change_keeps_the_pass_through_whole() {
     }
     for by_pid in [false, true] {
         let what = format!("program change, map_audio_by_pid={by_pid}");
-        let port = common::listener_port();
-        let input = Input::start(port, by_pid, 1, true);
-        let first = sender_on(port, 0x41, &[Source::Aac(48_000)]);
-        input.assert_flow(&first, 50, &what);
-        let first_sent = first.sent[0].clone();
-        drop(first);
-        // Let the listener notice the caller is gone before the next dials.
-        std::thread::sleep(Duration::from_millis(700));
-        let pads = input.pads_added.load(Ordering::Relaxed);
-        let skip = input.encoded[0].buffers();
+        run_bounded(move |progress| {
+            let pass = Pass::begin(progress, what.clone());
+            let port = common::listener_port();
+            let input = Input::start(&pass, port, by_pid, 1, true);
+            let first = sender_on(&pass, port, 0x41, &[Source::Aac(48_000)]);
+            pass.at("waiting for flow");
+            input.assert_flow(&first, 50, &what);
+            let first_sent = first.sent[0].clone();
+            drop(first);
+            // Let the listener notice the caller is gone before the next dials.
+            std::thread::sleep(Duration::from_millis(700));
+            let pads = input.pads_added.load(Ordering::Relaxed);
+            let skip = input.encoded[0].buffers();
 
-        let second = sender_on(port, 0x42, &[Source::Aac(48_000)]);
-        input.assert_flow(&second, 50, &what);
-        assert!(
-            input.pads_added.load(Ordering::Relaxed) > pads,
-            "{what}: the demuxer did not replace its pad, so nothing is shown"
-        );
-        input.assert_aac_lc_48k(&what);
-        // The demuxer holds the first caller's last frame until the second's
-        // data arrives, so it comes out ahead of the second's stream.
-        let start = input.encoded[0]
-            .buffers_before(0x42)
-            .unwrap_or_else(|| panic!("{what}: the second stream was not announced"));
-        assert!(start >= skip, "{what}: announced at {start} of {skip}");
-        let held = bytes(&input.encoded[0].frames()[skip..start]);
-        assert!(
-            position(&bytes(&first_sent.frames()), &held).is_some(),
-            "{what}: {} bytes ahead of the second stream are not the first caller's",
-            held.len()
-        );
-        if let Err(e) = input.copy_of(&second, 0, 0x42, start, false, &what) {
-            panic!("{e}");
-        }
+            let second = sender_on(&pass, port, 0x42, &[Source::Aac(48_000)]);
+            pass.at("waiting for flow on the new PID");
+            input.assert_flow(&second, 50, &what);
+            pass.at("pass-through check");
+            assert!(
+                input.pads_added.load(Ordering::Relaxed) > pads,
+                "{what}: the demuxer did not replace its pad, so nothing is shown"
+            );
+            input.assert_aac_lc_48k(&what);
+            // The demuxer holds the first caller's last frame until the second's
+            // data arrives, so it comes out ahead of the second's stream.
+            let start = input.encoded[0]
+                .buffers_before(0x42)
+                .unwrap_or_else(|| panic!("{what}: the second stream was not announced"));
+            assert!(start >= skip, "{what}: announced at {start} of {skip}");
+            let held = bytes(&input.encoded[0].frames()[skip..start]);
+            assert!(
+                position(&bytes(&first_sent.frames()), &held).is_some(),
+                "{what}: {} bytes ahead of the second stream are not the first caller's",
+                held.len()
+            );
+            if let Err(e) = input.copy_of(&second, 0, 0x42, start, false, &what) {
+                panic!("{e}");
+            }
+            drop(second);
+            drop(input);
+            pass.done();
+        });
     }
 }
 
@@ -798,16 +865,23 @@ fn an_ac3_source_is_recorded_as_aac_in_sync() {
         return;
     }
     for by_pid in [false, true] {
-        record_ac3(by_pid);
+        run_bounded(move |progress| {
+            let what = format!("AC-3 recording, map_audio_by_pid={by_pid}");
+            let pass = Pass::begin(progress, what);
+            record_ac3(&pass, by_pid);
+            pass.done();
+        });
     }
 }
 
 /// The pipelines of a recording, set to NULL when dropped, the receiver first.
-struct Running(Vec<gst::Pipeline>);
+struct Running(Vec<gst::Pipeline>, String);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        for pipeline in &self.0 {
+        for (i, pipeline) in self.0.iter().enumerate() {
+            let step = if i == 0 { "input" } else { "caller" };
+            stage(format!("{}: stopping {step}", self.1));
             let _ = pipeline.set_state(gst::State::Null);
         }
     }
@@ -891,14 +965,16 @@ fn send(receiver: &gst::Pipeline, caller: &Caller) {
     }
 }
 
-fn record_ac3(by_pid: bool) {
-    let mut running = Running(Vec::new());
+fn record_ac3(pass: &Pass, by_pid: bool) {
+    let mut running = Running(Vec::new(), pass.what.clone());
+    pass.at("start gateways");
     let runtime = runtime();
     let (original_gateway, _registered, original_segments, _recorded) =
         start_gateway(&runtime, Duration::ZERO);
     let (encoded_gateway, _registered, encoded_segments, _recorded) =
         start_gateway(&runtime, Duration::ZERO);
 
+    pass.at("build input");
     let ctx = common::block::context();
     let port = common::listener_port();
     let gateways = [original_gateway.as_str(), encoded_gateway.as_str()];
@@ -908,21 +984,30 @@ fn record_ac3(by_pid: bool) {
         common::block::run_setups(&ctx);
     }
     running.0.push(receiver.clone());
+    pass.report_on_timeout(&receiver);
+    pass.at("input PLAYING");
     receiver.set_state(gst::State::Playing).unwrap();
     // libavcodec's AC-3 encoder puts 256 samples in front.
     let delay_ns = 256 * 1_000_000_000 / RATE as i64;
+    pass.at("build caller");
     let caller = caller_with_audio(port, "avenc_ac3", "ac3parse", delay_ns);
     running.0.push(caller.pipeline.clone());
+    pass.at("caller PLAYING");
     caller.pipeline.set_state(gst::State::Playing).unwrap();
 
+    pass.at("waiting for flow");
     send(&receiver, &caller);
     std::thread::sleep(Duration::from_millis(500));
 
+    pass.at("stop drains");
     for drain in ctx.take_stop_drains() {
         drain();
     }
+    pass.at("stopping input");
     receiver.set_state(gst::State::Null).unwrap();
+    pass.at("stopping caller");
     caller.pipeline.set_state(gst::State::Null).unwrap();
+    pass.at("disposing of the pipelines");
     // Dropping the pipeline lets each uploader flush its last segment.
     running.0.clear();
     drop(receiver);
@@ -931,6 +1016,7 @@ fn record_ac3(by_pid: bool) {
     let original = original_segments.lock().unwrap().clone();
     let encoded = encoded_segments.lock().unwrap().clone();
     runtime.shutdown_background();
+    pass.at("pass-through check");
     let original = read_back("audio_enc_out", &original);
     let encoded = read_back("audio_out encoded again", &encoded);
 
@@ -1063,96 +1149,105 @@ fn as_arrived_or_no_codec_builds_as_before() {
     for (decode, tracks) in flags.into_iter().flat_map(|d| [(d, 1usize), (d, 2)]) {
         for (encoded, by_pid) in flags.into_iter().flat_map(|e| flags.map(|p| (e, p))) {
             let what = format!("decode={decode} tracks={tracks} {encoded} by_pid={by_pid}");
-            let expected = shape_on_main(decode, tracks, encoded, by_pid);
-            let mut properties = HashMap::from([
-                ("decode".to_string(), PropertyValue::Bool(decode)),
-                (
-                    "encoded_audio_outputs".to_string(),
-                    PropertyValue::Bool(encoded),
-                ),
-                (
-                    "num_audio_tracks".to_string(),
-                    PropertyValue::UInt(tracks as u64),
-                ),
-                ("map_audio_by_pid".to_string(), PropertyValue::Bool(by_pid)),
-            ]);
-            assert_eq!(shape(&properties), expected, "{what}, codec absent");
-            properties.insert(
-                "encoded_audio_codec".to_string(),
-                PropertyValue::String("as_arrived".to_string()),
-            );
-            assert_eq!(shape(&properties), expected, "{what}, as_arrived");
+            run_bounded(move |progress| {
+                let pass = Pass::begin(progress, what.clone());
+                pass.at("build input");
+                let expected = shape_on_main(decode, tracks, encoded, by_pid);
+                let mut properties = HashMap::from([
+                    ("decode".to_string(), PropertyValue::Bool(decode)),
+                    (
+                        "encoded_audio_outputs".to_string(),
+                        PropertyValue::Bool(encoded),
+                    ),
+                    (
+                        "num_audio_tracks".to_string(),
+                        PropertyValue::UInt(tracks as u64),
+                    ),
+                    ("map_audio_by_pid".to_string(), PropertyValue::Bool(by_pid)),
+                ]);
+                assert_eq!(shape(&properties), expected, "{what}, codec absent");
+                properties.insert(
+                    "encoded_audio_codec".to_string(),
+                    PropertyValue::String("as_arrived".to_string()),
+                );
+                assert_eq!(shape(&properties), expected, "{what}, as_arrived");
+                pass.done();
+            });
         }
     }
 }
 
 /// Open Live turns the option on when `GET /api/blocks` lists it.
-#[tokio::test]
+#[test]
 #[serial_test::serial(srt)]
-async fn the_blocks_api_lists_the_codec_property() {
-    common::init_static_plugins();
-    let dir = TempDir::new().unwrap();
-    let state = AppState::new(
-        JsonFileStorage::new(dir.path().join("flows.json")),
-        dir.path().join("blocks.json"),
-        dir.path(),
-        vec![],
-        "all".to_string(),
-        vec![],
-        false,
-        false,
-    );
-    // Explicitly unauthenticated, whatever the developer's shell sets.
-    let auth = AuthConfig {
-        admin_user: None,
-        admin_password_hash: None,
-        api_key: None,
-        native_gui_token: None,
-        enabled: false,
-        session_key: strom::auth::SessionKey::random(),
-        session_cookie_secure: false,
-    };
-    let app = create_app_with_state_and_auth(state, auth).await;
-    let request = Request::builder()
-        .uri("/api/blocks")
-        .body(Body::empty())
-        .unwrap();
-    let response = app.oneshot(request).await.unwrap();
-    assert!(response.status().is_success(), "{}", response.status());
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let listed: BlockListResponse = serde_json::from_slice(&body).unwrap();
-    let block = listed
-        .blocks
-        .iter()
-        .find(|b| b.id == "builtin.mpegtssrt_input")
-        .expect("the block is listed");
-    let property = block
-        .exposed_properties
-        .iter()
-        .find(|p| p.name == "encoded_audio_codec")
-        .expect("the property is listed");
-    let PropertyType::Enum { values } = &property.property_type else {
-        panic!("not an enum");
-    };
-    let values: Vec<&str> = values.iter().map(|v| v.value.as_str()).collect();
-    assert_eq!(values, ["as_arrived", "aac"]);
-    assert!(
-        matches!(&property.default_value, Some(PropertyValue::String(s)) if s == "as_arrived"),
-        "{:?}",
-        property.default_value
-    );
-    let condition = property.visible_when.as_ref().expect("a condition");
-    // Conditions are flat, so it is the one `encoded_audio_outputs` itself has.
-    assert_eq!(condition.property, "decode");
-    assert!(matches!(
-        condition.one_of.as_slice(),
-        [PropertyValue::Bool(true)]
-    ));
-    assert!(
-        property.description.contains("HE-AAC with a 48 kHz core"),
-        "{}",
-        property.description
-    );
+fn the_blocks_api_lists_the_codec_property() {
+    run_async_within(Duration::from_secs(60), || async {
+        common::init_static_plugins();
+        let dir = TempDir::new().unwrap();
+        let state = AppState::new(
+            JsonFileStorage::new(dir.path().join("flows.json")),
+            dir.path().join("blocks.json"),
+            dir.path(),
+            vec![],
+            "all".to_string(),
+            vec![],
+            false,
+            false,
+        );
+        // Explicitly unauthenticated, whatever the developer's shell sets.
+        let auth = AuthConfig {
+            admin_user: None,
+            admin_password_hash: None,
+            api_key: None,
+            native_gui_token: None,
+            enabled: false,
+            session_key: strom::auth::SessionKey::random(),
+            session_cookie_secure: false,
+        };
+        stage("build the app");
+        let app = create_app_with_state_and_auth(state, auth).await;
+        stage("GET /api/blocks");
+        let request = Request::builder()
+            .uri("/api/blocks")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert!(response.status().is_success(), "{}", response.status());
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let listed: BlockListResponse = serde_json::from_slice(&body).unwrap();
+        let block = listed
+            .blocks
+            .iter()
+            .find(|b| b.id == "builtin.mpegtssrt_input")
+            .expect("the block is listed");
+        let property = block
+            .exposed_properties
+            .iter()
+            .find(|p| p.name == "encoded_audio_codec")
+            .expect("the property is listed");
+        let PropertyType::Enum { values } = &property.property_type else {
+            panic!("not an enum");
+        };
+        let values: Vec<&str> = values.iter().map(|v| v.value.as_str()).collect();
+        assert_eq!(values, ["as_arrived", "aac"]);
+        assert!(
+            matches!(&property.default_value, Some(PropertyValue::String(s)) if s == "as_arrived"),
+            "{:?}",
+            property.default_value
+        );
+        let condition = property.visible_when.as_ref().expect("a condition");
+        // Conditions are flat, so it is the one `encoded_audio_outputs` itself has.
+        assert_eq!(condition.property, "decode");
+        assert!(matches!(
+            condition.one_of.as_slice(),
+            [PropertyValue::Bool(true)]
+        ));
+        assert!(
+            property.description.contains("HE-AAC with a 48 kHz core"),
+            "{}",
+            property.description
+        );
+    });
 }
