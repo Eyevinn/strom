@@ -7,7 +7,7 @@ use strom_types::element::ElementPadRef;
 use tracing::info;
 
 use super::super::{elements, layout};
-use super::{audio_meter, pad_layout, setup_overlay_renderer, PipelineParams};
+use super::{audio_meter, pad_layout, premultiplied_scale, setup_overlay_renderer, PipelineParams};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult};
 use crate::gpu;
 use crate::gst::download_front;
@@ -167,6 +167,9 @@ pub(super) fn build_cpu_pipeline(
             // (such as a decoded A420 clip) to that, and passes RGBA-family
             // input straight through. `vc_id_dsk` then feeds the compositor.
             //
+            // Any resize to program happens before that, while the picture is
+            // still premultiplied (see `premultiplied_scale`).
+            //
             // This runs while the DSK is off air too. `compositor` repeats the
             // last buffer a pad got, so skipping at pad alpha 0 would put an
             // unconverted frame on air at DSK on, for good if the source has
@@ -180,14 +183,26 @@ pub(super) fn build_cpu_pipeline(
             }
             let vc_pre_id = p.id(&format!("videoconvert_unpremultiply_dsk_{}", i));
             let unpre_id = p.id(&format!("unpremultiply_dsk_{}", i));
+            let scale_id = p.id(&format!("videoscale_unpremultiply_dsk_{}", i));
+            let scale_caps_id = p.id(&format!("capsfilter_unpremultiply_dsk_{}", i));
             let front = input_front(p, &format!("dsk_in_{}", i), &vc_pre_id)?;
             let front_id = front.front_id.clone();
             let front_link = front.link();
             let videoconvert_dsk = elements::make_element(VIDEO_CONVERT_FACTORY, &vc_id_dsk)?;
             gpu::configure_video_convert(&videoconvert_dsk);
+            let videoscale_dsk = elements::make_element("videoscale", &scale_id)?;
+            gpu::configure_video_convert(&videoscale_dsk);
+            let capsfilter_scale = elements::make_element("capsfilter", &scale_caps_id)?;
+            premultiplied_scale::follow_input_caps(
+                &videoscale_dsk,
+                &capsfilter_scale,
+                (p.pgm_w, p.pgm_h),
+            )?;
             elems.push((q_id.clone(), queue));
             elems.push((front_id.clone(), front.front));
             elems.push((vc_pre_id.clone(), front.convert));
+            elems.push((scale_id.clone(), videoscale_dsk));
+            elems.push((scale_caps_id.clone(), capsfilter_scale));
             elems.push((
                 unpre_id.clone(),
                 elements::make_element(unpremultiply::ELEMENT_NAME, &unpre_id)?,
@@ -200,6 +215,14 @@ pub(super) fn build_cpu_pipeline(
             links.push(front_link);
             links.push((
                 ElementPadRef::pad(&vc_pre_id, "src"),
+                ElementPadRef::pad(&scale_id, "sink"),
+            ));
+            links.push((
+                ElementPadRef::pad(&scale_id, "src"),
+                ElementPadRef::pad(&scale_caps_id, "sink"),
+            ));
+            links.push((
+                ElementPadRef::pad(&scale_caps_id, "src"),
                 ElementPadRef::pad(&unpre_id, "sink"),
             ));
             links.push((
