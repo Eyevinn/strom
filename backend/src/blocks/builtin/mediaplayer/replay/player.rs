@@ -5,7 +5,8 @@
 //! - Decode workers turn whole segments whose bytes have arrived into decoded
 //!   frames placed on the group's TAI frame grid.
 //! - A scheduler keeps the segments around the cursor decoded, ahead in the
-//!   direction of travel, and evicts the rest.
+//!   direction of travel, and evicts the rest. Once playback has ended, the
+//!   player frees all but the picture shown (`ended`).
 //! - The output tick runs on the flow clock, one frame period at a time. Each
 //!   tick asks the group timeline for the frame at that running time and
 //!   pushes the cached frame, restamped with the tick's running time and
@@ -71,7 +72,10 @@ use std::time::{Duration, Instant};
 use strom_types::replay::ReplayTransition;
 use tracing::{debug, info, warn};
 
+mod ended;
 mod holding;
+pub(super) mod idle_close;
+mod jobs;
 mod lane;
 #[cfg(test)]
 pub(super) mod lane_watch;
@@ -86,8 +90,9 @@ mod transitions;
 mod video;
 
 use holding::{Holding, IdleEdge, OpenDecoder};
+use idle_close::IdleClose;
 pub use lane::SWITCH_TIMEOUT;
-use lane::{Lane, Lanes, Settle, SourceFacts};
+use lane::{Decode, Lane, Lanes, Settle, SourceFacts};
 
 const S: i64 = 1_000_000_000;
 
@@ -98,7 +103,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Default budget for one player's decoded frames (1080p NV12 is about
 /// 3 MB a frame), in the memory they are decoded into: GPU memory when the
 /// frames are in CUDA or GL memory. `STROM_REPLAY_DECODED_MB` overrides it.
-/// Per player, on top of the coded budget (see `cache.rs`).
+/// Per player, on top of the coded budget (see `cache.rs`). A live video
+/// transition's pictures come out of it too, and one that does not fit is
+/// shortened or cut: estimates per side of a 1000 ms mix, not measured, are
+/// 160 MB at 1080p50 and 630 MB at 2160p50, so 2160p needs a higher value.
 const DEFAULT_DECODED_BUDGET_MB: u64 = 768;
 /// Decode workers per player, each with its own long-lived decoder.
 const DECODE_WORKERS: usize = 2;
@@ -129,9 +137,10 @@ struct DecodedSegment {
 struct FrameStore {
     frames: BTreeMap<i64, gst::Buffer>,
     segments: HashMap<i64, DecodedSegment>,
-    /// The segments whose audio decode has finished (with audio or without),
-    /// so an offline export knows its audio is complete (`wait_audio`).
-    audio_done: HashSet<i64>,
+    /// The segments whose audio decode has finished, so an offline export
+    /// knows its audio is complete (`wait_audio`), with the audio tracks each
+    /// gave: 0 for a segment without sound (`preflight_audio_tracks`).
+    audio_done: HashMap<i64, usize>,
     /// The last coded AAC frames of each decoded segment's tracks, by segment
     /// start: the preroll of the segment after it. Kept and evicted with the
     /// frames (their bytes count in the segment's).
@@ -144,9 +153,17 @@ struct FrameStore {
     /// The segments' audio, on the same timeline, kept and evicted with
     /// their frames (its bytes count in the segment's).
     audio: AudioStore,
+    /// A segment cut down to the one picture kept when playback ended (see
+    /// `ended`): it is decoded again when wanted.
+    stub: Option<i64>,
 }
 
 impl FrameStore {
+    /// Whether the segment that starts at `start` needs no decode.
+    fn is_decoded(&self, start: i64) -> bool {
+        self.segments.contains_key(&start) && self.stub != Some(start)
+    }
+
     /// Drop the segments not in `keep` and their frames, returned so they
     /// can be freed outside the lock. A frame in the span of a segment that
     /// stays may be that segment's too (overlapping segments): it stays, or
@@ -160,9 +177,10 @@ impl FrameStore {
             .collect();
         self.segments.retain(|k, _| keep.contains(k));
         self.layouts.retain(|k, _| keep.contains(k));
-        self.audio_done.retain(|k| keep.contains(k));
+        self.audio_done.retain(|k, _| keep.contains(k));
         self.tails.retain(|k, _| keep.contains(k));
         self.audio.evict_except(keep);
+        self.stub = self.stub.filter(|k| keep.contains(k));
         let kept: Vec<(i64, i64)> = self.segments.values().map(|d| (d.first, d.last)).collect();
         let mut doomed = Vec::new();
         for d in evict {
@@ -217,8 +235,8 @@ impl FrameStore {
     /// Decoded size of a segment, or an estimate.
     fn size_of(&self, seg: &Segment) -> u64 {
         match self.segments.get(&seg.start_ns) {
-            Some(d) => d.bytes,
-            None => (self.bytes_per_s * seg.duration_ns() as f64 / 1e9) as u64,
+            Some(d) if self.is_decoded(seg.start_ns) => d.bytes,
+            _ => (self.bytes_per_s * seg.duration_ns() as f64 / 1e9) as u64,
         }
     }
 }
@@ -292,6 +310,17 @@ fn held_in_short(
         .take_while(|s| s.start_ns <= ft)
         .all(decoded)
         .then(|| ShortPick::Show(seg, (ft, b.clone())))
+}
+
+/// Why an export has nothing to show at `t`, in the short segment that starts
+/// at `segment`.
+fn no_picture_to_show(segment: i64, t: i64) -> String {
+    format!(
+        "the segment at TAI {} gave fewer frames than its timerange: \
+         there is no picture to show at TAI {}",
+        super::timeline::tai_string(segment),
+        super::timeline::tai_string(t)
+    )
 }
 
 /// The picture of an offline tick (see `ReplayPlayer::wait_frame`).
@@ -384,9 +413,12 @@ pub struct ReplayPlayer {
     transition_bytes: Arc<AtomicU64>,
     /// What the player holds, for the log (see [`holding`]).
     holding: Holding,
+    /// How often playback has ended and the workers were asked to close
+    /// their decoders (see `ended`).
+    decoder_closes: AtomicU64,
     /// The one release thread, made when there is first something to free
     /// (see [`release`]).
-    releaser: Mutex<Option<release::Releaser>>,
+    releaser: Mutex<release::Release>,
     /// Output frame rate; `None` = the source's own rate.
     output_rate: Option<(u32, u32)>,
     /// Offline: the clips to play back to back, once, on the frame counter.
@@ -431,6 +463,9 @@ impl ReplayPlayer {
         if let Some((n, d)) = output_rate {
             stats.set_output_rate(n, d);
         }
+        let holding = Holding::default();
+        let stored = Arc::clone(&holding.stored);
+        stats.set_picture_count(Box::new(move || stored.figures()));
         timeline.register_player(&stats);
         if !clips.is_empty() {
             timeline.use_counter();
@@ -483,7 +518,8 @@ impl ReplayPlayer {
                 .unwrap_or(DEFAULT_DECODED_BUDGET_MB)
                 .saturating_mul(1 << 20),
             transition_bytes: Arc::default(),
-            holding: Holding::default(),
+            holding,
+            decoder_closes: AtomicU64::new(0),
             releaser: Mutex::default(),
             output_rate,
             clips,
@@ -499,6 +535,12 @@ impl ReplayPlayer {
             player.stats.set_control(control);
         }
         player
+    }
+
+    /// Let the player's CUDA decoders share a context with those of the other
+    /// players of `flow` (#2116). Before `start`.
+    pub(super) fn share_cuda_contexts(&self, flow: strom_types::FlowId) {
+        self.holding.cuda_contexts.share_in(flow);
     }
 
     /// Count a lane for the log (see [`holding`]).
@@ -539,25 +581,25 @@ impl ReplayPlayer {
         }
         self.current().spawn();
         let (tx, rx) = mpsc::channel::<DecodeJob>();
-        let rx = Arc::new(Mutex::new(rx));
+        let rx = Arc::new(jobs::JobQueue::new(rx));
         for w in 0..self.workers {
             let pool = self.holding.worker_pool(w);
             let me = Arc::clone(self);
             let rx = Arc::clone(&rx);
-            std::thread::Builder::new()
-                .name(format!("replay-dec-{}-{}", self.block_id, w))
-                .spawn(move || me.decode_worker(rx, pool))
+            let name = format!("replay-dec-{}-{}", self.block_id, w);
+            self.threads
+                .spawn_thread(name, move || me.decode_worker(rx, pool))
                 .ok();
         }
         let me = Arc::clone(self);
-        std::thread::Builder::new()
-            .name(format!("replay-sched-{}", self.block_id))
-            .spawn(move || me.scheduler(tx))
+        let name = format!("replay-sched-{}", self.block_id);
+        self.threads
+            .spawn_thread(name, move || me.scheduler(tx))
             .ok();
         let me = Arc::clone(self);
-        std::thread::Builder::new()
-            .name(format!("replay-tick-{}", self.block_id))
-            .spawn(move || {
+        let name = format!("replay-tick-{}", self.block_id);
+        self.threads
+            .spawn_thread(name, move || {
                 if me.clips.is_empty() {
                     Arc::clone(&me).tick_loop();
                     // However the loop ended.
@@ -612,24 +654,36 @@ impl ReplayPlayer {
 
     // --- decoding -----------------------------------------------------------
 
-    fn decode_worker(self: Arc<Self>, rx: Arc<Mutex<mpsc::Receiver<DecodeJob>>>, pool: WorkerPool) {
+    fn decode_worker(self: Arc<Self>, rx: Arc<jobs::JobQueue<DecodeJob>>, pool: WorkerPool) {
         // One long-lived decoder per worker, kept across segments.
         let anchor = self.appsrc.upgrade().map(|a| a.upcast::<gst::Element>());
         let mut decoder =
             SegmentDecoder::with_memory(self.decoder, self.frame_memory(), anchor.as_ref())
                 .with_threads(self.threads.clone())
-                .with_pool_count(pool);
+                .with_pool_count(pool.clone())
+                .with_cuda_count(self.holding.cuda_contexts.clone());
         drop(anchor);
         // Counts this worker's decoder while it has one open.
         let mut open: Option<OpenDecoder> = None;
+        let mut closes = 0;
+        let mut idle = IdleClose::default();
         while self.alive() {
-            let job = lock(&rx).recv_timeout(Duration::from_millis(100));
-            let (lane, seg) = match job {
+            let asked = self.decoder_closes.load(Ordering::Acquire);
+            if asked != closes {
+                closes = asked;
+                self.close_ended_decoder(&mut decoder, &mut open);
+            }
+            let (lane, seg) = match jobs::next_job(&rx) {
                 Ok(j) => j,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.close_if_idle(&mut idle, &pool, &mut decoder, &mut open);
+                    continue;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
+            idle = IdleClose::default();
             let started = Instant::now();
+            lane.decode_started(seg.start_ns, started);
             match self.decode_one(&lane, &seg, &mut decoder) {
                 Ok(()) => lock(&lane.failed).succeed(&seg.start_ns),
                 Err(e) => {
@@ -659,7 +713,7 @@ impl ReplayPlayer {
                 open.take()
                     .unwrap_or_else(|| OpenDecoder::new(&self.holding.worker_decoders))
             });
-            lock(&lane.inflight).remove(&seg.start_ns);
+            lane.decode_ended(seg.start_ns, Instant::now());
         }
     }
 
@@ -863,6 +917,9 @@ impl ReplayPlayer {
                 None => store.tails.remove(&seg.start_ns),
             };
             store.layouts.insert(seg.start_ns, decoded.caps.clone());
+            if store.stub == Some(seg.start_ns) {
+                store.stub = None;
+            }
             let (before, added) = (store.frames.len(), frames.len());
             store.frames.extend(frames);
             // A picture stored at the same time already is dropped here,
@@ -886,6 +943,7 @@ impl ReplayPlayer {
         // picture. It joins the segment's bytes, and is dropped if the segment
         // was evicted meanwhile.
         if picture_bytes > 0 {
+            let mut tracks_found = 0;
             if let (Some(b), Some(o)) = (audio_bytes, origin) {
                 let clips = self.decode_audio_clips(
                     lane,
@@ -903,6 +961,7 @@ impl ReplayPlayer {
                         d.bytes += clips.iter().map(AudioClip::bytes).sum::<u64>();
                         let total = d.bytes;
                         let found = clips.iter().map(|c| c.track + 1).max().unwrap_or(0);
+                        tracks_found = found;
                         store.audio.replace_seg(seg.start_ns, clips);
                         stats.note_audio_tracks(found);
                         if let Some(ids) = &audio_ids {
@@ -919,7 +978,7 @@ impl ReplayPlayer {
             if has_audio_output {
                 let mut store = lock(&lane.decoded);
                 if store.segments.contains_key(&seg.start_ns) {
-                    store.audio_done.insert(seg.start_ns);
+                    store.audio_done.insert(seg.start_ns, tracks_found);
                     lane.frame_ready.notify_all();
                 }
             }
@@ -1057,6 +1116,7 @@ impl ReplayPlayer {
 
     fn scheduler(self: Arc<Self>, tx: mpsc::Sender<DecodeJob>) {
         let mut idle = IdleEdge::default();
+        let mut ended = ended::EndedWindow::default();
         while self.alive() {
             // Playback only: an export says what it holds when it stops.
             let busy = self.holding.busy.load(Ordering::Acquire);
@@ -1065,6 +1125,10 @@ impl ReplayPlayer {
             }
             self.prepare_queued();
             let (current, pending) = self.lanes();
+            if self.rest_if_ended(&mut ended, &current, pending.is_some()) {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
             // The source switched to first: it is what the picture waits
             // for. Two sources share the budget.
             let lanes: Vec<Arc<Lane>> = pending.into_iter().chain([current]).collect();
@@ -1143,7 +1207,7 @@ impl ReplayPlayer {
             let others = busy.saturating_sub(inflight.len());
             let jobs = pick_decodes(
                 &wanted,
-                |k| decoded.segments.contains_key(&k) || store.bytes(k).is_none(),
+                |k| decoded.is_decoded(k) || store.bytes(k).is_none(),
                 &mut inflight,
                 &failed,
                 self.workers.saturating_sub(others),
@@ -1187,6 +1251,44 @@ impl ReplayPlayer {
     }
 
     // --- output -------------------------------------------------------------
+
+    /// Make `picture` the one shown, on the output tick, which must not free
+    /// the one before (#1865, #2096): when the tick holds its only reference
+    /// it goes to the release thread, counted in the decoded budget until
+    /// freed. While something else holds it, the drop here frees nothing.
+    /// `true` when it was handed over.
+    fn keep_shown(&self, last: &mut Option<TaiFrame>, picture: TaiFrame) -> bool {
+        let Some((_, mut old)) = last.replace(picture) else {
+            return false;
+        };
+        // Writable: this is the only reference.
+        if old.get_mut().is_none() {
+            return false;
+        }
+        let counted = release::Counted::new(&self.transition_bytes, old.size() as u64);
+        // In this order: the picture is freed before it is uncounted.
+        self.hand_over(vec![Box::new(old), Box::new(counted)]);
+        true
+    }
+
+    /// Log the end of a standstill and, when ticks of it had no decoded
+    /// frame, what the lane was doing for `missed`, the latest such time.
+    fn say_stood(&self, s: &stall::Stood, speed: f64, missed: Option<i64>) {
+        let lane = missed
+            .filter(|_| s.misses > 0)
+            .map_or_else(String::new, |t| {
+                format!("; {}", self.current().doing(t, Instant::now()))
+            });
+        info!(
+            "Replay {}: the same picture went out for {} ms at {}x, {} tick(s) of it \
+             without a decoded frame{}",
+            self.block_id,
+            s.ns / 1_000_000,
+            speed,
+            s.misses,
+            lane
+        );
+    }
 
     fn tick_loop(self: Arc<Self>) {
         // Wait for the flow to play and for the first frames to exist.
@@ -1267,6 +1369,9 @@ impl ReplayPlayer {
         let mut stall = stall::Stall::default();
         // For the log: when a slow tick was last reported.
         let mut slow_tick_logged = None;
+        // For the log: the latest time, in the source's own time, that no
+        // decoded frame held.
+        let mut last_miss = None;
 
         // Output tick period.
         let fd = 1e9 * od_ as f64 / on as f64;
@@ -1411,8 +1516,7 @@ impl ReplayPlayer {
                     }
                     last_hit = Some(f);
                     times.steps.checks = times.lap();
-                    // Drops the picture shown before, on this thread.
-                    last = Some((ft, b));
+                    times.handed_over = usize::from(self.keep_shown(&mut last, (ft, b)));
                     times.steps.last_picture = times.lap();
                     let cur = self.current();
                     last_caps = lock_waits::lock(Waited::Decoded, &cur.decoded)
@@ -1426,6 +1530,7 @@ impl ReplayPlayer {
                 None => {
                     if !switching {
                         self.stats.misses.fetch_add(1, Ordering::Relaxed);
+                        last_miss = want;
                     }
                     None
                 }
@@ -1433,14 +1538,7 @@ impl ReplayPlayer {
             let shown = last.as_ref().map(|(ft, _)| *ft);
             let misses = self.stats.misses.load(Ordering::Relaxed);
             if let Some(s) = stall.tick(rt, shown, speed, misses) {
-                info!(
-                    "Replay {}: the same picture went out for {} ms at {}x, {} tick(s) of it \
-                     without a decoded frame",
-                    self.block_id,
-                    s.ns / 1_000_000,
-                    speed,
-                    s.misses
-                );
+                self.say_stood(&s, speed, last_miss);
             }
             times.end_cursor();
             if let Some((aw, ao)) = audio_out.as_mut() {
@@ -1730,6 +1828,8 @@ impl ReplayPlayer {
                 .timeline
                 .start_clip(&item.clip, start_rt)
                 .map_err(|e| Some(format!("clip {}: {}", n, e)))?;
+            // The cursor is in the clip: the preflight's aim can go.
+            self.current().fetcher.set_aim(None);
             info!(
                 "Replay {}: offline clip {} of {} from {} at {}x, output {}/{} fps, caps {}",
                 self.block_id,
@@ -1872,7 +1972,8 @@ impl ReplayPlayer {
 
     /// Offline, before the first buffer: decode each distinct source of the
     /// clips (the player's included) once at the in point of the first clip
-    /// that plays from it, and refuse the whole export when a clip cannot be
+    /// that plays from it (and, for its audio tracks, on to sound in the first
+    /// clip that names some), and refuse the whole export when a clip cannot be
     /// finished: its source is of another picture size than the output
     /// (`layout_changes` off), or its `audio_tracks` names a track its source
     /// does not have (only when the block has an audio output, the only case
@@ -1883,24 +1984,30 @@ impl ReplayPlayer {
         };
         let out = lock(&self.caps).clone().ok_or(None)?;
         let want_audio = self.audio_appsrc.get().is_some();
+        // The part of the first clip on `uri` that names audio tracks: where
+        // that source's tracks are counted. None when no count is needed.
+        let tracked_part = |uri: &str| {
+            self.clips
+                .iter()
+                .filter(|c| want_audio && c.source.as_deref().unwrap_or(base) == uri)
+                .filter(|c| c.audio_tracks.as_ref().is_some_and(|t| !t.is_empty()))
+                .find_map(|c| {
+                    let from = in_point_tai(&c.clip)?;
+                    Some((from, target_tai(&c.clip.out).unwrap_or(i64::MAX)))
+                })
+        };
         // The player's own source is already decoded by its lane: its caps
-        // are the output's and its tracks are on the player's stats. No
-        // second lane for it: one opened for a switch would also refuse a
-        // source that is not on real TAI, which an export from it alone
-        // accepts.
-        let own_needs_tracks = self.clips.iter().any(|c| {
-            c.source.as_deref().is_none_or(|s| s == base.as_str())
-                && c.audio_tracks.as_ref().is_some_and(|t| !t.is_empty())
-        });
+        // are the output's. No second lane for it: one opened for a switch
+        // would also refuse a source that is not on real TAI, which an export
+        // from it alone accepts. Its lane is aimed at the clip instead.
         let mut seen: HashMap<String, SourceFacts> = HashMap::new();
         seen.insert(
             base.clone(),
             SourceFacts {
                 caps: out.clone(),
-                audio_tracks: if want_audio && own_needs_tracks {
-                    self.own_audio_tracks()?
-                } else {
-                    usize::MAX
+                audio_tracks: match tracked_part(base) {
+                    Some((from, to)) => self.preflight_audio_tracks(&self.current(), from, to)?,
+                    None => usize::MAX,
                 },
             },
         );
@@ -1911,7 +2018,7 @@ impl ReplayPlayer {
                     Some(format!("clip {}: no in point to open its source at", n))
                 })?;
                 let facts = self
-                    .preflight_source(open.as_ref(), uri, aim, want_audio)
+                    .preflight_source(open.as_ref(), uri, aim, tracked_part(uri))
                     .map_err(|e| e.map(|e| format!("clip {}: source: {}", n, e)))?;
                 seen.insert(uri.to_string(), facts);
             }
@@ -1941,27 +2048,6 @@ impl ReplayPlayer {
             }
         }
         Ok(())
-    }
-
-    /// Offline: the audio tracks of the player's own source, once its lane
-    /// has decoded the audio of a segment.
-    fn own_audio_tracks(&self) -> Result<usize, Option<String>> {
-        let deadline = Instant::now() + OFFLINE_FRAME_TIMEOUT;
-        loop {
-            if !self.alive() {
-                return Err(None);
-            }
-            if !lock(&self.current().decoded).audio_done.is_empty() {
-                return Ok(lock(&self.stats.audio_track_labels).len());
-            }
-            if Instant::now() > deadline {
-                return Err(Some(format!(
-                    "no audio from the source after {:?}",
-                    OFFLINE_FRAME_TIMEOUT
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 
     /// Offline: wait until the audio of the segments that hold the picture
@@ -1998,14 +2084,14 @@ impl ReplayPlayer {
         loop {
             let mut pending = store.segments.iter().any(|(k, d)| {
                 ((d.first <= ft && ft <= d.last) || at_t.contains(k))
-                    && !store.audio_done.contains(k)
+                    && !store.audio_done.contains_key(k)
             });
             if !pending {
                 // Locked after `decoded`, as in `schedule`.
                 let failed = lock(&lane.failed);
                 let fetch_waited = started.elapsed() >= OFFLINE_FADE_FETCH_TIMEOUT;
                 pending = ahead.iter().any(|k| {
-                    !store.audio_done.contains(k)
+                    !store.audio_done.contains_key(k)
                         && failed.attempts(k) == 0
                         && (!fetch_waited || lane.store().bytes(*k).is_some())
                 });
@@ -2081,12 +2167,7 @@ impl ReplayPlayer {
                     });
                 }
                 Some(ShortPick::NoPicture(segment)) => {
-                    return Err(Some(format!(
-                        "the segment at TAI {} gave fewer frames than its timerange: \
-                         there is no picture to show at TAI {}",
-                        super::timeline::tai_string(segment),
-                        super::timeline::tai_string(t)
-                    )));
+                    return Err(Some(no_picture_to_show(segment, t)));
                 }
                 None => {}
             }
@@ -2095,7 +2176,7 @@ impl ReplayPlayer {
             }
             let now = Instant::now();
             if now >= deadline {
-                let mut inflight: Vec<i64> = lock(&lane.inflight).iter().copied().collect();
+                let mut inflight: Vec<i64> = lock(&lane.inflight).keys().copied().collect();
                 inflight.sort_unstable();
                 return Err(Some(format!(
                     "the frame at TAI {} was not decoded within {:?} (the lane holds {}; \
@@ -2207,7 +2288,7 @@ fn out_buffer(
 fn pick_decodes(
     wanted: &[Arc<Segment>],
     done: impl Fn(i64) -> bool,
-    inflight: &mut HashSet<i64>,
+    inflight: &mut HashMap<i64, Decode>,
     failed: &Backoff<i64>,
     workers: usize,
     now: Instant,
@@ -2218,10 +2299,10 @@ fn pick_decodes(
             break;
         }
         let key = s.start_ns;
-        if inflight.contains(&key) || !failed.ready(&key, now) || done(key) {
+        if inflight.contains_key(&key) || !failed.ready(&key, now) || done(key) {
             continue;
         }
-        inflight.insert(key);
+        inflight.insert(key, Decode::asked(s.end_ns, now));
         out.push(Arc::clone(s));
     }
     out
@@ -2257,7 +2338,11 @@ fn preroll_of(lane: &Lane, seg: &Segment) -> Option<Preroll> {
 /// The TAI (group time) a clip starts at, from its in point as an export
 /// takes it: `t` or `utc`.
 fn in_point_tai(clip: &Clip) -> Option<i64> {
-    let at = &clip.in_point;
+    target_tai(&clip.in_point)
+}
+
+/// The TAI (group time) of a clip's in or out point.
+fn target_tai(at: &strom_types::replay::ReplayTarget) -> Option<i64> {
     match (&at.t, &at.utc) {
         (Some(t), _) => t.trim().parse().ok(),
         (None, Some(u)) => strom_types::tai::parse_utc(u).map(strom_types::tai::utc_to_tai_ns),
@@ -2464,7 +2549,7 @@ mod tests {
         let wanted: Vec<_> = (0..3).map(seg).collect();
         let mut failed = Backoff::new(Duration::from_millis(250), Duration::from_secs(10));
         let t0 = Instant::now();
-        let mut inflight = HashSet::new();
+        let mut inflight = HashMap::new();
         let keys = |v: Vec<Arc<Segment>>| v.iter().map(|s| s.start_ns / S).collect::<Vec<_>>();
 
         let first = pick_decodes(&wanted, |_| false, &mut inflight, &failed, 2, t0);
@@ -2624,7 +2709,7 @@ mod tests {
     fn done_segments_are_not_sent() {
         let wanted: Vec<_> = (0..3).map(seg).collect();
         let failed = Backoff::new(Duration::from_millis(250), Duration::from_secs(10));
-        let mut inflight = HashSet::new();
+        let mut inflight = HashMap::new();
         let got = pick_decodes(
             &wanted,
             |k| k != S,
@@ -2742,6 +2827,106 @@ mod tests {
             },
             media: Default::default(),
         })
+    }
+
+    /// A player that is not started: the test drives it.
+    fn idle_player(block_id: &str) -> Arc<ReplayPlayer> {
+        gst::init().unwrap();
+        let appsrc = gst::ElementFactory::make("appsrc")
+            .build()
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        ReplayPlayer::new(
+            block_id,
+            Arc::new(NoIndex),
+            super::super::timeline::get_or_create(uuid::Uuid::new_v4(), "g"),
+            &appsrc,
+            2,
+            4,
+            Output::default(),
+            super::super::decode::PipelineThreads::Outside,
+        )
+    }
+
+    /// The output tick frees nothing when it replaces the picture shown:
+    /// not one that only it holds, nor one held elsewhere too (#1865).
+    #[test]
+    fn the_tick_does_not_free_the_picture_it_replaces() {
+        gst::init().unwrap();
+        const ID: &str = "tick_hand_over";
+        let freed = slow_release::slow_decoded(ID, Duration::from_millis(20));
+        let player = idle_player(ID);
+        let mut pictures = [gst::Buffer::new(), gst::Buffer::new()];
+        slow_release::apply_decoded(ID, pictures.iter_mut());
+        let [alone, held] = pictures;
+        let mut last = Some((0, alone));
+        let handed_over = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name(format!("replay-tick-{ID}"))
+                .spawn_scoped(scope, || {
+                    [
+                        player.keep_shown(&mut last, (1, held.clone())),
+                        player.keep_shown(&mut last, (2, gst::Buffer::new())),
+                    ]
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        player.end_release();
+        assert_eq!(freed.counts(), (1, 0), "(all, on the tick)");
+        assert_eq!(handed_over, [true, false]);
+        assert_eq!(player.transition_bytes.load(Ordering::Relaxed), 0);
+        drop(held);
+        assert_eq!(freed.counts(), (2, 0), "(all, on the tick)");
+    }
+
+    /// The line of a standstill with misses says what the lane was doing for
+    /// the last time missed (#1865).
+    #[test]
+    fn a_standstill_with_misses_says_what_the_lane_was_doing() {
+        let player = idle_player("stood");
+        let lane = player.current();
+        let ago = |ms: u64| {
+            Instant::now()
+                .checked_sub(Duration::from_millis(ms))
+                .unwrap()
+        };
+        let say = |misses: u64, missed: i64| {
+            let (logs, _guard) = crate::redact::test_logs::capture();
+            let stood = stall::Stood {
+                ns: 400_000_000,
+                misses,
+            };
+            player.say_stood(&stood, 1.0, Some(missed));
+            logs.text()
+        };
+        let line = say(3, S / 2);
+        assert!(
+            line.contains("without a decoded frame; its segment: not asked for"),
+            "{line}"
+        );
+        lock(&lane.inflight).insert(0, Decode::asked(S, ago(5000)));
+        let line = say(3, S / 2);
+        assert!(
+            line.contains("its segment: queued for a worker, asked 50"),
+            "{line}"
+        );
+        lane.decode_started(0, ago(3000));
+        let line = say(3, S / 2);
+        assert!(line.contains("its segment: decoding for 30"), "{line}");
+        assert!(line.contains(" ms, asked 50"), "{line}");
+        lane.decode_ended(0, ago(1000));
+        assert!(lock(&lane.inflight).is_empty());
+        let line = say(3, S / 2);
+        assert!(line.contains("its segment: decode ended 10"), "{line}");
+        assert!(line.contains(" ms ago, begun 30"), "{line}");
+        // Another segment's time, and a standstill with no misses.
+        let line = say(3, S);
+        assert!(line.contains("its segment: not asked for"), "{line}");
+        let line = say(0, S / 2);
+        assert!(!line.contains("its segment"), "{line}");
     }
 
     /// A switch that replaces the lane prepared for a queued clip: once the

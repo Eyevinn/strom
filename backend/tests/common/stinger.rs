@@ -900,6 +900,50 @@ pub fn frame_index(pts: u64, start: u64) -> i64 {
     ((pts as i64 - start as i64) as f64 / FRAME_NS as f64).round() as i64
 }
 
+/// The take's on-air window in nanoseconds, on the clock of the PGM frames'
+/// timestamps, from [`strom::state::stinger_take_timing_for_tests`]'s line,
+/// which gives it in whole milliseconds.
+pub fn take_window_ns(timing: &str) -> Option<(u64, u64)> {
+    let (_, window) = timing.split_once(", take ")?;
+    let (start, rest) = window.split_once("..")?;
+    let (end, _) = rest.split_once(" ms")?;
+    let ns = |ms: &str| ms.parse::<u64>().ok().map(|ms| ms * 1_000_000);
+    Some((ns(start)?, ns(end)?))
+}
+
+/// What a classic take's [`Running::collect`] read, for a failure message
+/// (#2161): how many frames, their timestamps, the take's window, and both
+/// halves of every frame from 3 frames before the window to 3 after it. With
+/// no window, every frame is listed. It tells a read that missed the take from
+/// a graphic that was not on the output.
+pub fn what_collect_saw(frames: &[(u64, Vec<u8>)], take: Option<(u64, u64)>) -> String {
+    let pts = match (frames.first(), frames.last()) {
+        (Some((first, _)), Some((last, _))) => format!("pts {first} to {last} ns"),
+        _ => "no pts".to_string(),
+    };
+    let window = match take {
+        Some((start, end)) => format!("take {start} to {end} ns"),
+        None => "take window not recorded".to_string(),
+    };
+    let mut text = format!("{} frames read, {pts}; {window}", frames.len());
+    for (t, f) in frames {
+        // Numbered from the take's first frame, or else from the first read.
+        let origin = take.map_or(frames[0].0, |(start, _)| start);
+        let k = frame_index(*t, origin);
+        if take.is_some_and(|(start, end)| k < -3 || k > frame_index(end, start) + 3) {
+            continue;
+        }
+        let left = px(f, W / 4, H / 2);
+        let right = px(f, 3 * W / 4, H / 2);
+        text.push_str(&format!(
+            "\n  frame {k} pts {t}: left {:?} {left:?}, right {:?} {right:?}",
+            colour(left),
+            colour(right)
+        ));
+    }
+    text
+}
+
 /// A take airs all `expected` frames of its clip in time.
 ///
 /// The count is a timing floor, so on macOS it is only a quarter of `expected`,
@@ -966,22 +1010,33 @@ pub async fn classic_take_of(r: &Running, index: usize, old: Colour, new: Colour
         std::thread::current().name().unwrap_or("?"),
         r.decoder_in_use()
     );
+    let timing = strom::state::stinger_take_timing_for_tests(r.flow_id, &r.mixer());
     let _ = writeln!(
         std::io::stderr(),
         "classic take timing in {}: {}",
         std::thread::current().name().unwrap_or("?"),
-        strom::state::stinger_take_timing_for_tests(r.flow_id, &r.mixer())
-            .unwrap_or_else(|| "not recorded".to_string())
+        timing.as_deref().unwrap_or("not recorded")
     );
+    // For a take that never shows the graphic or never cuts (#2161).
+    let say_what_was_seen = || {
+        let window = timing.as_deref().and_then(take_window_ns);
+        let _ = writeln!(
+            std::io::stderr(),
+            "classic take output in {}: clip {index}: {}",
+            std::thread::current().name().unwrap_or("?"),
+            what_collect_saw(&frames, window)
+        );
+    };
 
     let green: Vec<u64> = frames
         .iter()
         .filter(|(_, f)| colour(px(f, W / 4, H / 2)) == Colour::Green)
         .map(|(t, _)| *t)
         .collect();
-    let start = *green
-        .first()
-        .unwrap_or_else(|| panic!("clip {index}: the graphic never went on air"));
+    let start = *green.first().unwrap_or_else(|| {
+        say_what_was_seen();
+        panic!("clip {index}: the graphic never went on air")
+    });
     let indices: Vec<i64> = green.iter().map(|t| frame_index(*t, start)).collect();
     assert_eq!(
         indices,
@@ -993,7 +1048,10 @@ pub async fn classic_take_of(r: &Running, index: usize, old: Colour, new: Colour
         .iter()
         .find(|(t, f)| *t >= start && colour(px(f, 3 * W / 4, H / 2)) == new)
         .map(|(t, _)| frame_index(*t, start))
-        .expect("the program never cut");
+        .unwrap_or_else(|| {
+            say_what_was_seen();
+            panic!("the program never cut")
+        });
     assert_eq!(cut, 15, "the cut lands on the cut point's frame (500 ms)");
     // Before the cut the old source, after the clip the new one everywhere.
     for (t, f) in &frames {

@@ -40,6 +40,9 @@
 //! with the boundary removed (`build_track` making the track input a plain
 //! `identity` instead of `branch_guard_input`).
 //!
+//! `a_contained_recording_failure_is_reported_in_block_health` (#962) checks
+//! what the operator is told: the block reads `failed` in block health.
+//!
 //! `a_buffer_without_pts_into_mp4_does_not_stop_the_source` is the exception:
 //! the recorder's muxer-intake probe already drops a buffer without PTS, so it
 //! passes with or without the boundary and guards the end-to-end claim only.
@@ -66,7 +69,8 @@ use strom::blocks::BlockBuilder;
 use strom::events::EventBroadcaster;
 use strom::gst::pipeline::set_pipeline_null;
 use strom_types::block::{BlockInstance, Position};
-use strom_types::{Flow, PipelineState, PropertyValue};
+use strom_types::flow::{BlockHealth, BlockHealthStatus};
+use strom_types::{Flow, PipelineState, PropertyValue, StromEvent};
 
 /// Fewest buffers the counting leg must receive in `WINDOW`: a third of what a
 /// 30 fps source delivers, so only a stopped source falls short.
@@ -1000,6 +1004,210 @@ fn a_flow_with_an_unwritable_recorder_stops() {
             drop(running);
         });
     });
+}
+
+/// What block health says about the failed input of `rec_health_bad`.
+const CONTAINED_DETAIL: &str =
+    "recording input rec_health_bad:video_input_0 failed - it stays off until the flow restarts";
+
+/// A contained recording failure shows in block health (#962): a flow with an
+/// mp4 Recorder that cannot open its file reports that block `failed`, naming
+/// the input, announces it with `BlockHealthChanged`, still sends the
+/// `PipelineError`, and stays `failed` once the branch has gone idle. The
+/// source keeps running.
+///
+/// The health scan may also find a parked pad task inside the failed
+/// `splitmuxsink`, so the test asserts the input's own text in the detail, not
+/// `failed` alone. It fails with the health change removed.
+#[test]
+#[serial_test::serial(gl)]
+fn a_contained_recording_failure_is_reported_in_block_health() {
+    gst::init().unwrap();
+    crate::common::init_static_plugins();
+    if !plugins_ready() || !crate::common::plugins_available(&["valve"]) {
+        return;
+    }
+    run_bounded(|progress| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(async {
+            // The bus watch is a glib signal watch: it only dispatches while a
+            // main loop runs, and the `PipelineError` comes from it.
+            let main_loop = gst::glib::MainLoop::new(None, false);
+            let _main_loop = MainLoopThread::run(main_loop);
+
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let mut flow = Flow::new("unwritable_recorder_health");
+            flow.elements.push(elem(
+                "src",
+                "videotestsrc",
+                vec![("is-live", PropertyValue::Bool(true))],
+            ));
+            flow.elements.push(elem(
+                "enc",
+                "x264enc",
+                vec![("key-int-max", PropertyValue::UInt(10))],
+            ));
+            flow.elements.push(elem(
+                "gate",
+                "valve",
+                vec![("drop", PropertyValue::Bool(true))],
+            ));
+            flow.blocks
+                .push(recorder_block("rec_health_good", "rec_health_good"));
+            flow.blocks
+                .push(recorder_block("rec_health_bad", "no_such_folder/rec"));
+            link(&mut flow, "src:src", "enc:sink");
+            link(&mut flow, "enc:src", "gate:sink");
+            link(&mut flow, "gate:src", "rec_health_good:video_in_0");
+            link(&mut flow, "gate:src", "rec_health_bad:video_in_0");
+
+            progress.at("building the flow");
+            let events = EventBroadcaster::with_capacity(4096);
+            let mut received = events.subscribe();
+            let mut manager =
+                crate::common::manager::build_with(&flow, events, tmp.path().to_path_buf())
+                    .expect("PipelineManager builds");
+            let pipeline = manager.pipeline().clone();
+            // Dropped before the manager, also when an assertion fails, so the
+            // pipeline is never disposed above NULL.
+            let running = Running(pipeline.clone());
+
+            // What the source side delivers to the recorders. Test-only.
+            let delivered = Arc::new(AtomicU64::new(0));
+            let seen = Arc::clone(&delivered);
+            pipeline
+                .by_name("gate")
+                .and_then(|gate| gate.static_pad("src"))
+                .expect("the valve's src pad")
+                .add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    gst::PadProbeReturn::Ok
+                });
+
+            progress.at("starting the flow");
+            manager.start().expect("the flow starts");
+            pipeline
+                .by_name("gate")
+                .expect("the valve")
+                .set_property("drop", false);
+
+            progress.at("waiting for the block to be reported failed");
+            let mut announced = false;
+            let mut pipeline_error = false;
+            let mut drain = |announced: &mut bool, pipeline_error: &mut bool| {
+                use tokio::sync::broadcast::error::TryRecvError;
+                loop {
+                    match received.try_recv() {
+                        Ok(StromEvent::BlockHealthChanged {
+                            block_id,
+                            status,
+                            detail,
+                            ..
+                        }) => {
+                            assert_ne!(
+                                block_id, "rec_health_good",
+                                "the healthy recorder changed health: {status:?} {detail:?}"
+                            );
+                            if block_id == "rec_health_bad" {
+                                assert_eq!(
+                                    status,
+                                    BlockHealthStatus::Failed,
+                                    "the failed recorder was reported recovered"
+                                );
+                                *announced |= detail.is_some_and(|d| d.contains(CONTAINED_DETAIL));
+                            }
+                        }
+                        Ok(StromEvent::PipelineError { .. }) => *pipeline_error = true,
+                        Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                        Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                    }
+                }
+            };
+            let reported = |health: &[BlockHealth]| {
+                health.iter().any(|h| {
+                    h.block_id == "rec_health_bad"
+                        && h.status == BlockHealthStatus::Failed
+                        && h.detail
+                            .as_deref()
+                            .is_some_and(|d| d.contains(CONTAINED_DETAIL))
+                })
+            };
+            assert!(
+                poll(|| {
+                    drain(&mut announced, &mut pipeline_error);
+                    announced && pipeline_error && reported(&manager.get_block_health())
+                }),
+                "BlockHealthChanged: {announced}, PipelineError: {pipeline_error}, health: {:?}",
+                manager.get_block_health()
+            );
+
+            // The branch is idle now: its guard drops everything. Watch over
+            // several scans (one every 2 s) that the block stays failed.
+            progress.at("watching that the block stays failed");
+            let before = delivered.load(Ordering::Relaxed);
+            let watch_until = Instant::now() + Duration::from_secs(7);
+            while Instant::now() < watch_until {
+                drain(&mut announced, &mut pipeline_error);
+                let health = manager.get_block_health();
+                assert!(reported(&health), "no longer reported: {health:?}");
+                let good_failed = health
+                    .iter()
+                    .any(|h| h.block_id == "rec_health_good" && h.status.is_failed());
+                assert!(
+                    !good_failed,
+                    "the healthy recorder reads as failed: {health:?}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let during = delivered.load(Ordering::Relaxed) - before;
+            assert!(
+                during >= MIN_IN_WINDOW,
+                "the source delivered {during} buffers while the block was failed"
+            );
+
+            progress.at("stopping the flow");
+            let stopped = manager.stop();
+            assert!(
+                matches!(stopped, Ok(PipelineState::Null)),
+                "stopping the flow after the failure: {stopped:?}"
+            );
+            drop(running);
+        });
+    });
+}
+
+/// A GLib main loop on its own thread, quit when dropped.
+struct MainLoopThread {
+    main_loop: gst::glib::MainLoop,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MainLoopThread {
+    fn run(main_loop: gst::glib::MainLoop) -> Self {
+        let running = main_loop.clone();
+        let thread = std::thread::spawn(move || running.run());
+        Self {
+            main_loop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for MainLoopThread {
+    fn drop(&mut self) {
+        // `quit` before `run` has started is lost, so wait for it.
+        while !self.main_loop.is_running() {
+            std::thread::yield_now();
+        }
+        self.main_loop.quit();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// Nothing listens here. The test never runs the block's setup hooks, so no

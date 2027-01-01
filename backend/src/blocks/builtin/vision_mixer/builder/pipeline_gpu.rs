@@ -136,6 +136,7 @@ pub(super) fn build_gpu_pipeline(
         let q_id = p.id(&format!("queue_dsk_{}", i));
         let up_id = p.id(&format!("glupload_dsk_{}", i));
         let cc_id = p.id(&format!("glcolorconvert_dsk_{}", i));
+        let cf_id = p.id(&format!("capsfilter_gl2d_dsk_{}", i));
 
         let queue = elements::make_queue(&q_id)?;
         let glupload = elements::make_element("glupload", &up_id)?;
@@ -146,6 +147,8 @@ pub(super) fn build_gpu_pipeline(
         elems.push((q_id.clone(), queue));
         elems.push((up_id.clone(), glupload));
         elems.push((cc_id.clone(), glcolorconvert));
+        // In both FX modes: a DSK input has no glshader to pin its textures.
+        elems.push((cf_id.clone(), make_gl_2d_capsfilter(&cf_id)?));
 
         links.push((
             ElementPadRef::pad(&q_id, "src"),
@@ -154,6 +157,10 @@ pub(super) fn build_gpu_pipeline(
         links.push((
             ElementPadRef::pad(&up_id, "src"),
             ElementPadRef::pad(&cc_id, "sink"),
+        ));
+        links.push((
+            ElementPadRef::pad(&cc_id, "src"),
+            ElementPadRef::pad(&cf_id, "sink"),
         ));
         // NOTE: link to mixer is added later, after video input links, to ensure correct pad order
     }
@@ -419,7 +426,7 @@ pub(super) fn build_gpu_pipeline(
             elems.push((q_pip_id.clone(), elements::make_queue(&q_pip_id)?));
         }
 
-        // queue → glupload → glcolorconvert → [fx_look] → tee
+        // queue → glupload → glcolorconvert → fx_look | capsfilter → tee
         links.push((
             ElementPadRef::pad(&q_id, "src"),
             ElementPadRef::pad(&up_id, "sink"),
@@ -445,8 +452,15 @@ pub(super) fn build_gpu_pipeline(
                 ElementPadRef::pad(&tee_id, "sink"),
             ));
         } else {
+            // No glshader here to take 2D textures only, so pin them.
+            let cf_id = p.id(&format!("capsfilter_gl2d_{}", i));
+            elems.push((cf_id.clone(), make_gl_2d_capsfilter(&cf_id)?));
             links.push((
                 ElementPadRef::pad(&cc_id, "src"),
+                ElementPadRef::pad(&cf_id, "sink"),
+            ));
+            links.push((
+                ElementPadRef::pad(&cf_id, "src"),
                 ElementPadRef::pad(&tee_id, "sink"),
             ));
         }
@@ -486,9 +500,9 @@ pub(super) fn build_gpu_pipeline(
     }
     // DSK inputs on dist compositor (after video inputs)
     for i in 0..p.num_dsk_inputs {
-        let cc_id = p.id(&format!("glcolorconvert_dsk_{}", i));
+        let cf_id = p.id(&format!("capsfilter_gl2d_dsk_{}", i));
         links.push((
-            ElementPadRef::pad(&cc_id, "src"),
+            ElementPadRef::pad(&cf_id, "src"),
             ElementPadRef::pad(&mixer_id, format!("sink_{}", p.num_inputs + i)),
         ));
     }
@@ -643,6 +657,7 @@ pub(super) fn build_gpu_pipeline(
         let num_inputs = p.num_inputs;
         let num_pips = p.num_pips;
         let underlay_state = std::sync::Arc::clone(&overlay_state);
+        let dist_weak = dist_weak.clone();
         let activity_state = std::sync::Arc::clone(&overlay_state);
         ctx.register_element_setup(Box::new(move |_flow_id, _events| {
             let (Some(mixer), Some(mv_comp)) = (dist_weak.upgrade(), mv_weak.upgrade()) else {
@@ -665,6 +680,32 @@ pub(super) fn build_gpu_pipeline(
         }));
     }
 
+    // --- Premultiplied DSK pads: blend constant follows pad alpha ---
+    // `pad_layout` blends these pads with `constant-alpha`, which is only
+    // correct while the constant equals the pad's alpha. A property binding
+    // keeps them equal for every writer: DSK toggles, takes, fade to black
+    // (whose control binding sets `alpha` per frame), and the property API.
+    let premultiplied_dsk_pads: Vec<String> = (0..p.num_dsk_inputs)
+        .filter(|&i| p.dsk_premultiplied(i))
+        .map(|i| format!("sink_{}", p.num_inputs + i))
+        .collect();
+    if !premultiplied_dsk_pads.is_empty() {
+        ctx.register_element_setup(Box::new(move |_flow_id, _events| {
+            let Some(mixer) = dist_weak.upgrade() else {
+                return;
+            };
+            for pad in mixer
+                .sink_pads()
+                .into_iter()
+                .filter(|pad| premultiplied_dsk_pads.iter().any(|n| pad.name() == *n))
+            {
+                pad.bind_property("alpha", &pad, "blend-constant-color-alpha")
+                    .sync_create()
+                    .build();
+            }
+        }));
+    }
+
     // --- Bus handler that pipes `level` messages into the overlay state ---
     let bus_message_handler = Some(audio_meter::build_meter_bus_handler(
         p.instance_id,
@@ -682,6 +723,22 @@ pub(super) fn build_gpu_pipeline(
         bus_message_handler,
         pad_properties,
     })
+}
+
+/// A capsfilter that holds the GL converter in front of it to 2D textures.
+///
+/// `glvideomixerelement` takes `texture-target=external-oes`, what an Intel
+/// VA DMABuf upload can give, and draws it black (#2100). With this behind it,
+/// `glcolorconvert` converts such a texture and passes a 2D one through.
+fn make_gl_2d_capsfilter(name: &str) -> Result<gst::Element, BlockBuildError> {
+    let caps: gst::Caps = "video/x-raw(memory:GLMemory),texture-target=2D"
+        .parse()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", name, e)))?;
+    gst::ElementFactory::make("capsfilter")
+        .name(name)
+        .property("caps", &caps)
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", name, e)))
 }
 
 /// Adapt an external video input's front to what its producer offers: the

@@ -28,13 +28,23 @@
 //! both for a pad whose task was stopped and for a pad that never had one, so
 //! `Stopped` cannot be told apart from the common case and is not reported.
 //!
+//! A recording block's failure is contained at its input guard, so that the
+//! source keeps running, and the stall it leaves may be none at all. A latched
+//! recording guard therefore fails its block by itself, until the flow
+//! restarts (ADR-020).
+//!
+//! A WHIP Output or WHEP Input block that is reconnecting a lost session says
+//! so through its session watch, which fails the block until a rebuilt session
+//! connects: see `merge_reconnecting`.
+//!
 //! A branch that never started is the other thing reported here, and the scan
 //! above cannot see it: with no link there is no pad task to pause, and a tee
 //! with `allow-not-linked=true` - what every block output bus ends in - absorbs
 //! the `not-linked` that would otherwise surface upstream. The flow reaches
 //! `PLAYING` carrying nothing on that branch.
 
-use crate::blocks::builtin::branch_guard::is_in_latched_branch;
+use crate::blocks::builtin::branch_guard::{is_failed_recording_input, is_in_latched_branch};
+use crate::blocks::builtin::webrtc_reconnect::SessionWatch;
 use crate::whip_session_manager::{StallSide, WhipSessionManager};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -227,6 +237,8 @@ impl UnformedLinks {
 /// What the scan found wrong with a block, one sentence per fault.
 #[derive(Debug, Default)]
 struct Faults {
+    /// Recording inputs of the block whose guard has latched.
+    recording: Option<String>,
     /// A link from the block that never formed.
     link: Option<String>,
     /// A stalled pad in the block.
@@ -237,6 +249,7 @@ struct Faults {
 /// each of them.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct PerFault<T> {
+    recording: T,
     link: T,
     stall: T,
 }
@@ -309,8 +322,14 @@ fn scan_block_faults(
     unformed_links: &[UnformedLink],
 ) -> BTreeMap<String, Faults> {
     let mut by_block: BTreeMap<String, Faults> = BTreeMap::new();
+    // Sorted, so that a block with several failed inputs names them in one order.
+    let mut failed_inputs: Vec<&String> = Vec::new();
 
     for (element_id, element) in elements {
+        if is_failed_recording_input(element) {
+            failed_inputs.push(element_id);
+        }
+
         let faults = by_block
             .entry(owning_block(element_id).to_string())
             .or_default();
@@ -325,6 +344,19 @@ fn scan_block_faults(
                 stalled.element, stalled.pad
             ));
         }
+    }
+
+    failed_inputs.sort();
+    for element_id in failed_inputs {
+        let Some(faults) = by_block.get_mut(owning_block(element_id)) else {
+            continue;
+        };
+        let text =
+            format!("recording input {element_id} failed - it stays off until the flow restarts");
+        faults.recording = Some(match faults.recording.take() {
+            Some(found) => format!("{found}; {text}"),
+            None => text,
+        });
     }
 
     // Reported against the block owning the source element, which is where the
@@ -352,14 +384,15 @@ fn scan_block_faults(
 
 /// The health of each block in `faults`.
 ///
-/// A link is named ahead of a stall: a task parked behind a link that never
+/// A failed recording input is named first, then a link, then a stall. A link
+/// is named ahead of a stall: a task parked behind a link that never
 /// formed is the symptom. The stall stays in the detail, since it may be on
 /// another branch of the block.
 fn health_of(faults: &BTreeMap<String, Faults>) -> Vec<BlockHealth> {
     faults
         .iter()
         .map(|(block_id, faults)| {
-            let found: Vec<&str> = [&faults.link, &faults.stall]
+            let found: Vec<&str> = [&faults.recording, &faults.link, &faults.stall]
                 .into_iter()
                 .flatten()
                 .map(String::as_str)
@@ -411,9 +444,25 @@ fn merge_whip_stalls(
     if stalls.is_empty() {
         return;
     }
-    let position = snapshot.iter().position(|h| h.block_id == block_id);
-    let entry = match position {
-        Some(index) => &mut snapshot[index],
+    let text = stalls
+        .iter()
+        .map(|(slot, side)| format!("WHIP slot {slot}: {side}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    fail_block(snapshot, block_id, text)
+        .causes
+        .extend(stalls.iter().map(|(slot, side)| whip_cause(*slot, *side)));
+}
+
+/// Mark block `block_id` failed in `snapshot`, adding `text` to its detail,
+/// and return its one entry.
+fn fail_block<'a>(
+    snapshot: &'a mut Vec<BlockHealth>,
+    block_id: &str,
+    text: String,
+) -> &'a mut BlockHealth {
+    let index = match snapshot.iter().position(|h| h.block_id == block_id) {
+        Some(index) => index,
         None => {
             snapshot.push(BlockHealth {
                 block_id: block_id.to_string(),
@@ -421,22 +470,31 @@ fn merge_whip_stalls(
                 detail: None,
                 causes: Vec::new(),
             });
-            snapshot.last_mut().expect("just pushed")
+            snapshot.len() - 1
         }
     };
-    let text = stalls
-        .iter()
-        .map(|(slot, side)| format!("WHIP slot {slot}: {side}"))
-        .collect::<Vec<_>>()
-        .join("; ");
+    let entry = &mut snapshot[index];
     entry.detail = Some(match entry.detail.take() {
         Some(existing) => format!("{existing}; {text}"),
         None => text,
     });
     entry.status = BlockHealthStatus::Failed;
     entry
-        .causes
-        .extend(stalls.iter().map(|(slot, side)| whip_cause(*slot, *side)));
+}
+
+/// Fail each block of the flow whose WebRTC session is being reconnected.
+fn merge_reconnecting(
+    snapshot: &mut Vec<BlockHealth>,
+    session_watches: &[(String, Arc<SessionWatch>)],
+) {
+    for (block_id, watch) in session_watches {
+        if watch.is_reconnecting() {
+            let text = "WebRTC session not connected - reconnecting".to_string();
+            fail_block(snapshot, block_id, text)
+                .causes
+                .push(BlockHealthCause::Reconnecting);
+        }
+    }
 }
 
 /// Fold the stalls of every WHIP Input block of one flow into `snapshot`.
@@ -502,6 +560,7 @@ fn transition(
     }
     let was = announced.faults;
     let changed = announced.causes != health.causes
+        || was.recording != faults.recording
         || was.link != faults.link
         || ((was.link || faults.link) && was.stall != faults.stall);
     changed.then_some(Transition::CausesChanged)
@@ -547,6 +606,7 @@ fn poll_block_health(
     failed: &mut HashMap<String, Announced>,
     whip_blocks: &[(String, String)],
     whip_sessions: Option<&WhipSessionManager>,
+    session_watches: &[(String, Arc<SessionWatch>)],
     flow_id: strom_types::FlowId,
     flow_name: &str,
 ) -> (Vec<BlockHealth>, Vec<strom_types::StromEvent>) {
@@ -561,6 +621,9 @@ fn poll_block_health(
     if let Some(sessions) = whip_sessions {
         merge_whip_slot_stalls(&mut snapshot, whip_blocks, sessions);
     }
+    // The reconnect supervisor has already judged the session lost, so this
+    // skips the strike count too.
+    merge_reconnecting(&mut snapshot, session_watches);
 
     // Blocks whose elements have gone away drop out of the scan entirely;
     // forget them rather than leaving a stale entry that no later iteration
@@ -573,6 +636,7 @@ fn poll_block_health(
         let faults = faults
             .get(&health.block_id)
             .map_or_else(Default::default, |f| PerFault {
+                recording: f.recording.is_some(),
                 link: f.link.is_some(),
                 stall: f.stall.is_some(),
             });
@@ -661,6 +725,7 @@ fn confirm_faults(
     };
     for (block_id, faults) in faults {
         let counts = strikes.entry(block_id.clone()).or_default();
+        confirm(&mut faults.recording, &mut counts.recording);
         confirm(&mut faults.link, &mut counts.link);
         confirm(&mut faults.stall, &mut counts.stall);
     }
@@ -688,6 +753,7 @@ impl super::PipelineManager {
         // never the reverse, because block ids repeat across flows.
         let whip_blocks = whip_block_pairs(&self.whip_endpoints);
         let whip_sessions = self.whip_session_manager.clone();
+        let session_watches = self.session_watches.clone();
 
         let unformed_links = self.unformed_links.clone();
         let cached_state = self.cached_state.clone();
@@ -729,6 +795,7 @@ impl super::PipelineManager {
                     &mut failed,
                     &whip_blocks,
                     whip_sessions.as_deref(),
+                    &session_watches,
                     flow_id,
                     &flow_name,
                 );
@@ -978,6 +1045,182 @@ mod tests {
         );
     }
 
+    // ----- Failed recording inputs -----
+
+    /// One poll of the health task over `elements`.
+    fn poll_guards(
+        elements: &HashMap<String, gst::Element>,
+        strikes: &mut HashMap<String, PerFault<u32>>,
+        failed: &mut HashMap<String, Announced>,
+    ) -> (Vec<BlockHealth>, Vec<strom_types::StromEvent>) {
+        poll_block_health(
+            elements,
+            &[],
+            strikes,
+            failed,
+            &[],
+            None,
+            &[],
+            strom_types::FlowId::nil(),
+            "guards",
+        )
+    }
+
+    /// TAMS Output, Live Recorder and Recorder inputs are all made by
+    /// `branch_guard_input`; a latched one fails its block, and stays so.
+    #[test]
+    fn a_latched_recording_guard_fails_its_block() {
+        use crate::blocks::builtin::branch_guard::{branch_guard_input, latch_input};
+        gst::init().unwrap();
+        let elements: HashMap<String, gst::Element> = [
+            "tams:video_in",
+            "live:video_input_0",
+            "live:audio_input_0",
+            "idle:video_input_0",
+        ]
+        .into_iter()
+        .map(|id| {
+            (
+                id.to_string(),
+                branch_guard_input(id).expect("guard builds"),
+            )
+        })
+        .collect();
+        let mut strikes = HashMap::new();
+        let mut failed = HashMap::new();
+
+        for _ in 0..CONFIRMATIONS_BEFORE_FAILED {
+            let (snapshot, events) = poll_guards(&elements, &mut strikes, &mut failed);
+            assert!(
+                snapshot.iter().all(|h| h.status == BlockHealthStatus::Ok),
+                "an open guard is not a failure: {snapshot:?}"
+            );
+            assert!(events.is_empty(), "{events:?}");
+        }
+
+        for id in ["tams:video_in", "live:video_input_0", "live:audio_input_0"] {
+            assert!(latch_input(&elements[id]));
+        }
+        let mut announced = Vec::new();
+        let mut snapshot = Vec::new();
+        // Several polls past the confirmation: the entry stays failed and is
+        // announced once per block.
+        for _ in 0..CONFIRMATIONS_BEFORE_FAILED + 3 {
+            let (polled, events) = poll_guards(&elements, &mut strikes, &mut failed);
+            snapshot = polled;
+            announced.extend(events);
+        }
+
+        assert_eq!(
+            failure_detail(&snapshot, "tams").as_deref(),
+            Some("recording input tams:video_in failed - it stays off until the flow restarts")
+        );
+        assert_eq!(
+            failure_detail(&snapshot, "live").as_deref(),
+            Some(
+                "recording input live:audio_input_0 failed - it stays off until the flow restarts; \
+                 recording input live:video_input_0 failed - it stays off until the flow restarts"
+            )
+        );
+        assert_eq!(failure_detail(&snapshot, "idle"), None);
+
+        let mut announced_blocks: Vec<&str> = announced
+            .iter()
+            .map(|event| match event {
+                strom_types::StromEvent::BlockHealthChanged {
+                    block_id,
+                    status: BlockHealthStatus::Failed,
+                    ..
+                } => block_id.as_str(),
+                other => panic!("unexpected event: {other:?}"),
+            })
+            .collect();
+        announced_blocks.sort_unstable();
+        assert_eq!(announced_blocks, ["live", "tams"]);
+    }
+
+    /// The mixers' guards report a `PipelineWarning`; latching one does not
+    /// fail the block.
+    #[test]
+    fn a_latched_mixer_guard_does_not_fail_its_block() {
+        use crate::blocks::builtin::branch_guard::{
+            branch_guard_input_reporting, branch_guard_mixer_output_flushing,
+            branch_guard_multiviewer, latch_input,
+        };
+        gst::init().unwrap();
+        let elements: HashMap<String, gst::Element> = [
+            (
+                "vm:video_in_guard",
+                branch_guard_input_reporting("vm:video_in_guard"),
+            ),
+            (
+                "am:out_guard",
+                branch_guard_mixer_output_flushing("am:out_guard"),
+            ),
+            ("mv:mv_guard", branch_guard_multiviewer("mv:mv_guard")),
+        ]
+        .into_iter()
+        .map(|(id, guard)| (id.to_string(), guard.expect("guard builds")))
+        .collect();
+        for guard in elements.values() {
+            assert!(latch_input(guard));
+        }
+        let mut strikes = HashMap::new();
+        let mut failed = HashMap::new();
+        for _ in 0..CONFIRMATIONS_BEFORE_FAILED {
+            let (snapshot, events) = poll_guards(&elements, &mut strikes, &mut failed);
+            assert!(
+                snapshot.iter().all(|h| h.status == BlockHealthStatus::Ok),
+                "{snapshot:?}"
+            );
+            assert!(events.is_empty(), "{events:?}");
+        }
+    }
+
+    // ----- Reconnecting sessions -----
+
+    #[test]
+    fn a_reconnecting_session_fails_its_block_until_it_connects() {
+        let watch = SessionWatch::new();
+        let watches = [("whep".to_string(), Arc::clone(&watch))];
+        let mut strikes = HashMap::new();
+        let mut failed = HashMap::new();
+        let mut poll = || {
+            poll_block_health(
+                &HashMap::new(),
+                &[],
+                &mut strikes,
+                &mut failed,
+                &[],
+                None,
+                &watches,
+                strom_types::FlowId::nil(),
+                "test flow",
+            )
+        };
+        assert!(poll().1.is_empty());
+
+        watch.set_reconnecting(true);
+        let (snapshot, announced) = poll();
+        assert_eq!(snapshot[0].causes, vec![BlockHealthCause::Reconnecting]);
+        assert!(
+            matches!(
+                announced.as_slice(),
+                [strom_types::StromEvent::BlockHealthChanged {
+                    status: BlockHealthStatus::Failed,
+                    ..
+                }]
+            ),
+            "{announced:?}"
+        );
+        assert!(poll().1.is_empty(), "announced once");
+
+        watch.set_reconnecting(false);
+        // The block has no elements here, so its entry goes away with the
+        // cause; the flow test covers the `ok` announcement.
+        assert!(poll().0.is_empty());
+    }
+
     // ----- WHIP slot stalls -----
 
     use crate::whip_session_manager::{
@@ -1138,6 +1381,7 @@ mod tests {
             &mut HashMap::new(),
             &[("whip".to_string(), "lost-mic".to_string())],
             Some(&manager),
+            &[],
             uuid::Uuid::new_v4(),
             "test flow",
         );
@@ -1340,6 +1584,7 @@ mod tests {
             &mut failed,
             &whip_blocks,
             Some(&manager),
+            &[],
             flow_id,
             "test flow",
         );
@@ -1373,6 +1618,7 @@ mod tests {
             &mut failed,
             &whip_blocks,
             Some(&manager),
+            &[],
             flow_id,
             "test flow",
         );
@@ -1386,6 +1632,7 @@ mod tests {
             &mut HashMap::new(),
             &whip_blocks,
             None,
+            &[],
             flow_id,
             "test flow",
         );
@@ -1422,6 +1669,7 @@ mod tests {
             let mut faults = BTreeMap::from([(
                 "enc".to_string(),
                 Faults {
+                    recording: None,
                     link: None,
                     stall: status.is_failed().then(|| "stalled".to_string()),
                 },
@@ -2371,6 +2619,7 @@ mod tests {
                 &mut failed,
                 &[],
                 None,
+                &[],
                 uuid::Uuid::new_v4(),
                 "test flow",
             );

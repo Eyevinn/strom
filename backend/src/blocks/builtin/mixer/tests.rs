@@ -1429,10 +1429,25 @@ fn assert_free_bus_keeps_input(
     );
 }
 
+/// The built elements of one GObject type, by id without the instance prefix.
+fn elements_of_type<'a>(m: &'a Assembled, wanted: &str) -> Vec<(&'a str, &'a gst::Element)> {
+    m.result
+        .elements
+        .iter()
+        .filter(|(_, e)| type_name(e) == wanted)
+        .map(|(id, e)| (id.trim_start_matches("mx:"), e))
+        .collect()
+}
+
 /// One run of `assert_free_bus_keeps_input` on a pipeline of its own.
 ///
 /// Writes a summary line to stderr, also when it passes, and one line per level
-/// interval of the free bus when any interval was quiet.
+/// interval of the free bus when any interval was quiet. To tell what holds
+/// the channel (#2155), each line has what every queue holds, how far every
+/// `volume` element's output has come (one is on each channel send and after
+/// each bus mixer, so a thread that is held or a mixer that does not produce
+/// stands still) and whether each send gate drops. The latency upstream of
+/// each bus mixer follows, as it is at the end of the run.
 fn run_free_bus(
     extra: &[(&str, PropertyValue)],
     synced: &str,
@@ -1476,13 +1491,9 @@ fn run_free_bus(
     tap(&m, free, "audio/x-raw", "tap_free");
     m.pipeline
         .set_latency(gst::ClockTime::from_mseconds(flow_latency_ms));
-    let queues: Vec<(&str, &gst::Element)> = m
-        .result
-        .elements
-        .iter()
-        .filter(|(_, e)| type_name(e) == "GstQueue")
-        .map(|(id, e)| (id.trim_start_matches("mx:"), e))
-        .collect();
+    let queues = elements_of_type(&m, "GstQueue");
+    let volumes = elements_of_type(&m, "GstVolume");
+    let valves = elements_of_type(&m, "GstValve");
     let mut report = Vec::new();
 
     m.pipeline.set_state(gst::State::Playing).unwrap();
@@ -1518,7 +1529,8 @@ fn run_free_bus(
             .fold(f64::NEG_INFINITY, f64::max);
         let audible = peak > -30.0;
         // Running time of the interval against the pipeline clock, and what
-        // every queue holds (time/buffers) as the message is read.
+        // every queue holds (time/buffers), every volume's output position
+        // and every gate's `drop` as the message is read.
         let interval = if onset.is_some() || audible {
             format!("{checked}")
         } else {
@@ -1537,11 +1549,29 @@ fn run_free_bus(
                 format!("{name}={ms}ms/{buffers}")
             })
             .collect();
+        let positions: Vec<String> = volumes
+            .iter()
+            .map(|(name, volume)| {
+                let ms = volume
+                    .query_position::<gst::ClockTime>()
+                    .map(|t| t.mseconds());
+                format!("{name}={ms:?}")
+            })
+            .collect();
+        let drops: Vec<String> = valves
+            .iter()
+            .map(|(name, valve)| {
+                let drop = valve.property::<bool>("drop");
+                format!("{name}={drop}")
+            })
+            .collect();
         report.push(format!(
             "interval={interval} peak={peak:.1} quiet={} running_ms={interval_ms:?} \
-             clock_ms={clock_ms:?} {}",
+             clock_ms={clock_ms:?} {} pos_ms[{}] drop[{}]",
             !audible,
-            levels.join(" ")
+            levels.join(" "),
+            positions.join(" "),
+            drops.join(" ")
         ));
         if onset.is_none() {
             if !audible {
@@ -1564,6 +1594,11 @@ fn run_free_bus(
     if onset.is_none() || quiet > 0 {
         diag.push('\n');
         diag.push_str(&report.join("\n"));
+        for (name, mixer) in elements_of_type(&m, "GstAudioMixer") {
+            let mut query = gst::query::Latency::new();
+            let answer = mixer.query(&mut query).then(|| query.result());
+            diag.push_str(&format!("\nlatency upstream of {name}: {answer:?}"));
+        }
     }
     {
         use std::io::Write;

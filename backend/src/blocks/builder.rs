@@ -1,5 +1,6 @@
 //! Block builder trait for runtime GStreamer element creation.
 
+use crate::blocks::builtin::webrtc_reconnect::SessionWatch;
 use crate::discovery::device::GstDeviceMap;
 use crate::events::EventBroadcaster;
 use crate::gst::SessionThreadConfig;
@@ -183,6 +184,8 @@ pub struct BlockBuildContext {
     element_setups: RefCell<Vec<ElementSetupFn>>,
     /// Drains queued to run when the pipeline is stopped
     stop_drains: RefCell<Vec<StopDrainFn>>,
+    /// Reconnect state of the blocks' WebRTC sessions, for block health.
+    session_watches: RefCell<Vec<(String, Arc<SessionWatch>)>>,
     /// Thread priority config for dynamically created session pipelines (WHEP/WebRTC)
     session_thread_config: SessionThreadConfig,
     /// Live `gst::Device` map shared with the long-running `DeviceDiscovery`.
@@ -209,6 +212,7 @@ impl BlockBuildContext {
             whip_registry: None,
             element_setups: RefCell::new(Vec::new()),
             stop_drains: RefCell::new(Vec::new()),
+            session_watches: RefCell::new(Vec::new()),
             session_thread_config: SessionThreadConfig::new(),
             local_devices: Arc::new(Mutex::new(HashMap::new())),
             flow_link_targets: FlowLinkTargets::default(),
@@ -235,6 +239,7 @@ impl BlockBuildContext {
             whip_registry,
             element_setups: RefCell::new(Vec::new()),
             stop_drains: RefCell::new(Vec::new()),
+            session_watches: RefCell::new(Vec::new()),
             session_thread_config,
             local_devices,
             flow_link_targets: FlowLinkTargets::default(),
@@ -541,6 +546,19 @@ impl BlockBuildContext {
     ///   NULL. A pipeline dropped any other way runs none.
     pub fn register_stop_drain(&self, drain: StopDrainFn) {
         self.stop_drains.borrow_mut().push(drain);
+    }
+
+    /// Have block health report block `block_id` as reconnecting while `watch`
+    /// says so. Called by blocks that rebuild a lost WebRTC session.
+    pub(crate) fn register_session_watch(&self, block_id: &str, watch: Arc<SessionWatch>) {
+        self.session_watches
+            .borrow_mut()
+            .push((block_id.to_string(), watch));
+    }
+
+    /// Take all queued session watches.
+    pub(crate) fn take_session_watches(&self) -> Vec<(String, Arc<SessionWatch>)> {
+        self.session_watches.borrow_mut().drain(..).collect()
     }
 
     /// Take all queued stop drains.

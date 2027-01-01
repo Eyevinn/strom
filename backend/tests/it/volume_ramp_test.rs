@@ -122,8 +122,9 @@ async fn mid_ramp_update_continues_smoothly() {
     let mgr = VolumeRampManager::new();
 
     assert!(mgr.apply_volume_ramp(&p.volume, "v", 0.0, 100));
-    // Halfway through the first ramp (volume should be ~0.5)
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Halfway through the first ramp (volume should be ~0.5), which starts
+    // 50 ms late.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(mgr.apply_volume_ramp(&p.volume, "v", 0.7, 100));
     // Wait for the second ramp to settle.
     settle(150).await;
@@ -162,7 +163,7 @@ async fn mute_then_unmute_restores_volume() {
 
     // Unmute — should restore to 0.4.
     assert!(mgr.apply_mute(&p.volume, "v", false, 10));
-    settle(40).await;
+    settle(100).await; // the fade-in starts 50 ms after the unmute
     assert!(!p.mute(), "mute should be false");
     assert!(
         (p.vol() - 0.4).abs() < 0.05,

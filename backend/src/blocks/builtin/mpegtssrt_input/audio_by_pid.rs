@@ -21,9 +21,11 @@
 //! `decodebin` and a second `tee` for the decoded sound, so it is decoded once
 //! however many outputs carry it.
 
+use super::aac_output::AacSource;
 use crate::events::EventBroadcaster;
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use std::sync::Arc;
 use strom_types::{AudioOutputMapping, FlowId, StromEvent};
 use tracing::{debug, error, info, warn};
 
@@ -133,6 +135,11 @@ pub(super) struct PidOrderedAudio {
     /// Empty until the first batch is ranked.
     assignment: Vec<u64>,
     next_id: u64,
+    /// Output k takes the k-th stream the demuxer added, not the k-th by PID,
+    /// and an output with no such stream stays empty.
+    by_arrival: bool,
+    /// The encoded targets are fed AAC-LC 48 kHz (see [`super::aac_output`]).
+    always_aac: bool,
 }
 
 struct Output {
@@ -153,6 +160,8 @@ struct Stream {
     tee: gst::glib::WeakRef<gst::Element>,
     /// With `encoded_audio_outputs`, once an output carries the stream.
     decoder: Option<Decoder>,
+    /// What the encoded targets are fed with `always_aac`.
+    aac: Option<Arc<AacSource>>,
 }
 
 /// The one decoder of a stream, and the `tee` its decoded sound goes to.
@@ -166,6 +175,7 @@ impl Stream {
     fn gives_out_through(&self, element: &gst::Element) -> bool {
         self.tee.upgrade().as_ref() == Some(element)
             || self.decoder.as_ref().and_then(|d| d.tee.upgrade()).as_ref() == Some(element)
+            || self.aac.as_ref().and_then(|a| a.tee().upgrade()).as_ref() == Some(element)
     }
 }
 
@@ -187,7 +197,17 @@ impl PidOrderedAudio {
             open_batch: Vec::new(),
             assignment: Vec::new(),
             next_id: 0,
+            by_arrival: false,
+            always_aac: false,
         }
+    }
+
+    /// Feed the encoded targets AAC-LC 48 kHz, and give out the streams in
+    /// the order the demuxer adds them unless `by_pid`.
+    pub(super) fn with_aac_outputs(mut self, by_pid: bool) -> Self {
+        self.always_aac = true;
+        self.by_arrival = !by_pid;
+        self
     }
 
     /// Give each output, in order, the pad its stream links into as it
@@ -239,6 +259,7 @@ impl PidOrderedAudio {
             pid,
             tee: tee.downgrade(),
             decoder: None,
+            aac: None,
         });
         self.open_batch.push(id);
     }
@@ -296,7 +317,13 @@ impl PidOrderedAudio {
             .collect();
         self.open_batch.clear();
         let batch_pids: Vec<Option<u32>> = batch.iter().map(|(_, pid)| *pid).collect();
-        let assigned = assign_outputs(&batch_pids, self.outputs.len());
+        let assigned = if self.by_arrival {
+            (0..self.outputs.len().min(batch_pids.len()))
+                .map(|k| (k, false))
+                .collect()
+        } else {
+            assign_outputs(&batch_pids, self.outputs.len())
+        };
         if assigned.is_empty() {
             return None;
         }
@@ -322,6 +349,11 @@ impl PidOrderedAudio {
 
         self.add_decoders(demux);
         self.apply();
+
+        // The audio map is what `map_audio_by_pid` reports.
+        if self.by_arrival {
+            return None;
+        }
 
         let pids: Vec<i32> = assigned
             .iter()
@@ -360,6 +392,9 @@ impl PidOrderedAudio {
                 gone.push(tee);
             }
         }
+        if let Some(aac) = &stream.aac {
+            gone.extend(aac.close());
+        }
         if !shutting_down(demux) {
             for element in gone {
                 element.call_async(|element| {
@@ -395,7 +430,27 @@ impl PidOrderedAudio {
                 continue;
             };
             match attach_decoder(&self.instance_id, demux, &tee, stream.id) {
-                Ok(decoder) => stream.decoder = Some(decoder),
+                Ok(decoder) => {
+                    if self.always_aac {
+                        match AacSource::attach(
+                            &self.instance_id,
+                            demux,
+                            &stream.pad,
+                            &tee,
+                            &decoder.tee,
+                            stream.id,
+                        ) {
+                            Ok(aac) => stream.aac = Some(aac),
+                            Err(e) => error!(
+                                "MPEGTSSRT Input {}: No AAC output for audio PID {}: {}",
+                                self.instance_id,
+                                format_pid(stream.pid),
+                                e
+                            ),
+                        }
+                    }
+                    stream.decoder = Some(decoder);
+                }
                 Err(e) => error!(
                     "MPEGTSSRT Input {}: Could not decode audio PID {}: {}",
                     self.instance_id,
@@ -421,7 +476,14 @@ impl PidOrderedAudio {
             let decoded = match &output.encoded {
                 Some(encoded) => {
                     let name = format!("{} (as it arrived)", output.name);
-                    self.feed(&stream.tee, encoded, &name, stream.pid);
+                    let source = if self.always_aac {
+                        stream.aac.as_ref().map(|a| a.tee())
+                    } else {
+                        Some(&stream.tee)
+                    };
+                    if let Some(source) = source {
+                        self.feed(source, encoded, &name, stream.pid);
+                    }
                     stream.decoder.as_ref().map(|d| &d.tee)
                 }
                 None => Some(&stream.tee),
@@ -429,6 +491,10 @@ impl PidOrderedAudio {
             if let Some(tee) = decoded {
                 self.feed(tee, &output.target, &output.name, stream.pid);
             }
+        }
+        // Which streams have a listener may have changed.
+        for aac in self.streams.iter().filter_map(|s| s.aac.as_ref()) {
+            aac.update();
         }
     }
 
@@ -569,7 +635,7 @@ fn attach_decoder(
 }
 
 /// Unlink and release every source pad of `tee`.
-fn release_src_pads(tee: &gst::Element) {
+pub(super) fn release_src_pads(tee: &gst::Element) {
     for src in tee.src_pads() {
         if let Some(peer) = src.peer() {
             let _ = src.unlink(&peer);

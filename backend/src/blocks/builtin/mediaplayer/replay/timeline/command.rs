@@ -246,7 +246,22 @@ impl ReplayTimeline {
     }
 
     /// [`Self::apply_req_at`] with the command's switch, checked and opened.
+    /// An applied command ends the group's "ended" (see [`Self::ended`]); a
+    /// refused one changes nothing.
     fn apply_with(
+        &self,
+        req: Request,
+        now: i64,
+        switch: Option<&Switch>,
+    ) -> Result<Applied, CommandError> {
+        let applied = self.run_command(req, now, switch);
+        if applied.is_ok() {
+            self.ended.store(false, Ordering::Release);
+        }
+        applied
+    }
+
+    fn run_command(
         &self,
         req: Request,
         now: i64,

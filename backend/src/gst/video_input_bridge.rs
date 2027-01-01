@@ -41,6 +41,9 @@
 //!   a format change on a running pad, so frames that later arrive in another
 //!   format are converted to the one it started on.
 //!
+//! A caps query is answered with what the sink takes, plus the DMABuf that
+//! `glupload` can download for it, so that a DMABuf producer can link.
+//!
 //! The probes stay for the life of the pad. They fire per event and per
 //! query, never per buffer. When the adapters already in place suit the new
 //! caps (a resolution change, say), the event passes untouched; when they do
@@ -299,7 +302,12 @@ pub fn install_video_input_bridge(src_pad: &gst::Pad, name_prefix: &str) {
             // What the sink takes, not what the adapters in front of it take:
             // a producer that offers GL memory must still be able to pick it.
             gst::QueryViewMut::Caps(q) => {
-                let answer = target.query_caps(q.filter_owned().as_ref());
+                let filter = q.filter_owned();
+                let answer = input_caps(
+                    target.query_caps(filter.as_ref()),
+                    filter.as_ref(),
+                    video_adapt::factory_available,
+                );
                 q.set_result(&answer);
                 gst::PadProbeReturn::Handled
             }
@@ -320,6 +328,25 @@ pub fn install_video_input_bridge(src_pad: &gst::Pad, name_prefix: &str) {
         adapt(pad, caps, &name_prefix, &mut state);
         gst::PadProbeReturn::Ok
     });
+}
+
+/// What the input answers to a caps query: `sink`, what the sink takes, then
+/// the DMABuf that `glupload` downloads for it, limited to `filter`.
+fn input_caps(
+    sink: gst::Caps,
+    filter: Option<&gst::Caps>,
+    available: impl Fn(&str) -> bool,
+) -> gst::Caps {
+    let mut dmabuf = video_adapt::dmabuf_template();
+    if video_adapt::decide(&dmabuf, Consumer::SystemMemory, available).is_err() {
+        return sink;
+    }
+    if let Some(filter) = filter {
+        dmabuf = filter.intersect_with_mode(&dmabuf, gst::CapsIntersectMode::First);
+    }
+    let mut answer = sink;
+    answer.merge(dmabuf);
+    answer
 }
 
 /// The sink's pad: the original peer of `pad`, whatever is spliced in front of
@@ -421,8 +448,9 @@ fn post_refusal(pad: &gst::Pad, caps: &gst::CapsRef, name_prefix: &str, refusal:
             ),
             [
                 "Arrived: {}. WHEP Output takes raw video in system, GL, CUDA, D3D12 or \
-                 D3D11 memory, a GPU memory its encoders accept, or encoded video. Feed it from a \
-                 source that outputs one of those, or encode with builtin.videoenc first.",
+                 D3D11 memory, DMABuf that glupload takes, a GPU memory its encoders accept, or \
+                 encoded video. Feed it from a source that outputs one of those, or encode with \
+                 builtin.videoenc first.",
                 caps
             ]
         ),
@@ -722,6 +750,73 @@ mod tests {
 
     fn plan_for(c: &str) -> Plan {
         plan(&caps(c), None, not_asked, all).expect("plan")
+    }
+
+    /// A DMABuf producer can link to the input although the sink takes system
+    /// memory only, when `glupload` takes DMABuf (#2036).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dmabuf_producer_can_link_to_the_input() {
+        use std::io::Write;
+        let dmabuf = caps(
+            "video/x-raw(memory:DMABuf), format=DMA_DRM, \
+             drm-format=NV12:0x0100000000000009, width=320, height=240",
+        );
+        if video_adapt::dmabuf_template().is_empty() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIP: no glupload with DMABuf, nothing is checked"
+            );
+            return;
+        }
+        let pipeline = gst::parse::launch("queue name=q ! capsfilter name=sink caps=video/x-raw")
+            .expect("pipeline")
+            .downcast::<gst::Pipeline>()
+            .expect("a pipeline");
+        let queue = pipeline.by_name("q").expect("queue");
+        install_video_input_bridge(&queue.static_pad("src").expect("src"), "test");
+        let answer = queue
+            .static_pad("sink")
+            .expect("sink")
+            .query_caps(Some(&dmabuf));
+        assert!(answer.can_intersect(&dmabuf), "{answer}");
+
+        let no_upload = |f: &str| f != video_adapt::GL_UPLOAD_FACTORY;
+        let answer = input_caps(caps("video/x-raw"), None, no_upload);
+        assert!(!answer.can_intersect(&dmabuf), "{answer}");
+    }
+
+    /// DMABuf the sink does not take is converted to 2D textures on the GPU
+    /// before its download (#2036).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_is_converted_to_2d_before_its_download() {
+        use std::io::Write;
+        let dmabuf = caps(
+            "video/x-raw(memory:DMABuf), format=DMA_DRM, \
+             drm-format=NV12:0x0100000000000009, width=320, height=240",
+        );
+        let (major, minor, _, _) = gst::version();
+        if !Adapter::GlUpload.sink_takes(&dmabuf)
+            || !video_adapt::factory_available(video_adapt::GL_DOWNLOAD_FACTORY)
+            || !video_adapt::gl_rgb_to_yuv_is_correct(major, minor)
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIP: no glupload with DMA_DRM, nothing is checked"
+            );
+            return;
+        }
+        let plan = plan(&dmabuf, None, || false, all).expect("plan");
+        assert_eq!(
+            plan.memory,
+            [
+                Adapter::GlUpload,
+                Adapter::GlTo2dNv12,
+                Adapter::GlDownload,
+                Adapter::SystemMemoryPin
+            ]
+        );
     }
 
     /// 8-bit 4:2:0: NV12 is what the hardware encoders take, I420 what the VP9
@@ -1043,6 +1138,7 @@ mod tests {
     fn a_chain_that_is_already_pinned_gets_no_second_pin() {
         let _ = gst::init();
         if !video_adapt::factory_available("glupload")
+            || !video_adapt::factory_available("glcolorconvert")
             || !video_adapt::factory_available("gldownload")
         {
             return;
@@ -1051,6 +1147,7 @@ mod tests {
             &Plan {
                 memory: vec![
                     Adapter::GlUpload,
+                    Adapter::GlTo2dNv12,
                     Adapter::GlDownload,
                     Adapter::SystemMemoryPin,
                 ],
@@ -1061,7 +1158,13 @@ mod tests {
         .expect("adapters");
         assert_eq!(
             factories(&adapters),
-            ["glupload", "gldownload", "capsfilter"]
+            [
+                "glupload",
+                "glcolorconvert",
+                "capsfilter",
+                "gldownload",
+                "capsfilter"
+            ]
         );
     }
 

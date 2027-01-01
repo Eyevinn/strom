@@ -45,7 +45,8 @@ pub use command::{parse_command, take_client_ref, Command, CommandError, Request
 pub use edge::EdgeTracker;
 pub use queue::{AudioLine, QueueItem};
 pub use stats::{
-    DecodeRecord, IndexView, PlayerConfig, PlayerStats, SourceIdent, StartMode, READY_TICKS,
+    DecodeRecord, IndexView, PictureFigures, PlayerConfig, PlayerStats, SourceIdent, StartMode,
+    READY_TICKS,
 };
 #[cfg(test)]
 pub(crate) use switch::tests as switch_tests;
@@ -351,7 +352,9 @@ impl Anchor {
 enum Hit {
     /// Freeze at the end of a cue; `media_end`: the end of media that no
     /// longer grows, before the cue's.
-    Freeze { media_end: bool },
+    /// `at_out`: play stopped at the out; else reverse play stopped at the
+    /// in.
+    Freeze { media_end: bool, at_out: bool },
     /// `end_action: live` at the end of a cue.
     Live { media_end: bool },
     /// Unbounded forward play reached the live point.
@@ -422,7 +425,10 @@ fn eval(a: &Anchor, rt: i64, b: &Bounds, l: Live) -> Eval {
                     hit = Some(if r.end_action == EndAction::Live {
                         Hit::Live { media_end }
                     } else {
-                        Hit::Freeze { media_end }
+                        Hit::Freeze {
+                            media_end,
+                            at_out: at_end,
+                        }
                     });
                 }
             }
@@ -535,6 +541,8 @@ pub struct Applied {
 /// takes `edge` and `event_seq`.
 pub struct ReplayTimeline {
     anchor: Mutex<Anchor>,
+    /// Playback has ended (see [`Self::ended`]). Set under `anchor`.
+    ended: AtomicBool,
     /// The `client_ref` of the command that drew the anchor's line: the
     /// events the line runs into that are not about the cue (`caught_up`,
     /// `edge_moved`) carry it.
@@ -695,6 +703,7 @@ impl ReplayTimeline {
     fn new() -> Self {
         Self {
             anchor: Mutex::new(START_ANCHOR),
+            ended: AtomicBool::new(false),
             anchor_ref: Mutex::new(None),
             cue_ref: Mutex::new(None),
             origin_tai: AtomicI64::new(UNKNOWN),
@@ -763,6 +772,7 @@ impl ReplayTimeline {
             self.origin_tai.store(UNKNOWN, Ordering::Relaxed);
             *lock(&self.first_extent_at) = None;
             *anchor = START_ANCHOR;
+            self.ended.store(false, Ordering::Release);
             *lock(&self.anchor_ref) = None;
             *lock(&self.cue_ref) = None;
             *lock(&self.last_pushed) = None;
@@ -1394,7 +1404,7 @@ impl ReplayTimeline {
             Hit::CaughtUp | Hit::EdgeMoved => lock(&self.anchor_ref).take(),
         };
         let (to, speed, live, region, cause, kind_live) = match hit {
-            Hit::Freeze { media_end } => (
+            Hit::Freeze { media_end, .. } => (
                 e.tai,
                 0.0,
                 false,
@@ -1457,6 +1467,11 @@ impl ReplayTimeline {
             catch_up: false,
         };
         lock(&self.queue).commanded(region.is_some());
+        // A clip stopped at its out, with none queued (the queue swaps to the
+        // next one before it can freeze): playback has ended.
+        if matches!(hit, Hit::Freeze { at_out: true, .. }) {
+            self.ended.store(true, Ordering::Release);
+        }
         // A queued clip on a source its angle never showed is over: its
         // media leaves the range, and the cursor with it.
         if matches!(hit, Hit::Freeze { .. } | Hit::Live { .. }) && self.drop_unshown_clips() {
@@ -1520,6 +1535,14 @@ impl ReplayTimeline {
     /// The cursor now, and the speed.
     pub fn cursor_now(&self) -> Option<(i64, f64)> {
         self.at_now(|now| self.cursor_tai(now))
+    }
+
+    /// Whether playback has ended: a clip was stopped at its out with none
+    /// queued, and no command has been applied since. A pause, seek or jog,
+    /// also onto the last frame, is not an end. A player frees its decoded
+    /// window then (#1939).
+    pub fn ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
     }
 
     /// The cue the group holds, if any.
