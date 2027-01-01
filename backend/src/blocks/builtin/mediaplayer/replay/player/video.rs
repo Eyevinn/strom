@@ -759,7 +759,7 @@ impl ReplayPlayer {
             fits
         };
         let other_failed = || side.both.failed.load(Ordering::Relaxed);
-        if given_up.load(Ordering::Relaxed) || other_failed() {
+        if other_failed() {
             return Err(None);
         }
         if room() {
