@@ -128,6 +128,20 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** #1993. Worked around in `gst/volume_ramp.rs`.
 
+### An inactive `GstBufferPool` frees nothing while one of its buffers is out
+- **Seen on:** read in the `gstbufferpool.c` source of GStreamer 1.22.0 and 1.28.0. Not
+  measured on `nvh264dec`'s CUDA pool.
+- **Symptom:** `gst_buffer_pool_set_active(pool, FALSE)` with buffers still out returns TRUE
+  and frees none of those already back in the pool. They are freed when the last outstanding
+  buffer returns. A replay player that closes an idle decoder while it stores pictures from
+  that decoder's pool would keep the pool's spare buffers (a guess, not measured).
+- **Repro:** not possible with `gst-launch-1.0`; the Strom test below.
+- **Hint:** `gst_buffer_pool_set_active` calls `do_stop` only when `outstanding` is 0;
+  otherwise `dec_outstanding` does it for the last buffer.
+- **Tests:** `a_freed_pool_buffer_leaves_the_count` in `mediaplayer/replay/decode.rs`.
+- **Upstream:** not searched, not reported. May well be intended.
+- **Found in:** [#2117](https://github.com/Eyevinn/strom/issues/2117).
+
 ## Clocks
 
 ### `GstSystemClock` with `clock-type=tai` reads monotonic time on macOS

@@ -37,9 +37,10 @@ use crate::gst::SessionThreadConfig;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -808,38 +809,108 @@ fn must_copy(b: &gst::BufferRef, caps: Option<&gst::CapsRef>) -> bool {
 }
 
 /// The buffers of one decoder's pool that the frame store got uncopied
-/// (#1939). The pool keeps them after the store lets them go, until the
-/// decoder closes. Addresses only: a reference would itself keep memory alive.
+/// (#1939) and that still exist. The pool keeps them after the store lets
+/// them go, until the decoder closes; one that is freed before then leaves
+/// the count (#2117). Addresses only: a reference would itself keep memory
+/// alive.
 #[derive(Default)]
 struct PoolBuffers {
     /// The pool counted, to see it change.
     pool: Option<gst::glib::WeakRef<gst::BufferPool>>,
-    buffers: HashSet<usize>,
+    /// Goes up when the count starts again, so that a buffer of the count
+    /// before takes nothing off this one.
+    generation: u64,
+    /// The bytes of each buffer, by its address.
+    buffers: HashMap<usize, u64>,
     bytes: u64,
 }
 
 impl PoolBuffers {
-    /// Count `b` once, however often its pool hands it out. A buffer of no
-    /// pool is not counted; one of another pool starts the count again.
-    fn note(&mut self, b: &gst::BufferRef) {
-        let Some(pool) = pool_of(b) else {
+    /// The buffer at `address`, counted in `generation`, has been freed.
+    fn forget(&mut self, generation: u64, address: usize) {
+        if generation != self.generation {
             return;
-        };
-        let known = self.pool.as_ref().and_then(|w| w.upgrade());
-        if known.as_ref() != Some(&pool) {
-            *self = Self {
-                pool: Some(pool.downgrade()),
-                ..Self::default()
-            };
         }
-        if self.buffers.insert(picture_address(b)) {
-            self.bytes += b.size() as u64;
+        if let Some(bytes) = self.buffers.remove(&address) {
+            self.bytes -= bytes;
         }
     }
 }
 
 /// One session's count, shared with its appsink callback.
 type PoolTally = Arc<Mutex<PoolBuffers>>;
+
+/// Count `b` in `tally` once, however often its pool hands it out, until it
+/// is freed. A buffer of no pool is not counted; one of another pool starts
+/// the count again.
+fn count_pool_buffer(tally: &PoolTally, b: &gst::BufferRef) {
+    let Some(pool) = pool_of(b) else {
+        return;
+    };
+    // The pool counted before is dropped after the lock: dropping its last
+    // reference frees its buffers, and each of those takes the lock.
+    let _before = {
+        let mut guard = lock(tally);
+        let counted = &mut *guard;
+        let before = counted.pool.as_ref().and_then(|w| w.upgrade());
+        if before.as_ref() != Some(&pool) {
+            *counted = PoolBuffers {
+                pool: Some(pool.downgrade()),
+                generation: counted.generation + 1,
+                ..PoolBuffers::default()
+            };
+        }
+        if let Entry::Vacant(slot) = counted.buffers.entry(picture_address(b)) {
+            let bytes = b.size() as u64;
+            slot.insert(bytes);
+            counted.bytes += bytes;
+            notify_when_freed(
+                b,
+                FreedNotice {
+                    tally: Arc::downgrade(tally),
+                    generation: counted.generation,
+                },
+            );
+        }
+        before
+    };
+}
+
+/// What a counted buffer carries until it is freed. It keeps nothing alive.
+struct FreedNotice {
+    tally: Weak<Mutex<PoolBuffers>>,
+    generation: u64,
+}
+
+/// Have `b` take itself out of the count when it is freed. Going back to its
+/// pool does not free it.
+fn notify_when_freed(b: &gst::BufferRef, notice: FreedNotice) {
+    let data = Box::into_raw(Box::new(notice));
+    // SAFETY: `b` is a valid GstBuffer we hold a reference to, and a
+    // GstBuffer starts with its GstMiniObject. GStreamer calls `buffer_freed`
+    // once, when it finalizes the buffer, and that frees `data`.
+    unsafe {
+        gst::ffi::gst_mini_object_weak_ref(
+            b.as_ptr().cast_mut().cast::<gst::ffi::GstMiniObject>(),
+            Some(buffer_freed),
+            data.cast(),
+        );
+    }
+}
+
+/// Runs on whatever thread drops the last reference to the buffer. It must
+/// not panic, and no buffer may be dropped while a count's lock is held.
+unsafe extern "C" fn buffer_freed(
+    data: gst::glib::ffi::gpointer,
+    buffer: *mut gst::ffi::GstMiniObject,
+) {
+    // SAFETY: `data` is the box `notify_when_freed` gave up, and this is the
+    // one call for it.
+    let notice = unsafe { Box::from_raw(data.cast::<FreedNotice>()) };
+    if let Some(tally) = notice.tally.upgrade() {
+        lock(&tally).forget(notice.generation, buffer as usize);
+    }
+}
 
 /// The count of the session a decode worker has open. Each session has a
 /// tally of its own: a late sample of a retired one is not counted.
@@ -876,7 +947,11 @@ pub(super) fn pool_and_spare(pools: &[WorkerPool], held: &HashSet<usize>) -> (us
         let tally = Arc::clone(&lock(&pool.0));
         let counted = lock(&tally);
         buffers += counted.buffers.len();
-        spare += counted.buffers.difference(held).count();
+        spare += counted
+            .buffers
+            .keys()
+            .filter(|a| !held.contains(*a))
+            .count();
     }
     (buffers, spare)
 }
@@ -893,7 +968,7 @@ fn keep(
         return b.copy_deep();
     }
     if let Some(tally) = tally {
-        lock(tally).note(&b);
+        count_pool_buffer(tally, &b);
     }
     Ok(b)
 }
@@ -3055,6 +3130,147 @@ pub(super) mod tests {
         for pool in own {
             pool.set_active(false).unwrap();
         }
+    }
+
+    /// Bytes of a buffer of [`stand_in_pool`].
+    const STAND_IN_SIZE: u32 = 4096;
+
+    /// An unbounded pool, as `nvh264dec`'s, over system memory.
+    fn stand_in_pool(caps: &gst::Caps) -> gst::BufferPool {
+        let pool = gst::BufferPool::new();
+        let mut config = pool.config();
+        config.set_params(Some(caps), STAND_IN_SIZE, 0, 0);
+        pool.set_config(config).unwrap();
+        pool.set_active(true).unwrap();
+        pool
+    }
+
+    /// A buffer of `pool` kept as the appsink keeps it. With `pool_frees` the
+    /// pool frees it when it comes back, instead of keeping it.
+    fn kept_from(
+        pool: &gst::BufferPool,
+        caps: &gst::Caps,
+        tally: &PoolTally,
+        pool_frees: bool,
+    ) -> gst::Buffer {
+        let mut b = pool.acquire_buffer(None).unwrap();
+        if pool_frees {
+            b.get_mut().unwrap().set_flags(gst::BufferFlags::TAG_MEMORY);
+        }
+        keep(b, Some(caps.as_ref()), true, Some(tally)).unwrap()
+    }
+
+    /// The count of #2117 holds only buffers that still exist: one back in its
+    /// pool is counted, one that was freed is not.
+    #[test]
+    fn a_freed_pool_buffer_leaves_the_count() {
+        gst::init().unwrap();
+        const N: usize = 7;
+        const FREED: usize = 3;
+        const RETURNED: usize = 2;
+        const SIZE: u64 = STAND_IN_SIZE as u64;
+        // Device caps over system memory: the copy rule reads only the caps.
+        let caps = FrameMemory::Cuda.nv12();
+        let pool = stand_in_pool(&caps);
+        let pools = [WorkerPool::default()];
+        let tally = PoolTally::default();
+        pools[0].open(&tally);
+        let mut stored: Vec<_> = (0..N)
+            .map(|i| kept_from(&pool, &caps, &tally, i < FREED))
+            .collect();
+        let spare = |stored: &[gst::Buffer]| {
+            let held = stored.iter().map(|b| picture_address(b)).collect();
+            pool_and_spare(&pools, &held)
+        };
+        assert_eq!(spare(&stored), (N, 0));
+
+        // Back in the pool: still counted.
+        stored.truncate(N - RETURNED);
+        assert_eq!(spare(&stored), (N, RETURNED));
+        assert_eq!(pools[0].figures(), (N, N as u64 * SIZE));
+
+        // Freed: gone from the count, with its bytes.
+        stored.drain(..FREED);
+        assert_eq!(spare(&stored), (N - FREED, RETURNED));
+        assert_eq!(pools[0].figures(), (N - FREED, (N - FREED) as u64 * SIZE));
+
+        // An inactive pool keeps what has come back to it while one of its
+        // buffers is still out, and frees all of them when the last returns.
+        pool.set_active(false).unwrap();
+        assert_eq!(pools[0].figures(), (N - FREED, (N - FREED) as u64 * SIZE));
+        drop(stored);
+        assert_eq!(pools[0].figures(), (0, 0));
+    }
+
+    /// A buffer of an older count that is freed late takes nothing off the
+    /// newer one.
+    #[test]
+    fn a_buffer_of_an_older_count_leaves_the_newer_one_alone() {
+        gst::init().unwrap();
+        const SIZE: u64 = STAND_IN_SIZE as u64;
+        let caps = FrameMemory::Cuda.nv12();
+        let (own, other) = (stand_in_pool(&caps), stand_in_pool(&caps));
+        let counted = WorkerPool::default();
+
+        // The count starts again for another pool.
+        let tally = PoolTally::default();
+        counted.open(&tally);
+        let old = kept_from(&own, &caps, &tally, true);
+        let new = kept_from(&other, &caps, &tally, true);
+        assert_eq!(counted.figures(), (1, SIZE));
+        drop(old);
+        assert_eq!(counted.figures(), (1, SIZE));
+        drop(new);
+        assert_eq!(counted.figures(), (0, 0));
+
+        // The decoder closes and another opens. Its callback still has the
+        // old count.
+        let old = kept_from(&other, &caps, &tally, true);
+        counted.close();
+        let next = PoolTally::default();
+        counted.open(&next);
+        let new = kept_from(&own, &caps, &next, true);
+        drop(old);
+        assert_eq!(counted.figures(), (1, SIZE));
+        drop(new);
+        assert_eq!(counted.figures(), (0, 0));
+
+        for pool in [own, other] {
+            pool.set_active(false).unwrap();
+        }
+    }
+
+    /// Buffers freed on another thread while the count is read.
+    #[test]
+    fn pool_buffers_are_freed_while_the_count_is_read() {
+        gst::init().unwrap();
+        const N: usize = 500;
+        let caps = FrameMemory::Cuda.nv12();
+        let pool = stand_in_pool(&caps);
+        let pools = [WorkerPool::default()];
+        let tally = PoolTally::default();
+        pools[0].open(&tally);
+        let stored: Vec<_> = (0..N)
+            .map(|_| kept_from(&pool, &caps, &tally, true))
+            .collect();
+        assert_eq!(pools[0].figures().0, N);
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let freer = std::thread::spawn(move || drop(stored));
+            let held = HashSet::new();
+            while !freer.is_finished() {
+                pool_and_spare(&pools, &held);
+            }
+            freer.join().unwrap();
+            done.send(pools[0].figures()).unwrap();
+        });
+        let figures = finished
+            .recv_timeout(Duration::from_secs(30))
+            .expect("freeing buffers while the count is read did not end");
+        assert_eq!(figures, (0, 0));
+
+        pool.set_active(false).unwrap();
     }
 
     #[test]
