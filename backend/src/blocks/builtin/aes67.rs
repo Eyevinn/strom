@@ -1309,7 +1309,7 @@ fn write_temp_file(content: &str) -> Result<String, BlockBuildError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1698,12 +1698,20 @@ mod tests {
     /// The pipeline latency is 4 s and `udpsink` keeps `sync=true`, as in a
     /// flow where another branch raises the latency. This is the guard for
     /// the behaviour: it fails with the queue links removed.
+    ///
+    /// Both outputs are counted over the same range of running time, told by
+    /// each buffer's timestamp, so when the buffers arrive at the taps does
+    /// not move the counts apart (#1436).
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
     fn test_monitor_out_stays_audible_when_main_out_feeds_aes67_output() {
+        use std::io::Write as _;
         let _ = gst::init();
         crate::gst::register_dsp_plugins();
         if !have_elements(QUEUE_TEST_ELEMENTS) {
+            // Panics on CI, where a skip would pass green.
+            crate::blocks::builtin::mediaplayer::replay::skip_for_missing_elements(
+                "the AES67 monitor_out test elements",
+            );
             return;
         }
 
@@ -1749,6 +1757,10 @@ mod tests {
             )
             .expect("link main_out to AES67 Output");
 
+        // The running time both outputs are counted in: past the latency.
+        const FROM: gst::ClockTime = gst::ClockTime::from_seconds(5);
+        const TO: gst::ClockTime = gst::ClockTime::from_seconds(8);
+
         // Counters on main_out and monitor_out. Test-only BUFFER probes on
         // fakesink pads: the monitor one maps each buffer and scans it for a
         // non-silent sample, which is more than the atomics-only rule for
@@ -1756,9 +1768,22 @@ mod tests {
         // with sync=false and nothing else waits on it.
         let main_buffers = Arc::new(AtomicUsize::new(0));
         let monitor_audible = Arc::new(AtomicUsize::new(0));
-        for (tee, audible_only, counter) in [
-            ("mx:main_out_tee", false, main_buffers.clone()),
-            ("mx:monitor_out_tee", true, monitor_audible.clone()),
+        // Set once a tap has seen a buffer at or past the end of the range.
+        let main_done = Arc::new(AtomicBool::new(false));
+        let monitor_done = Arc::new(AtomicBool::new(false));
+        for (tee, audible_only, counter, done) in [
+            (
+                "mx:main_out_tee",
+                false,
+                main_buffers.clone(),
+                main_done.clone(),
+            ),
+            (
+                "mx:monitor_out_tee",
+                true,
+                monitor_audible.clone(),
+                monitor_done.clone(),
+            ),
         ] {
             let filter = gst::ElementFactory::make("capsfilter")
                 .property(
@@ -1782,8 +1807,22 @@ mod tests {
             filter.link(&sink).expect("link tap sink");
             sink.static_pad("sink").expect("sink pad").add_probe(
                 gst::PadProbeType::BUFFER,
-                move |_, info| {
+                move |pad, info| {
                     if let Some(buffer) = info.buffer() {
+                        let segment = pad
+                            .sticky_event::<gst::event::Segment>(0)
+                            .expect("a segment before the first buffer");
+                        let running_time = segment
+                            .segment()
+                            .downcast_ref::<gst::format::Time>()
+                            .expect("a time segment")
+                            .to_running_time(buffer.pts().expect("a PTS"));
+                        if running_time.is_some_and(|t| t >= TO) {
+                            done.store(true, Ordering::Relaxed);
+                        }
+                        if !running_time.is_some_and(|t| (FROM..TO).contains(&t)) {
+                            return gst::PadProbeReturn::Ok;
+                        }
                         let audible = !audible_only
                             || buffer.map_readable().is_ok_and(|map| {
                                 map.as_slice()
@@ -1804,15 +1843,29 @@ mod tests {
         pipeline
             .set_state(gst::State::Playing)
             .expect("pipeline to PLAYING");
-        // Settle past the latency, then measure over a fixed window.
-        std::thread::sleep(Duration::from_secs(5));
-        let main_start = main_buffers.load(Ordering::Relaxed);
-        let monitor_start = monitor_audible.load(Ordering::Relaxed);
-        std::thread::sleep(Duration::from_secs(3));
-        let main = main_buffers.load(Ordering::Relaxed) - main_start;
-        let monitor = monitor_audible.load(Ordering::Relaxed) - monitor_start;
+        // Until both outputs are past the range. Main arrives late by the
+        // latency at least, and much later without the queue.
+        let started = std::time::Instant::now();
+        while !(main_done.load(Ordering::Relaxed) && monitor_done.load(Ordering::Relaxed))
+            && started.elapsed() < Duration::from_secs(30)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let _ = pipeline.set_state(gst::State::Null);
+        let main = main_buffers.load(Ordering::Relaxed);
+        let monitor = monitor_audible.load(Ordering::Relaxed);
+        // Not `eprintln!`: the log of a passing test must show the counts.
+        writeln!(
+            std::io::stderr(),
+            "AES67 monitor_out: {monitor} audible buffers against {main} on main_out \
+             in running time 5 s to 8 s"
+        )
+        .unwrap();
 
+        assert!(
+            main_done.load(Ordering::Relaxed),
+            "main_out did not reach running time 8 s within 30 s"
+        );
         assert!(main >= 20, "main_out produced only {main} buffers in 3 s");
         assert!(
             monitor * 100 >= main * 95,

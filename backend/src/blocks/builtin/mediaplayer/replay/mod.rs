@@ -4159,7 +4159,6 @@ pub(crate) mod tests {
     /// An attempt in which the player fell behind is run again, three at most.
     #[test]
     #[serial_test::serial(replay_real_time)]
-    #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
     fn a_running_player_plays_queued_clips_back_to_back() {
         gst::init().unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -4645,11 +4644,12 @@ pub(crate) mod tests {
     /// unless it plays forward at 1x with the audio switch on, one buffer
     /// per tick without a hole, the tone itself without a click or a dip at
     /// the seams between segments; a source without sound keeps working.
+    /// An attempt in which the player ran late while the tone was judged is
+    /// run again, three at most: a skipped tick is a hole in the sound (#1436).
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
+    #[serial_test::serial(replay_real_time)]
     fn audio_plays_at_1x_and_is_silent_otherwise() {
         gst::init().unwrap();
-        const BASE: i64 = 1_800_000_000_000_000_000;
         let root = tempfile::tempdir().unwrap();
         if write_av_segments(root.path(), "av").is_none() {
             skip_for_missing_elements("the AAC elements");
@@ -4658,185 +4658,216 @@ pub(crate) mod tests {
         // The same picture without sound beside it.
         write_segments_as(root.path(), "mute", "smpte", true);
         for (source, sound) in [("av", true), ("mute", false)] {
-            let flow_id = Uuid::new_v4();
-            let id = format!("audio_test_{}", source);
-            let props = props(&[
-                ("_media_path", st(root.path().to_str().unwrap())),
-                ("_flow_id", st(&flow_id.to_string())),
-                (SOURCE_PROPERTY, st(source)),
-                (GROUP_PROPERTY, st("g")),
-                (AUDIO_PROPERTY, PropertyValue::Bool(true)),
-            ]);
-            let built = build(&id, &props, SessionThreadConfig::new()).unwrap();
-            let pipeline = gst::Pipeline::new();
-            let mut elements = HashMap::new();
-            for (eid, e) in &built.elements {
-                pipeline.add(e).unwrap();
-                elements.insert(eid.clone(), e.clone());
-            }
-            for (a, b) in &built.internal_links {
-                elements[&a.element_id]
-                    .link_pads(
-                        a.pad_name.as_deref(),
-                        &elements[&b.element_id],
-                        b.pad_name.as_deref(),
-                    )
-                    .unwrap();
-            }
-            let vsink = gst_app::AppSink::builder()
-                .caps(&gst::Caps::builder("video/x-raw").build())
-                .sync(false)
-                .max_buffers(2)
-                .drop(true)
-                .build();
-            let asink = gst_app::AppSink::builder().sync(false).build();
-            pipeline
-                .add_many([vsink.upcast_ref::<gst::Element>(), asink.upcast_ref()])
+            rerun_while_behind("audio at 1x", 3, || {
+                audio_at_1x_once(root.path(), source, sound)
+            });
+        }
+    }
+
+    /// One attempt of [`audio_plays_at_1x_and_is_silent_otherwise`] on one
+    /// source, on a pipeline of its own. `Err`, with the tick counts, when
+    /// the source has sound and the player ran late in the 1x play window.
+    fn audio_at_1x_once(root: &std::path::Path, source: &str, sound: bool) -> Result<(), String> {
+        const BASE: i64 = 1_800_000_000_000_000_000;
+        let flow_id = Uuid::new_v4();
+        let id = format!("audio_test_{}", source);
+        let props = props(&[
+            ("_media_path", st(root.to_str().unwrap())),
+            ("_flow_id", st(&flow_id.to_string())),
+            (SOURCE_PROPERTY, st(source)),
+            (GROUP_PROPERTY, st("g")),
+            (AUDIO_PROPERTY, PropertyValue::Bool(true)),
+        ]);
+        let built = build(&id, &props, SessionThreadConfig::new()).unwrap();
+        let pipeline = gst::Pipeline::new();
+        let mut elements = HashMap::new();
+        for (eid, e) in &built.elements {
+            pipeline.add(e).unwrap();
+            elements.insert(eid.clone(), e.clone());
+        }
+        for (a, b) in &built.internal_links {
+            elements[&a.element_id]
+                .link_pads(
+                    a.pad_name.as_deref(),
+                    &elements[&b.element_id],
+                    b.pad_name.as_deref(),
+                )
                 .unwrap();
-            elements[&format!("{}:video_out", id)].link(&vsink).unwrap();
-            elements[&format!("{}:audio_out", id)].link(&asink).unwrap();
-            let bus = pipeline.bus().unwrap();
-            let handler = (built.bus_message_handler.unwrap())(
-                &bus,
-                flow_id,
-                crate::events::EventBroadcaster::default(),
-            );
-            pipeline.set_state(gst::State::Playing).unwrap();
-            let tl = timeline::get(flow_id, "g").unwrap();
-            let cmd = |v: serde_json::Value| {
-                tl.apply(timeline::parse_command(v).unwrap()).unwrap();
-            };
-            // A picture first, so the media is there.
+        }
+        let vsink = gst_app::AppSink::builder()
+            .caps(&gst::Caps::builder("video/x-raw").build())
+            .sync(false)
+            .max_buffers(2)
+            .drop(true)
+            .build();
+        let asink = gst_app::AppSink::builder().sync(false).build();
+        pipeline
+            .add_many([vsink.upcast_ref::<gst::Element>(), asink.upcast_ref()])
+            .unwrap();
+        elements[&format!("{}:video_out", id)].link(&vsink).unwrap();
+        elements[&format!("{}:audio_out", id)].link(&asink).unwrap();
+        let bus = pipeline.bus().unwrap();
+        let handler = (built.bus_message_handler.unwrap())(
+            &bus,
+            flow_id,
+            crate::events::EventBroadcaster::default(),
+        );
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let tl = timeline::get(flow_id, "g").unwrap();
+        let cmd = |v: serde_json::Value| {
+            tl.apply(timeline::parse_command(v).unwrap()).unwrap();
+        };
+        // A picture first, so the media is there.
+        let t0 = std::time::Instant::now();
+        while vsink
+            .try_pull_sample(gst::ClockTime::from_seconds(5))
+            .is_none()
+        {
+            assert!(t0.elapsed().as_secs() < 20, "no picture");
+        }
+        let t = |ms: u64| (BASE + ms as i64 * 1_000_000).to_string();
+        // Paused: silence, but a buffer every tick.
+        // Collect what arrives for `ms`: (pts, duration, samples).
+        let collect = |ms: u64| {
             let t0 = std::time::Instant::now();
-            while vsink
-                .try_pull_sample(gst::ClockTime::from_seconds(5))
-                .is_none()
-            {
-                assert!(t0.elapsed().as_secs() < 20, "no picture");
-            }
-            let t = |ms: u64| (BASE + ms as i64 * 1_000_000).to_string();
-            // Paused: silence, but a buffer every tick.
-            // Collect what arrives for `ms`: (pts, duration, samples).
-            let collect = |ms: u64| {
-                let t0 = std::time::Instant::now();
-                let mut got: Vec<(u64, u64, Vec<f32>)> = Vec::new();
-                while t0.elapsed().as_millis() < ms as u128 {
-                    let _ = vsink.try_pull_sample(gst::ClockTime::from_mseconds(1));
-                    if let Some(s) = asink.try_pull_sample(gst::ClockTime::from_mseconds(20)) {
-                        let b = s.buffer().unwrap();
-                        let m = b.map_readable().unwrap();
-                        let v: Vec<f32> = m
-                            .as_slice()
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|c| f32::from_le_bytes(*c))
-                            .collect();
-                        got.push((
-                            b.pts().unwrap().nseconds(),
-                            b.duration().unwrap().nseconds(),
-                            v,
-                        ));
-                    }
+            let mut got: Vec<(u64, u64, Vec<f32>)> = Vec::new();
+            while t0.elapsed().as_millis() < ms as u128 {
+                let _ = vsink.try_pull_sample(gst::ClockTime::from_mseconds(1));
+                if let Some(s) = asink.try_pull_sample(gst::ClockTime::from_mseconds(20)) {
+                    let b = s.buffer().unwrap();
+                    let m = b.map_readable().unwrap();
+                    let v: Vec<f32> = m
+                        .as_slice()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect();
+                    got.push((
+                        b.pts().unwrap().nseconds(),
+                        b.duration().unwrap().nseconds(),
+                        v,
+                    ));
                 }
-                got
-            };
-            let rms =
-                |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len().max(1) as f32).sqrt();
-            let paused = collect(400);
-            assert!(
-                !paused.is_empty(),
-                "{}: no audio buffers while paused",
-                source
-            );
-            assert!(paused.iter().all(|(_, _, v)| v.iter().all(|x| *x == 0.0)));
+            }
+            got
+        };
+        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len().max(1) as f32).sqrt();
+        let paused = collect(400);
+        assert!(
+            !paused.is_empty(),
+            "{}: no audio buffers while paused",
+            source
+        );
+        assert!(paused.iter().all(|(_, _, v)| v.iter().all(|x| *x == 0.0)));
 
-            // 1x from 0.2 s: crosses the seams at 1 s and 2 s.
-            cmd(serde_json::json!({"cmd": "seek", "to": {"t": t(200)}, "speed": 1.0}));
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            let _ = collect(1);
-            let playing = collect(2200);
-            let all: Vec<f32> = playing
+        // (late ticks, misses) of the player so far.
+        let behind = || -> (u64, u64) {
+            tl.diagnostics()
+                .angles
                 .iter()
-                .flat_map(|(_, _, v)| v.iter().copied())
-                .collect();
-            if sound {
-                // Contiguous: every buffer starts where the one before ended.
-                for w in playing.windows(2) {
-                    let end = w[0].0 as i64 + w[0].1 as i64;
-                    assert!(
-                        (w[1].0 as i64 - end).abs() <= 1,
-                        "hole or overlap: {:?}",
-                        (w[0].0, w[0].1, w[1].0)
-                    );
-                }
-                // Tone, a sine at 0.5: find the longest audible run.
-                let left: Vec<f32> = all.iter().step_by(2).copied().collect();
-                let loud = left
-                    .iter()
-                    .position(|x| x.abs() > 0.05)
-                    .expect("no sound at 1x");
-                let run = &left[loud..];
-                assert!(run.len() > 48_000, "sound too short: {}", run.len());
-                let body = &run[480..run.len() - 480];
-                // Window RMS of a 0.5 sine is 0.35: no dip at the seams.
-                for (i, win) in body.chunks(480).filter(|w| w.len() == 480).enumerate() {
-                    let r = rms(win);
-                    assert!(
-                        (0.28..0.42).contains(&r),
-                        "level {} at window {} (a dip or click at a seam?)",
-                        r,
-                        i
-                    );
-                }
-                // A sine moves by at most 2*pi*440/48000*0.5 = 0.029 a sample.
-                let max_step = body
-                    .windows(2)
-                    .map(|w| (w[1] - w[0]).abs())
-                    .fold(0.0f32, f32::max);
-                assert!(max_step < 0.06, "click: a step of {}", max_step);
-            } else {
-                // No audio in the segments: silence, and the video went on.
-                assert!(!playing.is_empty());
-                assert!(
-                    all.iter().all(|x| *x == 0.0),
-                    "{}: sound from a source without",
-                    source
-                );
-            }
-
-            // Half speed: silence once the fade is over.
-            cmd(serde_json::json!({"cmd": "speed", "speed": 0.5}));
-            let _ = collect(100);
-            let slow = collect(500);
-            assert!(!slow.is_empty());
-            assert!(
-                slow.iter().all(|(_, _, v)| rms(v) == 0.0),
-                "{}: sound at 0.5x",
-                source
-            );
-
-            // Back to 1x, then the switch off: silence again at 1x.
-            cmd(serde_json::json!({"cmd": "play", "speed": 1.0}));
-            if sound {
-                let again = collect(600);
-                assert!(
-                    again.iter().any(|(_, _, v)| rms(v) > 0.1),
-                    "no sound back at 1x"
-                );
-            }
-            cmd(serde_json::json!({"cmd": "audio", "on": false}));
-            assert!(!tl.state().audio);
-            let _ = collect(100);
-            let off = collect(400);
-            assert!(
-                off.iter().all(|(_, _, v)| rms(v) == 0.0),
-                "sound with the switch off"
-            );
-            // The video was running throughout.
-            assert!(tl.state().motion.is_some());
+                .fold((0, 0), |(l, m), a| (l + a.late_ticks, m + a.misses))
+        };
+        // Counted from before the seek: a buffer judged below may be from
+        // any tick since.
+        let (late_before, misses_before) = behind();
+        // 1x from 0.2 s: crosses the seams at 1 s and 2 s.
+        cmd(serde_json::json!({"cmd": "seek", "to": {"t": t(200)}, "speed": 1.0}));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let _ = collect(1);
+        let playing = collect(2200);
+        let (late_after, misses_after) = behind();
+        let late_ticks = late_after - late_before;
+        if sound && late_ticks > 0 {
             pipeline.set_state(gst::State::Null).unwrap();
             bus.disconnect(handler);
+            // Misses do not ask for another attempt: they are reported.
+            return Err(format!(
+                "in the play window: late_ticks={late_ticks}, misses={}",
+                misses_after - misses_before
+            ));
         }
+        let all: Vec<f32> = playing
+            .iter()
+            .flat_map(|(_, _, v)| v.iter().copied())
+            .collect();
+        if sound {
+            // Contiguous: every buffer starts where the one before ended.
+            for w in playing.windows(2) {
+                let end = w[0].0 as i64 + w[0].1 as i64;
+                assert!(
+                    (w[1].0 as i64 - end).abs() <= 1,
+                    "hole or overlap: {:?}",
+                    (w[0].0, w[0].1, w[1].0)
+                );
+            }
+            // Tone, a sine at 0.5: find the longest audible run.
+            let left: Vec<f32> = all.iter().step_by(2).copied().collect();
+            let loud = left
+                .iter()
+                .position(|x| x.abs() > 0.05)
+                .expect("no sound at 1x");
+            let run = &left[loud..];
+            assert!(run.len() > 48_000, "sound too short: {}", run.len());
+            let body = &run[480..run.len() - 480];
+            // Window RMS of a 0.5 sine is 0.35: no dip at the seams.
+            for (i, win) in body.chunks(480).filter(|w| w.len() == 480).enumerate() {
+                let r = rms(win);
+                assert!(
+                    (0.28..0.42).contains(&r),
+                    "level {} at window {} (a dip or click at a seam?)",
+                    r,
+                    i
+                );
+            }
+            // A sine moves by at most 2*pi*440/48000*0.5 = 0.029 a sample.
+            let max_step = body
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_step < 0.06, "click: a step of {}", max_step);
+        } else {
+            // No audio in the segments: silence, and the video went on.
+            assert!(!playing.is_empty());
+            assert!(
+                all.iter().all(|x| *x == 0.0),
+                "{}: sound from a source without",
+                source
+            );
+        }
+
+        // Half speed: silence once the fade is over.
+        cmd(serde_json::json!({"cmd": "speed", "speed": 0.5}));
+        let _ = collect(100);
+        let slow = collect(500);
+        assert!(!slow.is_empty());
+        assert!(
+            slow.iter().all(|(_, _, v)| rms(v) == 0.0),
+            "{}: sound at 0.5x",
+            source
+        );
+
+        // Back to 1x, then the switch off: silence again at 1x.
+        cmd(serde_json::json!({"cmd": "play", "speed": 1.0}));
+        if sound {
+            let again = collect(600);
+            assert!(
+                again.iter().any(|(_, _, v)| rms(v) > 0.1),
+                "no sound back at 1x"
+            );
+        }
+        cmd(serde_json::json!({"cmd": "audio", "on": false}));
+        assert!(!tl.state().audio);
+        let _ = collect(100);
+        let off = collect(400);
+        assert!(
+            off.iter().all(|(_, _, v)| rms(v) == 0.0),
+            "sound with the switch off"
+        );
+        // The video was running throughout.
+        assert!(tl.state().motion.is_some());
+        pipeline.set_state(gst::State::Null).unwrap();
+        bus.disconnect(handler);
+        Ok(())
     }
 }
