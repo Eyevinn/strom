@@ -1109,8 +1109,7 @@ fn a_contained_recording_failure_is_reported_in_block_health() {
                             ..
                         }) => {
                             assert_ne!(
-                                block_id,
-                                "rec_health_good",
+                                block_id, "rec_health_good",
                                 "the healthy recorder changed health: {status:?} {detail:?}"
                             );
                             if block_id == "rec_health_bad" {

@@ -211,12 +211,10 @@ pub(crate) fn latch_input(element: &gst::Element) -> bool {
 /// `false` for the mixers' guards, latched or not: what they contain is
 /// reported as a `PipelineWarning` and does not fail the block.
 pub(crate) fn is_failed_recording_input(element: &gst::Element) -> bool {
-    element
-        .downcast_ref::<BranchGuard>()
-        .is_some_and(|guard| {
-            let imp = guard.imp();
-            imp.pass_flushing_on_stop.load(Ordering::Relaxed) && imp.is_latched()
-        })
+    element.downcast_ref::<BranchGuard>().is_some_and(|guard| {
+        let imp = guard.imp();
+        imp.pass_flushing_on_stop.load(Ordering::Relaxed) && imp.is_latched()
+    })
 }
 
 /// Whether `element`, a guard, has latched. For tests only.

@@ -346,9 +346,8 @@ fn scan_block_faults(
         let Some(faults) = by_block.get_mut(owning_block(element_id)) else {
             continue;
         };
-        let text = format!(
-            "recording input {element_id} failed - it stays off until the flow restarts"
-        );
+        let text =
+            format!("recording input {element_id} failed - it stays off until the flow restarts");
         faults.recording = Some(match faults.recording.take() {
             Some(found) => format!("{found}; {text}"),
             None => text,
