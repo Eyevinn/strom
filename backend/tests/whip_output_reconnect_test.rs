@@ -1047,7 +1047,8 @@ async fn whip_output_flow_reports_no_pipeline_error_while_reconnecting() {
     let server = Server::start(None);
     let port = server.port;
     let mut flow = PublisherFlow::start(&server, "whipsink");
-    flow.reported.assert_no_error("while the server was healthy");
+    flow.reported
+        .assert_no_error("while the server was healthy");
     assert!(
         !flow.reported.saw_reconnecting(),
         "reconnecting with a healthy server: {:?}",
