@@ -1016,7 +1016,7 @@ fn record_ac3(pass: &Pass, by_pid: bool) {
     let original = original_segments.lock().unwrap().clone();
     let encoded = encoded_segments.lock().unwrap().clone();
     runtime.shutdown_background();
-    pass.at("pass-through check");
+    pass.at("reading the segments back");
     let original = read_back("audio_enc_out", &original);
     let encoded = read_back("audio_out encoded again", &encoded);
 

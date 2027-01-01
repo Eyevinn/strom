@@ -959,7 +959,7 @@ fn an_unconnected_output_does_not_stop_the_flow() {
                     pass.at("waiting for flow");
                     send(&pipeline, &caller, 2);
                     assert_all_flow(&pipeline, &trace, &caller, &outputs, &String::new);
-                    pass.at("pass-through check");
+                    pass.at("checking PLAYING");
                     assert_playing(&pipeline);
                 });
                 pass.done();
@@ -990,7 +990,7 @@ fn outputs_that_share_a_stream_share_its_decoder() {
             pass.at("waiting for flow");
             send(&pipeline, &caller, 2);
             assert_all_flow(&pipeline, &trace, &caller, &outputs, &String::new);
-            pass.at("pass-through check");
+            pass.at("checking PLAYING");
             assert_playing(&pipeline);
             // Two streams on 0x42 and 0x43: outputs 2 and 3 carry the first.
             let pids = [0x42, 0x42, 0x43, 0x43, 0x42, 0x42, 0x42, 0x42];
@@ -1032,7 +1032,7 @@ fn outputs_the_feed_has_no_stream_for_do_not_hold_the_flow() {
             send(&pipeline, &caller, 2);
             // Two streams, so the first two tracks are fed.
             assert_all_flow(&pipeline, &trace, &caller, &outputs[..4], &String::new);
-            pass.at("pass-through check");
+            pass.at("checking PLAYING");
             assert_playing(&pipeline);
             for output in &outputs[4..] {
                 assert_eq!(output.buffers(), 0, "{}", output.name);
@@ -1057,7 +1057,7 @@ fn an_absent_caller_does_not_hold_the_flow() {
                 let (pipeline, _outputs, _trace) =
                     playing_input(&pass, port, true, 2, by_pid, &all_outputs(2));
                 running.0.push(pipeline.clone());
-                pass.at("pass-through check");
+                pass.at("checking PLAYING");
                 assert_playing(&pipeline);
                 assert_no_error(&pipeline, "waiting");
             });
