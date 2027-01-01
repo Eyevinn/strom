@@ -44,19 +44,42 @@ fn client_ref(clip: &QueueItem) -> String {
         .map_or_else(String::new, |c| format!(" (client_ref {c:?})"))
 }
 
+/// What is queued where the transition has `clip`, on a tick that plays
+/// `playing`.
+pub(super) fn queued_instead(queued: Option<&QueueItem>, clip: &QueueItem, playing: u64) -> String {
+    let what = match queued {
+        None => "no clip queued".to_string(),
+        Some(q) if q.seq != clip.seq => format!("another clip queued, seq {}", q.seq),
+        Some(q) => {
+            let changed: Vec<&str> = video_changes(clip, q)
+                .iter()
+                .filter(|(_, changed)| *changed)
+                .map(|(field, _)| *field)
+                .collect();
+            format!("the same clip with a changed {}", changed.join(" and "))
+        }
+    };
+    format!("{what}; playing seq {playing}")
+}
+
 /// Say that `join` ended before its window did, if it did.
 pub(super) fn log_end(block_id: &str, stats: &PlayerStats, join: &Join, end: End) {
     let window = &join.window;
     if end == End::Over || join.frame + 1 >= window.end {
         return;
     }
+    let detail = join
+        .queued_instead
+        .as_ref()
+        .map_or_else(String::new, |d| format!(" ({d})"));
     let line = format!(
-        "Replay {}: transition into queued clip {}{} ended early, {}: drawn on {} of {} \
+        "Replay {}: transition into queued clip {}{} ended early, {}{}: drawn on {} of {} \
          planned ticks, ended at frame {}",
         block_id,
         join.next.seq,
         client_ref(&join.next),
         end.reason(),
+        detail,
         join.drawn,
         window.end - window.start,
         join.frame

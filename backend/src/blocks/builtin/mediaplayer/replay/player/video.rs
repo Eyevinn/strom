@@ -96,19 +96,30 @@ const ROOM_POLL: Duration = Duration::from_millis(5);
 /// budget.
 #[derive(Default)]
 pub(super) struct BudgetWait {
-    /// The waits that are over, and when the one under way began.
-    state: Mutex<(Duration, Option<Instant>)>,
+    /// The waits that are over, when the one under way began, and how many
+    /// sides of the read are in it.
+    state: Mutex<(Duration, Option<Instant>, u32)>,
 }
 
 impl BudgetWait {
-    pub(super) fn begin(&self) {
-        lock(&self.state).1 = Some(Instant::now());
+    /// Start waiting; `first` runs when no side was waiting already, before
+    /// the wait shows in [`Self::total`].
+    pub(super) fn begin(&self, first: impl FnOnce()) {
+        let mut state = lock(&self.state);
+        if state.2 == 0 {
+            first();
+            state.1 = Some(Instant::now());
+        }
+        state.2 += 1;
     }
 
     fn end(&self) {
         let mut state = lock(&self.state);
-        if let Some(since) = state.1.take() {
-            state.0 += since.elapsed();
+        state.2 = state.2.saturating_sub(1);
+        if state.2 == 0 {
+            if let Some(since) = state.1.take() {
+                state.0 += since.elapsed();
+            }
         }
     }
 
@@ -121,6 +132,53 @@ impl BudgetWait {
     pub(super) fn total(&self) -> Duration {
         let state = lock(&self.state);
         state.0 + state.1.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+}
+
+/// Where [`ReplayPlayer::read_pictures`] has got to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reading {
+    /// The index is read.
+    Listed,
+    /// Fetching a segment.
+    Fetch,
+    /// Decoding it.
+    Decode,
+    /// Done with it.
+    Between,
+}
+
+/// What the two sides of one transition's read share while they run at once
+/// (#2107).
+#[derive(Default)]
+pub(super) struct BothSides {
+    /// What each side, outgoing then incoming, last got room for and does not
+    /// yet count in `transition_bytes`.
+    claims: Mutex<[u64; 2]>,
+    /// A side ended without its pictures: the other has nothing left to do.
+    failed: AtomicBool,
+}
+
+impl BothSides {
+    /// Side `side` (0 or 1), whose claim ends when this is dropped: after its
+    /// pictures are counted in `transition_bytes`.
+    pub(super) fn side(&self, side: usize) -> ReadSide<'_> {
+        ReadSide { both: self, side }
+    }
+
+    pub(super) fn fail(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(super) struct ReadSide<'a> {
+    both: &'a BothSides,
+    side: usize,
+}
+
+impl Drop for ReadSide<'_> {
+    fn drop(&mut self) {
+        lock(&self.both.claims)[self.side] = 0;
     }
 }
 
@@ -442,7 +500,7 @@ impl ReplayPlayer {
                 out_at + reach(out_step),
                 &out_times,
                 (on, od),
-                &|| {},
+                &|_| {},
                 // An export holds both sides until the join is over: waiting
                 // for room there could wait for itself.
                 &|_| Ok(()),
@@ -463,7 +521,7 @@ impl ReplayPlayer {
                 in_at + reach(in_step),
                 &in_times,
                 (on, od),
-                &|| {},
+                &|_| {},
                 // An export holds both sides until the join is over: waiting
                 // for room there could wait for itself.
                 &|_| Ok(()),
@@ -557,7 +615,8 @@ impl ReplayPlayer {
 
     /// Decode the pictures of the segments of `source` in `[lo, hi)` (source
     /// time) and keep those shown at `times`. A segment that does not decode
-    /// counts as not recorded. `listed` is called once the index is read.
+    /// counts as not recorded. `at` is told where the read has got to: the
+    /// index read, and each segment's fetch and decode.
     /// `room` is asked before each segment is decoded, with the bytes the
     /// read will hold once it is; its error ends the read.
     #[allow(clippy::too_many_arguments)]
@@ -568,13 +627,13 @@ impl ReplayPlayer {
         hi: i64,
         times: &[i64],
         rate: (u32, u32),
-        listed: &dyn Fn(),
+        at: &dyn Fn(Reading),
         room: &dyn Fn(u64) -> Result<(), Option<String>>,
     ) -> Result<Pictures, Option<String>> {
         let info = source.request(source.index.info())?;
         // Listed from well before `lo`, for the segment that holds it.
         let segs = source.request(source.index.list(lo - PREROLL_LIST_NS, hi))?;
-        listed();
+        at(Reading::Listed);
         let container = info.container.as_deref();
         // Before the decoder, so that it is counted until that is gone.
         let _open = OpenDecoder::new(&self.holding.read_decoders);
@@ -609,9 +668,13 @@ impl ReplayPlayer {
                 .count()
                 .max(1) as u64;
             room(kept.saturating_add(each.max(1).saturating_mul(shown)))?;
+            at(Reading::Fetch);
             let bytes = Arc::new(source.request(source.index.fetch(seg))?);
             let timeout = decode_timeout(seg.duration_ns());
-            let decoded = match decoder.decode(bytes, container, timeout) {
+            at(Reading::Decode);
+            let decoded = decoder.decode(bytes, container, timeout);
+            at(Reading::Between);
+            let decoded = match decoded {
                 Ok(d) => d,
                 Err(e) => {
                     warn!(
@@ -669,25 +732,45 @@ impl ReplayPlayer {
             .map_or(0, |i| i.size() as u64)
     }
 
-    /// Wait until `bytes` more fit in the decoded budget beside what
-    /// transitions and an old lane hold. `Err(None)` when the request is
-    /// given up, or the player stops, first.
+    /// Wait until `bytes` fit in the decoded budget beside what transitions
+    /// and an old lane hold, and what the other side of this read has asked
+    /// for. `Err(None)` when the request is given up or the other side fails,
+    /// also with room to spare, so that a read nobody waits for fetches and
+    /// decodes no further segment; or when the player stops during a wait.
     pub(super) fn wait_for_room(
         &self,
+        side: &ReadSide,
         bytes: u64,
         given_up: &AtomicBool,
         waited: &BudgetWait,
     ) -> Result<(), Option<String>> {
+        // Checked and claimed under one lock, so that the two sides cannot
+        // both take the same room.
         let room = || {
+            let mut claims = lock(&side.both.claims);
             let held = self.transition_bytes.load(Ordering::Relaxed);
-            held.saturating_add(bytes) <= self.decoded_budget
+            let fits = held
+                .saturating_add(claims[1 - side.side])
+                .saturating_add(bytes)
+                <= self.decoded_budget;
+            if fits {
+                claims[side.side] = bytes;
+            }
+            fits
         };
+        let other_failed = || side.both.failed.load(Ordering::Relaxed);
+        if given_up.load(Ordering::Relaxed) || other_failed() {
+            return Err(None);
+        }
         if room() {
             return Ok(());
         }
-        self.holding.budget_waits.fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
-        super::slow_release::note_wait(&self.block_id);
+        // One wait of the read, also when both its sides wait.
+        waited.begin(|| {
+            self.holding.budget_waits.fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            super::slow_release::note_wait(&self.block_id);
+        });
         info!(
             "Replay {}: a transition's read waits for room in the decoded budget: \
              {} bytes more, {} of {} held",
@@ -696,9 +779,8 @@ impl ReplayPlayer {
             self.transition_bytes.load(Ordering::Relaxed),
             self.decoded_budget
         );
-        waited.begin();
         let answer = loop {
-            if given_up.load(Ordering::Relaxed) || !self.alive() {
+            if given_up.load(Ordering::Relaxed) || !self.alive() || other_failed() {
                 break Err(None);
             }
             if room() {
@@ -825,7 +907,7 @@ pub(crate) mod tests {
                 at + 11 * step,
                 &times,
                 (25, 1),
-                &|| {},
+                &|_| {},
                 &|_| Ok(()),
             )
             .unwrap();
@@ -916,6 +998,8 @@ pub(crate) mod tests {
         );
         let given_up = AtomicBool::new(false);
         let waited = BudgetWait::default();
+        let both = BothSides::default();
+        let claim = both.side(0);
         std::thread::scope(|scope| {
             let read = scope.spawn(|| {
                 player.read_pictures(
@@ -924,8 +1008,8 @@ pub(crate) mod tests {
                     at + 11 * step,
                     &times,
                     (25, 1),
-                    &|| {},
-                    &|bytes| player.wait_for_room(bytes, &given_up, &waited),
+                    &|_| {},
+                    &|bytes| player.wait_for_room(&claim, bytes, &given_up, &waited),
                 )
             });
             let started = Instant::now();
@@ -953,5 +1037,184 @@ pub(crate) mod tests {
             assert!(player.transition_bytes.load(Ordering::Relaxed) <= budget);
         });
         assert_eq!(player.holding.budget_waits.load(Ordering::Relaxed), 1);
+    }
+
+    /// Two sides of one read decode at once, with room for one of them: one
+    /// waits, and what is held never passes the budget (#2107).
+    #[test]
+    fn two_sides_read_at_once_do_not_pass_the_budget_together() {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_fast_source(root.path(), 2);
+        let index = source::open(
+            &SourceSpec::Local(root.path().join("fast")),
+            AuthMethod::None,
+            root.path(),
+        )
+        .unwrap();
+        let appsrc = gst::ElementFactory::make("appsrc")
+            .build()
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let player = ReplayPlayer::new(
+            "sides",
+            Arc::clone(&index),
+            get_or_create(uuid::Uuid::new_v4(), "g"),
+            &appsrc,
+            2,
+            4,
+            Output::default(),
+            PipelineThreads::Outside,
+        );
+        let open: Arc<OpenSource> = Arc::new(move |uri: &str| -> Result<OpenedSource, String> {
+            Ok(OpenedSource {
+                index: Arc::clone(&index),
+                uri: uri.to_string(),
+                ident: Default::default(),
+                media: Default::default(),
+            })
+        });
+        // Five pictures in the first segment and six in the second.
+        let step = S / 25;
+        let at = BASE + 800_000_000;
+        let times: Vec<i64> = (0..11).map(|n| at + n * step).collect();
+        let read = |room: &dyn Fn(u64) -> Result<(), Option<String>>| {
+            let edge = player.edge_source(open.as_ref(), "fast").unwrap();
+            player.read_pictures(
+                &edge,
+                at - 11 * step,
+                at + 11 * step,
+                &times,
+                (25, 1),
+                &|_| {},
+                room,
+            )
+        };
+        let one = read(&|_| Ok(())).unwrap();
+        let side_bytes = player.transition_bytes.load(Ordering::Relaxed);
+        assert!(side_bytes > 0);
+        drop(one);
+
+        let budget = player.decoded_budget;
+        // Room for one side and half of another.
+        let held = crate::blocks::builtin::mediaplayer::replay::player::release::Counted::new(
+            &player.transition_bytes,
+            budget - side_bytes - side_bytes / 2,
+        );
+        let both = BothSides::default();
+        let given_up = AtomicBool::new(false);
+        let waited = BudgetWait::default();
+        let at_second = std::sync::atomic::AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for side in 0..2 {
+                let tx = tx.clone();
+                let (read, player, both, given_up, waited, at_second) =
+                    (&read, &player, &both, &given_up, &waited, &at_second);
+                scope.spawn(move || {
+                    let claim = both.side(side);
+                    let asks = std::cell::Cell::new(0);
+                    let answer = read(&|bytes| {
+                        asks.set(asks.get() + 1);
+                        // Both ask for their second segment before either
+                        // has decoded it.
+                        if asks.get() == 2 {
+                            at_second.fetch_add(1, Ordering::SeqCst);
+                            let started = Instant::now();
+                            while at_second.load(Ordering::SeqCst) < 2
+                                && started.elapsed() < Duration::from_secs(10)
+                            {
+                                std::thread::yield_now();
+                            }
+                        }
+                        player.wait_for_room(&claim, bytes, given_up, waited)
+                    });
+                    drop(claim);
+                    let _ = tx.send(answer);
+                });
+            }
+            let first = rx.recv_timeout(Duration::from_secs(30));
+            // Long enough for the other side to finish, had it not waited.
+            std::thread::sleep(Duration::from_millis(500));
+            let during = player.transition_bytes.load(Ordering::Relaxed);
+            let waiting = !waited.total().is_zero();
+            let early = rx.try_recv().is_ok();
+            let first = first.map(|answer| answer.map(drop));
+            let second = rx.recv_timeout(Duration::from_secs(10));
+            // So that the scope can join whatever is still waiting.
+            given_up.store(true, Ordering::Relaxed);
+            assert!(during <= budget, "{during} held of {budget}");
+            assert!(waiting && !early, "the other side did not wait");
+            assert!(matches!(first, Ok(Ok(()))), "the first side failed");
+            assert!(matches!(second, Ok(Ok(_))), "the second side did not end");
+            assert!(player.transition_bytes.load(Ordering::Relaxed) <= budget);
+        });
+        assert_eq!(player.holding.budget_waits.load(Ordering::Relaxed), 1);
+        drop(held);
+    }
+
+    /// A read given up while it decodes a segment fetches none after it, also
+    /// with room for them all (#2107).
+    #[test]
+    fn a_read_given_up_fetches_no_further_segment() {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_fast_source(root.path(), 2);
+        let index = source::open(
+            &SourceSpec::Local(root.path().join("fast")),
+            AuthMethod::None,
+            root.path(),
+        )
+        .unwrap();
+        let appsrc = gst::ElementFactory::make("appsrc")
+            .build()
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let player = ReplayPlayer::new(
+            "abandoned",
+            Arc::clone(&index),
+            get_or_create(uuid::Uuid::new_v4(), "g"),
+            &appsrc,
+            2,
+            4,
+            Output::default(),
+            PipelineThreads::Outside,
+        );
+        let open: Arc<OpenSource> = Arc::new(move |uri: &str| -> Result<OpenedSource, String> {
+            Ok(OpenedSource {
+                index: Arc::clone(&index),
+                uri: uri.to_string(),
+                ident: Default::default(),
+                media: Default::default(),
+            })
+        });
+        let edge = player.edge_source(open.as_ref(), "fast").unwrap();
+        // Pictures from both segments.
+        let step = S / 25;
+        let at = BASE + 800_000_000;
+        let times: Vec<i64> = (0..11).map(|n| at + n * step).collect();
+        let given_up = AtomicBool::new(false);
+        let waited = BudgetWait::default();
+        let both = BothSides::default();
+        let claim = both.side(0);
+        let fetches = std::cell::Cell::new(0);
+        let answer = player.read_pictures(
+            &edge,
+            at - 11 * step,
+            at + 11 * step,
+            &times,
+            (25, 1),
+            &|reading| match reading {
+                Reading::Fetch => fetches.set(fetches.get() + 1),
+                Reading::Decode => given_up.store(true, Ordering::Relaxed),
+                _ => {}
+            },
+            &|bytes| player.wait_for_room(&claim, bytes, &given_up, &waited),
+        );
+        assert_eq!(fetches.get(), 1, "segments fetched");
+        assert!(matches!(answer, Err(None)), "the read went on");
+        assert_eq!(player.transition_bytes.load(Ordering::Relaxed), 0);
     }
 }
