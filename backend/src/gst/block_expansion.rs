@@ -1,6 +1,7 @@
 //! Block expansion logic - converts block instances to GStreamer elements using BlockBuilder trait.
 
 use crate::blocks::builtin;
+use crate::blocks::builtin::webrtc_reconnect::SessionWatch;
 use crate::blocks::{
     BlockBuildContext, BusMessageConnectFn, DynamicWebrtcbinStore, ElementSetupFn, StopDrainFn,
     WhepEndpointInfo, WhipEndpointInfo,
@@ -37,6 +38,8 @@ pub struct ExpandedPipeline {
     pub whip_endpoints: Vec<WhipEndpointInfo>,
     /// WHIP endpoint configs for session manager registration
     pub whip_endpoint_configs: Vec<(String, WhipEndpointConfig)>,
+    /// `(block_id, watch)` of the blocks that reconnect a WebRTC session.
+    pub(crate) session_watches: Vec<(String, std::sync::Arc<SessionWatch>)>,
 }
 
 /// Expand block instances into GStreamer elements using BlockBuilder trait.
@@ -199,6 +202,7 @@ pub async fn expand_blocks(
     }
 
     let stop_drains = ctx.take_stop_drains();
+    let session_watches = ctx.take_session_watches();
 
     // Collect WHEP endpoints from context
     let whep_endpoints = ctx.take_whep_endpoints();
@@ -252,6 +256,7 @@ pub async fn expand_blocks(
         whep_endpoints,
         whip_endpoints,
         whip_endpoint_configs,
+        session_watches,
     })
 }
 
