@@ -37,10 +37,9 @@ use crate::gst::SessionThreadConfig;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -809,108 +808,38 @@ fn must_copy(b: &gst::BufferRef, caps: Option<&gst::CapsRef>) -> bool {
 }
 
 /// The buffers of one decoder's pool that the frame store got uncopied
-/// (#1939) and that still exist. The pool keeps them after the store lets
-/// them go, until the decoder closes; one that is freed before then leaves
-/// the count (#2117). Addresses only: a reference would itself keep memory
-/// alive.
+/// (#1939). The pool keeps them after the store lets them go, until the
+/// decoder closes. Addresses only: a reference would itself keep memory alive.
 #[derive(Default)]
 struct PoolBuffers {
     /// The pool counted, to see it change.
     pool: Option<gst::glib::WeakRef<gst::BufferPool>>,
-    /// Goes up when the count starts again, so that a buffer of the count
-    /// before takes nothing off this one.
-    generation: u64,
-    /// The bytes of each buffer, by its address.
-    buffers: HashMap<usize, u64>,
+    buffers: HashSet<usize>,
     bytes: u64,
 }
 
 impl PoolBuffers {
-    /// The buffer at `address`, counted in `generation`, has been freed.
-    fn forget(&mut self, generation: u64, address: usize) {
-        if generation != self.generation {
+    /// Count `b` once, however often its pool hands it out. A buffer of no
+    /// pool is not counted; one of another pool starts the count again.
+    fn note(&mut self, b: &gst::BufferRef) {
+        let Some(pool) = pool_of(b) else {
             return;
+        };
+        let known = self.pool.as_ref().and_then(|w| w.upgrade());
+        if known.as_ref() != Some(&pool) {
+            *self = Self {
+                pool: Some(pool.downgrade()),
+                ..Self::default()
+            };
         }
-        if let Some(bytes) = self.buffers.remove(&address) {
-            self.bytes -= bytes;
+        if self.buffers.insert(picture_address(b)) {
+            self.bytes += b.size() as u64;
         }
     }
 }
 
 /// One session's count, shared with its appsink callback.
 type PoolTally = Arc<Mutex<PoolBuffers>>;
-
-/// Count `b` in `tally` once, however often its pool hands it out, until it
-/// is freed. A buffer of no pool is not counted; one of another pool starts
-/// the count again.
-fn count_pool_buffer(tally: &PoolTally, b: &gst::BufferRef) {
-    let Some(pool) = pool_of(b) else {
-        return;
-    };
-    // The pool counted before is dropped after the lock: dropping its last
-    // reference frees its buffers, and each of those takes the lock.
-    let _before = {
-        let mut guard = lock(tally);
-        let counted = &mut *guard;
-        let before = counted.pool.as_ref().and_then(|w| w.upgrade());
-        if before.as_ref() != Some(&pool) {
-            *counted = PoolBuffers {
-                pool: Some(pool.downgrade()),
-                generation: counted.generation + 1,
-                ..PoolBuffers::default()
-            };
-        }
-        if let Entry::Vacant(slot) = counted.buffers.entry(picture_address(b)) {
-            let bytes = b.size() as u64;
-            slot.insert(bytes);
-            counted.bytes += bytes;
-            notify_when_freed(
-                b,
-                FreedNotice {
-                    tally: Arc::downgrade(tally),
-                    generation: counted.generation,
-                },
-            );
-        }
-        before
-    };
-}
-
-/// What a counted buffer carries until it is freed. It keeps nothing alive.
-struct FreedNotice {
-    tally: Weak<Mutex<PoolBuffers>>,
-    generation: u64,
-}
-
-/// Have `b` take itself out of the count when it is freed. Going back to its
-/// pool does not free it.
-fn notify_when_freed(b: &gst::BufferRef, notice: FreedNotice) {
-    let data = Box::into_raw(Box::new(notice));
-    // SAFETY: `b` is a valid GstBuffer we hold a reference to, and a
-    // GstBuffer starts with its GstMiniObject. GStreamer calls `buffer_freed`
-    // once, when it finalizes the buffer, and that frees `data`.
-    unsafe {
-        gst::ffi::gst_mini_object_weak_ref(
-            b.as_ptr().cast_mut().cast::<gst::ffi::GstMiniObject>(),
-            Some(buffer_freed),
-            data.cast(),
-        );
-    }
-}
-
-/// Runs on whatever thread drops the last reference to the buffer. It must
-/// not panic, and no buffer may be dropped while a count's lock is held.
-unsafe extern "C" fn buffer_freed(
-    data: gst::glib::ffi::gpointer,
-    buffer: *mut gst::ffi::GstMiniObject,
-) {
-    // SAFETY: `data` is the box `notify_when_freed` gave up, and this is the
-    // one call for it.
-    let notice = unsafe { Box::from_raw(data.cast::<FreedNotice>()) };
-    if let Some(tally) = notice.tally.upgrade() {
-        lock(&tally).forget(notice.generation, buffer as usize);
-    }
-}
 
 /// The count of the session a decode worker has open. Each session has a
 /// tally of its own: a late sample of a retired one is not counted.
@@ -947,11 +876,7 @@ pub(super) fn pool_and_spare(pools: &[WorkerPool], held: &HashSet<usize>) -> (us
         let tally = Arc::clone(&lock(&pool.0));
         let counted = lock(&tally);
         buffers += counted.buffers.len();
-        spare += counted
-            .buffers
-            .keys()
-            .filter(|a| !held.contains(*a))
-            .count();
+        spare += counted.buffers.difference(held).count();
     }
     (buffers, spare)
 }
@@ -968,7 +893,7 @@ fn keep(
         return b.copy_deep();
     }
     if let Some(tally) = tally {
-        count_pool_buffer(tally, &b);
+        lock(tally).note(&b);
     }
     Ok(b)
 }
