@@ -32,6 +32,7 @@ These are rules, not a description of the code. The code is the source of truth 
 
 ## Unconnected Outputs
 - **Every `tee` a block creates sets `allow-not-linked=true`.** A flow may leave any output unconnected. Without the property, a `tee` whose branches are all unconnected returns `not-linked` upstream: the element feeding it stops, and block health reports that block instead of the unconnected output (#786).
+- **A block that rebuilds a lost session in place reports it in block health.** It registers its reconnect state with `ctx.register_session_watch`, and the block is then `failed` with the cause `reconnecting` from the moment the session is judged lost until a rebuilt one connects (#1181). Without it the flow reads as healthy while the block carries nothing. Checked in review.
 - Checked in review for the `tee`s a block creates. `an_unwired_output_branch_is_not_reported_as_failed` guards only the `tee` Strom inserts itself when one output feeds several links.
 
 ## Shared Streams

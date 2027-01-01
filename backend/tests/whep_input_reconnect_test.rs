@@ -34,7 +34,11 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_webrtc::{WebRTCICEConnectionState, WebRTCPeerConnectionState};
 use strom::blocks::builtin::get_builder;
-use strom_types::PropertyValue;
+use strom::events::EventBroadcaster;
+use strom_types::flow::{BlockHealthCause, BlockHealthStatus};
+use strom_types::{PropertyValue, StromEvent};
+use tokio::sync::broadcast::error::TryRecvError;
+use tokio::sync::broadcast::Receiver;
 
 /// Elements this test needs on top of the statically linked WebRTC plugins;
 /// the same set `whep_input_video_test.rs` uses, all in the CI package list.
@@ -1140,6 +1144,106 @@ fn flow_reconnects_without_an_auto_tee(implementation: &'static str) {
         assert_no_link_errors(mark, implementation);
         drop(server);
     });
+}
+
+/// Wait for a `BlockHealthChanged` of the WHEP Input block that `wanted`
+/// accepts.
+fn wait_for_health_event(
+    events: &mut Receiver<StromEvent>,
+    bound: Duration,
+    wanted: fn(BlockHealthStatus, &[BlockHealthCause]) -> bool,
+) -> Result<(), String> {
+    let start = Instant::now();
+    let mut seen = Vec::new();
+    while start.elapsed() < bound {
+        match events.try_recv() {
+            Ok(StromEvent::BlockHealthChanged {
+                block_id,
+                status,
+                causes,
+                detail,
+                ..
+            }) if block_id == "cli" => {
+                if wanted(status, &causes) {
+                    return Ok(());
+                }
+                seen.push(format!("{status:?} {causes:?} {detail:?}"));
+            }
+            Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(50)),
+            Err(TryRecvError::Closed) => return Err("the event channel closed".to_string()),
+        }
+    }
+    Err(format!(
+        "no such block health event after {bound:?}; seen: {seen:#?}"
+    ))
+}
+
+fn is_reconnecting(status: BlockHealthStatus, causes: &[BlockHealthCause]) -> bool {
+    status == BlockHealthStatus::Failed && causes.contains(&BlockHealthCause::Reconnecting)
+}
+
+fn is_ok(status: BlockHealthStatus, _causes: &[BlockHealthCause]) -> bool {
+    status == BlockHealthStatus::Ok
+}
+
+/// #1181: a flow whose server goes away reports the block as reconnecting, and
+/// as ok once the rebuilt session has connected, while the flow keeps running.
+///
+/// The server stays down until the block has reported, so the result does not
+/// depend on how the health poll falls against the reconnect schedule. One
+/// cycle only: each waits for libnice to report ICE failure (about 40 s).
+fn flow_reports_reconnecting_in_block_health(implementation: &'static str) {
+    if !available() || !common::plugins_available(&[implementation]) {
+        return;
+    }
+    // The flow's cached state follows the bus, which is dispatched here as in
+    // production.
+    static MAIN_LOOP: Once = Once::new();
+    MAIN_LOOP.call_once(common::media_player::run_glib_main_loop);
+
+    run_async_within(Duration::from_secs(300), move || async move {
+        let endpoint = format!("whep-in-flow-health-{}", implementation);
+        stage("first connection");
+        let server = start_server(&endpoint, None);
+        let port = server.port;
+        let events = EventBroadcaster::with_capacity(1024);
+        let mut received = events.subscribe();
+        let flow = WhepInputFlow::start_with_events(&server.url(), implementation, events);
+        flow.wait_for_media((0, 0), (25, 25), Duration::from_secs(30))
+            .expect("media on the first connection");
+
+        stage("server down");
+        drop(server);
+        wait_for_health_event(&mut received, RECOVERY_BOUND, is_reconnecting)
+            .expect("the block reports reconnecting");
+        assert!(flow.is_playing(), "the flow keeps running");
+        // Several health polls with no server: the block must not turn ok.
+        let early = wait_for_health_event(&mut received, Duration::from_secs(6), is_ok);
+        assert!(early.is_err(), "ok with no server to connect to");
+
+        stage("server back");
+        let server = start_server(&endpoint, Some(port));
+        wait_for_health_event(&mut received, RECOVERY_BOUND, is_ok)
+            .expect("the block reports ok once reconnected");
+        assert!(flow.is_playing(), "the flow keeps running");
+        flow.wait_for_media(flow.received(), (50, 50), RECOVERY_BOUND)
+            .expect("media after the server restarted");
+        drop(flow);
+        drop(server);
+    });
+}
+
+#[test]
+#[serial_test::serial(whep_reconnect)]
+fn whepsrc_in_a_flow_reports_reconnecting_in_block_health() {
+    flow_reports_reconnecting_in_block_health("whepsrc");
+}
+
+#[test]
+#[serial_test::serial(whep_reconnect)]
+fn whepclientsrc_in_a_flow_reports_reconnecting_in_block_health() {
+    flow_reports_reconnecting_in_block_health("whepclientsrc");
 }
 
 /// How many fresh flows each implementation connects (the repeat rule for

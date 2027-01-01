@@ -155,6 +155,7 @@ pub(super) fn build_whepsrc(
     let stream_counter = Arc::new(AtomicUsize::new(0));
 
     let watch = SessionWatch::new();
+    ctx.register_session_watch(instance_id, Arc::clone(&watch));
     let config = Arc::new(SessionConfig {
         instance_id: instance_id_owned,
         whepsrc_id: whepsrc_id.clone(),

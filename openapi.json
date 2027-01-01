@@ -7321,6 +7321,21 @@
           },
           {
             "type": "object",
+            "description": "The WebRTC session of a WHIP Output or WHEP Input block was lost, or\ndid not connect, and is being rebuilt with backoff.\n\nIt goes away when a rebuilt session connects. The flow keeps running.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "reconnecting"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "A `kind` this build does not know, from a newer server. Never sent.",
             "required": [
               "kind"
@@ -7335,7 +7350,7 @@
             }
           }
         ],
-        "description": "One structured reason a block reported failed.\n\nA block can carry several at once. Clients should ignore a `kind` they do\nnot know; this type reads one as [`BlockHealthCause::Unknown`]. An older\nclient cannot read a known `kind` that lacks a field or carries a value it\ndoes not know, so those changes ship as a new `kind` instead.\n\nKinds: `whip_medium`, from a WHIP Input block."
+        "description": "One structured reason a block reported failed.\n\nA block can carry several at once. Clients should ignore a `kind` they do\nnot know; this type reads one as [`BlockHealthCause::Unknown`]. An older\nclient cannot read a known `kind` that lacks a field or carries a value it\ndoes not know, so those changes ship as a new `kind` instead.\n\nKinds: `whip_medium`, from a WHIP Input block; `reconnecting`, from a\nWHIP Output or WHEP Input block."
       },
       "BlockHealthStatus": {
         "type": "string",

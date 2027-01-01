@@ -11,9 +11,10 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use strom::blocks::builtin::get_builder;
+use strom::events::EventBroadcaster;
 use strom::gst::pipeline::PipelineManager;
 use strom_types::block::{BlockInstance, Position};
-use strom_types::{Element, Flow, Link, PropertyValue};
+use strom_types::{Element, Flow, Link, PipelineState, PropertyValue};
 
 /// Peak (of 32767) above which audio is the server's tone. The block's
 /// liveadder sends exact silence while it has no input.
@@ -88,6 +89,11 @@ impl WhepInputFlow {
     /// Build and start the flow, pulling from `url`. Needs a multi-thread
     /// tokio runtime, as `PipelineManager::new` does.
     pub fn start(url: &str, implementation: &str) -> Self {
+        Self::start_with_events(url, implementation, EventBroadcaster::with_capacity(10))
+    }
+
+    /// [`Self::start`] with the caller's event broadcaster.
+    pub fn start_with_events(url: &str, implementation: &str, events: EventBroadcaster) -> Self {
         let properties: std::collections::HashMap<String, PropertyValue> = [
             ("whep_endpoint", PropertyValue::String(url.to_string())),
             (
@@ -125,7 +131,8 @@ impl WhepInputFlow {
             });
         }
 
-        let manager = super::manager::build(&flow).expect("build the WHEP Input flow");
+        let manager = super::manager::build_with(&flow, events, std::env::temp_dir())
+            .expect("build the WHEP Input flow");
         let mut this = Self {
             manager,
             video: Arc::default(),
@@ -142,6 +149,13 @@ impl WhepInputFlow {
         );
         this.manager.start().expect("start the WHEP Input flow");
         this
+    }
+
+    /// Whether the flow is running: as the manager reports it and as GStreamer
+    /// has it.
+    pub fn is_playing(&self) -> bool {
+        self.manager.get_state() == PipelineState::Playing
+            && self.manager.pipeline().current_state() == gst::State::Playing
     }
 
     /// Decoded video frames and audio buffers holding the tone, so far.
