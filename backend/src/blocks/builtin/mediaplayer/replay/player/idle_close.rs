@@ -60,7 +60,9 @@ impl IdleClose {
         }
         self.counted = true;
         let spare = spare();
-        limits.bound.is_none_or(|bound| spare > bound)
+        // TEMPORARY revert check: never close.
+        let _ = (spare, limits.bound);
+        false
     }
 }
 
