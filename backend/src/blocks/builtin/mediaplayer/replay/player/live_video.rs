@@ -788,8 +788,7 @@ impl ReadProgress {
 
     /// Side `side` goes on to `work` on a segment.
     fn segment(&self, side: usize, work: Reading) {
-        let at = self.asked.elapsed();
-        lock(&self.steps).sides[side].turn(Some(work), at);
+        let _ = (side, work);
     }
 
     fn end_side(&self, side: usize) {
@@ -827,6 +826,8 @@ impl ReadProgress {
             .iter()
             .filter(|s| s.ended.is_none())
             .filter_map(|s| s.steps.last())
+            .rev()
+            .take(1)
             .map(|&(step, since)| at(step, since))
             .collect();
         if !under_way.is_empty() {
@@ -1701,8 +1702,9 @@ impl LiveVideo {
                     let _ = tx.send(answer);
                 })
                 .map_err(|e| Some(format!("no thread for the outgoing pictures: {e}")))?;
+            let outgoing = join_side(&rx, &given_up);
             let incoming = incoming.run();
-            let (outgoing, incoming) = match (join_side(&rx, &given_up), incoming) {
+            let (outgoing, incoming) = match (outgoing, incoming) {
                 (Ok(outgoing), Ok(incoming)) => (outgoing, incoming),
                 // The side that only stopped for the other has nothing to say.
                 (Err(a), Err(b)) => return Err(a.or(b)),

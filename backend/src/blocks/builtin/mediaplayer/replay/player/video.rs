@@ -748,10 +748,7 @@ impl ReplayPlayer {
         let room = || {
             let mut claims = lock(&side.both.claims);
             let held = self.transition_bytes.load(Ordering::Relaxed);
-            let fits = held
-                .saturating_add(claims[1 - side.side])
-                .saturating_add(bytes)
-                <= self.decoded_budget;
+            let fits = held.saturating_add(bytes) <= self.decoded_budget;
             if fits {
                 claims[side.side] = bytes;
             }

@@ -71,7 +71,7 @@ pub(super) fn log_end(block_id: &str, stats: &PlayerStats, join: &Join, end: End
     let detail = join
         .queued_instead
         .as_ref()
-        .map_or_else(String::new, |d| format!(" ({d})"));
+        .map_or_else(String::new, |_| String::new());
     let line = format!(
         "Replay {}: transition into queued clip {}{} ended early, {}{}: drawn on {} of {} \
          planned ticks, ended at frame {}",
