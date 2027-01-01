@@ -421,13 +421,22 @@ fn check_pgm(case: &str, pgm: &Seen, rest: &str) {
     assert!(pgm.mixed >= floor, "no transitions: {case}{rest}");
 }
 
-/// With a normal load no mix is lost to the wait for room (#2096): every
-/// player played each of its mixes as one, and none of its reads waited.
+/// With a normal load no mix is lost to the wait for room (#2096): no read of
+/// a player waited, and on Linux it played each of its mixes as one. `seen` is
+/// PGM, then PRV if there is one.
 fn check_every_mix(seen: &[Seen], rest: &str) {
-    for player in seen {
-        let report = format!("{}{rest}", player.line("player"));
-        assert_eq!(player.mixes, CLIPS - 1, "{report}");
-        assert_eq!(player.waits, 0, "{report}");
+    for (name, player) in ["PGM", "PRV"].iter().zip(seen) {
+        let report = format!("{}{rest}", player.line(name));
+        // A mix that falls on skipped ticks is not counted (#1775). Off Linux
+        // the floor is the lowest count the macOS runner measured, 3 of 4,
+        // each with 0 waits (#2152): jobs 163796270347, 163871073779,
+        // 163931801441 and 164009951872.
+        if cfg!(target_os = "linux") {
+            assert_eq!(player.mixes, CLIPS - 1, "mixes lost: {report}");
+        } else {
+            assert!(player.mixes >= 3, "mixes lost: {report}");
+        }
+        assert_eq!(player.waits, 0, "waited for room: {report}");
     }
 }
 
@@ -450,7 +459,7 @@ fn pgm_keeps_playing_while_a_second_player_mixes() {
     let seen = play_live(root.path(), &["pgm", "prv"], None);
     let rest = format!("; {}", seen[1].line("PRV"));
     check_pgm("two players", &seen[0], &rest);
-    check_every_mix(&seen, &rest);
+    check_every_mix(&seen, "");
 }
 
 #[test]
@@ -562,6 +571,14 @@ fn pgm_keeps_playing_while_both_players_free_through_one_lock() {
     let period_ms = FRAME / MS;
     for line in &lines {
         assert!(longest_lock_wait(line) <= period_ms, "{line}{rest}");
+        for field in [
+            " ms (fit ",
+            " ms, GL setup ",
+            "first tick of a transition: ",
+            " handed over), caps ",
+        ] {
+            assert!(line.contains(field), "{field}: {line}{rest}");
+        }
     }
 }
 
@@ -649,4 +666,46 @@ fn a_run_with_no_mixed_frame_fails() {
 #[cfg(not(target_os = "linux"))]
 fn seven_mixed_frames_pass_off_linux() {
     check_pgm("seven mixed frames", &steady(7), "");
+}
+
+#[test]
+#[should_panic(expected = "waited for room")]
+fn a_wait_for_room_fails() {
+    let pgm = Seen {
+        waits: 1,
+        ..steady(7)
+    };
+    check_every_mix(&[pgm], "");
+}
+
+#[test]
+#[should_panic(expected = "mixes lost: PRV:")]
+fn a_lost_mix_names_its_player() {
+    let prv = Seen {
+        mixes: 0,
+        ..steady(7)
+    };
+    check_every_mix(&[steady(7), prv], "");
+}
+
+/// The lowest count of mixes measured on macOS (#2152).
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn three_mixes_pass_off_linux() {
+    let pgm = Seen {
+        mixes: 3,
+        ..steady(7)
+    };
+    check_every_mix(&[pgm], "");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[should_panic(expected = "mixes lost")]
+fn three_mixes_fail_on_linux() {
+    let pgm = Seen {
+        mixes: 3,
+        ..steady(7)
+    };
+    check_every_mix(&[pgm], "");
 }

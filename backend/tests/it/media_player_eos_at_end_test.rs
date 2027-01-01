@@ -2,6 +2,7 @@
 //! loop ends the player's outputs after its last file, and only then.
 
 use crate::common;
+use crate::common::bounded::{self, run_bounded};
 use crate::common::media_player::{
     build_player_flow, run_glib_main_loop, write_av_clip, write_h264_clip, write_h264_ts_clip,
     BLOCK_ID,
@@ -105,6 +106,7 @@ struct Rig {
 impl Rig {
     /// With `audio`, the player has one audio output, into a second fakesink.
     fn start(name: &str, loop_playlist: bool, eos_at_end: Option<bool>, audio: bool) -> Self {
+        bounded::stage(format!("{name}: building the runtime and the flow"));
         let runtime = runtime();
         let mut flow = build_player_flow(name, &[]);
         set(
@@ -130,10 +132,15 @@ impl Rig {
             });
         }
         let flow_id = flow.id;
+        bounded::stage(format!("{name}: upsert_flow and start_flow"));
         let (state, events) = start_flow(&runtime, flow);
+        bounded::stage(format!("{name}: sleeping while the flow starts to play"));
         // Until the flow plays, the player has no clock and only prerolls.
         std::thread::sleep(Duration::from_secs(1));
 
+        bounded::stage(format!(
+            "{name}: looking up the player and probing its sinks"
+        ));
         let player = MEDIA_PLAYER_REGISTRY
             .get(&MediaPlayerKey {
                 flow_id,
@@ -167,12 +174,16 @@ impl Rig {
 
     /// Load and play the first of `files`.
     fn play(&self, files: Vec<String>) {
+        bounded::stage("set_playlist");
         self.player.set_playlist(files);
+        bounded::stage("goto");
         let player = Arc::clone(&self.player);
         let (done, answer) = std::sync::mpsc::channel();
         std::thread::spawn(move || done.send(player.goto(0)));
         answer
             .recv_timeout(DEADLINE)
+            // If dropping the rig then hangs, the panic message never shows.
+            .inspect_err(|_| bounded::stage("goto did not return, unwinding"))
             .expect("goto did not return")
             .expect("goto failed");
     }
@@ -185,10 +196,12 @@ impl Rig {
     ) -> Result<(), String> {
         let player = Arc::clone(&self.player);
         let (done, answer) = std::sync::mpsc::channel();
+        bounded::stage(what);
         std::thread::spawn(move || done.send(control(&player)));
-        answer
-            .recv_timeout(DEADLINE)
-            .unwrap_or_else(|e| panic!("{what} did not return: {e}"))
+        answer.recv_timeout(DEADLINE).unwrap_or_else(|e| {
+            bounded::stage(format!("{what} did not return, unwinding"));
+            panic!("{what} did not return: {e}")
+        })
     }
 
     fn drain_events(&mut self) {
@@ -210,23 +223,39 @@ impl Rig {
 
     fn wait_until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + DEADLINE;
+        bounded::stage(format!("waiting for {what}"));
         loop {
             self.drain_events();
             if done(self) {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "{}: timed out after {} frames",
-                what,
-                self.frames()
-            );
+            if Instant::now() >= deadline {
+                bounded::stage(format!("timed out waiting for {what}, unwinding"));
+                panic!("{}: timed out after {} frames", what, self.frames());
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
 
     fn stop(self) {
+        bounded::stage("stop_flow");
         stop_flow(&self.runtime, &self.state, self.flow_id);
+        // One at a time, in the order of the fields, so that a drop that
+        // hangs is named.
+        let Rig {
+            runtime,
+            state,
+            player,
+            events,
+            ..
+        } = self;
+        bounded::stage("dropping the tokio runtime");
+        drop(runtime);
+        bounded::stage("dropping the app state");
+        drop(state);
+        bounded::stage("dropping the player and the event receiver");
+        drop(player);
+        drop(events);
     }
 }
 
@@ -308,6 +337,9 @@ fn a_looping_playlist_sends_no_eos() {
 const SECOND_NS: u64 = 1_000_000_000;
 
 /// Guards today's behaviour: passes with the change reverted too.
+///
+/// Each pass runs under [`run_bounded`]: it has hung on the macOS runner, and
+/// several of its steps have no deadline of their own.
 #[test]
 fn a_playlist_that_can_play_again_still_seeks() {
     for (loop_playlist, eos_at_end, name) in [
@@ -315,21 +347,33 @@ fn a_playlist_that_can_play_again_still_seeks() {
         (false, Some(false), "seek_off"),
         (true, Some(true), "seek_loop"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut rig = Rig::start(name, loop_playlist, eos_at_end, false);
-        // 10 s: long enough to seek into the middle of.
-        rig.play(vec![write_h264_ts_clip(dir.path(), "seek.ts", 250)]);
-        rig.wait_until("frames and a duration", |r| {
-            r.frames() >= 10 && r.player.duration().is_some()
+        run_bounded(move |progress| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut rig = Rig::start(name, loop_playlist, eos_at_end, false);
+            progress.at(format!("{name}: writing the clip"));
+            // 10 s: long enough to seek into the middle of.
+            let clip = write_h264_ts_clip(dir.path(), "seek.ts", 250);
+            rig.play(vec![clip]);
+            rig.wait_until("frames and a duration", |r| {
+                if r.frames() < 10 {
+                    return false;
+                }
+                bounded::stage("player.duration()");
+                let known = r.player.duration().is_some();
+                bounded::stage("waiting for frames and a duration");
+                known
+            });
+            progress.at(format!("{name}: player.duration()"));
+            let duration = rig.player.duration().unwrap();
+            assert!(
+                (8 * SECOND_NS..12 * SECOND_NS).contains(&duration),
+                "{name}: duration {duration} ns of a 10 s clip"
+            );
+            rig.call("seek", |p| p.seek(5 * SECOND_NS))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            rig.stop();
+            progress.at(format!("{name}: removing the temp dir"));
         });
-        let duration = rig.player.duration().unwrap();
-        assert!(
-            (8 * SECOND_NS..12 * SECOND_NS).contains(&duration),
-            "{name}: duration {duration} ns of a 10 s clip"
-        );
-        rig.call("seek", |p| p.seek(5 * SECOND_NS))
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
-        rig.stop();
     }
 }
 

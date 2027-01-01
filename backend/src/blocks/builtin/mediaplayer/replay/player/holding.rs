@@ -5,7 +5,8 @@
 //! decoders, what their pools gave the frame store uncopied, and the CUDA
 //! contexts the decoders made (#2116). Idle is no video transition and no
 //! request for one held: a clip may still be playing, cued or paused, and the
-//! decoded window is kept.
+//! decoded window is kept. It is also said after an idle decode worker has
+//! closed its decoder (see `idle_close`).
 //!
 //! The stored pictures, the pool buffers and the spare ones are also read on
 //! demand, for the group's diagnostics (#2117, [`Stored::figures`]).
@@ -40,12 +41,10 @@ impl Stored {
         lock(&self.lanes).iter().filter_map(Weak::upgrade).collect()
     }
 
-    /// The pictures the lanes store, the buffers in the decode workers'
-    /// pools, and those of them that hold no picture of the player. The
-    /// pictures read for transitions come from decoders of their own, so
-    /// none is in these pools. A lane's lock is held only to copy its
-    /// pictures' addresses.
-    pub(super) fn figures(&self) -> PictureFigures {
+    /// How many pictures the lanes store, and the addresses of all pictures
+    /// the player holds. A lane's lock is held only to copy its pictures'
+    /// addresses.
+    fn held(&self) -> (usize, HashSet<usize>) {
         let mut held = Vec::new();
         for lane in self.live_lanes() {
             let decoded = lock(&lane.decoded);
@@ -60,13 +59,27 @@ impl Stored {
         for store in waiting {
             held.extend(lock(&store).frames.values().map(|b| picture_address(b)));
         }
-        let held: HashSet<usize> = held.into_iter().collect();
+        (pictures, held.into_iter().collect())
+    }
+
+    /// The pictures the lanes store, the buffers in the decode workers'
+    /// pools, and those of them that hold no picture of the player. The
+    /// pictures read for transitions come from decoders of their own, so
+    /// none is in these pools.
+    pub(super) fn figures(&self) -> PictureFigures {
+        let (pictures, held) = self.held();
         let (pool_buffers, spare_buffers) = pool_and_spare(&self.worker_pools, &held);
         PictureFigures {
             pictures: pictures as u64,
             pool_buffers: pool_buffers as u64,
             spare_buffers: spare_buffers as u64,
         }
+    }
+
+    /// The spare buffers of one decode worker's `pool`.
+    pub(super) fn spare_in(&self, pool: &WorkerPool) -> usize {
+        let (_, held) = self.held();
+        pool_and_spare(std::slice::from_ref(pool), &held).1
     }
 }
 
@@ -101,6 +114,8 @@ pub(super) struct Holding {
     pub(super) gl: GlList,
     /// Decoders the decode workers have open.
     pub(super) worker_decoders: Arc<AtomicUsize>,
+    /// Times an idle decode worker closed its decoder (#2117).
+    pub(super) idle_closes: std::sync::atomic::AtomicU64,
     /// Decoders the reads of transition pictures have open.
     pub(super) read_decoders: Arc<AtomicUsize>,
     /// The CUDA contexts the decoders of both kinds made (#2116).
@@ -208,7 +223,7 @@ impl ReplayPlayer {
         info!(
             "Replay {}: held ({}): lanes={} pictures={} picture_bytes={} per_lane=[{}] \
              transition_bytes={} budget_waits={} release_waiting={} gl={} gl_list=[{}] worker_decoders={} \
-             pool_buffers={} spare_buffers={} pool_bytes={} per_worker_pool=[{}] \
+             idle_closes={} pool_buffers={} spare_buffers={} pool_bytes={} per_worker_pool=[{}] \
              read_decoders={} {}",
             self.block_id,
             when,
@@ -222,6 +237,7 @@ impl ReplayPlayer {
             gl.len(),
             gl.join("; "),
             self.holding.worker_decoders.load(Ordering::Relaxed),
+            self.holding.idle_closes.load(Ordering::Relaxed),
             pool_buffers,
             self.holding.stored.figures().spare_buffers,
             pool_bytes,
