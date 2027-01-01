@@ -28,18 +28,13 @@
 //! both for a pad whose task was stopped and for a pad that never had one, so
 //! `Stopped` cannot be told apart from the common case and is not reported.
 //!
-//! A recording block's failure is contained at its input guard, so that the
-//! source keeps running, and the stall it leaves may be none at all. A latched
-//! recording guard therefore fails its block by itself, until the flow
-//! restarts (ADR-020).
-//!
 //! A branch that never started is the other thing reported here, and the scan
 //! above cannot see it: with no link there is no pad task to pause, and a tee
 //! with `allow-not-linked=true` - what every block output bus ends in - absorbs
 //! the `not-linked` that would otherwise surface upstream. The flow reaches
 //! `PLAYING` carrying nothing on that branch.
 
-use crate::blocks::builtin::branch_guard::{is_failed_recording_input, is_in_latched_branch};
+use crate::blocks::builtin::branch_guard::is_in_latched_branch;
 use crate::whip_session_manager::{StallSide, WhipSessionManager};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -232,8 +227,6 @@ impl UnformedLinks {
 /// What the scan found wrong with a block, one sentence per fault.
 #[derive(Debug, Default)]
 struct Faults {
-    /// Recording inputs of the block whose guard has latched.
-    recording: Option<String>,
     /// A link from the block that never formed.
     link: Option<String>,
     /// A stalled pad in the block.
@@ -244,7 +237,6 @@ struct Faults {
 /// each of them.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct PerFault<T> {
-    recording: T,
     link: T,
     stall: T,
 }
@@ -317,14 +309,8 @@ fn scan_block_faults(
     unformed_links: &[UnformedLink],
 ) -> BTreeMap<String, Faults> {
     let mut by_block: BTreeMap<String, Faults> = BTreeMap::new();
-    // Sorted, so that a block with several failed inputs names them in one order.
-    let mut failed_inputs: Vec<&String> = Vec::new();
 
     for (element_id, element) in elements {
-        if is_failed_recording_input(element) {
-            failed_inputs.push(element_id);
-        }
-
         let faults = by_block
             .entry(owning_block(element_id).to_string())
             .or_default();
@@ -339,20 +325,6 @@ fn scan_block_faults(
                 stalled.element, stalled.pad
             ));
         }
-    }
-
-    failed_inputs.sort();
-    for element_id in failed_inputs {
-        let Some(faults) = by_block.get_mut(owning_block(element_id)) else {
-            continue;
-        };
-        let text = format!(
-            "recording input {element_id} failed - it stays off until the flow restarts"
-        );
-        faults.recording = Some(match faults.recording.take() {
-            Some(found) => format!("{found}; {text}"),
-            None => text,
-        });
     }
 
     // Reported against the block owning the source element, which is where the
@@ -380,15 +352,14 @@ fn scan_block_faults(
 
 /// The health of each block in `faults`.
 ///
-/// A failed recording input is named first, then a link, then a stall. A link
-/// is named ahead of a stall: a task parked behind a link that never
+/// A link is named ahead of a stall: a task parked behind a link that never
 /// formed is the symptom. The stall stays in the detail, since it may be on
 /// another branch of the block.
 fn health_of(faults: &BTreeMap<String, Faults>) -> Vec<BlockHealth> {
     faults
         .iter()
         .map(|(block_id, faults)| {
-            let found: Vec<&str> = [&faults.recording, &faults.link, &faults.stall]
+            let found: Vec<&str> = [&faults.link, &faults.stall]
                 .into_iter()
                 .flatten()
                 .map(String::as_str)
@@ -531,7 +502,6 @@ fn transition(
     }
     let was = announced.faults;
     let changed = announced.causes != health.causes
-        || was.recording != faults.recording
         || was.link != faults.link
         || ((was.link || faults.link) && was.stall != faults.stall);
     changed.then_some(Transition::CausesChanged)
@@ -603,7 +573,6 @@ fn poll_block_health(
         let faults = faults
             .get(&health.block_id)
             .map_or_else(Default::default, |f| PerFault {
-                recording: f.recording.is_some(),
                 link: f.link.is_some(),
                 stall: f.stall.is_some(),
             });
@@ -692,7 +661,6 @@ fn confirm_faults(
     };
     for (block_id, faults) in faults {
         let counts = strikes.entry(block_id.clone()).or_default();
-        confirm(&mut faults.recording, &mut counts.recording);
         confirm(&mut faults.link, &mut counts.link);
         confirm(&mut faults.stall, &mut counts.stall);
     }
@@ -1585,7 +1553,6 @@ mod tests {
             let mut faults = BTreeMap::from([(
                 "enc".to_string(),
                 Faults {
-                    recording: None,
                     link: None,
                     stall: status.is_failed().then(|| "stalled".to_string()),
                 },
