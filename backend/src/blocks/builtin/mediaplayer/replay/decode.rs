@@ -2993,6 +2993,66 @@ pub(super) mod tests {
         }
     }
 
+    /// What the idle close of #2117 reads: each worker's spare buffers by
+    /// themselves, and whether that worker is over the bound.
+    #[test]
+    fn each_workers_spare_buffers_are_counted_by_themselves() {
+        use super::super::player::idle_close::{IdleClose, Limits, SPARE_BOUND};
+        gst::init().unwrap();
+        const SIZE: u32 = 4096;
+        // Device caps over system memory: the copy rule reads only the caps.
+        let caps = FrameMemory::Cuda.nv12();
+        let n = 2 * SPARE_BOUND;
+        let own: Vec<gst::BufferPool> = (0..2)
+            .map(|_| {
+                let pool = gst::BufferPool::new();
+                let mut config = pool.config();
+                config.set_params(Some(&caps), SIZE, 0, 0);
+                pool.set_config(config).unwrap();
+                pool.set_active(true).unwrap();
+                pool
+            })
+            .collect();
+        let pools = [WorkerPool::default(), WorkerPool::default()];
+        let mut stored: Vec<Vec<gst::Buffer>> = own
+            .iter()
+            .zip(&pools)
+            .map(|(pool, counted)| {
+                let tally = PoolTally::default();
+                counted.open(&tally);
+                (0..n)
+                    .map(|_| {
+                        let b = pool.acquire_buffer(None).unwrap();
+                        keep(b, Some(caps.as_ref()), true, Some(&tally)).unwrap()
+                    })
+                    .collect()
+            })
+            .collect();
+        // One worker goes over the bound, the other stays at it.
+        stored[0].truncate(n - SPARE_BOUND - 1);
+        stored[1].truncate(n - SPARE_BOUND);
+        let held: HashSet<usize> = stored.iter().flatten().map(|b| picture_address(b)).collect();
+        let spare = |w: usize| pool_and_spare(std::slice::from_ref(&pools[w]), &held).1;
+        assert_eq!((spare(0), spare(1)), (SPARE_BOUND + 1, SPARE_BOUND));
+
+        let now = Instant::now();
+        let limits = Limits {
+            delay: Duration::ZERO,
+            ..Limits::default()
+        };
+        assert!(IdleClose::default().due(now, limits, || spare(0)));
+        assert!(!IdleClose::default().due(now, limits, || spare(1)));
+
+        // The decoder closes: nothing of its pool is spare.
+        pools[0].close();
+        assert_eq!((spare(0), spare(1)), (0, SPARE_BOUND));
+
+        drop(stored);
+        for pool in own {
+            pool.set_active(false).unwrap();
+        }
+    }
+
     #[test]
     fn session_caps_fall_back_to_system_memory() {
         gst::init().unwrap();

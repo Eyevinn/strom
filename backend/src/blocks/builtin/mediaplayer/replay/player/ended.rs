@@ -159,16 +159,27 @@ impl ReplayPlayer {
         decoder: &mut SegmentDecoder,
         open: &mut Option<OpenDecoder>,
     ) {
-        if !self.playback_ended() {
-            return;
+        if self.playback_ended() {
+            self.close_decoder(decoder, open);
         }
-        if let Some(session) = decoder.take_session() {
-            // Counted as open until it is closed.
-            let mut batch: Vec<Retired> = vec![Box::new(session)];
-            if let Some(counted) = open.take() {
-                batch.push(Box::new(counted));
-            }
-            self.hand_over(batch);
+    }
+
+    /// Hand a decode worker's decoder, if it has one open, to the release
+    /// thread. `true` when it had.
+    pub(super) fn close_decoder(
+        &self,
+        decoder: &mut SegmentDecoder,
+        open: &mut Option<OpenDecoder>,
+    ) -> bool {
+        let Some(session) = decoder.take_session() else {
+            return false;
+        };
+        // Counted as open until it is closed.
+        let mut batch: Vec<Retired> = vec![Box::new(session)];
+        if let Some(counted) = open.take() {
+            batch.push(Box::new(counted));
         }
+        self.hand_over(batch);
+        true
     }
 }

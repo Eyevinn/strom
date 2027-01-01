@@ -74,6 +74,7 @@ use tracing::{debug, info, warn};
 
 mod ended;
 mod holding;
+pub(super) mod idle_close;
 mod jobs;
 mod lane;
 #[cfg(test)]
@@ -89,6 +90,7 @@ mod transitions;
 mod video;
 
 use holding::{Holding, IdleEdge, OpenDecoder};
+use idle_close::IdleClose;
 pub use lane::SWITCH_TIMEOUT;
 use lane::{Decode, Lane, Lanes, Settle, SourceFacts};
 
@@ -658,12 +660,13 @@ impl ReplayPlayer {
         let mut decoder =
             SegmentDecoder::with_memory(self.decoder, self.frame_memory(), anchor.as_ref())
                 .with_threads(self.threads.clone())
-                .with_pool_count(pool)
+                .with_pool_count(pool.clone())
                 .with_cuda_count(self.holding.cuda_contexts.clone());
         drop(anchor);
         // Counts this worker's decoder while it has one open.
         let mut open: Option<OpenDecoder> = None;
         let mut closes = 0;
+        let mut idle = IdleClose::default();
         while self.alive() {
             let asked = self.decoder_closes.load(Ordering::Acquire);
             if asked != closes {
@@ -672,9 +675,13 @@ impl ReplayPlayer {
             }
             let (lane, seg) = match jobs::next_job(&rx) {
                 Ok(j) => j,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.close_if_idle(&mut idle, &pool, &mut decoder, &mut open);
+                    continue;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
+            idle = IdleClose::default();
             let started = Instant::now();
             lane.decode_started(seg.start_ns, started);
             match self.decode_one(&lane, &seg, &mut decoder) {
