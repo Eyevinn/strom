@@ -7321,6 +7321,21 @@
           },
           {
             "type": "object",
+            "description": "The WebRTC session of a WHIP Output or WHEP Input block was lost, or\ndid not connect, and is being rebuilt with backoff.\n\nIt goes away when a rebuilt session connects. The flow keeps running.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "reconnecting"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "A `kind` this build does not know, from a newer server. Never sent.",
             "required": [
               "kind"
@@ -7335,7 +7350,7 @@
             }
           }
         ],
-        "description": "One structured reason a block reported failed.\n\nA block can carry several at once. Clients should ignore a `kind` they do\nnot know; this type reads one as [`BlockHealthCause::Unknown`]. An older\nclient cannot read a known `kind` that lacks a field or carries a value it\ndoes not know, so those changes ship as a new `kind` instead.\n\nKinds: `whip_medium`, from a WHIP Input block."
+        "description": "One structured reason a block reported failed.\n\nA block can carry several at once. Clients should ignore a `kind` they do\nnot know; this type reads one as [`BlockHealthCause::Unknown`]. An older\nclient cannot read a known `kind` that lacks a field or carries a value it\ndoes not know, so those changes ship as a new `kind` instead.\n\nKinds: `whip_medium`, from a WHIP Input block; `reconnecting`, from a\nWHIP Output or WHEP Input block."
       },
       "BlockHealthStatus": {
         "type": "string",
@@ -11181,6 +11196,7 @@
           "skipped_frames",
           "misses",
           "late_ticks",
+          "transitions_given_up",
           "index_segments",
           "fetched_segments",
           "fetches",
@@ -11302,6 +11318,24 @@
               "null"
             ]
           },
+          "pictures": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Decoded pictures the player stores, counted when read.",
+            "minimum": 0
+          },
+          "pool_buffers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Picture buffers in the pools of the open decode workers' decoders\nthat were stored without a copy; 0 where pictures are copied.",
+            "minimum": 0
+          },
           "recent_decodes": {
             "type": "array",
             "items": {
@@ -11316,6 +11350,15 @@
           "skipped_frames": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "spare_buffers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Those of `pool_buffers` that hold no picture of the player. Pictures\nof a segment still being decoded are counted here.",
             "minimum": 0
           },
           "strip_frame": {
@@ -11336,6 +11379,12 @@
           "time_errors": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "transitions_given_up": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Video transitions played as a cut because their pictures were late.",
             "minimum": 0
           },
           "wanted": {

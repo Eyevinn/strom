@@ -123,6 +123,7 @@ impl PipelineManager {
             whep_endpoints: Vec::new(),
             whip_endpoints: Vec::new(),
             whip_session_manager: None,
+            session_watches: Vec::new(),
             whip_endpoint_configs: Vec::new(),
             dynamic_webrtcbins: Arc::clone(&dynamic_webrtcbins),
             thumbnail_taps: crate::gst::new_tap_store(),
@@ -263,6 +264,7 @@ impl PipelineManager {
         }
         manager.whip_endpoints = expanded.whip_endpoints;
         manager.whip_endpoint_configs = expanded.whip_endpoint_configs;
+        manager.session_watches = expanded.session_watches;
 
         // Analyze links and auto-insert tee elements where needed
         // Each consumer of a mixer's outputs gets a guard first, so the

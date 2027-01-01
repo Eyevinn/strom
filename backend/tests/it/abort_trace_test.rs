@@ -10,6 +10,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::sync::mpsc;
 use std::thread;
 
+use gstreamer as gst;
+
 use crate::common;
 use crate::common::abort_trace::{run_until_abort, ABORT_HEADER};
 
@@ -41,6 +43,39 @@ fn an_abort_names_the_running_tests_and_prints_a_backtrace() {
     assert!(
         !stderr.contains("running: abort-trace-ended"),
         "a thread that has ended is still listed:\n{stderr}"
+    );
+    assert_versions_and_native_frames(&stderr);
+}
+
+/// What a report needs so that a crash can be resolved afterwards (#1691): the
+/// runtime versions, and the native frames where there is `execinfo.h`.
+pub(crate) fn assert_versions_and_native_frames(stderr: &str) {
+    let (major, minor, micro, _) = gst::version();
+    let versions = format!("Runtime versions: GStreamer {major}.{minor}.{micro}, GLib 2.");
+    assert!(stderr.contains(&versions), "no `{versions}` in:\n{stderr}");
+
+    // glibc: `object(+0x1a2b) [0x7f...]`, or `object(symbol+0x1a) [0x7f...]`,
+    // with or without the space before `[`.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    assert!(
+        stderr.lines().any(|line| {
+            line.split_once('(').is_some_and(|(object, frame)| {
+                !object.is_empty()
+                    && frame.contains("+0x")
+                    && (frame.contains(")[0x") || frame.contains(") [0x"))
+            })
+        }),
+        "no native frame with an object and an offset in:\n{stderr}"
+    );
+    // macOS: `0   object   0x000000010... symbol + 123`.
+    #[cfg(target_os = "macos")]
+    assert!(
+        stderr.lines().any(|line| {
+            line.starts_with(|c: char| c.is_ascii_digit())
+                && line.contains(" 0x")
+                && line.contains(" + ")
+        }),
+        "no native frame with an object and an offset in:\n{stderr}"
     );
 }
 

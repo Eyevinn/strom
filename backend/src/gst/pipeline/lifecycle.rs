@@ -1,3 +1,4 @@
+use super::state::{pipeline_state_of, refresh_cached_state};
 use super::{start_errors, PipelineError, PipelineManager};
 use crate::blocks::StopDrainFn;
 use crate::gst::{rtp_hdrext, thread_priority};
@@ -432,14 +433,8 @@ impl PipelineManager {
             )));
         }
 
-        let actual_state = match current_state {
-            gst::State::Null => PipelineState::Null,
-            gst::State::Ready => PipelineState::Ready,
-            gst::State::Paused => PipelineState::Paused,
-            gst::State::Playing => PipelineState::Playing,
-            _ => PipelineState::Null,
-        };
-        *self.cached_state.write().unwrap() = actual_state;
+        let actual_state = pipeline_state_of(current_state);
+        refresh_cached_state(&self.cached_state, &self.pipeline);
 
         // Attach automatic buffer age monitoring probes and start the
         // periodic broadcast task that reads probe slots off the hot path.

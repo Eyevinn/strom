@@ -20,7 +20,7 @@
 //!   is down.
 //!
 //! It shortens the reconnect schedule of every WHIP and WHEP block in its
-//! process, so it has its own test binary. The two tests read process-wide
+//! process, so it has its own test binary. The tests read process-wide
 //! counters of the reconnect module, so they take turns ([`TURN`]).
 //!
 //! With the reconnect removed (the supervisor not started, or the session never
@@ -34,6 +34,15 @@
 //! and requires that the flow broadcasts no `PipelineError` while the block
 //! reconnects (#1564): an error from a rebuilt session is a `PipelineWarning`.
 //! Without the `bus.rs` rule for rebuilt sessions it fails at "PipelineError".
+//!
+//! The same flow test, and a fourth for `whipclientsink`, require that block
+//! health says so (#1181): the block is `failed` with the cause `reconnecting`
+//! while the server is down and `ok` once it is back, each by
+//! `BlockHealthChanged`, with the flow left running. A block that does not
+//! register its session with block health fails at "did not report
+//! reconnecting". Each runs one cycle, not the 30 that `CLAUDE.md` asks of
+//! timing-sensitive tests: a cycle waits out the receiver-report timeout and a
+//! new negotiation.
 //!
 //! The buffer counts use `identity` handoffs on the publisher side and a pad
 //! probe on the server side: a test counts what crosses a point of the flow,
@@ -57,7 +66,10 @@ use strom::blocks::builtin::whip::WHIPOutputBuilder;
 use strom::blocks::BlockBuilder;
 use strom::events::EventBroadcaster;
 use strom::gst::pipeline::PipelineManager;
-use strom_types::{BlockInstance, Element, Flow, Link, PipelineState, PropertyValue, StromEvent};
+use strom_types::flow::{BlockHealthCause, BlockHealthStatus};
+use strom_types::{
+    BlockInstance, Element, Flow, FlowId, Link, PipelineState, PropertyValue, StromEvent,
+};
 use tokio::sync::broadcast::{error::TryRecvError, Receiver};
 
 const INSTANCE: &str = "whip";
@@ -646,9 +658,9 @@ fn element(id: &str, kind: &str, props: &[(&str, PropertyValue)]) -> Element {
 }
 
 /// A flow that publishes live audio and H.264 video through a WHIP Output block
-/// (`whipsink`) to `endpoint`. As in the first tests: no B-frames, a key frame
-/// every second, what the block takes.
-fn publisher_flow(endpoint: &str) -> Flow {
+/// (`implementation`) to `endpoint`. As in the first tests: no B-frames, a key
+/// frame every second, what the block takes.
+fn publisher_flow(endpoint: &str, implementation: &str) -> Flow {
     let mut flow = Flow::new("whip_output_reconnect_flow");
     flow.elements = vec![
         element(
@@ -691,7 +703,7 @@ fn publisher_flow(endpoint: &str) -> Flow {
     let properties: HashMap<String, PropertyValue> = [
         (
             "implementation".to_string(),
-            PropertyValue::String("whipsink".to_string()),
+            PropertyValue::String(implementation.to_string()),
         ),
         (
             "whip_endpoint".to_string(),
@@ -739,11 +751,17 @@ struct Reported {
     session_warnings: Vec<String>,
     /// Every other `PipelineWarning`, as "source: warning", for a failure report.
     other_warnings: Vec<String>,
+    /// Every `BlockHealthChanged` of the WHIP block, in order.
+    health: Vec<(BlockHealthStatus, Vec<BlockHealthCause>)>,
+}
+
+fn is_reconnecting((status, causes): &(BlockHealthStatus, Vec<BlockHealthCause>)) -> bool {
+    *status == BlockHealthStatus::Failed && causes.contains(&BlockHealthCause::Reconnecting)
 }
 
 impl Reported {
     /// Take everything queued on `rx` that is about `flow_id`.
-    fn drain(&mut self, rx: &mut Receiver<StromEvent>, flow_id: strom_types::FlowId) {
+    fn drain(&mut self, rx: &mut Receiver<StromEvent>, flow_id: FlowId) {
         loop {
             match rx.try_recv() {
                 Ok(StromEvent::PipelineError {
@@ -771,10 +789,37 @@ impl Reported {
                             .push(format!("{:?}: {}", source, warning));
                     }
                 }
+                Ok(StromEvent::BlockHealthChanged {
+                    flow_id: id,
+                    block_id,
+                    status,
+                    causes,
+                    ..
+                }) if id == flow_id && block_id == INSTANCE => {
+                    self.health.push((status, causes));
+                }
                 Ok(_) | Err(TryRecvError::Lagged(_)) => {}
                 Err(TryRecvError::Empty | TryRecvError::Closed) => return,
             }
         }
+    }
+
+    /// The block has been `failed` with the cause `reconnecting`.
+    fn saw_reconnecting(&self) -> bool {
+        self.health.iter().any(is_reconnecting)
+    }
+
+    /// An `ok` came after the first `reconnecting`.
+    fn ok_since_reconnecting(&self) -> bool {
+        self.health
+            .iter()
+            .skip_while(|h| !is_reconnecting(h))
+            .any(|(status, _)| *status == BlockHealthStatus::Ok)
+    }
+
+    /// The block was `reconnecting` and is `ok` now.
+    fn recovered(&self) -> bool {
+        self.saw_reconnecting() && matches!(self.health.last(), Some((BlockHealthStatus::Ok, _)))
     }
 
     fn assert_no_error(&self, when: &str) {
@@ -852,6 +897,7 @@ fn describe_flow(manager: &PipelineManager, reported: &Reported, server: &Server
         .filter_map(Result::ok)
         .map(|e| e.name().to_string())
         .collect();
+    text.push_str(&format!("\nblock health events: {:?}", reported.health));
     text.push_str(&format!(
         "\nserver: pipeline {:?}, received {:?} (audio, video), elements {:?}",
         server.pipeline.current_state(),
@@ -861,13 +907,133 @@ fn describe_flow(manager: &PipelineManager, reported: &Reported, server: &Server
     text
 }
 
+/// How long the block health events may take to follow the session: the health
+/// task polls every 2 s.
+const HEALTH_BOUND: Duration = Duration::from_secs(30);
+
+/// How long the server is kept down after the block reported `reconnecting`:
+/// several health polls, in which it must not turn `ok`.
+const HELD_DOWN: Duration = Duration::from_secs(6);
+
+/// A started [`publisher_flow`] and what it has broadcast. Stopped on drop, so a
+/// failed assertion does not unwind through a running flow.
+struct PublisherFlow {
+    manager: PipelineManager,
+    events: Receiver<StromEvent>,
+    flow_id: FlowId,
+    reported: Reported,
+}
+
+impl Drop for PublisherFlow {
+    fn drop(&mut self) {
+        let _ = self.manager.stop();
+    }
+}
+
+impl PublisherFlow {
+    /// Build and start the flow and wait until `server` receives its media.
+    /// Needs a multi-thread tokio runtime, as `PipelineManager::new` does.
+    fn start(server: &Server, implementation: &str) -> Self {
+        strom::gst::start_glib_main_loop();
+        // The block logs why it links no input, or refuses a pad, at warn and
+        // error; the harness shows the log of a failed test.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,strom=info")),
+            )
+            .with_test_writer()
+            .try_init();
+
+        let flow = publisher_flow(&server.endpoint(), implementation);
+        let flow_id = flow.id;
+        let broadcaster = EventBroadcaster::with_capacity(1024);
+        let events = broadcaster.subscribe();
+        let manager = common::manager::build_with(&flow, broadcaster, std::env::temp_dir())
+            .expect("build the flow");
+        let mut this = Self {
+            manager,
+            events,
+            flow_id,
+            reported: Reported::default(),
+        };
+        this.manager.start().expect("start the flow");
+
+        let first = server.try_wait_for_more(25, 10, Duration::from_secs(40), "first media");
+        this.drain();
+        if let Err(failure) = first {
+            panic!(
+                "{}\n{}",
+                failure,
+                describe_flow(&this.manager, &this.reported, server)
+            );
+        }
+        this
+    }
+
+    fn drain(&mut self) {
+        self.reported.drain(&mut self.events, self.flow_id);
+    }
+
+    /// Take events until `done` holds for what was reported, or `bound` passes.
+    /// Returns whether it holds.
+    fn drain_until(&mut self, bound: Duration, done: fn(&Reported) -> bool) -> bool {
+        let start = Instant::now();
+        loop {
+            self.drain();
+            if done(&self.reported) {
+                return true;
+            }
+            if start.elapsed() >= bound {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// With the server down and `reconnecting` reported: the flow keeps running
+    /// and the block does not turn `ok`.
+    fn assert_stays_reconnecting(&mut self) {
+        self.assert_playing("while the server was down");
+        let turned_ok = self.drain_until(HELD_DOWN, Reported::ok_since_reconnecting);
+        assert!(
+            !turned_ok,
+            "ok with no server to connect to: {:?}",
+            self.reported.health
+        );
+    }
+
+    /// With media back at the server: the block reports `ok` and the flow runs.
+    fn assert_recovers(&mut self) {
+        assert!(
+            self.drain_until(HEALTH_BOUND, Reported::recovered),
+            "the block did not report ok once reconnected: {:?}",
+            self.reported.health
+        );
+        self.assert_playing("after the block recovered");
+    }
+
+    fn assert_playing(&self, when: &str) {
+        assert_eq!(
+            (
+                self.manager.get_state(),
+                self.manager.pipeline().current_state()
+            ),
+            (PipelineState::Playing, gst::State::Playing),
+            "the flow left PLAYING {}",
+            when
+        );
+    }
+}
+
 /// #1564: a flow whose WHIP Output reconnects reports no `PipelineError`.
 ///
 /// The server goes away and a stub that answers `404` takes its port. The block
 /// notices the missing receiver reports, rebuilds its session, and the new
 /// session's offer meets the `404`: the error `whipsink` posts for it must reach
 /// the flow's consumers as a warning. Then the server comes back, media flows
-/// again, and the flow stops cleanly.
+/// again, and the flow stops cleanly. Block health says `reconnecting` while the
+/// server is down and `ok` after (#1181).
 // Multi-thread runtime: building a `PipelineManager` expands blocks inside
 // `tokio::task::block_in_place`, which panics outside one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -877,39 +1043,17 @@ async fn whip_output_flow_reports_no_pipeline_error_while_reconnecting() {
     }
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     set_timing_for_test(Duration::from_secs(8), BACKOFF);
-    strom::gst::start_glib_main_loop();
-    // The block logs why it links no input, or refuses a pad, at warn and
-    // error; the harness shows the log of a failed test.
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,strom=info")),
-        )
-        .with_test_writer()
-        .try_init();
 
     let server = Server::start(None);
     let port = server.port;
-    let flow = publisher_flow(&server.endpoint());
-    let flow_id = flow.id;
-    let events = EventBroadcaster::with_capacity(256);
-    let mut rx = events.subscribe();
-    let mut manager =
-        common::manager::build_with(&flow, events, std::env::temp_dir()).expect("build the flow");
-    manager.start().expect("start the flow");
-    let mut reported = Reported::default();
-
-    let first = server.try_wait_for_more(25, 10, Duration::from_secs(40), "first media");
-    if let Err(failure) = first {
-        // Say why, and stop the flow in order, so the panic does not unwind
-        // through a flow that is still running.
-        reported.drain(&mut rx, flow_id);
-        let report = describe_flow(&manager, &reported, &server);
-        let _ = manager.stop();
-        panic!("{}\n{}", failure, report);
-    }
-    reported.drain(&mut rx, flow_id);
-    reported.assert_no_error("while the server was healthy");
+    let mut flow = PublisherFlow::start(&server, "whipsink");
+    flow.reported
+        .assert_no_error("while the server was healthy");
+    assert!(
+        !flow.reported.saw_reconnecting(),
+        "reconnecting with a healthy server: {:?}",
+        flow.reported.health
+    );
 
     let base = attempts_for_test();
     let losses_base = losses_for_test();
@@ -921,19 +1065,23 @@ async fn whip_output_flow_reports_no_pipeline_error_while_reconnecting() {
     let stub = NotFoundStub::start(port);
     let down_since = Instant::now();
     let bound = Duration::from_secs(60);
-    while reported.session_warnings.is_empty() {
-        reported.drain(&mut rx, flow_id);
-        reported.assert_no_error("while the server was down");
+    while flow.reported.session_warnings.is_empty() || !flow.reported.saw_reconnecting() {
+        flow.drain();
+        flow.reported.assert_no_error("while the server was down");
         assert!(
             down_since.elapsed() < bound,
-            "no warning from a rebuilt session within {:?} of the server going down \
-             (rebuilds started {}, offers answered 404: {})",
+            "within {:?} of the server going down the block did not report reconnecting, \
+             or no rebuilt session warned (health events {:?}, session warnings {}, \
+             rebuilds started {}, offers answered 404: {})",
             bound,
+            flow.reported.health,
+            flow.reported.session_warnings.len(),
             attempts_for_test() - base,
             stub.posts()
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+    flow.assert_stays_reconnecting();
     assert!(stub.posts() >= 1, "no offer reached the stub");
     assert!(
         attempts_for_test() > base,
@@ -954,21 +1102,56 @@ async fn whip_output_flow_reports_no_pipeline_error_while_reconnecting() {
         down_since.elapsed(),
         waited
     );
-    reported.drain(&mut rx, flow_id);
-    reported.assert_no_error("while the block reconnected");
-    assert_eq!(
-        manager.pipeline().current_state(),
-        gst::State::Playing,
-        "the flow left PLAYING while its output reconnected"
-    );
+    flow.assert_recovers();
+    flow.reported.assert_no_error("while the block reconnected");
 
     // A clean stop: the pipeline reaches NULL, and the supervisor ends with it.
     assert_eq!(
-        manager.stop().expect("the flow stops"),
+        flow.manager.stop().expect("the flow stops"),
         PipelineState::Null,
         "the flow did not stop in NULL"
     );
-    assert_eq!(manager.pipeline().current_state(), gst::State::Null);
-    reported.drain(&mut rx, flow_id);
-    reported.assert_no_error("when the flow stopped");
+    assert_eq!(flow.manager.pipeline().current_state(), gst::State::Null);
+    flow.drain();
+    flow.reported.assert_no_error("when the flow stopped");
+}
+
+/// #1181: the same health reports for the signaller-based sink, in a flow. Its
+/// session errors are not held back as `whipsink`'s are, so this test asks for
+/// nothing about them. The server's port stays closed while it is down: the
+/// supervisor builds no session until something answers there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whip_output_whipclientsink_flow_reports_reconnecting_in_block_health() {
+    if !available("whipclientsink") {
+        return;
+    }
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    set_timing_for_test(ATTEMPT_TIMEOUT, BACKOFF);
+
+    let server = Server::start(None);
+    let port = server.port;
+    let mut flow = PublisherFlow::start(&server, "whipclientsink");
+    assert!(
+        !flow.reported.saw_reconnecting(),
+        "reconnecting with a healthy server: {:?}",
+        flow.reported.health
+    );
+    let base = attempts_for_test();
+
+    drop(server);
+    assert!(
+        flow.drain_until(RECOVERY_BOUND, Reported::saw_reconnecting),
+        "the block did not report reconnecting within {:?} of the server going down: {:?}",
+        RECOVERY_BOUND,
+        flow.reported.health
+    );
+    flow.assert_stays_reconnecting();
+
+    let server = Server::start(Some(port));
+    server.wait_for_more(25, 10, RECOVERY_BOUND, "media after the restart");
+    flow.assert_recovers();
+    assert!(
+        attempts_for_test() > base,
+        "the supervisor made no reconnect attempt"
+    );
 }

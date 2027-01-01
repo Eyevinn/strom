@@ -61,6 +61,8 @@ pub mod audio;
 pub mod audio_tracks;
 pub mod backoff;
 pub mod cache;
+pub mod cuda_contexts;
+mod cuda_share;
 pub mod decode;
 pub mod grid;
 mod lock_waits;
@@ -777,6 +779,7 @@ pub fn build(
         },
         decode::PipelineThreads::block(thread_config, instance_id),
     );
+    player.share_cuda_contexts(flow_id);
 
     if let Some((_, audio_appsrc, ..)) = &audio {
         player.attach_audio(audio_appsrc);
@@ -2751,19 +2754,33 @@ pub(crate) mod tests {
         clips: &str,
         layout_changes: bool,
     ) -> Option<Outcome> {
+        export_sources_outcome(id, clips, layout_changes, dirs[0].0, |root| {
+            dirs.iter()
+                .all(|(dir, hz, w, h)| write_av_segments_sized(root, dir, *hz, *w, *h).is_some())
+        })
+    }
+
+    /// The export of [`export_outcome`], over the source directories `write`
+    /// puts under the media root (`false` without the AAC elements); `source`
+    /// is the player's.
+    fn export_sources_outcome(
+        id: &str,
+        clips: &str,
+        layout_changes: bool,
+        source: &str,
+        write: impl FnOnce(&std::path::Path) -> bool,
+    ) -> Option<Outcome> {
         gst::init().unwrap();
         let root = tempfile::tempdir().unwrap();
-        for (dir, hz, w, h) in dirs {
-            if write_av_segments_sized(root.path(), dir, *hz, *w, *h).is_none() {
-                skip_for_missing_elements("the AAC elements");
-                return None;
-            }
+        if !write(root.path()) {
+            skip_for_missing_elements("the AAC elements");
+            return None;
         }
         let flow_id = Uuid::new_v4().to_string();
         let list = vec![
             ("_flow_id", st(&flow_id)),
             ("_media_path", st(root.path().to_str().unwrap())),
-            (SOURCE_PROPERTY, st(dirs[0].0)),
+            (SOURCE_PROPERTY, st(source)),
             (PACING_PROPERTY, st("offline")),
             (AUDIO_PROPERTY, PropertyValue::Bool(true)),
             (CLIPS_PROPERTY, st(clips)),
@@ -2950,6 +2967,103 @@ pub(crate) mod tests {
             "audio_index",
             "clip 1: audio_tracks names track 1, its source has 1 audio track(s)",
         );
+    }
+
+    /// `export_outcome` over sources whose segments `silent` have no sound:
+    /// `dirs` is (name, silent segments), the first the player's source.
+    fn export_with_silence(id: &str, dirs: &[(&str, &[usize])], clips: &str) -> Option<Outcome> {
+        export_sources_outcome(id, clips, false, dirs[0].0, |root| {
+            dirs.iter().all(|(dir, silent)| {
+                let video = (440, (320, 240), (25, 1));
+                write_av_segments_silent(root, dir, video, &[], 0.5, "smpte", silent).is_some()
+            })
+        })
+    }
+
+    /// The first three of a source's four segments have no sound, and the
+    /// clip uses only the fourth: the export finishes (#2106). The player's
+    /// first decodes are the silent ones at the start of the recording, which
+    /// say nothing about how many tracks the source has.
+    #[test]
+    fn an_export_finishes_when_the_first_segments_of_its_source_have_no_sound() {
+        let clips = r#"[{"in": "1800000003:0", "out": "1800000004:0", "audio_tracks": [0]}]"#;
+        let Some(out) = export_with_silence("silent_own", &[("av", &[0, 1, 2])], clips) else {
+            return;
+        };
+        assert_eq!(out.error, None);
+        assert_eq!(out.video.len(), 25);
+        assert!(out.audio_buffers > 0);
+    }
+
+    /// The same for a clip that starts in the silent stretch and runs into
+    /// the sound: the tracks are counted further into the clip.
+    #[test]
+    fn an_export_finishes_when_its_clip_starts_without_sound() {
+        let clips = r#"[{"in": "1800000001:0", "out": "1800000004:0", "audio_tracks": [0]}]"#;
+        let Some(out) = export_with_silence("silent_start", &[("av", &[0, 1, 2])], clips) else {
+            return;
+        };
+        assert_eq!(out.error, None);
+        assert_eq!(out.video.len(), 75);
+        assert!(out.audio_buffers > 0);
+    }
+
+    /// The same on a clip's own source, which the preflight opens beside the
+    /// player's: its first decodes, at the clip's in point, are silent.
+    #[test]
+    fn an_export_finishes_when_a_clips_own_source_starts_without_sound() {
+        let clips = format!(
+            r#"[{}, {{"in": "1800000001:0", "out": "1800000004:0", "source": "late",
+                      "audio_tracks": [0]}}]"#,
+            CLIP_ON_A
+        );
+        let dirs: [(&str, &[usize]); 2] = [("av", &[]), ("late", &[0, 1, 2])];
+        let Some(out) = export_with_silence("silent_other", &dirs, &clips) else {
+            return;
+        };
+        assert_eq!(out.error, None);
+        assert_eq!(out.video.len(), 100);
+        assert!(out.audio_buffers > 0);
+    }
+
+    /// A track the source lacks is still refused before any buffer, and the
+    /// count in the message is that of the segment with sound, not the 0 of
+    /// the silent ones before it: for the player's source and a clip's own.
+    #[test]
+    fn a_missing_track_of_a_source_with_silence_is_refused_with_its_count() {
+        for (id, source) in [("silent_refused", ""), ("silent_refused_b", "late")] {
+            let clips = format!(
+                r#"[{{"in": "1800000001:0", "out": "1800000004:0", "source": "{source}",
+                      "audio_tracks": [0, 1]}}]"#
+            )
+            .replace(r#" "source": "","#, "");
+            let dirs: [(&str, &[usize]); 2] = [("av", &[0, 1, 2]), ("late", &[0, 1, 2])];
+            let Some(out) = export_with_silence(id, &dirs, &clips) else {
+                return;
+            };
+            let e = out.error.expect("the export is refused");
+            assert!(
+                e.contains("clip 0: audio_tracks names track 1, its source has 1 audio track(s)"),
+                "{id}: {e}"
+            );
+            assert!(out.video.is_empty(), "{} video buffers", out.video.len());
+            assert_eq!(out.audio_buffers, 0, "audio buffers were pushed");
+        }
+    }
+
+    /// A source with no sound in any segment has no track: the count goes
+    /// through the whole clip and the export is still refused, before any
+    /// buffer.
+    #[test]
+    fn a_source_without_any_sound_is_refused_with_no_track() {
+        let clips = r#"[{"in": "1800000001:0", "out": "1800000003:0", "audio_tracks": [0]}]"#;
+        let Some(out) = export_with_silence("no_sound", &[("mute", &[0, 1, 2, 3])], clips) else {
+            return;
+        };
+        let e = out.error.expect("the export is refused");
+        assert!(e.contains("its source has 0 audio track(s)"), "{e}");
+        assert!(out.video.is_empty(), "{} video buffers", out.video.len());
+        assert_eq!(out.audio_buffers, 0, "audio buffers were pushed");
     }
 
     /// With audio, an export that goes from one source to another is one
@@ -4131,6 +4245,22 @@ pub(crate) mod tests {
         volume: f64,
         pattern: &str,
     ) -> Option<()> {
+        let video = (hz, (width, height), (fps, secs));
+        write_av_segments_silent(root, dir, video, missing, volume, pattern, &[])
+    }
+
+    /// The same, with the segments `silent` muxed without audio: a stretch of
+    /// the recording without sound.
+    #[allow(clippy::too_many_arguments)]
+    fn write_av_segments_silent(
+        root: &std::path::Path,
+        dir: &str,
+        (hz, (width, height), (fps, secs)): (u32, (u32, u32), (u32, u64)),
+        missing: &[(usize, std::ops::Range<u64>)],
+        volume: f64,
+        pattern: &str,
+        silent: &[usize],
+    ) -> Option<()> {
         const BASE: i64 = 1_800_000_000_000_000_000;
         let per_segment = u64::from(fps) * secs;
         let segment_ns = secs as i64 * 1_000_000_000;
@@ -4262,14 +4392,16 @@ pub(crate) mod tests {
                 .iter()
                 .filter(|b| b.pts().is_some_and(|p| p >= lo && hi.is_none_or(|h| p < h)))
                 .collect();
-            let p = gst::parse::launch(
-                "appsrc name=v format=time ! h264parse ! mpegtsmux name=m ! \
-                 appsink name=sink sync=false \
-                 appsrc name=a format=time ! aacparse ! m.",
-            )
-            .unwrap()
-            .downcast::<gst::Pipeline>()
-            .unwrap();
+            let mut mux = "appsrc name=v format=time ! h264parse ! mpegtsmux name=m ! \
+                           appsink name=sink sync=false"
+                .to_string();
+            if !silent.contains(&i) {
+                mux.push_str(" appsrc name=a format=time ! aacparse ! m.");
+            }
+            let p = gst::parse::launch(&mux)
+                .unwrap()
+                .downcast::<gst::Pipeline>()
+                .unwrap();
             let feed = |name: &str, caps: &str, bufs: Vec<&gst::Buffer>| {
                 let src = p
                     .by_name(name)
@@ -4287,7 +4419,9 @@ pub(crate) mod tests {
                 "video/x-h264,stream-format=byte-stream,alignment=au",
                 gops[i].iter().collect(),
             );
-            feed("a", "audio/mpeg,mpegversion=4,stream-format=adts", a);
+            if !silent.contains(&i) {
+                feed("a", "audio/mpeg,mpegversion=4,stream-format=adts", a);
+            }
             let sink = p
                 .by_name("sink")
                 .unwrap()

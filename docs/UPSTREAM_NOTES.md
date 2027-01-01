@@ -198,6 +198,24 @@ workaround can go once we move past that version.
   flow's GL inputs; not yet confirmed on the L4. The way out (`glcolorconvert ! cudaupload`) is
   unchanged: the failing runs did not get that far.
 
+### `glupload` hands out external-oes textures for tiled DMABuf, which `gldownload` cannot map
+- **Seen on:** GStreamer 1.28.2, Intel VA (Arc Pro B60, iHD 1.24.0, Mesa 26.2.4), Linux `xe`.
+- **Symptom:** measured on hardware: `vah264dec ! video/x-raw(memory:DMABuf),format=DMA_DRM`
+  (`drm-format=NV12:0x0100000000000009`) into `glupload ! gldownload` gives
+  `format=RGBA, texture-target=external-oes`, and every frame fails with "Cannot map External OES
+  textures"; a `videoconvert` behind it warns "invalid video buffer received" and the picture is
+  solid green. Chains with `glcolorconvert` after `glupload` showed
+  the source picture on the same host.
+- **Repro:** `gst-launch-1.0 filesrc location=in.h264 ! h264parse ! vah264dec ! 'video/x-raw(memory:DMABuf),format=DMA_DRM' ! glupload ! gldownload ! videoconvert ! fakesink`.
+  Untested as written; measured inside a Strom flow.
+- **Hint:** a guess: `glupload` imports this modifier only as an external-only EGLImage, and
+  `gldownload` passes the texture on without a conversion, so nothing can read it back.
+- **Tests:** `dmabuf_is_converted_to_2d_before_its_download` (the chain only; CI has no real
+  DMABuf).
+- **Upstream:** not searched, not reported.
+- **Found in:** [#2036](https://github.com/Eyevinn/strom/issues/2036),
+  [#2095](https://github.com/Eyevinn/strom/pull/2095).
+
 ### `gldownload` of RGBA is slow on Mesa's Intel driver
 - **Seen on:** GStreamer 1.28.2, Mesa 26.2.4, Intel Arc Pro B60 (Battlemage) SR-IOV virtual
   function, `xe` kernel driver, Ubuntu 26.04. Measured by the reporter of #1718; other GPUs not
@@ -1046,9 +1064,32 @@ workaround can go once we move past that version.
   noticed. `whep_input_reconnects_after_the_server_restarts_twice` requires only that the old
   session is NULL and out of the pipeline, and `whep_input_failed_attempts_test` measures what
   failed attempts against a server that is down cost in memory, threads and file descriptors.
+  A SIGSEGV seen when such an element's last reference was dropped is the next entry.
 - **Upstream:** not searched.
 - **Found in:** [#1414](https://github.com/Eyevinn/strom/pull/1414), for
   [#1356](https://github.com/Eyevinn/strom/issues/1356).
+
+### `whepsrc`: SIGSEGV on the last unref of a connected element after NULL
+- **Seen on:** gst-plugin-webrtchttp 0.15.4, GStreamer 1.28.2 (Linux CI image). Seen once, on a
+  `main` push run
+  ([job](https://github.com/Eyevinn/strom/actions/runs/52913114419/job/163815296093)). Other
+  platforms and 1.22 not checked.
+- **Symptom:** the test process died of SIGSEGV at flow teardown, after a WHEP Input had lost
+  its session, rebuilt it and received media again. The flow was stopped and then dropped. The
+  last reference to the block's wrapper bin went, `gst_bin_remove` finalized the current
+  session's `whepsrc`, and dropping that element's inner `Element` field ran a further
+  `g_object_unref`, `gst_bin_remove` and `g_object_unref`, which faulted in
+  `g_list_delete_link` under two nested `g_slist_foreach` calls. The frames between these are
+  `<unknown>`: the distribution libraries have no symbols. No Strom code is below the Rust
+  drop frames. The same test passed on the next push run.
+- **Repro:** none. Not tried as a `gst-launch` line, and not repeated.
+- **Hint:** a guess: the child being disposed is inside `webrtcbin` (perhaps `rtpbin`). Earlier
+  memory corruption by other code is not ruled out.
+- **Tests:** `whep_input_reconnect_test::whepsrc_in_a_flow_reconnects_without_an_auto_tee`,
+  intermittently. The test binaries' crash report gives object and offset for every frame and
+  the runtime versions, so a repeat can be resolved.
+- **Upstream:** not searched.
+- **Found in:** [#1691](https://github.com/Eyevinn/strom/issues/1691)
 
 ### webrtcsink fixes its payloader table at registration, so plugin order decides AV1
 - **Seen on:** gst-plugin-webrtc 0.15.4 and gst-plugin-rtp 0.15.4 linked statically,
@@ -1113,6 +1154,30 @@ workaround can go once we move past that version.
 - **Found in:** #1700.
 
 ## Data flow
+
+### Attaching a branch to a running DMABuf `tee` loses `GstVideoMeta`
+- **Seen on:** GStreamer 1.28.2, Intel VA (`vah264dec`, iHD 1.24.0), Linux `xe`. In CI, with
+  stand-ins for DMABuf, on the Linux image (GStreamer 1.28).
+- **Symptom:** measured on hardware by the reporter of #1972: linking `queue ! glupload ...` to
+  a running `tee` that carries `video/x-raw(memory:DMABuf), format=DMA_DRM` makes `vah264dec`
+  log "DMABuf caps negotiated without the mandatory support of VideoMeta", and the source stops
+  with `not-negotiated`. The same branch built before PLAYING runs. Measured in CI (run for
+  [#2097](https://github.com/Eyevinn/strom/pull/2097), Strom's answer on the branch removed):
+  with the branch attached, an ALLOCATION query through the `tee` returns `true` without
+  `GstVideoMeta`, although the other branch proposes it.
+- **Repro:** not with `gst-launch-1.0`, the attach has to be at runtime. CI has no real DMABuf:
+  it pushes a system-memory buffer under DMABuf caps and stands in for `glupload`'s CAPS answer.
+- **Hint:** a guess, not traced on the failing host. `tee` keeps a meta only if every branch
+  proposes it, so the new branch probably does not propose `GstVideoMeta` when the decoder asks
+  again. Why is not known. One reading, that the new `glupload` has no caps yet, fails the query
+  and so `tee` drops every meta, was not reproduced: in `gsttee.c` 1.28.2 a failing branch makes
+  the `tee` query return `false`, and in CI it returned `true`. Read in the source:
+  `decide_allocation` in `gstvabasedec.c` requires `GstVideoMeta` for DMA_DRM caps. Strom
+  answers the query on the branch's entry pad, which does not depend on the cause.
+- **Tests:** `a_dmabuf_tee_keeps_video_meta_with_the_thumbnail_attached`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1972](https://github.com/Eyevinn/strom/issues/1972),
+  [#2036](https://github.com/Eyevinn/strom/issues/2036).
 
 ### `matroskamux` writes a block before its cluster's time, and `matroskademux` plays one before zero at zero
 - **Seen on:** GStreamer on the macOS CI runner (Homebrew, version not recorded) and on the

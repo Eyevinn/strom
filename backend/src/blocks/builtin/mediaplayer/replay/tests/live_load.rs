@@ -178,13 +178,18 @@ struct Seen {
     freezes: u64,
     late_ticks: u64,
     misses: u64,
+    /// The stretches of mixed pictures: the mixes that played.
+    mixes: usize,
+    /// The waits of its reads for room in the decoded budget.
+    waits: usize,
 }
 
 impl Seen {
     fn line(&self, name: &str) -> String {
         format!(
             "{name}: {} of {} ticks, {} mixed; longest still picture {} ms (wall clock \
-             {} ms), {} over {} ms; largest PTS step {} ms; late_ticks={}, misses={}",
+             {} ms), {} over {} ms; largest PTS step {} ms; late_ticks={}, misses={}; \
+             {} mixes, {} waits for room",
             self.ticks,
             WINDOW / FRAME,
             self.mixed,
@@ -194,7 +199,9 @@ impl Seen {
             SEEN / MS,
             self.tick_gap / MS,
             self.late_ticks,
-            self.misses
+            self.misses,
+            self.mixes,
+            self.waits
         )
     }
 }
@@ -245,7 +252,10 @@ fn measure(samples: &[Sample], play_rt: u64, (late_ticks, misses): (u64, u64)) -
         freezes: 0,
         late_ticks,
         misses,
+        mixes: 0,
+        waits: 0,
     };
+    let mut in_mix = false;
     let mut last_pts = play_rt;
     // The picture on air: its TAI, first PTS and arrival.
     let mut on_air: Option<(u64, u64, Instant)> = None;
@@ -257,6 +267,8 @@ fn measure(samples: &[Sample], play_rt: u64, (late_ticks, misses): (u64, u64)) -
         if !past {
             seen.ticks += 1;
             seen.mixed += u64::from(s.mixed);
+            seen.mixes += usize::from(s.mixed && !in_mix);
+            in_mix = s.mixed;
         }
         match on_air {
             Some((tai, since, arrived)) if tai != s.tai || past => {
@@ -354,6 +366,7 @@ fn play_queue(
     }
     assert!(timelines[0].now_rt() < play_rt, "play was applied late");
     let play_rt = play_rt as u64;
+    let waited: Vec<_> = ids.iter().map(|id| slow_release::waits(id)).collect();
     let done = AtomicBool::new(false);
     let samples: Vec<Vec<Sample>> = std::thread::scope(|scope| {
         if let Some(load) = load {
@@ -376,13 +389,16 @@ fn play_queue(
     let seen = samples
         .iter()
         .zip(&timelines)
-        .map(|(samples, tl)| {
+        .zip(ids.iter().zip(waited))
+        .map(|((samples, tl), (id, waited))| {
             let behind = tl
                 .diagnostics()
                 .angles
                 .iter()
                 .fold((0, 0), |(l, m), a| (l + a.late_ticks, m + a.misses));
-            measure(samples, play_rt, behind)
+            let mut seen = measure(samples, play_rt, behind);
+            seen.waits = slow_release::waits(id) - waited;
+            seen
         })
         .collect();
     at_end();
@@ -405,6 +421,25 @@ fn check_pgm(case: &str, pgm: &Seen, rest: &str) {
     assert!(pgm.mixed >= floor, "no transitions: {case}{rest}");
 }
 
+/// With a normal load no mix is lost to the wait for room (#2096): no read of
+/// a player waited, and on Linux it played each of its mixes as one. `seen` is
+/// PGM, then PRV if there is one.
+fn check_every_mix(seen: &[Seen], rest: &str) {
+    for (name, player) in ["PGM", "PRV"].iter().zip(seen) {
+        let report = format!("{}{rest}", player.line(name));
+        // A mix that falls on skipped ticks is not counted (#1775). Off Linux
+        // the floor is the lowest count the macOS runner measured, 3 of 4,
+        // each with 0 waits (#2152): jobs 163796270347, 163871073779,
+        // 163931801441 and 164009951872.
+        if cfg!(target_os = "linux") {
+            assert_eq!(player.mixes, CLIPS - 1, "mixes lost: {report}");
+        } else {
+            assert!(player.mixes >= 3, "mixes lost: {report}");
+        }
+        assert_eq!(player.waits, 0, "waited for room: {report}");
+    }
+}
+
 /// [`check_pgm`] without asking for transitions.
 fn check_still(case: &str, pgm: &Seen, rest: &str) {
     let report = format!("{case}: {}{rest}", pgm.line("PGM"));
@@ -424,6 +459,7 @@ fn pgm_keeps_playing_while_a_second_player_mixes() {
     let seen = play_live(root.path(), &["pgm", "prv"], None);
     let rest = format!("; {}", seen[1].line("PRV"));
     check_pgm("two players", &seen[0], &rest);
+    check_every_mix(&seen, "");
 }
 
 #[test]
@@ -459,6 +495,7 @@ fn pgm_keeps_playing_while_an_export_mixes() {
     let exports = exports.into_inner().unwrap();
     let rest = format!("; exports (frames, mixed): {exports:?}");
     check_pgm("player and export", &seen[0], &rest);
+    check_every_mix(&seen, &rest);
     assert!(
         !exports.is_empty() && exports.iter().all(|(_, mixed)| *mixed > 0),
         "{rest}"
@@ -534,6 +571,14 @@ fn pgm_keeps_playing_while_both_players_free_through_one_lock() {
     let period_ms = FRAME / MS;
     for line in &lines {
         assert!(longest_lock_wait(line) <= period_ms, "{line}{rest}");
+        for field in [
+            " ms (fit ",
+            " ms, GL setup ",
+            "first tick of a transition: ",
+            " handed over), caps ",
+        ] {
+            assert!(line.contains(field), "{field}: {line}{rest}");
+        }
     }
 }
 
@@ -605,6 +650,8 @@ fn steady(mixed: u64) -> Seen {
         freezes: 0,
         late_ticks: 0,
         misses: 0,
+        mixes: CLIPS - 1,
+        waits: 0,
     }
 }
 
@@ -619,4 +666,46 @@ fn a_run_with_no_mixed_frame_fails() {
 #[cfg(not(target_os = "linux"))]
 fn seven_mixed_frames_pass_off_linux() {
     check_pgm("seven mixed frames", &steady(7), "");
+}
+
+#[test]
+#[should_panic(expected = "waited for room")]
+fn a_wait_for_room_fails() {
+    let pgm = Seen {
+        waits: 1,
+        ..steady(7)
+    };
+    check_every_mix(&[pgm], "");
+}
+
+#[test]
+#[should_panic(expected = "mixes lost: PRV:")]
+fn a_lost_mix_names_its_player() {
+    let prv = Seen {
+        mixes: 0,
+        ..steady(7)
+    };
+    check_every_mix(&[steady(7), prv], "");
+}
+
+/// The lowest count of mixes measured on macOS (#2152).
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn three_mixes_pass_off_linux() {
+    let pgm = Seen {
+        mixes: 3,
+        ..steady(7)
+    };
+    check_every_mix(&[pgm], "");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[should_panic(expected = "mixes lost")]
+fn three_mixes_fail_on_linux() {
+    let pgm = Seen {
+        mixes: 3,
+        ..steady(7)
+    };
+    check_every_mix(&[pgm], "");
 }

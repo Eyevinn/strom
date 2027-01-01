@@ -5,7 +5,8 @@
 //! Chromium paints its first frame some time after that. So a page take
 //! raises the graphic pad first (the page is transparent at rest), triggers
 //! the page, watches the page's own output for its first new frame, and
-//! plans the take from there ([`WebAnchor`], [`web_stinger_start`]).
+//! plans the take from there ([`WebAnchor`], [`web_stinger_start`]), on the
+//! output frame the mixer put that frame in ([`AirWatch`]).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -14,6 +15,8 @@ use std::time::Duration;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_base as gst_base;
+use gstreamer_base::prelude::{AggregatorExt, AggregatorExtManual};
 use strom_types::stinger::{
     StingerLayout, StingerVariant, WEB_STINGER_CUT_POINT_PROPERTY, WEB_STINGER_DURATION_PROPERTY,
     WEB_STINGER_MIX_PROPERTY,
@@ -196,7 +199,10 @@ pub fn web_stinger_start(
 }
 
 /// The output frame a page frame stamped `first_frame_ns` first goes on
-/// air in, for page frames `page_frame_ns` long.
+/// air in by its timestamp, for page frames `page_frame_ns` long. This is the
+/// earliest it can: a frame that reaches the mixer after that output frame
+/// was composed goes on air in a later one, which only the mixer can tell
+/// ([`AirWatch`]).
 ///
 /// For each output frame the mixer drops the queued buffers that end before
 /// the frame starts and takes the oldest one left. Page frames at least an
@@ -328,6 +334,46 @@ impl WebAnchor {
         load(&self.first_pts)
     }
 
+    /// Watch the mixer that `fill` is a sink pad of for the first output
+    /// frame that takes the page's first new frame, or a later one. Call
+    /// before changing the URL. `None` when `fill` is not an aggregator's pad.
+    pub fn watch_air(&self, fill: &gst::Pad) -> Option<AirWatch> {
+        let mixer = fill
+            .parent_element()?
+            .downcast::<gst_base::Aggregator>()
+            .ok()?;
+        let fill = fill.downcast_ref::<gst_base::AggregatorPad>()?.downgrade();
+        let air_pts = Arc::new(AtomicU64::new(u64::MAX));
+        let first_pts = Arc::clone(&self.first_pts);
+        let found = Arc::clone(&air_pts);
+        let emitted_before = mixer.emits_signals();
+        mixer.set_emit_signals(true);
+        // Once per output frame until the page is found, a few frames: two
+        // atomic loads, and once the page has painted, a reference to the
+        // buffer the mixer took from the graphic pad.
+        let handler = mixer.connect_samples_selected(move |mixer, _, pts, _, _, _| {
+            let first = first_pts.load(Ordering::Relaxed);
+            if first == u64::MAX || found.load(Ordering::Relaxed) != u64::MAX {
+                return;
+            }
+            let (Some(pts), Some(fill)) = (pts, fill.upgrade()) else {
+                return;
+            };
+            let taken = mixer
+                .peek_next_sample(&fill)
+                .and_then(|sample| sample.buffer().and_then(|b| b.pts()));
+            if taken.is_some_and(|t| t.nseconds() >= first) {
+                found.store(pts.nseconds(), Ordering::Relaxed);
+            }
+        });
+        Some(AirWatch {
+            mixer: mixer.downgrade(),
+            handler: Some(handler),
+            air_pts,
+            emitted_before,
+        })
+    }
+
     /// Where the page's animation started, once that can be told.
     pub fn start(&self) -> WebStart {
         let Some(taken_at) = self.taken_at_ns() else {
@@ -340,6 +386,36 @@ impl WebAnchor {
             PAGE_FIRST_FRAME_GRACE.as_nanos() as u64,
             self.delay.as_nanos() as u64,
         )
+    }
+}
+
+/// The output frame the mixer put a page's first new frame in, from
+/// [`WebAnchor::watch_air`]. Dropping it stops watching.
+///
+/// The timestamp alone does not say: the mixer composes an output frame as
+/// soon as every pad has a buffer for it, so a page frame stamped late in an
+/// output frame reaches it after that frame has left (#1858).
+pub struct AirWatch {
+    /// Weak, as [`WebAnchor`]'s pad is.
+    mixer: gst::glib::WeakRef<gst_base::Aggregator>,
+    handler: Option<gst::glib::SignalHandlerId>,
+    air_pts: Arc<AtomicU64>,
+    emitted_before: bool,
+}
+
+impl AirWatch {
+    /// That output frame's timestamp, once the mixer has composed it.
+    pub fn output_frame_ns(&self) -> Option<u64> {
+        load(&self.air_pts)
+    }
+}
+
+impl Drop for AirWatch {
+    fn drop(&mut self) {
+        if let (Some(handler), Some(mixer)) = (self.handler.take(), self.mixer.upgrade()) {
+            mixer.disconnect(handler);
+            mixer.set_emit_signals(self.emitted_before);
+        }
     }
 }
 

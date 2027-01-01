@@ -1024,6 +1024,63 @@ async fn a_failed_analysis_is_kept_and_shown_until_a_reload() {
     r.state.stop_flow(&r.flow_id).await.unwrap();
 }
 
+/// A classic take that never shows its graphic says what it read (#2161): the
+/// frame count, the timestamps, the take's window and both halves of the
+/// frames around it. Here no frame is green and the read ends before the take.
+/// Synthetic frames, no GStreamer, so no `gst::init`.
+#[test]
+fn a_classic_take_with_no_graphic_says_what_it_read() {
+    let window = take_window_ns(
+        "epoch_rt 1990 ms (known: true), latency 200 ms, take 2033..3033 ms, \
+         mixer behind running time: Some(0) ms at the take",
+    );
+    assert_eq!(window, Some((2_033_000_000, 3_033_000_000)));
+
+    let solid = |rgba: [u8; 4]| rgba.repeat((W * H) as usize);
+    let red = [255, 0, 0, 255];
+    let blue = [0, 0, 255, 255];
+    // Output frames 55 to 60 of a 30 fps program; the take starts on frame 61.
+    let frames: Vec<(u64, Vec<u8>)> = (55..=60u64)
+        .map(|i| {
+            let mut frame = solid(red);
+            if i == 60 {
+                // Right half blue, so the two sample points are told apart.
+                for row in frame.chunks_mut((W * 4) as usize) {
+                    row[(W * 2) as usize..].copy_from_slice(&solid(blue)[..(W * 2) as usize]);
+                }
+            }
+            (i * FRAME_NS, frame)
+        })
+        .collect();
+
+    let text = what_collect_saw(&frames, window);
+    assert!(
+        text.starts_with(
+            "6 frames read, pts 1833333315 to 1999999980 ns; take 2033000000 to 3033000000 ns"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "frame -3 pts 1933333314: left Red [255, 0, 0, 255], right Red [255, 0, 0, 255]"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "frame -1 pts 1999999980: left Red [255, 0, 0, 255], right Blue [0, 0, 255, 255]"
+        ),
+        "{text}"
+    );
+    // Only the 3 frames before the take are listed.
+    assert_eq!(text.matches("\n  frame ").count(), 3, "{text}");
+
+    // With no window every frame is listed.
+    let text = what_collect_saw(&frames, None);
+    assert!(text.contains("take window not recorded"), "{text}");
+    assert_eq!(text.matches("\n  frame ").count(), 6, "{text}");
+}
+
 /// The deadline helper the stinger tests wrap their awaited calls in fails a
 /// stalled call with the test's and the call's name and the deadline (#1339).
 /// Without it a stalled test ends only when the whole binary is killed, with
