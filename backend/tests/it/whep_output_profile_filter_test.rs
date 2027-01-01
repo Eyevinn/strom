@@ -23,7 +23,7 @@
 
 use crate::common;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -37,6 +37,7 @@ use strom_types::PropertyValue;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_webrtc::{WebRTCICEConnectionState, WebRTCPeerConnectionState};
 
 /// `x264enc` is in plugins-ugly, `nicesrc` in gstreamer1.0-nice; CI installs
 /// both.
@@ -439,6 +440,136 @@ fn describe_payloader(payloader: Option<gst::Element>) -> String {
     )
 }
 
+/// The error and warning lines GStreamer's `webrtcsink*` and `webrtcbin*`
+/// categories have logged in this process, the last [`WEBRTC_LOG_LINES`] of
+/// them, collected by [`collect_webrtc_log`].
+static WEBRTC_LOG: Mutex<VecDeque<(Instant, String)>> = Mutex::new(VecDeque::new());
+
+const WEBRTC_LOG_LINES: usize = 200;
+
+/// Start collecting them, once per process. webrtcsink drops what its session
+/// pipeline posts on the bus, so why it ended a session is only in its log
+/// (#1426).
+fn collect_webrtc_log() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = gst::log::add_log_function(|category, level, _, _, _, object, message| {
+            let name = category.name();
+            if !matches!(level, gst::DebugLevel::Error | gst::DebugLevel::Warning)
+                || !(name.starts_with("webrtcsink") || name.starts_with("webrtcbin"))
+            {
+                return;
+            }
+            let object = object.map(|o| o.to_string()).unwrap_or_default();
+            if let (Some(text), Ok(mut lines)) = (message.get(), WEBRTC_LOG.lock()) {
+                if lines.len() == WEBRTC_LOG_LINES {
+                    lines.pop_front();
+                }
+                lines.push_back((Instant::now(), format!("{level:?} {name} {object}: {text}")));
+            }
+        });
+        for name in ["webrtcsink*", "webrtcbin*"] {
+            gst::log::set_threshold_for_name(name, gst::DebugLevel::Warning);
+        }
+    });
+}
+
+/// The collected lines logged since `t0`, each with its time from `t0`.
+fn webrtc_log_since(t0: Instant) -> Vec<String> {
+    let Ok(lines) = WEBRTC_LOG.lock() else {
+        return Vec::new();
+    };
+    lines
+        .iter()
+        .filter_map(|(at, line)| {
+            let since = at.checked_duration_since(t0)?;
+            Some(format!("+{since:.3?} {line}"))
+        })
+        .collect()
+}
+
+/// A webrtcbin's `connection-state` or `ice-connection-state`, for a failing
+/// run. It is read in a signal handler, so it must not panic.
+fn peer_state(webrtcbin: &gst::Element, property: &str) -> String {
+    if webrtcbin.find_property(property).is_none() {
+        return "no such property".to_string();
+    }
+    let value = webrtcbin.property_value(property);
+    if let Ok(state) = value.get::<WebRTCPeerConnectionState>() {
+        return format!("{state:?}");
+    }
+    match value.get::<WebRTCICEConnectionState>() {
+        Ok(state) => format!("{state:?}"),
+        Err(e) => format!("unreadable: {e}"),
+    }
+}
+
+/// Add the viewer's webrtcbin's connection states to `states`, now and at
+/// each change, with times from `t0`. The handlers capture no GStreamer
+/// object: each one reads the webrtcbin it is called with.
+fn record_peer_states(webrtcbin: &gst::Element, states: &Arc<Mutex<Vec<String>>>, t0: Instant) {
+    for property in ["connection-state", "ice-connection-state"] {
+        let record = {
+            let states = states.clone();
+            move |webrtcbin: &gst::Element| {
+                let line = format!(
+                    "{} {} {} at +{:.3?}",
+                    webrtcbin.name(),
+                    property,
+                    peer_state(webrtcbin, property),
+                    t0.elapsed()
+                );
+                if let Ok(mut states) = states.lock() {
+                    states.push(line);
+                }
+            }
+        };
+        record(webrtcbin);
+        if webrtcbin.find_property(property).is_some() {
+            webrtcbin.connect_notify(Some(property), move |webrtcbin, _| record(webrtcbin));
+        }
+    }
+}
+
+/// The log capture collects errors and warnings of the categories it names,
+/// and nothing else. It shows nothing about webrtcsink itself.
+#[test]
+#[serial_test::serial(gl)]
+fn webrtc_log_capture_keeps_only_webrtc_errors_and_warnings() {
+    gst::init().expect("GStreamer initialises");
+    collect_webrtc_log();
+    let t0 = Instant::now();
+    let category = |name: &str| {
+        gst::DebugCategory::new(
+            name,
+            gst::DebugColorFlags::empty(),
+            Some("log capture self-test"),
+        )
+    };
+    // No threshold of their own: the capture has to raise it.
+    let sink = category("webrtcsink-diag-selftest");
+    let bin = category("webrtcbin-diag-selftest");
+    gst::warning!(sink, "diag-selftest: sink warning");
+    gst::error!(bin, "diag-selftest: bin error");
+    // Let these reach the log function, so that it is what drops them.
+    let other = category("diag-selftest-other");
+    other.set_threshold(gst::DebugLevel::Warning);
+    gst::warning!(other, "diag-selftest: other category");
+    sink.set_threshold(gst::DebugLevel::Info);
+    gst::info!(sink, "diag-selftest: sink info");
+
+    let lines: Vec<String> = webrtc_log_since(t0)
+        .into_iter()
+        .filter(|line| line.contains("diag-selftest:"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].contains("diag-selftest: sink warning"),
+        "{lines:?}"
+    );
+    assert!(lines[1].contains("diag-selftest: bin error"), "{lines:?}");
+}
+
 /// What reaches the WHEP Output block's video input.
 enum Input<'a> {
     /// Raw video; the block encodes it.
@@ -468,6 +599,7 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
         PropertyValue::String("profile-filter-test".to_string()),
     );
 
+    collect_webrtc_log();
     let ctx = BlockBuildContext::new(vec![], "all".to_string());
     let built = get_builder("builtin.whep_output")
         .expect("WHEP Output builder")
@@ -597,6 +729,17 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
             Some(false.to_value())
         });
     }
+    // For a failing run: how far the viewer's peer connection got (#1426).
+    let peer_states = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let peer_states = peer_states.clone();
+        sink.connect("consumer-added", false, move |values| {
+            if let Some(webrtcbin) = values.get(2).and_then(|v| v.get::<gst::Element>().ok()) {
+                record_peer_states(&webrtcbin, &peer_states, t0);
+            }
+            None
+        });
+    }
     // Set before the pipeline goes to NULL, so a consumer removed by the
     // teardown is told apart from one removed while the test still waits (#1500).
     let tearing_down = Arc::new(AtomicBool::new(false));
@@ -716,13 +859,26 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
             past_gate.describe()
         ));
         problems.push(payloader_line);
+        let states = peer_states
+            .lock()
+            .map(|states| states.join("; "))
+            .unwrap_or_default();
+        problems.push(format!(
+            "viewer webrtcbin states (empty if no consumer was added): [{states}]"
+        ));
+        problems.push(format!(
+            "webrtcsink and webrtcbin errors and warnings since the start (this \
+             process's tests run in parallel, so a line may be another test's): {:?}",
+            webrtc_log_since(t0)
+        ));
         // webrtcsink's bus sync handler on the session pipeline drops every
         // message, so its errors and warnings cannot be read from that bus.
         problems.push(
             "session bus not readable here; webrtcsink ends a session on an error \
              (a removal while the test was still waiting). A removal about 30 s \
              after the answer is the unconnected-viewer reaper's (CONNECT_TIMEOUT), \
-             not a cause"
+             not a cause; one long before that is webrtcsink ending the session, \
+             and the states and log lines above are what there is to say why"
                 .to_string(),
         );
     }
