@@ -465,10 +465,7 @@ fn collect_webrtc_log() {
                 if lines.len() == WEBRTC_LOG_LINES {
                     lines.pop_front();
                 }
-                lines.push_back((
-                    Instant::now(),
-                    format!("{level:?} {name} {object}: {text}"),
-                ));
+                lines.push_back((Instant::now(), format!("{level:?} {name} {object}: {text}")));
             }
         });
         for name in ["webrtcsink*", "webrtcbin*"] {
