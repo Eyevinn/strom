@@ -174,28 +174,7 @@ struct RunningPlayer {
 
 impl Drop for RunningPlayer {
     /// Must not panic: it also runs while a test's panic unwinds.
-    fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
-        if let Some((bus, handler)) = self.handler.take() {
-            bus.disconnect(handler);
-        }
-        // No line to wait for, or the test has read it already.
-        if !self.logged || STOP_LINES.with(Cell::get) > self.stops_before {
-            return;
-        }
-        let started = Instant::now();
-        while let Some(lines) = take_held_lines() {
-            if lines.iter().any(|l| is_stop_line(l)) {
-                return;
-            }
-            if started.elapsed() >= Duration::from_secs(10) {
-                let note = "idle_holds: no line at output stop from a dropped player";
-                let _ = writeln!(std::io::stderr(), "{note}");
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
+    fn drop(&mut self) {}
 }
 
 /// A player of source "a" in `root` in a playing pipeline, past its first
