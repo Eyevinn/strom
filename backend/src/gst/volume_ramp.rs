@@ -72,8 +72,16 @@ const UNMUTE_LEAD: gst::ClockTime = GATE_LEAD;
 /// binding. A buffer that passes `volume` in between keeps the old gain, and a
 /// 20 ms ramp laid out from that position has ended before the next one, so the
 /// whole change is one step (#2086). The same hazard as at a gate, so the same
-/// lead. Later ramps get none, so that live control has no added delay.
+/// lead. Later ramps get none, so that live control has no added delay; a
+/// mute's fade-out is the exception, see [`MUTE_LEAD`].
 const FIRST_RAMP_LEAD: gst::ClockTime = GATE_LEAD;
+
+/// How long after its position a mute's fade-out starts. A buffer already
+/// inside `volume` while the keyframes are written keeps the old gain, and one
+/// laid out from the position is then part way down at the next, which is a
+/// step (#2015). One mixer buffer. More delay before a mute is a maintainers'
+/// decision (#2015), so this is not raised to cover longer input buffers.
+const MUTE_LEAD: gst::ClockTime = gst::ClockTime::from_mseconds(10);
 
 /// Manages per-element volume control sources and pre-mute volume state.
 ///
@@ -279,7 +287,8 @@ impl VolumeRampManager {
     }
 
     /// Toggle `mute` with anti-click protection. Ramps `volume` toward zero
-    /// before `mute=true` is applied (masking the discontinuity click), and
+    /// before `mute=true` is applied (masking the discontinuity click), the
+    /// fade-out starting [`MUTE_LEAD`] after the element's position, and
     /// restores the pre-mute volume on unmute, [`UNMUTE_LEAD`] later.
     /// `ramp_ms` controls both the
     /// pre-mute fade-out and the post-unmute fade-in — short values (≤50ms)
@@ -328,14 +337,9 @@ impl VolumeRampManager {
             }
 
             // Ramp to silence first.
-            let Some(end) = self.apply_volume_ramp_inner(
-                element,
-                element_id,
-                None,
-                0.0,
-                ramp_ms,
-                gst::ClockTime::ZERO,
-            ) else {
+            let Some(end) =
+                self.apply_volume_ramp_inner(element, element_id, None, 0.0, ramp_ms, MUTE_LEAD)
+            else {
                 element.set_property("mute", true);
                 return true;
             };
@@ -350,7 +354,7 @@ impl VolumeRampManager {
             // and must not run (e.g. unmute arrived mid-fade).
             let element_weak = element.downgrade();
             let element_id_owned = element_id.to_string();
-            let delay = Duration::from_millis(ramp_ms as u64 + 5);
+            let delay = Duration::from_millis(ramp_ms as u64 + MUTE_LEAD.mseconds() + 5);
             let mute_gen = self.mute_gen.clone();
             tokio::spawn(async move {
                 let deadline = tokio::time::Instant::now() + delay + MUTE_WAIT_LIMIT;
@@ -794,6 +798,48 @@ mod unit_tests {
             .map(|w| (w[1] - w[0]).abs())
             .fold(0.0, f32::max);
         assert!(step < 0.01, "a step of {step} at the first mute");
+        let last = *heard.last().unwrap();
+        assert!(last.abs() < 0.001, "no fade-out, ends at {last}");
+    }
+
+    /// A group mute on an element that has ramped before, with one buffer
+    /// already inside `volume` while the keyframes are written (#2015). That
+    /// buffer is written here, unchanged, and `volume` gets the ones after it.
+    #[test]
+    fn a_later_mute_that_a_buffer_outruns_makes_no_step() {
+        // Not unity, where `volume` passes buffers through (#1993).
+        const FADER: f64 = 0.8;
+
+        // `apply_mute(true)` spawns the `mute=true` toggle. Nothing drives this
+        // runtime, so what is heard is the fade-out alone.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+
+        let (pipeline, volume, process) = hand_fed(false);
+
+        let mut heard: Vec<f32> = (0..3).flat_map(&process).collect();
+        let manager = VolumeRampManager::new();
+        assert!(manager.apply_volume_ramp(&volume, "v", FADER, 20));
+        // Past the end of the first ramp, at 100 ms.
+        heard.extend((3..15).flat_map(&process));
+        let old = LEVEL * FADER as f32;
+        let before = *heard.last().unwrap();
+        assert!((before - old).abs() < 0.001, "the fader is at {before}");
+
+        assert!(manager.apply_mute(&volume, "v", true, MUTE_ANTICLICK_RAMP_MS));
+        // Buffer 15 left at the old level.
+        heard.extend(std::iter::repeat_n(old, SAMPLES));
+        heard.extend((16..30).flat_map(&process));
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        let step = heard
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(step < 0.01, "a step of {step} at the mute");
         let last = *heard.last().unwrap();
         assert!(last.abs() < 0.001, "no fade-out, ends at {last}");
     }
