@@ -734,8 +734,9 @@ impl ReplayPlayer {
 
     /// Wait until `bytes` fit in the decoded budget beside what transitions
     /// and an old lane hold, and what the other side of this read has asked
-    /// for. `Err(None)` when the request is given up, the player stops, or
-    /// the other side fails, first.
+    /// for. `Err(None)` when the request is given up or the other side fails,
+    /// also with room to spare, so that a read nobody waits for fetches and
+    /// decodes no further segment; or when the player stops during a wait.
     pub(super) fn wait_for_room(
         &self,
         side: &ReadSide,
@@ -758,7 +759,7 @@ impl ReplayPlayer {
             fits
         };
         let other_failed = || side.both.failed.load(Ordering::Relaxed);
-        if other_failed() {
+        if given_up.load(Ordering::Relaxed) || other_failed() {
             return Err(None);
         }
         if room() {
@@ -1151,5 +1152,69 @@ pub(crate) mod tests {
         });
         assert_eq!(player.holding.budget_waits.load(Ordering::Relaxed), 1);
         drop(held);
+    }
+
+    /// A read given up while it decodes a segment fetches none after it, also
+    /// with room for them all (#2107).
+    #[test]
+    fn a_read_given_up_fetches_no_further_segment() {
+        gst::init().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_fast_source(root.path(), 2);
+        let index = source::open(
+            &SourceSpec::Local(root.path().join("fast")),
+            AuthMethod::None,
+            root.path(),
+        )
+        .unwrap();
+        let appsrc = gst::ElementFactory::make("appsrc")
+            .build()
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let player = ReplayPlayer::new(
+            "abandoned",
+            Arc::clone(&index),
+            get_or_create(uuid::Uuid::new_v4(), "g"),
+            &appsrc,
+            2,
+            4,
+            Output::default(),
+            PipelineThreads::Outside,
+        );
+        let open: Arc<OpenSource> = Arc::new(move |uri: &str| -> Result<OpenedSource, String> {
+            Ok(OpenedSource {
+                index: Arc::clone(&index),
+                uri: uri.to_string(),
+                ident: Default::default(),
+                media: Default::default(),
+            })
+        });
+        let edge = player.edge_source(open.as_ref(), "fast").unwrap();
+        // Pictures from both segments.
+        let step = S / 25;
+        let at = BASE + 800_000_000;
+        let times: Vec<i64> = (0..11).map(|n| at + n * step).collect();
+        let given_up = AtomicBool::new(false);
+        let waited = BudgetWait::default();
+        let both = BothSides::default();
+        let claim = both.side(0);
+        let fetches = std::cell::Cell::new(0);
+        let answer = player.read_pictures(
+            &edge,
+            at - 11 * step,
+            at + 11 * step,
+            &times,
+            (25, 1),
+            &|reading| match reading {
+                Reading::Fetch => fetches.set(fetches.get() + 1),
+                Reading::Decode => given_up.store(true, Ordering::Relaxed),
+                _ => {}
+            },
+            &|bytes| player.wait_for_room(&claim, bytes, &given_up, &waited),
+        );
+        assert_eq!(fetches.get(), 1, "segments fetched");
+        assert!(matches!(answer, Err(None)), "the read went on");
+        assert_eq!(player.transition_bytes.load(Ordering::Relaxed), 0);
     }
 }

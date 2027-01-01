@@ -1239,6 +1239,60 @@ fn the_two_sides_of_a_transition_are_read_at_once() {
     player.shutdown();
 }
 
+/// A request dropped while its two sides open their sources fetches and
+/// decodes none of their segments (#2107).
+#[test]
+fn a_read_of_a_dropped_request_fetches_no_segment() {
+    gst::init().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (counted, gate) = (Arc::clone(&opens), Arc::clone(&dropped));
+    let player = reader_opening(root.path(), "dropped", move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let started = Instant::now();
+        while !gate.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let group = Group::new(25);
+    group.cue(json!({}));
+    group.cue_next(
+        4 * S,
+        2 * S,
+        json!({"video_transition": {"type": "mix", "duration_ms": 400}}),
+    );
+    group.cmd(10, json!({"cmd": "play"}));
+    let mut video = LiveVideo {
+        block_id: player.block_id.clone(),
+        ..Default::default()
+    };
+    video.read_ahead(&player, &group.video_tick(10), &output_caps());
+    let request = video.request.as_ref().expect("nothing asked");
+    let progress = Arc::clone(&request.progress);
+    let started = Instant::now();
+    while opens.load(Ordering::SeqCst) < 2 {
+        assert!(started.elapsed() < Duration::from_secs(10), "no two opens");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    video.reset(&player);
+    dropped.store(true, Ordering::SeqCst);
+    while progress.ended(OUTGOING).is_none() || progress.ended(INCOMING).is_none() {
+        assert!(started.elapsed() < Duration::from_secs(30), "not ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Both got past their index, to where the segments are read.
+    for step in [ReadStep::DecodeOutgoing, ReadStep::DecodeIncoming] {
+        assert!(progress.began(step).is_some(), "{step:?} not reached");
+    }
+    for side in [OUTGOING, INCOMING] {
+        let (fetching, decoding) = progress.spent(side);
+        assert!(fetching.is_zero(), "side {side}: fetched {fetching:?}");
+        assert!(decoding.is_zero(), "side {side}: decoded {decoding:?}");
+    }
+    player.shutdown();
+}
+
 /// A request given up while its read is still pending changes nothing of the
 /// picture: on every tick, before and after the give-up, the shaper asks for
 /// the clip's own picture, in its own layout (#2107).
