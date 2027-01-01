@@ -3031,7 +3031,11 @@ pub(super) mod tests {
         // One worker goes over the bound, the other stays at it.
         stored[0].truncate(n - SPARE_BOUND - 1);
         stored[1].truncate(n - SPARE_BOUND);
-        let held: HashSet<usize> = stored.iter().flatten().map(|b| picture_address(b)).collect();
+        let held: HashSet<usize> = stored
+            .iter()
+            .flatten()
+            .map(|b| picture_address(b))
+            .collect();
         let spare = |w: usize| pool_and_spare(std::slice::from_ref(&pools[w]), &held).1;
         assert_eq!((spare(0), spare(1)), (SPARE_BOUND + 1, SPARE_BOUND));
 
