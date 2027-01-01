@@ -31,6 +31,7 @@ mod audio_meter;
 mod pad_layout;
 mod pipeline_cpu;
 mod pipeline_gpu;
+mod premultiplied_scale;
 
 /// Vision Mixer block builder.
 pub struct VisionMixerBuilder;

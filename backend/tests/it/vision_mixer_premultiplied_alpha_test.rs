@@ -51,6 +51,25 @@ enum DskSource {
     TestPattern,
     /// A media player block looping the clip at this path.
     MediaPlayer(std::path::PathBuf),
+    /// A live opaque white box on transparent black, smaller than program and
+    /// of another aspect.
+    Box,
+}
+
+/// The box source: a white `BOX_W`x`BOX_H` picture with a transparent border
+/// of `BORDER_X` and `BORDER_Y` on each side, 160x120 in all.
+const BOX_W: i64 = 80;
+const BOX_H: i64 = 60;
+const BORDER_X: i64 = 40;
+const BORDER_Y: i64 = 30;
+/// What 160x120 fits to in 320x180, and where that lands on program.
+const FIT_W: usize = 240;
+const FIT_X: usize = (W - FIT_W) / 2;
+
+fn box_size_caps(width: i64, height: i64) -> PV {
+    PV::String(format!(
+        "video/x-raw,format=BGRA,width={width},height={height},framerate=30/1"
+    ))
 }
 
 /// Flow: grey 64 on `video_in_0` (the initial program), the premultiplied
@@ -149,6 +168,53 @@ fn build_flow(backend: &str, block_id: &str, alpha_mode: Option<&str>, dsk: DskS
                 computed_external_pads: None,
             });
             "clip:video_out".to_string()
+        }
+        DskSource::Box => {
+            flow.elements.push(elem(
+                "gfx",
+                "videotestsrc",
+                vec![
+                    ("pattern", PV::String("solid-color".into())),
+                    ("foreground-color", PV::UInt(0xffff_ffff)),
+                    ("is-live", PV::Bool(true)),
+                ],
+            ));
+            flow.elements.push(elem(
+                "gfxcaps",
+                "capsfilter",
+                vec![("caps", box_size_caps(BOX_W, BOX_H))],
+            ));
+            flow.elements.push(elem(
+                "gfxbox",
+                "videobox",
+                vec![
+                    // Negative values add a border.
+                    ("left", PV::Int(-BORDER_X)),
+                    ("right", PV::Int(-BORDER_X)),
+                    ("top", PV::Int(-BORDER_Y)),
+                    ("bottom", PV::Int(-BORDER_Y)),
+                    ("border-alpha", PV::Float(0.0)),
+                ],
+            ));
+            flow.elements.push(elem(
+                "gfxboxcaps",
+                "capsfilter",
+                vec![(
+                    "caps",
+                    box_size_caps(BOX_W + 2 * BORDER_X, BOX_H + 2 * BORDER_Y),
+                )],
+            ));
+            for (from, to) in [
+                ("gfx:src", "gfxcaps:sink"),
+                ("gfxcaps:src", "gfxbox:sink"),
+                ("gfxbox:src", "gfxboxcaps:sink"),
+            ] {
+                flow.links.push(strom_types::Link {
+                    from: from.to_string(),
+                    to: to.to_string(),
+                });
+            }
+            "gfxboxcaps:src".to_string()
         }
     };
 
@@ -487,6 +553,142 @@ async fn cpu_premultiplied_clip_through_media_player() {
         DskSource::MediaPlayer(clip),
         (157.5, 110.4),
     );
+}
+
+/// The box source scaled to its fitted size while still premultiplied, and
+/// composited over grey 64 as premultiplied: the red channel of the fitted
+/// frame, row by row. Worked out from the scaled pixels, so it holds whatever
+/// filter `videoscale` uses.
+fn premultiplied_reference() -> Vec<f64> {
+    let pipeline = gstreamer::parse::launch(&format!(
+        "videotestsrc num-buffers=1 pattern=solid-color foreground-color=0xffffffff \
+         ! video/x-raw,format=BGRA,width={BOX_W},height={BOX_H},framerate=30/1 \
+         ! videobox left=-{BORDER_X} right=-{BORDER_X} top=-{BORDER_Y} bottom=-{BORDER_Y} \
+           border-alpha=0 \
+         ! video/x-raw,format=BGRA,width=160,height=120 \
+         ! videoscale add-borders=false \
+         ! video/x-raw,width={FIT_W},height={H},pixel-aspect-ratio=1/1 \
+         ! appsink name=out sync=false"
+    ))
+    .expect("reference pipeline")
+    .downcast::<gstreamer::Pipeline>()
+    .expect("pipeline type");
+    let sink = pipeline
+        .by_name("out")
+        .expect("reference appsink")
+        .downcast::<gstreamer_app::AppSink>()
+        .expect("appsink type");
+    pipeline
+        .set_state(gstreamer::State::Playing)
+        .expect("start reference pipeline");
+    let sample = sink
+        .try_pull_sample(gstreamer::ClockTime::from_seconds(10))
+        .expect("reference frame");
+    let map = sample
+        .buffer()
+        .expect("buffer")
+        .map_readable()
+        .expect("map reference");
+    assert_eq!(map.len(), FIT_W * H * 4, "reference frame size");
+    assert_eq!(map[..4], [0, 0, 0, 0], "the border should be transparent");
+    let red = map
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| f64::from(px[2]) + 64.0 * (1.0 - f64::from(px[3]) / 255.0))
+        .collect();
+    drop(map);
+    let _ = pipeline.set_state(gstreamer::State::Null);
+    red
+}
+
+/// The red channel of an RGBA program frame.
+fn red_plane(sample: &gstreamer::Sample) -> Vec<f64> {
+    let info =
+        gstreamer_video::VideoInfo::from_caps(sample.caps().expect("caps")).expect("video info");
+    assert_eq!(info.format(), gstreamer_video::VideoFormat::Rgba);
+    let map = sample
+        .buffer()
+        .expect("buffer")
+        .map_readable()
+        .expect("map frame");
+    assert_eq!(map.len(), W * H * 4, "program frame size");
+    map.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| f64::from(px[0]))
+        .collect()
+}
+
+/// The pixel furthest from `expected`: `(distance, x, y)`.
+fn worst_pixel(got: &[f64], expected: &[f64]) -> (f64, usize, usize) {
+    got.iter()
+        .zip(expected)
+        .enumerate()
+        .map(|(i, (g, e))| ((g - e).abs(), i % W, i / W))
+        .fold(
+            (0.0, 0, 0),
+            |worst, p| if p.0 > worst.0 { p } else { worst },
+        )
+}
+
+/// A premultiplied DSK that has to be resized is resized while it is still
+/// premultiplied (#822). Resized after unpremultiplying, transparent black
+/// bleeds into the edges of the graphic and darkens them. The picture keeps its
+/// aspect, and program shows through on both sides of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(gl)]
+async fn cpu_premultiplied_dsk_is_resized_before_unpremultiplying() {
+    const TOL: f64 = 3.0;
+    let block_id = "vmp_cpu_resize";
+    let run = Running::start("cpu", block_id, Some("premultiplied"), DskSource::Box);
+    run.manager
+        .set_dsk_enabled(block_id, 0, NUM_INPUTS, true)
+        .expect("enable DSK 0");
+
+    let reference = premultiplied_reference();
+    let mut expected = vec![64.0; W * H];
+    for y in 0..H {
+        expected[y * W + FIT_X..y * W + FIT_X + FIT_W]
+            .copy_from_slice(&reference[y * FIT_W..(y + 1) * FIT_W]);
+    }
+    // The edges have partly covered pixels, or the comparison says nothing.
+    assert!(
+        expected.iter().any(|v| (100.0..240.0).contains(v)),
+        "the reference has no partly covered pixel"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (mut got, mut streak) = (vec![0.0; W * H], 0);
+    while Instant::now() < deadline && streak < 3 {
+        let Some(sample) = run
+            .sink
+            .try_pull_sample(gstreamer::ClockTime::from_mseconds(500))
+        else {
+            continue;
+        };
+        got = red_plane(&sample);
+        streak = if worst_pixel(&got, &expected).0 <= TOL {
+            streak + 1
+        } else {
+            0
+        };
+    }
+
+    // Outside the fitted picture program is untouched: no black borders.
+    for y in 0..H {
+        for x in (0..FIT_X).chain(FIT_X + FIT_W..W) {
+            assert_near("outside the fit", got[y * W + x], 64.0, TOL);
+        }
+    }
+    let (off, x, y) = worst_pixel(&got, &expected);
+    assert!(
+        off <= TOL,
+        "pixel ({x}, {y}): got {:.1}, premultiplied-correct is {:.1}",
+        got[y * W + x],
+        expected[y * W + x]
+    );
+    run.stop();
 }
 
 const GL_ELEMENTS: &[&str] = &["glvideomixerelement", "gltestsrc"];
