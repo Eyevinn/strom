@@ -564,14 +564,17 @@ impl Flow {
 #[serde(rename_all = "lowercase")]
 pub enum BlockHealthStatus {
     /// No stopped pad task was found in this block's element chain, no WHIP
-    /// slot of the block is stalled, and no link from the block is reported
-    /// as never formed.
+    /// slot of the block is stalled, no link from the block is reported
+    /// as never formed, and no WebRTC session of the block is being
+    /// reconnected.
     Ok,
     /// A pad task in this block's element chain has stopped, a WHIP Input
     /// slot has stopped producing usable media (see
-    /// [`BlockHealthCause::WhipMedium`]), or a link from the block never
-    /// formed. The block is not passing data, at least not on all its
-    /// branches, regardless of what the pipeline state says.
+    /// [`BlockHealthCause::WhipMedium`]), a link from the block never
+    /// formed, or its WebRTC session is being reconnected (see
+    /// [`BlockHealthCause::Reconnecting`]). The block is not passing data,
+    /// at least not on all its branches, regardless of what the pipeline
+    /// state says.
     Failed,
 }
 
@@ -609,7 +612,8 @@ pub struct BlockHealth {
 /// client cannot read a known `kind` that lacks a field or carries a value it
 /// does not know, so those changes ship as a new `kind` instead.
 ///
-/// Kinds: `whip_medium`, from a WHIP Input block.
+/// Kinds: `whip_medium`, from a WHIP Input block; `reconnecting`, from a
+/// WHIP Output or WHEP Input block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -628,6 +632,11 @@ pub enum BlockHealthCause {
         /// Whether the publisher or the flow is the suspect.
         fault: WhipStallFault,
     },
+    /// The WebRTC session of a WHIP Output or WHEP Input block was lost, or
+    /// did not connect, and is being rebuilt with backoff.
+    ///
+    /// It goes away when a rebuilt session connects. The flow keeps running.
+    Reconnecting,
     /// A `kind` this build does not know, from a newer server. Never sent.
     // Without it, a client built from these types could not read any flow or
     // event that carries a newer cause.
@@ -690,6 +699,29 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<BlockHealthCause>(json).unwrap(),
             cause
+        );
+    }
+
+    #[test]
+    fn a_reconnecting_cause_reads_as_unknown_to_an_older_client() {
+        let json = serde_json::to_value(BlockHealthCause::Reconnecting).unwrap();
+        assert_eq!(json, serde_json::json!({"kind": "reconnecting"}));
+        assert_eq!(
+            serde_json::from_value::<BlockHealthCause>(json.clone()).unwrap(),
+            BlockHealthCause::Reconnecting
+        );
+
+        // The kinds a client built before `reconnecting` knows.
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum OlderCause {
+            WhipMedium {},
+            #[serde(other)]
+            Unknown,
+        }
+        assert_eq!(
+            serde_json::from_value::<OlderCause>(json).unwrap(),
+            OlderCause::Unknown
         );
     }
 

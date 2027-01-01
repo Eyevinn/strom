@@ -178,6 +178,10 @@ pub(crate) struct SessionWatch {
     stop: AtomicBool,
     /// RTCP reports from the far end seen in this session.
     reports: AtomicU64,
+    /// The supervisor judged a session lost and no rebuilt one has connected
+    /// yet. Unlike the flags above it outlives the sessions. Block health
+    /// reads it.
+    reconnecting: AtomicBool,
 }
 
 impl SessionWatch {
@@ -188,6 +192,15 @@ impl SessionWatch {
     /// Ask the supervisor to end. Called when the flow stops.
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a lost session is still waiting for its replacement to connect.
+    pub(crate) fn is_reconnecting(&self) -> bool {
+        self.reconnecting.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_reconnecting(&self, reconnecting: bool) {
+        self.reconnecting.store(reconnecting, Ordering::SeqCst);
     }
 
     fn stopped(&self) -> bool {
@@ -449,6 +462,7 @@ pub(crate) fn supervise(watch: Arc<SessionWatch>, label: String, mut session: im
                 connected_at = Some(Instant::now());
                 last_report_at = Instant::now();
                 reports_seen = watch.reports.load(Ordering::SeqCst);
+                watch.set_reconnecting(false);
                 if attempt > 0 {
                     info!("{}: reconnected after {} attempt(s)", label, attempt);
                     session.on_reconnected();
@@ -499,6 +513,7 @@ pub(crate) fn supervise(watch: Arc<SessionWatch>, label: String, mut session: im
             ),
             (None, _) => warn!("{}: session did not connect, reconnecting", label),
         }
+        watch.set_reconnecting(true);
         session.on_lost();
 
         // Retry until a rebuilt session is in place; the next pass of the
@@ -689,6 +704,62 @@ mod tests {
         thread.join().unwrap();
         assert_eq!(rebuilds.load(Ordering::SeqCst), 0);
         assert_eq!(lost_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Records whether the watch says "reconnecting" at each step.
+    struct Reporting {
+        seen: Arc<std::sync::Mutex<Vec<(&'static str, bool)>>>,
+        watch: Arc<SessionWatch>,
+        reconnected: bool,
+    }
+
+    impl Reporting {
+        fn note(&self, step: &'static str) {
+            let reconnecting = self.watch.is_reconnecting();
+            self.seen.lock().unwrap().push((step, reconnecting));
+        }
+    }
+
+    impl Session for Reporting {
+        fn flow_state(&mut self) -> FlowState {
+            if self.reconnected {
+                FlowState::Gone
+            } else {
+                FlowState::Running
+            }
+        }
+        fn on_lost(&mut self) {
+            self.note("lost");
+        }
+        fn rebuild(&mut self, generation: u64) -> Result<(), String> {
+            self.note("rebuild");
+            self.watch.mark(generation, true, false);
+            Ok(())
+        }
+        fn on_reconnected(&mut self) {
+            self.note("reconnected");
+            self.reconnected = true;
+        }
+    }
+
+    /// Every block reads the same flag, so this is what all of them report.
+    #[test]
+    fn a_lost_session_is_reconnecting_until_the_rebuilt_one_connects() {
+        let watch = SessionWatch::new();
+        assert!(!watch.is_reconnecting());
+        watch.mark(0, false, true);
+        let seen = Arc::default();
+        let session = Reporting {
+            seen: Arc::clone(&seen),
+            watch: Arc::clone(&watch),
+            reconnected: false,
+        };
+        supervise(Arc::clone(&watch), "test".to_string(), session);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("lost", true), ("rebuild", true), ("reconnected", false)]
+        );
+        assert!(!watch.is_reconnecting());
     }
 
     #[test]

@@ -33,6 +33,10 @@
 //! recording guard therefore fails its block by itself, until the flow
 //! restarts (ADR-020).
 //!
+//! A WHIP Output or WHEP Input block that is reconnecting a lost session says
+//! so through its session watch, which fails the block until a rebuilt session
+//! connects: see `merge_reconnecting`.
+//!
 //! A branch that never started is the other thing reported here, and the scan
 //! above cannot see it: with no link there is no pad task to pause, and a tee
 //! with `allow-not-linked=true` - what every block output bus ends in - absorbs
@@ -40,6 +44,7 @@
 //! `PLAYING` carrying nothing on that branch.
 
 use crate::blocks::builtin::branch_guard::{is_failed_recording_input, is_in_latched_branch};
+use crate::blocks::builtin::webrtc_reconnect::SessionWatch;
 use crate::whip_session_manager::{StallSide, WhipSessionManager};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -439,9 +444,25 @@ fn merge_whip_stalls(
     if stalls.is_empty() {
         return;
     }
-    let position = snapshot.iter().position(|h| h.block_id == block_id);
-    let entry = match position {
-        Some(index) => &mut snapshot[index],
+    let text = stalls
+        .iter()
+        .map(|(slot, side)| format!("WHIP slot {slot}: {side}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    fail_block(snapshot, block_id, text)
+        .causes
+        .extend(stalls.iter().map(|(slot, side)| whip_cause(*slot, *side)));
+}
+
+/// Mark block `block_id` failed in `snapshot`, adding `text` to its detail,
+/// and return its one entry.
+fn fail_block<'a>(
+    snapshot: &'a mut Vec<BlockHealth>,
+    block_id: &str,
+    text: String,
+) -> &'a mut BlockHealth {
+    let index = match snapshot.iter().position(|h| h.block_id == block_id) {
+        Some(index) => index,
         None => {
             snapshot.push(BlockHealth {
                 block_id: block_id.to_string(),
@@ -449,22 +470,31 @@ fn merge_whip_stalls(
                 detail: None,
                 causes: Vec::new(),
             });
-            snapshot.last_mut().expect("just pushed")
+            snapshot.len() - 1
         }
     };
-    let text = stalls
-        .iter()
-        .map(|(slot, side)| format!("WHIP slot {slot}: {side}"))
-        .collect::<Vec<_>>()
-        .join("; ");
+    let entry = &mut snapshot[index];
     entry.detail = Some(match entry.detail.take() {
         Some(existing) => format!("{existing}; {text}"),
         None => text,
     });
     entry.status = BlockHealthStatus::Failed;
     entry
-        .causes
-        .extend(stalls.iter().map(|(slot, side)| whip_cause(*slot, *side)));
+}
+
+/// Fail each block of the flow whose WebRTC session is being reconnected.
+fn merge_reconnecting(
+    snapshot: &mut Vec<BlockHealth>,
+    session_watches: &[(String, Arc<SessionWatch>)],
+) {
+    for (block_id, watch) in session_watches {
+        if watch.is_reconnecting() {
+            let text = "WebRTC session not connected - reconnecting".to_string();
+            fail_block(snapshot, block_id, text)
+                .causes
+                .push(BlockHealthCause::Reconnecting);
+        }
+    }
 }
 
 /// Fold the stalls of every WHIP Input block of one flow into `snapshot`.
@@ -576,6 +606,7 @@ fn poll_block_health(
     failed: &mut HashMap<String, Announced>,
     whip_blocks: &[(String, String)],
     whip_sessions: Option<&WhipSessionManager>,
+    session_watches: &[(String, Arc<SessionWatch>)],
     flow_id: strom_types::FlowId,
     flow_name: &str,
 ) -> (Vec<BlockHealth>, Vec<strom_types::StromEvent>) {
@@ -590,6 +621,9 @@ fn poll_block_health(
     if let Some(sessions) = whip_sessions {
         merge_whip_slot_stalls(&mut snapshot, whip_blocks, sessions);
     }
+    // The reconnect supervisor has already judged the session lost, so this
+    // skips the strike count too.
+    merge_reconnecting(&mut snapshot, session_watches);
 
     // Blocks whose elements have gone away drop out of the scan entirely;
     // forget them rather than leaving a stale entry that no later iteration
@@ -719,6 +753,7 @@ impl super::PipelineManager {
         // never the reverse, because block ids repeat across flows.
         let whip_blocks = whip_block_pairs(&self.whip_endpoints);
         let whip_sessions = self.whip_session_manager.clone();
+        let session_watches = self.session_watches.clone();
 
         let unformed_links = self.unformed_links.clone();
         let cached_state = self.cached_state.clone();
@@ -760,6 +795,7 @@ impl super::PipelineManager {
                     &mut failed,
                     &whip_blocks,
                     whip_sessions.as_deref(),
+                    &session_watches,
                     flow_id,
                     &flow_name,
                 );
@@ -1024,6 +1060,7 @@ mod tests {
             failed,
             &[],
             None,
+            &[],
             strom_types::FlowId::nil(),
             "guards",
         )
@@ -1138,6 +1175,50 @@ mod tests {
             );
             assert!(events.is_empty(), "{events:?}");
         }
+    }
+
+    // ----- Reconnecting sessions -----
+
+    #[test]
+    fn a_reconnecting_session_fails_its_block_until_it_connects() {
+        let watch = SessionWatch::new();
+        let watches = [("whep".to_string(), Arc::clone(&watch))];
+        let mut strikes = HashMap::new();
+        let mut failed = HashMap::new();
+        let mut poll = || {
+            poll_block_health(
+                &HashMap::new(),
+                &[],
+                &mut strikes,
+                &mut failed,
+                &[],
+                None,
+                &watches,
+                strom_types::FlowId::nil(),
+                "test flow",
+            )
+        };
+        assert!(poll().1.is_empty());
+
+        watch.set_reconnecting(true);
+        let (snapshot, announced) = poll();
+        assert_eq!(snapshot[0].causes, vec![BlockHealthCause::Reconnecting]);
+        assert!(
+            matches!(
+                announced.as_slice(),
+                [strom_types::StromEvent::BlockHealthChanged {
+                    status: BlockHealthStatus::Failed,
+                    ..
+                }]
+            ),
+            "{announced:?}"
+        );
+        assert!(poll().1.is_empty(), "announced once");
+
+        watch.set_reconnecting(false);
+        // The block has no elements here, so its entry goes away with the
+        // cause; the flow test covers the `ok` announcement.
+        assert!(poll().0.is_empty());
     }
 
     // ----- WHIP slot stalls -----
@@ -1300,6 +1381,7 @@ mod tests {
             &mut HashMap::new(),
             &[("whip".to_string(), "lost-mic".to_string())],
             Some(&manager),
+            &[],
             uuid::Uuid::new_v4(),
             "test flow",
         );
@@ -1502,6 +1584,7 @@ mod tests {
             &mut failed,
             &whip_blocks,
             Some(&manager),
+            &[],
             flow_id,
             "test flow",
         );
@@ -1535,6 +1618,7 @@ mod tests {
             &mut failed,
             &whip_blocks,
             Some(&manager),
+            &[],
             flow_id,
             "test flow",
         );
@@ -1548,6 +1632,7 @@ mod tests {
             &mut HashMap::new(),
             &whip_blocks,
             None,
+            &[],
             flow_id,
             "test flow",
         );
@@ -2534,6 +2619,7 @@ mod tests {
                 &mut failed,
                 &[],
                 None,
+                &[],
                 uuid::Uuid::new_v4(),
                 "test flow",
             );

@@ -274,6 +274,12 @@ pub struct PipelineManager {
     whip_session_manager: Option<std::sync::Arc<crate::whip_session_manager::WhipSessionManager>>,
     /// WHIP endpoint configs for session manager (collected from block expansion)
     whip_endpoint_configs: Vec<(String, crate::whip_session_manager::WhipEndpointConfig)>,
+    /// `(block_id, watch)` of the blocks that reconnect a WebRTC session, for
+    /// the health task. A block id is unique within this flow.
+    session_watches: Vec<(
+        String,
+        std::sync::Arc<crate::blocks::builtin::webrtc_reconnect::SessionWatch>,
+    )>,
     /// Dynamically created webrtcbins (from webrtcsink/whepserversink consumer-added callbacks).
     /// Maps block_id to list of (consumer_id, webrtcbin) pairs.
     dynamic_webrtcbins: crate::blocks::DynamicWebrtcbinStore,
