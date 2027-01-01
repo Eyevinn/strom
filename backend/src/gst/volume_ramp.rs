@@ -81,7 +81,7 @@ const FIRST_RAMP_LEAD: gst::ClockTime = GATE_LEAD;
 /// laid out from the position is then part way down at the next, which is a
 /// step (#2015). One mixer buffer. More delay before a mute is a maintainers'
 /// decision (#2015), so this is not raised to cover longer input buffers.
-const MUTE_LEAD: gst::ClockTime = gst::ClockTime::from_mseconds(10);
+const MUTE_LEAD: gst::ClockTime = gst::ClockTime::ZERO;
 
 /// Manages per-element volume control sources and pre-mute volume state.
 ///
