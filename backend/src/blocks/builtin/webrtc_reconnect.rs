@@ -513,7 +513,6 @@ pub(crate) fn supervise(watch: Arc<SessionWatch>, label: String, mut session: im
             ),
             (None, _) => warn!("{}: session did not connect, reconnecting", label),
         }
-        watch.set_reconnecting(true);
         session.on_lost();
 
         // Retry until a rebuilt session is in place; the next pass of the
