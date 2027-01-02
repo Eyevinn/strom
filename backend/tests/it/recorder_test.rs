@@ -1326,6 +1326,7 @@ mod splitmux_threading {
     #[derive(Clone, Copy, PartialEq)]
     enum Stage {
         DemuxSrc,
+        IdentitySink,
         IdentitySrc,
         GuardSink,
         GuardSrc,
@@ -1333,6 +1334,7 @@ mod splitmux_threading {
 
     struct WatchedPad {
         stage: Stage,
+        track: &'static str,
         label: String,
         pad: gst::glib::WeakRef<gst::Pad>,
         counts: Arc<PadCounts>,
@@ -1345,6 +1347,9 @@ mod splitmux_threading {
     struct Watch {
         epoch: Instant,
         pads: Arc<Mutex<Vec<WatchedPad>>>,
+        /// What each identity and its sink pad were like when `tsdemux`'s pad
+        /// was about to be linked to it.
+        links: Arc<Mutex<Vec<String>>>,
     }
 
     impl Watch {
@@ -1352,13 +1357,14 @@ mod splitmux_threading {
             Self {
                 epoch: Instant::now(),
                 pads: Arc::default(),
+                links: Arc::default(),
             }
         }
 
         /// Count the buffers and caps events that pass `pad` from now on. A
         /// probe added after the recorder's own caps probe on the same pad
         /// counts a caps event only once that probe has returned.
-        fn pad(&self, stage: Stage, label: &str, pad: &gst::Pad) {
+        fn pad(&self, stage: Stage, track: &'static str, label: &str, pad: &gst::Pad) {
             let counts = Arc::new(PadCounts {
                 buffers: Passed::new(),
                 caps: Passed::new(),
@@ -1388,11 +1394,35 @@ mod splitmux_threading {
             if let Ok(mut pads) = self.pads.lock() {
                 pads.push(WatchedPad {
                     stage,
+                    track,
                     label: label.to_string(),
                     pad: pad.downgrade(),
                     counts,
                 });
             }
+        }
+
+        /// Record whether `identity` can take data at the moment a `tsdemux`
+        /// pad is linked to its `sink` pad. A pad that is not active is
+        /// flushing, and refuses what is pushed into it.
+        fn note_link(&self, track: &str, identity: &gst::Element, sink: &gst::Pad) {
+            let (result, current, pending) = identity.state(gst::ClockTime::ZERO);
+            let note = format!(
+                "#1439: at link time: {track} identity {current:?} (pending {pending:?}, \
+                 result {result:?}), sink pad active={} flushing={}\n",
+                sink.is_active(),
+                sink.pad_flags().contains(gst::PadFlags::FLUSHING)
+            );
+            if let Ok(mut links) = self.links.lock() {
+                links.push(note);
+            }
+        }
+
+        /// The watched pad of `track` at `stage`, and what passed it.
+        fn watched(&self, stage: Stage, track: &str) -> Option<(gst::Pad, Arc<PadCounts>)> {
+            let pads = self.pads.lock().ok()?;
+            let watched = pads.iter().find(|w| w.stage == stage && w.track == track)?;
+            Some((watched.pad.upgrade()?, Arc::clone(&watched.counts)))
         }
 
         /// Which of the ways to stall this was, then every watched pad. Taken
@@ -1405,6 +1435,9 @@ mod splitmux_threading {
                 return "#1439: the list of watched pads is poisoned\n".to_string();
             };
             let mut report = format!("#1439: splitmuxsink locked={sink_locked:?}\n");
+            if let Ok(links) = self.links.lock() {
+                report.extend(links.iter().map(String::as_str));
+            }
 
             let demux_buffers: u64 = pads
                 .iter()
@@ -1458,8 +1491,8 @@ mod splitmux_threading {
         /// what a healthy run sends, so every healthy cycle checks that they do.
         fn assert_saw_media(&self, cycle: u32) {
             let pads = self.pads.lock().expect("watched pads");
-            // Two tracks, each watched at the four stages.
-            assert_eq!(pads.len(), 8, "cycle {cycle}: watched pads");
+            // Two tracks, each watched at the five stages.
+            assert_eq!(pads.len(), 10, "cycle {cycle}: watched pads");
             for watched in pads.iter() {
                 assert!(
                     watched.counts.buffers.count() > 0 && watched.counts.caps.count() > 0,
@@ -1521,100 +1554,192 @@ mod splitmux_threading {
         }
     }
 
+    /// A new transport stream, and a pipeline that feeds it through `tsdemux`
+    /// and one `identity` per track into a recorder.
+    struct Rig {
+        pipeline: gst::Pipeline,
+        video_out: gst::Element,
+        watch: Watch,
+        _recorder: Recorder,
+    }
+
+    impl Rig {
+        /// Built up to the element-setup hooks, and still in NULL.
+        fn new(dir: &Path) -> Self {
+            let ts_path = dir.join("source.ts");
+            write_test_transport_stream(&ts_path);
+
+            let pipeline = gst::Pipeline::new();
+            let rec = add_recorder(
+                &pipeline,
+                "rec",
+                dir,
+                &[
+                    ("container", PropertyValue::String("mp4".into())),
+                    ("num_video_tracks", PropertyValue::UInt(1)),
+                    ("num_audio_tracks", PropertyValue::UInt(1)),
+                    // Split partway through so a healthy run yields several
+                    // fragments; a run that stalls after the first GOP yields
+                    // zero or one.
+                    ("max_size_time_secs", PropertyValue::UInt(2)),
+                ],
+            );
+
+            let src = gst::ElementFactory::make("filesrc")
+                .property("location", ts_path.to_str().expect("path is valid UTF-8"))
+                .build()
+                .expect("filesrc");
+            let demux = gst::ElementFactory::make("tsdemux")
+                .build()
+                .expect("tsdemux");
+            // The passthrough outputs of mpegtssrt_input: plain identities, no
+            // queue.
+            let video_out = gst::ElementFactory::make("identity")
+                .build()
+                .expect("identity");
+            let audio_out = gst::ElementFactory::make("identity")
+                .build()
+                .expect("identity");
+            pipeline
+                .add_many([&src, &demux, &video_out, &audio_out])
+                .unwrap();
+            src.link(&demux).unwrap();
+            video_out.link(&rec.input("video_input_0")).unwrap();
+            audio_out.link(&rec.input("audio_input_0")).unwrap();
+
+            let watch = Watch::new();
+            for (track, identity, input) in [
+                ("video", &video_out, "video_input_0"),
+                ("audio", &audio_out, "audio_input_0"),
+            ] {
+                let guard = rec.input(input);
+                for (stage, name, element, pad) in [
+                    (Stage::IdentitySink, "identity", identity, "sink"),
+                    (Stage::IdentitySrc, "identity", identity, "src"),
+                    (Stage::GuardSink, "guard", &guard, "sink"),
+                    (Stage::GuardSrc, "guard", &guard, "src"),
+                ] {
+                    watch.pad(
+                        stage,
+                        track,
+                        &format!("{track} {name} {pad} pad"),
+                        &element.static_pad(pad).expect("static pad"),
+                    );
+                }
+            }
+
+            let video_weak = video_out.downgrade();
+            let audio_weak = audio_out.downgrade();
+            let demux_watch = watch.clone();
+            demux.connect_pad_added(move |_demux, pad| {
+                let media_type = pad
+                    .current_caps()
+                    .and_then(|c| c.structure(0).map(|s| s.name().to_string()))
+                    .unwrap_or_default();
+                let (track, target) = if media_type.starts_with("video/") {
+                    ("video", video_weak.upgrade())
+                } else if media_type.starts_with("audio/") {
+                    ("audio", audio_weak.upgrade())
+                } else {
+                    return;
+                };
+                // Before the link, so the first push is counted.
+                let label = format!("tsdemux {} pad", pad.name());
+                demux_watch.pad(Stage::DemuxSrc, track, &label, pad);
+                // A failed link leaves that track unfed, which fails the test
+                // at the EOS wait; panicking here would be on a streaming
+                // thread.
+                let Some(identity) = target else { return };
+                if let Some(sink) = identity.static_pad("sink") {
+                    demux_watch.note_link(track, &identity, &sink);
+                    let _ = pad.link(&sink);
+                }
+            });
+
+            rec.run_setups();
+
+            Self {
+                pipeline,
+                video_out,
+                watch,
+                _recorder: rec,
+            }
+        }
+    }
+
+    /// The cause of #1439: `filesrc` is not live, so `tsdemux` can push while
+    /// the pipeline is still changing state. An identity that is not yet active
+    /// then refuses the push as flushing, and `tsdemux` stops its one streaming
+    /// task without an error. Here the video identity is held in NULL, so that
+    /// this happens every time.
+    #[test]
+    fn an_identity_short_of_paused_stops_the_demuxer_before_the_recorder() {
+        if !plugins_available() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rig = Rig::new(tmp.path());
+        rig.video_out.set_locked_state(true);
+        rig.pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline accepts PLAYING");
+
+        let deadline = Instant::now() + RUN_TIMEOUT;
+        let last_flow = loop {
+            let last_flow = rig
+                .watch
+                .watched(Stage::DemuxSrc, "video")
+                .map(|(pad, _)| pad.last_flow_result());
+            if last_flow == Some(Err(gst::FlowError::Flushing)) || Instant::now() >= deadline {
+                break last_flow;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let report = rig.watch.report(&rig.pipeline);
+        let (_, identity_sink) = rig
+            .watch
+            .watched(Stage::IdentitySink, "video")
+            .expect("video identity sink pad");
+        let (_, guard_sink) = rig
+            .watch
+            .watched(Stage::GuardSink, "video")
+            .expect("video guard sink pad");
+        rig.pipeline.set_state(gst::State::Null).unwrap();
+        let _ = writeln!(std::io::stderr(), "{report}");
+
+        assert_eq!(
+            last_flow,
+            Some(Err(gst::FlowError::Flushing)),
+            "the video demux pad was not refused:\n{report}"
+        );
+        assert_eq!(identity_sink.buffers.count(), 0, "{report}");
+        assert_eq!(guard_sink.buffers.count(), 0, "{report}");
+        assert_eq!(guard_sink.caps.count(), 0, "{report}");
+        for needle in [
+            "at link time: video identity Null",
+            "sink pad active=false flushing=true",
+        ] {
+            assert!(
+                report.contains(needle),
+                "report lacks {needle:?}:\n{report}"
+            );
+        }
+    }
+
     /// One cycle: a new transport stream, pipeline and recorder.
     fn record_from_a_single_demux_thread(cycle: u32) {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let ts_path = tmp.path().join("source.ts");
-        write_test_transport_stream(&ts_path);
-
-        let pipeline = gst::Pipeline::new();
-        let rec = add_recorder(
-            &pipeline,
-            "rec",
-            tmp.path(),
-            &[
-                ("container", PropertyValue::String("mp4".into())),
-                ("num_video_tracks", PropertyValue::UInt(1)),
-                ("num_audio_tracks", PropertyValue::UInt(1)),
-                // Split partway through so a healthy run yields several
-                // fragments; a run that stalls after the first GOP yields zero
-                // or one.
-                ("max_size_time_secs", PropertyValue::UInt(2)),
-            ],
-        );
-
-        let src = gst::ElementFactory::make("filesrc")
-            .property("location", ts_path.to_str().expect("path is valid UTF-8"))
-            .build()
-            .expect("filesrc");
-        let demux = gst::ElementFactory::make("tsdemux")
-            .build()
-            .expect("tsdemux");
-        // The passthrough outputs of mpegtssrt_input: plain identities, no queue.
-        let video_out = gst::ElementFactory::make("identity")
-            .build()
-            .expect("identity");
-        let audio_out = gst::ElementFactory::make("identity")
-            .build()
-            .expect("identity");
-        pipeline
-            .add_many([&src, &demux, &video_out, &audio_out])
-            .unwrap();
-        src.link(&demux).unwrap();
-        video_out.link(&rec.input("video_input_0")).unwrap();
-        audio_out.link(&rec.input("audio_input_0")).unwrap();
-
-        let watch = Watch::new();
-        for (track, identity, input) in [
-            ("video", &video_out, "video_input_0"),
-            ("audio", &audio_out, "audio_input_0"),
-        ] {
-            let guard = rec.input(input);
-            for (stage, name, element, pad) in [
-                (Stage::IdentitySrc, "identity", identity, "src"),
-                (Stage::GuardSink, "guard", &guard, "sink"),
-                (Stage::GuardSrc, "guard", &guard, "src"),
-            ] {
-                watch.pad(
-                    stage,
-                    &format!("{track} {name} {pad} pad"),
-                    &element.static_pad(pad).expect("static pad"),
-                );
-            }
-        }
-
-        let video_weak = video_out.downgrade();
-        let audio_weak = audio_out.downgrade();
-        let demux_watch = watch.clone();
-        demux.connect_pad_added(move |_demux, pad| {
-            // Before the link, so the first push is counted.
-            demux_watch.pad(Stage::DemuxSrc, &format!("tsdemux {} pad", pad.name()), pad);
-            let media_type = pad
-                .current_caps()
-                .and_then(|c| c.structure(0).map(|s| s.name().to_string()))
-                .unwrap_or_default();
-            let target = if media_type.starts_with("video/") {
-                video_weak.upgrade()
-            } else if media_type.starts_with("audio/") {
-                audio_weak.upgrade()
-            } else {
-                return;
-            };
-            // A failed link leaves that track unfed, which fails the test at
-            // the EOS wait; panicking here would be on a streaming thread.
-            if let Some(sink) = target.and_then(|t| t.static_pad("sink")) {
-                let _ = pad.link(&sink);
-            }
-        });
-
-        rec.run_setups();
+        let rig = Rig::new(tmp.path());
+        let pipeline = &rig.pipeline;
+        let watch = &rig.watch;
 
         pipeline
             .set_state(gst::State::Playing)
             .expect("pipeline accepts PLAYING");
-        let failure = wait_for_eos_report(&pipeline, RUN_TIMEOUT)
+        let failure = wait_for_eos_report(pipeline, RUN_TIMEOUT)
             .err()
-            .map(|report| format!("{}{report}", watch.report(&pipeline)));
+            .map(|report| format!("{}{report}", watch.report(pipeline)));
         pipeline.set_state(gst::State::Null).unwrap();
         if let Some(failure) = failure {
             let _ = writeln!(
