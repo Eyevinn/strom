@@ -1257,9 +1257,10 @@ pub(crate) mod unfed_track {
 ///
 /// Fix: a `queue` per leg between the parser and `splitmuxsink`, giving every
 /// sink pad its own streaming thread. The test feeds the real recorder the way
-/// `mpegtssrt_input(decode=false)` does — one `tsdemux` task into both inputs —
-/// and asserts that recording actually completes. Remove the recorder's queues
-/// and it stalls until the timeout fires.
+/// `mpegtssrt_input(decode=false)` does — one streaming task through `tsdemux`
+/// into both inputs, starting once the pipeline is PLAYING, as a live `srtsrc`
+/// does (#1439) — and asserts that recording actually completes. Remove the
+/// recorder's queues and it stalls until the timeout fires.
 mod splitmux_threading {
     use super::*;
     use std::io::Write as _;
@@ -1543,7 +1544,6 @@ mod splitmux_threading {
     /// pads deadlock on that shared thread and this times out. Repeated on
     /// fresh pipelines; a timeout says what passed each pad (#1439).
     #[test]
-    #[ignore = "flaky on Linux CI: timed out waiting for EOS, three times in 7 days, quarantined per Flaky CI digest #1812; tracked in #1439"]
     fn records_video_and_audio_from_a_single_demux_thread() {
         if !plugins_available() {
             return;
@@ -1558,6 +1558,7 @@ mod splitmux_threading {
     /// and one `identity` per track into a recorder.
     struct Rig {
         pipeline: gst::Pipeline,
+        src: gst::Element,
         video_out: gst::Element,
         watch: Watch,
         _recorder: Recorder,
@@ -1660,6 +1661,7 @@ mod splitmux_threading {
 
             Self {
                 pipeline,
+                src,
                 video_out,
                 watch,
                 _recorder: rec,
@@ -1734,9 +1736,19 @@ mod splitmux_threading {
         let pipeline = &rig.pipeline;
         let watch = &rig.watch;
 
+        // No data until every element downstream is active, as with the live
+        // `srtsrc` of the block this copies: a file source started with the
+        // pipeline can push into an identity that still refuses it (#1439).
+        rig.src.set_locked_state(true);
         pipeline
             .set_state(gst::State::Playing)
             .expect("pipeline accepts PLAYING");
+        let (_, current, _) = pipeline.state(gst::ClockTime::from_seconds(15));
+        assert_eq!(current, gst::State::Playing, "cycle {cycle}: before data");
+        rig.src.set_locked_state(false);
+        rig.src
+            .sync_state_with_parent()
+            .expect("start the file source");
         let failure = wait_for_eos_report(pipeline, RUN_TIMEOUT)
             .err()
             .map(|report| format!("{}{report}", watch.report(pipeline)));
