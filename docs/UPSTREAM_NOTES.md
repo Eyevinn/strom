@@ -853,6 +853,27 @@ workaround can go once we move past that version.
   latency, in front of a calling `srtsink`.
 - **Found in:** [#1259](https://github.com/Eyevinn/strom/issues/1259)
 
+### `srtsrc` / `srtsink`: dropping the last element can fail one that is starting
+- **Seen on:** GStreamer 1.28.10 (Homebrew), libsrt 1.5.7, `macos-26-arm64` CI runner. Not
+  seen on Linux in the same runs.
+- **Symptom:** an `srtsrc` fails to start with "failed to set SRTO_SNDSYN (reason: Operation
+  not supported: Invalid socket ID)". Measured: one thread dropped the last SRT element and
+  spent about 1.5 s before logging "Cleaning up SRT". Elements created meanwhile on other
+  threads logged "Starting up SRT" and opened their sockets, and failed less than 1 ms after
+  the cleanup returned.
+- **Repro:** not as one line. One thread creates and drops an SRT element in a loop while
+  another starts an `srtsrc`. It does not fail on every start.
+- **Hint:** read in `gstsrtobject.c` at 1.28.4, whose line numbers match the log.
+  `gst_srt_object_new` and `gst_srt_object_destroy` count elements atomically, but nothing
+  keeps `srt_cleanup()` and a following `srt_startup()` apart, so a cleanup still running
+  can close the new element's socket. A guess: libsrt's `srt_cleanup` is slow enough here to
+  make the window wide.
+- **Tests:** `every_srt_test_is_serialised` keeps the tests in the `it` binary apart. No
+  test in Strom reproduces it on purpose.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1756](https://github.com/Eyevinn/strom/issues/1756), seen with the same
+  error text in [#1336](https://github.com/Eyevinn/strom/issues/1336).
+
 ### libsrt / `srtsink`: a connection that just succeeded is closed as "broken"
 - **Seen on:** libsrt 1.5.4 inside strom-full 0.8.1 with GStreamer 1.28.2 (Linux). The
   libsrt code is the same in 1.5.6 and on `master` (read, not run).

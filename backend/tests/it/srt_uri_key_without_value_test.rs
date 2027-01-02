@@ -64,12 +64,14 @@ fn assert_empty_value_builds(definition: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn mpegtssrt_output_refuses_a_key_without_value() {
     assert_refused("builtin.mpegtssrt_output");
     assert_empty_value_builds("builtin.mpegtssrt_output");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn mpegtssrt_input_refuses_a_key_without_value() {
     assert_refused("builtin.mpegtssrt_input");
     assert_empty_value_builds("builtin.mpegtssrt_input");
@@ -77,6 +79,7 @@ async fn mpegtssrt_input_refuses_a_key_without_value() {
 
 #[cfg(feature = "efp")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn efpsrt_output_refuses_a_key_without_value() {
     assert_refused("builtin.efpsrt_output");
     assert_empty_value_builds("builtin.efpsrt_output");
@@ -84,6 +87,7 @@ async fn efpsrt_output_refuses_a_key_without_value() {
 
 #[cfg(feature = "efp")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn efpsrt_input_refuses_a_key_without_value() {
     assert_refused("builtin.efpsrt_input");
     assert_empty_value_builds("builtin.efpsrt_input");
