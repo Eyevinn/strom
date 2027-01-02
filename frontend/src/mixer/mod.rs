@@ -269,6 +269,9 @@ pub struct MixerEditor {
     /// The block's N-1 return settings. The editor has no controls for them;
     /// a save writes them back so that it does not remove the returns.
     return_properties: HashMap<String, PropertyValue>,
+    /// The stored `BUILD_CONFIG_KEYS` properties, as loaded. A save replaces
+    /// the block's properties wholesale, so what is not written back is lost.
+    build_config: HashMap<String, PropertyValue>,
 
     /// API client
     api: ApiClient,
