@@ -178,8 +178,7 @@ impl Rig {
                 .as_ref()
                 .map_or((&self.a, &self.b), |(a, b)| (a, b));
             let planned = self.read_at.is_none_or(|from| {
-                k >= from
-                    && (LiveShaper::complete(&t, &need, a, b) || LiveShaper::due(&t, &need))
+                k >= from && (LiveShaper::complete(&t, &need, a, b) || LiveShaper::due(&t, &need))
             });
             if planned {
                 self.shaper.plan(&t, Some(a), Some(b));
@@ -655,8 +654,10 @@ fn a_late_read_gives_a_shorter_mix_or_a_cut() {
         rig.read_at = Some(read_at);
         rig.read = is_short.then(short);
         rig.cue_and_play(serde_json::json!({}));
-        rig.queue(serde_json::json!({"transition": {"type": "mix", "duration_ms": 200,
-            "offset_ms": offset_ms, "curve": "equal_power"}}));
+        rig.queue(
+            serde_json::json!({"transition": {"type": "mix", "duration_ms": 200,
+            "offset_ms": offset_ms, "curve": "equal_power"}}),
+        );
         let mut out: [Vec<f32>; 3] = Default::default();
         rig.run(80, &mut out);
         let [_, outgoing, incoming] = out;
