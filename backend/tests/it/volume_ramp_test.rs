@@ -318,6 +318,7 @@ async fn long_mute_ramp_takes_full_duration() {
     settle(80).await;
 
     // Long fade-out before mute.
+    let muting = Instant::now();
     assert!(mgr.apply_mute(&p.volume, "v", true, 200));
 
     // ~50 ms in: well below 1.0 (fade is dB-linear) but not yet silent.
@@ -333,9 +334,30 @@ async fn long_mute_ramp_takes_full_duration() {
         mid
     );
 
-    // After the full duration plus the 5 ms grace, mute=true is applied.
-    tokio::time::sleep(Duration::from_millis(180)).await;
-    assert!(p.mute(), "mute=true should land after the 200 ms fade-out");
+    // mute=true lands once the element has processed the fade, which since
+    // #2179 starts 10 ms (the mute lead) late, and a busy machine is later
+    // still. So wait for it rather than look at one instant: looking at
+    // +230 ms left 15 ms of margin and failed on Windows (#2191).
+    let fade = Duration::from_millis(200);
+    let mute_lead = Duration::from_millis(10);
+    let slow_runner_margin = Duration::from_secs(2);
+    let limit = fade + mute_lead + slow_runner_margin;
+    loop {
+        let muted = p.mute();
+        let elapsed = muting.elapsed();
+        if muted {
+            assert!(
+                elapsed >= fade,
+                "mute=true landed after {elapsed:?}, before the 200 ms fade could have finished"
+            );
+            break;
+        }
+        assert!(
+            elapsed < limit,
+            "mute=true had not landed {elapsed:?} after a 200 ms mute (#2191)"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// Cancel-guard: a mid-fade unmute must cancel the pending `mute=true`
