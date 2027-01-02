@@ -393,7 +393,7 @@ impl VolumeRampManager {
                     }
                     let faded = position
                         .filter(|p| *p >= end)
-                        .is_some_and(|p| p > *reached.get_or_insert(p));
+                        .is_some_and(|p| p >= *reached.get_or_insert(p));
                     if faded || tokio::time::Instant::now() >= deadline {
                         elem.set_property("mute", true);
                         // Without `faded`, only the deadline leads here.
