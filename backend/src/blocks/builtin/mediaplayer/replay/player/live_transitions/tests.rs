@@ -79,6 +79,12 @@ struct Rig {
     read: Option<(EdgeAudio, EdgeAudio)>,
     /// No audio is read once the second clip plays.
     no_later_reads: bool,
+    /// The tick the read for a transition is held from, handed over as
+    /// [`LiveTransitions::tick`] does. `None`: planned on the first tick that
+    /// needs it.
+    read_at: Option<i64>,
+    /// The first tick a transition was planned on.
+    planned_at: Option<i64>,
     k: i64,
 }
 
@@ -104,6 +110,8 @@ impl Rig {
             c: None,
             read: None,
             no_later_reads: false,
+            read_at: None,
+            planned_at: None,
             k: 0,
         }
     }
@@ -138,6 +146,12 @@ impl Rig {
 
     /// One tick as the player's loop runs it: `audio_out`, then the pads.
     fn tick(&mut self) -> Vec<Vec<f32>> {
+        self.tick_chunks().into_iter().map(|c| c.samples).collect()
+    }
+
+    /// [`Self::tick`], with where each output's audio goes.
+    fn tick_chunks(&mut self) -> Vec<audio::Chunk> {
+        let k = self.k;
         let rt = self.k * PERIOD_NS;
         self.k += 1;
         let (tai, seq, speed, tracks) = self.tl.cursor_tick(rt).expect("a cursor");
@@ -154,12 +168,25 @@ impl Rig {
             line,
         };
         self.shaper.tick(&t);
-        if self.shaper.need(&t).is_some() && !(self.no_later_reads && seq > 0) {
+        let need = self
+            .shaper
+            .need(&t)
+            .filter(|_| !(self.no_later_reads && seq > 0));
+        if let Some(need) = need {
             let (a, b) = self
                 .read
                 .as_ref()
                 .map_or((&self.a, &self.b), |(a, b)| (a, b));
-            self.shaper.plan(&t, Some(a), Some(b));
+            let planned = self.read_at.is_none_or(|from| {
+                k >= from
+                    && (LiveShaper::complete(&t, &need, a, b) || LiveShaper::due(&t, &need))
+            });
+            if planned {
+                self.shaper.plan(&t, Some(a), Some(b));
+                if self.shaper.planned(need.next.seq) {
+                    self.planned_at.get_or_insert(k);
+                }
+            }
         }
         let shown = match (seq, &self.c) {
             (0, _) => &self.a,
@@ -184,8 +211,31 @@ impl Rig {
             });
         std::iter::once(sum)
             .chain(pads)
-            .map(|c| c.expect("a chunk per tick").samples)
+            .map(|c| c.expect("a chunk per tick"))
             .collect()
+    }
+
+    /// The player's loop waking at running time `woke` for the next tick:
+    /// more than two periods late, it goes on from the current tick and
+    /// makes nothing for the ones between. A copy of that rule in
+    /// `ReplayPlayer::tick_loop`, which the rig does not run.
+    fn wake(&mut self, woke: i64) {
+        if woke > self.k * PERIOD_NS + 2 * PERIOD_NS {
+            self.k = (woke + PERIOD_NS - 1) / PERIOD_NS;
+        }
+    }
+
+    /// [`Self::run`], with each chunk at its PTS: what no chunk brought stays
+    /// as `out` had it.
+    fn run_placed(&mut self, until: i64, out: &mut [Vec<f32>; 3]) {
+        while self.k < until {
+            for (o, c) in out.iter_mut().zip(self.tick_chunks()) {
+                let from = audio::sample_of(c.pts_ns) as usize;
+                for (i, v) in c.samples.iter().step_by(CHANNELS).enumerate() {
+                    o[from + i] = *v;
+                }
+            }
+        }
     }
 
     /// The left channel of every output from tick 0 up to tick `until`,
@@ -422,6 +472,228 @@ fn values_outside_the_limits_are_refused() {
             .apply_req_at(parse_command(next).unwrap(), 0)
             .expect_err("refused");
         assert!(e.message().contains("cue_next"), "{}", e);
+    }
+}
+
+/// A source whose level moves with the sample, from `level` up to half as much
+/// again, so that audio read from the wrong place differs.
+fn varying(level: f32) -> EdgeAudio {
+    let start = audio::sample_of(BASE);
+    let frames = (audio::sample_of(BASE + 30 * S) - start) as usize;
+    let data = (0..frames)
+        .flat_map(|i| [level * (1.0 + (i % 4801) as f32 / 9602.0); CHANNELS])
+        .collect();
+    let mut store = AudioStore::default();
+    store.insert(AudioClip {
+        track: 0,
+        seg: 1,
+        start,
+        data: Arc::new(data),
+    });
+    EdgeAudio {
+        store: Arc::new(store),
+        ..source(&[])
+    }
+}
+
+/// The stretches of `0..len` for which `is` holds.
+fn stretches(len: usize, is: impl Fn(usize) -> bool) -> Vec<Range<usize>> {
+    let mut found: Vec<Range<usize>> = Vec::new();
+    for i in (0..len).filter(|i| is(*i)) {
+        match found.last_mut() {
+            Some(r) if r.end == i => r.end += 1,
+            _ => found.push(i..i + 1),
+        }
+    }
+    found
+}
+
+fn in_ms(stretches: &[Range<usize>]) -> String {
+    let ms: Vec<String> = stretches
+        .iter()
+        .map(|r| format!("{:.2}..{:.2}", r.start as f64 / 48.0, r.end as f64 / 48.0))
+        .collect();
+    format!("[{}]", ms.join(", "))
+}
+
+/// A 200 ms mix around 1000 ms with ticks skipped, against the same run with
+/// none skipped, over 3 s.
+///
+/// A skip of up to 200 ms leaves no gap: the next tick's audio starts where
+/// the last one ended (`MAX_CATCH_UP` in `audio`). A longer one leaves a gap
+/// of exactly the skipped ticks (#1751).
+///
+/// Audio made up that way is not always the audio of a run on time, which
+/// this asserts as it is today. The shaper looks at the late tick's own time,
+/// not at where its audio starts: a mix that is over by then is not applied
+/// to the made-up samples, and before the mix starts they come from the
+/// source shown now, the next clip's.
+#[test]
+fn only_skipped_ticks_leave_a_gap_and_audio_made_up_late_can_lose_a_mix() {
+    let (a, b) = (varying(0.5), varying(0.25));
+    let run = |skip: Option<(i64, i64)>| {
+        let mut rig = Rig::new(&[0.5], &[0.25]);
+        rig.a = a.clone();
+        rig.b = b.clone();
+        rig.cue_and_play(serde_json::json!({}));
+        let mut next = mix(200);
+        next["out"] = serde_json::json!({"t": (BASE + 22 * S).to_string()});
+        rig.queue(next);
+        let mut out: [Vec<f32>; 3] = std::array::from_fn(|_| vec![f32::NAN; at(3000)]);
+        if let Some((first_skipped, resumed)) = skip {
+            rig.run_placed(first_skipped, &mut out);
+            rig.wake(resumed * PERIOD_NS);
+            assert_eq!(rig.k, resumed, "the ticks skipped");
+        }
+        rig.run_placed(150, &mut out);
+        out
+    };
+    let on_time = run(None);
+    assert!(on_time.iter().flatten().all(|v| v.is_finite()));
+
+    // The first tick skipped, the tick that runs next, the gap it leaves, and
+    // where the audio may differ from the run on time.
+    type Skip = (
+        &'static str,
+        i64,
+        i64,
+        Option<Range<usize>>,
+        Option<Range<usize>>,
+    );
+    #[rustfmt::skip]
+    let cases: [Skip; 5] = [
+        ("60 ms in the mix",            46, 49, None, None),
+        ("200 ms over the mix's start", 44, 54, None, Some(at(880)..at(900))),
+        ("200 ms to the mix's end",     45, 55, None, Some(at(900)..at(1100))),
+        ("300 ms from the mix on",      47, 62, Some(at(940)..at(1240)),
+                                                Some(at(1240)..at(1240) + FADE)),
+        ("220 ms into the mix",         42, 53, Some(at(840)..at(1060)), None),
+    ];
+    let mut outputs = Vec::new();
+    for (name, first_skipped, resumed, gap, may_differ) in cases {
+        let late = run(Some((first_skipped, resumed)));
+        let gap: Vec<Range<usize>> = gap.into_iter().collect();
+        for (n, (late, on_time)) in late.iter().zip(&on_time).enumerate() {
+            let gaps = stretches(late.len(), |i| !late[i].is_finite());
+            let differs = stretches(late.len(), |i| late[i].is_finite() && late[i] != on_time[i]);
+            // Not `eprintln!`: libtest would keep it from a passing test's log.
+            writeln!(
+                std::io::stderr(),
+                "late ticks, {name}, output {n}: gaps in ms {}, differs in ms {}",
+                in_ms(&gaps),
+                in_ms(&differs)
+            )
+            .unwrap();
+            assert_eq!(gaps, gap, "{name}, output {n}");
+            let inside = |r: &Range<usize>| {
+                may_differ
+                    .as_ref()
+                    .is_some_and(|m| m.start <= r.start && r.end <= m.end)
+            };
+            assert!(
+                differs.iter().all(inside),
+                "{name}, output {n}: differs in ms {}",
+                in_ms(&differs)
+            );
+        }
+        outputs.push(late);
+    }
+
+    // Before the mix, every made-up sample is the next clip's.
+    let early = &outputs[1][0];
+    assert!(early[at(880)..at(900)].iter().all(|v| *v < 0.376));
+    assert!(on_time[0][at(880)..at(900)].iter().all(|v| *v >= 0.5));
+    // The whole mix is lost: the next clip alone from where it should start.
+    let lost = &outputs[2][0];
+    assert!(lost[at(900)..at(1100)].iter().all(|v| *v < 0.376));
+    assert!(on_time[0][at(950)] - lost[at(950)] > 0.05);
+}
+
+/// The mean level of `pad` within 10 ms of `ms`, as a gain of `level`.
+fn gain_at(pad: &[f32], level: f32, ms: i64) -> f32 {
+    let around = &pad[at(ms - 10)..at(ms + 10)];
+    around.iter().sum::<f32>() / around.len() as f32 / level
+}
+
+/// The read of a 200 ms equal-power mix handed over on different ticks. The
+/// boundary is tick 50 (1000 ms), the plan is due from tick 35 and the mix at
+/// offset 0 starts on tick 45. A read held after that gives a shorter mix,
+/// and one held at the boundary or later a cut (#1751).
+#[test]
+fn a_late_read_gives_a_shorter_mix_or_a_cut() {
+    // The (outgoing, incoming) gains at each point.
+    type Gains = [(f32, f32); 3];
+    const FULL: Gains = [(0.988, 0.156), (0.707, 0.707), (0.156, 0.988)];
+    // Handed over 20, 60 and 80 ms after the mix should have started.
+    const LATE_20: Gains = [(1.0, 0.022), (0.766, 0.643), (0.174, 0.985)];
+    const LATE_60: Gains = [(1.0, 0.0), (0.901, 0.434), (0.223, 0.975)];
+    const LATE_80: Gains = [(1.0, 0.0), (0.966, 0.259), (0.259, 0.966)];
+    const CUT: Gains = [(1.0, 0.0), (0.5, 0.5), (0.0, 1.0)];
+    const CUT_OFFSET_150: Gains = [(0.0, 1.0), (0.0, 1.0), (0.0, 1.0)];
+    // A recording 150 ms past the out when read: short of the 200 ms a mix
+    // could use, so the plan waits until it is due.
+    let short = || (source_until(&[0.5, 0.0], 3_150), source(&[0.0, 0.25]));
+    // The offset, the tick the read is held from, whether it is short, the
+    // tick the transition is planned on, and the gains.
+    #[rustfmt::skip]
+    let cases: [(i64, i64, bool, Option<i64>, Gains); 12] = [
+        (0,   10, false, Some(10), FULL),
+        (0,   10, true,  Some(35), FULL),
+        (0,   35, false, Some(35), FULL),
+        (0,   45, false, Some(45), FULL),
+        (0,   46, false, Some(46), LATE_20),
+        (0,   48, false, Some(48), LATE_60),
+        (0,   49, false, Some(49), LATE_80),
+        (0,   50, false, None,     CUT),
+        (0,   55, false, None,     CUT),
+        (150, 45, false, Some(45), FULL),
+        (150, 49, false, Some(49), FULL),
+        (150, 50, false, None,     CUT_OFFSET_150),
+    ];
+    for (offset_ms, read_at, is_short, planned_at, gains) in cases {
+        let mut rig = Rig::new(&[0.5, 0.0], &[0.0, 0.25]);
+        rig.read_at = Some(read_at);
+        rig.read = is_short.then(short);
+        rig.cue_and_play(serde_json::json!({}));
+        rig.queue(serde_json::json!({"transition": {"type": "mix", "duration_ms": 200,
+            "offset_ms": offset_ms, "curve": "equal_power"}}));
+        let mut out: [Vec<f32>; 3] = Default::default();
+        rig.run(80, &mut out);
+        let [_, outgoing, incoming] = out;
+        let middle = 1000 + offset_ms;
+        let points = [
+            (500, (1.0, 0.0)),
+            (middle - 80, gains[0]),
+            (middle, gains[1]),
+            (middle + 80, gains[2]),
+            (1500, (0.0, 1.0)),
+        ];
+        let played: Vec<(i64, f32, f32)> = points
+            .iter()
+            .map(|(ms, _)| {
+                let old = gain_at(&outgoing, 0.5, *ms);
+                let new = gain_at(&incoming, 0.25, *ms);
+                (*ms, old, new)
+            })
+            .collect();
+        let what = format!(
+            "offset {offset_ms} ms, read held from tick {read_at} (short: {is_short}), \
+             planned on tick {:?}",
+            rig.planned_at
+        );
+        // Not `eprintln!`: libtest would keep it from a passing test's log.
+        writeln!(
+            std::io::stderr(),
+            "late read, {what}: (ms, outgoing, incoming) {played:.3?}"
+        )
+        .unwrap();
+        assert_eq!(rig.planned_at, planned_at, "{what}");
+        for ((ms, (old, new)), (_, got_old, got_new)) in points.iter().zip(&played) {
+            assert!(
+                (got_old - old).abs() <= 0.08 && (got_new - new).abs() <= 0.08,
+                "{what}: at {ms} ms ({got_old:.3}, {got_new:.3}), not ({old}, {new})"
+            );
+        }
     }
 }
 
