@@ -752,7 +752,7 @@ impl ReplayPlayer {
             let fits = held
                 .saturating_add(claims[1 - side.side])
                 .saturating_add(bytes)
-                <= self.decoded_budget();
+                <= self.default_decoded_budget;
             if fits {
                 claims[side.side] = bytes;
             }
