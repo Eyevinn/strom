@@ -128,12 +128,22 @@ Every command may carry `client_ref` (a string of at most 64 characters). It is 
 | `follow_live` | `on` | Whether the group goes live by itself (`false`: review mode). |
 | `audio` | `on`, `audio_tracks?` | The audio switch, default `true` (state field `audio`). Audio is heard only when it is on and the group plays forward at exactly 1x; at any other speed, in reverse or paused the audio outputs are silent. The motion does not change. `audio_tracks` chooses which audio tracks are heard, a list of 0-based indices (the k-th audio track of the source's segments), for every player of the group (state field `audio_tracks`). Absent means all tracks, so a command without it also undoes an earlier choice; `[]` is silence. The chosen tracks are summed. A player that lacks an index plays nothing for it, which is not an error (the angles of a group may have different track counts; see `audio_track_info`). An index of 8 or more, the most tracks a source keeps, is refused with 409 `out_of_range` and changes nothing. A track that joins or leaves the choice gets a short crossfade (about 5 ms), as any other edge. Additive: older clients do not send it, and the field is the only change to the command. |
 | `source` | `source`, `block?` | Switch angle `block` to another source. The motion does not change. |
+| `decoded_budget` | `block?`, `mb?` (0–65536) | How much decoded video the player of angle `block` keeps, in MiB, while the flow runs (see [Decoded budget](#decoded-budget)). The motion does not change. Feature `decoded_budget`. |
 | `cue_next` | `in`, `out`, `speed?` (0–8, not 0; default 1), `end_action?`, `source?`, `block?`, `replace?`, `audio_tracks?`, `transition?`, `fade_out_ms?` | Queue a clip to play when the clip playing reaches its out point (see below). The motion does not change. |
 | `clear_queue` | | Empty the queue. The clip playing goes on to its out point and its end action. |
-| `follow` | `group`, `offset_ms?` | Take this group's cursor and speed from another group of the same flow, `offset_ms` later (default 0). The group's own motion and queue are replaced. Every other command is refused (409) until `unfollow`, except `audio` (not motion: the group takes it and answers with the leader's cursor). |
+| `follow` | `group`, `offset_ms?` | Take this group's cursor and speed from another group of the same flow, `offset_ms` later (default 0). The group's own motion and queue are replaced. Every other command is refused (409) until `unfollow`, except `audio` and `decoded_budget` (not motion: the group takes them and answers with the leader's cursor). |
 | `unfollow` | | Stop following. The cursor and speed go on from where the group is, with no cue, not live. |
 
 `end_action` is `freeze` (default), `loop` or `live`.
+
+### Decoded budget
+
+Each player keeps decoded pictures around the cursor within a budget: `STROM_REPLAY_DECODED_MB` (MiB), else 768. `{"cmd": "decoded_budget", "block": "<angle>", "mb": n}` sets it for one player of a running group, for example a small one for a camera that is not on air. `block` may be left out when the group has one angle. Without `mb` the player goes back to its default. The setting is not stored: it lasts until the flow stops. A group with no media yet answers 409, an unknown `block` or an `mb` over 65536 is 400, and an export (`pacing offline`) answers 409.
+
+- The segment under the cursor and the next stay decoded whatever `mb` says, so `mb: 0` means those two. With 500 ms segments at 100 fps that is 100 pictures, about 330 MB at 1080p NV12; 2 s segments give four times as many.
+- With a small value, jogging backwards or seeking far forward waits for a decode.
+- A transition that does not fit is shortened or cut, with the warning that names the clip. A transition already read plays as planned.
+- Lowering it does not promise that GPU memory is returned at once: a decoder keeps its picture buffers until it is closed.
 
 ### What each command does to the motion
 
@@ -160,7 +170,7 @@ Every command may carry `client_ref` (a string of at most 64 characters). It is 
 
 ### Cue and bounded play
 
-- `out` is exclusive. `freeze` holds the last frame that starts before `out` (or `in` when playing in reverse) and sends an `ended` event. When a clip has stopped at its `out` with nothing queued, each player frees its decoded pictures except the one shown and closes its decoders after about a second; the next command decodes again, so the first new picture after it takes longer.
+- `out` is exclusive. `freeze` holds the last frame that starts before `out` (or `in` when playing in reverse) and sends an `ended` event. When a clip has stopped at its `out` with nothing queued, each player frees its decoded pictures except the one shown and closes its decoders after about a second; the next command (other than `decoded_budget`, which leaves them freed) decodes again, so the first new picture after it takes longer.
 - `loop` wraps to the other end. `live` goes live at the margin, drops the cue, and sends a `live` event.
 - On media that no longer grows, an `out` past the media ends play where the media does (cause `media_end`). While the media grows, play holds at the edge until the media reaches `out`.
 
@@ -207,7 +217,7 @@ With the feature `video_transitions`, `cue_next` takes a `video_transition` (the
 - A pause holds the picture and `play` goes on with the transition.
 - A `seek`, a new `cue`, another speed, a source switch or removing the queued clip ends a transition with a cut. Queuing the same clip and transition in its place (`replace: true`) does not interrupt it. None starts while a `ramp` is changing the speed.
 - The pictures a transition needs are read ahead of the boundary. The transition is shortened when the recording has too little media beyond the clip's points or the read is late, and is a cut with none, or when the incoming clip has no picture in time.
-- A transition's pictures must fit in the player's decoded budget, `STROM_REPLAY_DECODED_MB` (MiB, default 768, per player; GPU memory when frames are decoded there). The read waits for room, and a transition that does not get it in time is shortened or becomes a cut, with a warning that names the clip. Estimates from the picture size, not measured: a 1000 ms mix at an output of 50 fps keeps about 51 pictures a side, about 160 MB at 1080p50 (320 MB for both sides) and 630 MB at 2160p50 (1.3 GB for both). Both sides must fit together, beside an old clip's pictures not yet freed, so 2160p needs a higher value than the default.
+- A transition's pictures must fit in the player's decoded budget, `STROM_REPLAY_DECODED_MB` (MiB, default 768, per player; GPU memory when frames are decoded there), or what the [`decoded_budget`](#decoded-budget) command set. The read waits for room, and a transition that does not get it in time is shortened or becomes a cut, with a warning that names the clip. Estimates from the picture size, not measured: a 1000 ms mix at an output of 50 fps keeps about 51 pictures a side, about 160 MB at 1080p50 (320 MB for both sides) and 630 MB at 2160p50 (1.3 GB for both). Both sides must fit together, beside an old clip's pictures not yet freed, so 2160p needs a higher value than the default.
 - Between clips of different picture sizes (`layout_changes` on) the output keeps the outgoing clip's size for the whole transition, with the incoming picture scaled into it, proportions kept and black borders. It changes to the incoming clip's size on the first frame after the transition. Interlaced pictures of different sizes cut, as do pictures in different memory or formats.
 - A group that follows another cuts.
 
@@ -323,7 +333,7 @@ The result is the group's motion after the command, the command's `client_ref`, 
 
 ### Diagnostics
 
-`GET .../diagnostics` (and `{"type": "diagnostics"}` with `?diagnostics=1`) gives the engine's figures: the host clock, command-to-push latency, the live edge's step, age and when it last stepped, and per angle the decoder and its workers, decode times and the latest decodes, fetches, `gone_segments` (segments a fetch found deleted from the store by retention: not fetch errors, not retried), cache, `pictures` (decoded pictures stored), `pool_buffers` (picture buffers in the open decoders' pools; 0 where pictures are copied) and `spare_buffers` (those that hold no picture of the player), `closed_pool_buffers` (picture buffers of closed decoders' pools that still exist, not in `pool_buffers`), `closed_spare_buffers` (those of them that hold no picture of the player) and `closed_pool_bytes` (their size), misses, late ticks, `transitions_given_up` (video transitions played as a cut, or part way, because their pictures were late; each also logs a warning that names the clip by its `client_ref`), the indexed ranges, and the bitstrip and burned-in time checks of test material.
+`GET .../diagnostics` (and `{"type": "diagnostics"}` with `?diagnostics=1`) gives the engine's figures: the host clock, command-to-push latency, the live edge's step, age and when it last stepped, and per angle the decoder and its workers, decode times and the latest decodes, fetches, `gone_segments` (segments a fetch found deleted from the store by retention: not fetch errors, not retried), cache, `decoded_budget_mb` (the budget the player uses now, see [Decoded budget](#decoded-budget)), `pictures` (decoded pictures stored), `pool_buffers` (picture buffers in the open decoders' pools; 0 where pictures are copied) and `spare_buffers` (those that hold no picture of the player), `closed_pool_buffers` (picture buffers of closed decoders' pools that still exist, not in `pool_buffers`), `closed_spare_buffers` (those of them that hold no picture of the player) and `closed_pool_bytes` (their size), misses, late ticks, `transitions_given_up` (video transitions played as a cut, or part way, because their pictures were late; each also logs a warning that names the clip by its `client_ref`), the indexed ranges, and the bitstrip and burned-in time checks of test material.
 
 ## Player properties
 

@@ -242,6 +242,7 @@ impl BlockBuilder for EfpSrtInputBuilder {
 
         // Create srtsrc
         let src_id = format!("{}:srtsrc", instance_id);
+        crate::gst::srt_keepalive::ensure();
         let srtsrc = gst::ElementFactory::make("srtsrc")
             .name(&src_id)
             .build()

@@ -40,7 +40,11 @@ pub const REPLAY_FEATURES: &[&str] = &[
     "clip_audio_tracks",
     "audio_transitions",
     "video_transitions",
+    "decoded_budget",
 ];
+
+/// Largest `mb` of the `decoded_budget` command, MiB.
+pub const MAX_DECODED_BUDGET_MB: u64 = 65_536;
 
 /// Longest audio transition, fade-in or fade-out, ms.
 pub const MAX_TRANSITION_MS: i64 = 2_000;
@@ -594,6 +598,19 @@ pub enum ReplayCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audio_tracks: Option<Vec<u32>>,
     },
+    /// How much decoded video the player of angle `block` keeps, while the
+    /// flow runs. Changes nothing about the motion, and lasts until the flow
+    /// stops. The segment under the cursor and the next stay decoded
+    /// whatever `mb` says. Refused for an export.
+    DecodedBudget {
+        /// The angle; may be left out when the group has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<String>,
+        /// MiB, 0 .. 65536 ([`MAX_DECODED_BUDGET_MB`]). Left out, the player
+        /// goes back to its default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mb: Option<u64>,
+    },
 }
 
 impl ReplayCommand {
@@ -618,6 +635,7 @@ impl ReplayCommand {
             Self::ClearQueue {} => "clear_queue",
             Self::Follow { .. } => "follow",
             Self::Unfollow {} => "unfollow",
+            Self::DecodedBudget { .. } => "decoded_budget",
         }
     }
 
@@ -642,6 +660,7 @@ impl ReplayCommand {
             Self::ClearQueue {} => ReplayCause::ClearQueue,
             Self::Follow { .. } => ReplayCause::Follow,
             Self::Unfollow {} => ReplayCause::Unfollow,
+            Self::DecodedBudget { .. } => ReplayCause::DecodedBudget,
         }
     }
 }
@@ -957,6 +976,10 @@ pub struct ReplayAngleDiagnostics {
     pub gone_segments: u64,
     pub last_fetch_ms: u64,
     pub cached_segments: u64,
+    /// The decoded budget the player uses now, MiB: the `decoded_budget`
+    /// command's, else the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded_budget_mb: Option<u64>,
     /// Decoded pictures the player stores, counted when read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pictures: Option<u64>,
@@ -1068,6 +1091,7 @@ pub enum ReplayCause {
     ClearQueue,
     Follow,
     Unfollow,
+    DecodedBudget,
     /// Bounded play reached the end of its cue (and, with a clip queued,
     /// the queue started it).
     CueEnd,
@@ -1327,8 +1351,10 @@ mod tests {
             "closed_pool_buffers",
             "closed_spare_buffers",
             "closed_pool_bytes",
+            "decoded_budget_mb",
         ];
         let old: ReplayAngleDiagnostics = serde_json::from_value(without.clone()).unwrap();
+        assert_eq!(old.decoded_budget_mb, None);
         assert_eq!(
             (
                 old.closed_pool_buffers,
@@ -1410,6 +1436,7 @@ mod tests {
         assert!(REPLAY_FEATURES.contains(&"still"));
         assert!(REPLAY_FEATURES.contains(&"clip_source"));
         assert!(REPLAY_FEATURES.contains(&"clip_audio_tracks"));
+        assert!(REPLAY_FEATURES.contains(&"decoded_budget"));
     }
 
     #[test]

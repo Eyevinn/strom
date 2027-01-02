@@ -7,13 +7,14 @@ use super::super::video_transition::ClipFade;
 use super::{
     clip_fade_ms, clip_track_mask, covering_frame_start, eval, frame_centre, frame_in, lock,
     ms_to_ns, nearest_frame_start, ramp_view, Anchor, Applied, Bounds, Clip, EndAction, Ramp,
-    Region, ReplayTimeline, Switch, TimeDomain, MAX_RAMP_MS, MAX_SPEED, MS,
+    Region, ReplayTimeline, Switch, TimeDomain, TimeSource, MAX_RAMP_MS, MAX_SPEED, MS,
 };
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 use strom_types::replay::{
     ReplayCause, ReplayErrorCode, ReplayEventKind, ReplayMark, ReplayMarkAngle, ReplayTarget,
-    ReplayVideoFade, MAX_CLIENT_REF_LEN, MAX_LIVE_MARGIN_SET_MS, MAX_MARK_LABEL_LEN,
+    ReplayVideoFade, MAX_CLIENT_REF_LEN, MAX_DECODED_BUDGET_MB, MAX_LIVE_MARGIN_SET_MS,
+    MAX_MARK_LABEL_LEN,
 };
 use strom_types::tai::{parse_utc, utc_to_tai_ns};
 
@@ -246,19 +247,53 @@ impl ReplayTimeline {
     }
 
     /// [`Self::apply_req_at`] with the command's switch, checked and opened.
-    /// An applied command ends the group's "ended" (see [`Self::ended`]); a
-    /// refused one changes nothing.
+    /// An applied command ends the group's "ended" (see [`Self::ended`]), but
+    /// for `decoded_budget`: a player of an ended group has freed its window
+    /// and would decode it again. A refused command changes nothing (but for
+    /// a follower's setting, see [`Self::apply_setting`]).
     fn apply_with(
         &self,
         req: Request,
         now: i64,
         switch: Option<&Switch>,
     ) -> Result<Applied, CommandError> {
+        let keeps_ended = matches!(req.command, Command::DecodedBudget { .. });
         let applied = self.run_command(req, now, switch);
-        if applied.is_ok() {
+        if applied.is_ok() && !keeps_ended {
             self.ended.store(false, Ordering::Release);
         }
         applied
+    }
+
+    /// What `audio` and `decoded_budget` set. A refusal from here changes
+    /// nothing. A follower whose leader has no media answers `conflict` only
+    /// after this, so it keeps what was set.
+    fn apply_setting(&self, cmd: &Command) -> Result<(), CommandError> {
+        match cmd {
+            // The switch and the track choice are read by the players' audio
+            // output. A bad index refuses the whole command.
+            Command::Audio { on, audio_tracks } => {
+                self.set_audio_tracks(audio_tracks)?;
+                self.audio_on.store(*on, Ordering::Relaxed);
+            }
+            // Read by the player's scheduler and its transitions' reads.
+            Command::DecodedBudget { block, mb } => {
+                if self.time_source() != TimeSource::Clock {
+                    return Err(conflict(
+                        "decoded_budget: not for an export (pacing offline)",
+                    ));
+                }
+                if mb.is_some_and(|mb| mb > MAX_DECODED_BUDGET_MB) {
+                    return Err(invalid(format!(
+                        "decoded_budget: mb is over {}",
+                        MAX_DECODED_BUDGET_MB
+                    )));
+                }
+                self.angle(block.as_deref())?.set_decoded_budget_mb(*mb);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn run_command(
@@ -272,6 +307,7 @@ impl ReplayTimeline {
             client_ref,
         } = req;
         let b = self.bounds();
+        let follows = self.following().is_some();
         match &cmd {
             Command::Follow {
                 group,
@@ -292,11 +328,11 @@ impl ReplayTimeline {
             // Ending a follow needs no media of the group's own: a follower whose
             // media is gone must still be able to leave.
             Command::Unfollow {} => return self.apply_unfollow(client_ref, now, b.as_ref()),
-            // The audio switch is not motion: a follower takes it too (its
-            // players read it), and answers with its leader's cursor.
-            Command::Audio { on, audio_tracks } if self.following().is_some() => {
-                self.set_audio_tracks(audio_tracks)?;
-                self.audio_on.store(*on, Ordering::Relaxed);
+            // The audio switch and a player's decoded budget are not motion:
+            // a follower takes them too (its players read them), and answers
+            // with its leader's cursor.
+            Command::Audio { .. } | Command::DecodedBudget { .. } if follows => {
+                self.apply_setting(&cmd)?;
                 let (tai, speed) = self
                     .cursor_tai(now)
                     .ok_or_else(|| conflict("the leader has no media"))?;
@@ -359,11 +395,9 @@ impl ReplayTimeline {
         if let Command::CueNext { .. } | Command::ClearQueue {} = cmd {
             return self.apply_queue(cmd, client_ref, now, &b, self.output_grid(), switch);
         }
-        if let Command::Audio { on, audio_tracks } = &cmd {
-            // Not motion: the switch and the track choice are read by the
-            // players' audio output. A bad index refuses the whole command.
-            self.set_audio_tracks(audio_tracks)?;
-            self.audio_on.store(*on, Ordering::Relaxed);
+        if matches!(cmd, Command::Audio { .. } | Command::DecodedBudget { .. }) {
+            // Not motion: the players read what it sets.
+            self.apply_setting(&cmd)?;
             let mut a = lock(&self.anchor);
             let (cur, cur_speed) = self.advance(&mut a, now, &b);
             return Ok(Applied {
@@ -663,7 +697,8 @@ impl ReplayTimeline {
             | Command::CueNext { .. }
             | Command::ClearQueue {}
             | Command::Follow { .. }
-            | Command::Unfollow {} => unreachable!("handled above"),
+            | Command::Unfollow {}
+            | Command::DecodedBudget { .. } => unreachable!("handled above"),
         };
         // Clamp to the media, so later moves start from what is shown, then
         // keep the cue only if it holds the cursor.

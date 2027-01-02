@@ -246,7 +246,14 @@ pub struct PlayerStats {
     /// Set by the player; empty for stats no player counts for (a source
     /// being switched to, a test).
     picture_count: OnceLock<PictureCount>,
+    /// The player's default decoded budget, bytes. Set by the player.
+    default_decoded_budget: OnceLock<u64>,
+    /// The `decoded_budget` command's budget, MiB, or [`NO_BUDGET`].
+    decoded_budget_override_mb: AtomicU64,
 }
+
+/// No `decoded_budget` command is in force.
+const NO_BUDGET: u64 = u64::MAX;
 
 impl PlayerStats {
     /// The player decoded a segment with `count` audio tracks. The labels
@@ -289,6 +296,8 @@ impl PlayerStats {
             incoming: Mutex::new(None),
             control: Mutex::new(None),
             picture_count: OnceLock::new(),
+            default_decoded_budget: OnceLock::new(),
+            decoded_budget_override_mb: AtomicU64::new(NO_BUDGET),
             config,
             start_tai: AtomicI64::new(UNKNOWN),
             end_tai: AtomicI64::new(UNKNOWN),
@@ -336,6 +345,35 @@ impl PlayerStats {
     /// Who counts this player's pictures.
     pub fn set_picture_count(&self, count: PictureCount) {
         let _ = self.picture_count.set(count);
+    }
+
+    /// The budget the player has without a command, bytes.
+    pub fn set_default_decoded_budget(&self, bytes: u64) {
+        let _ = self.default_decoded_budget.set(bytes);
+    }
+
+    /// The `decoded_budget` command: `mb` MiB, or `None` for the default.
+    pub fn set_decoded_budget_mb(&self, mb: Option<u64>) {
+        self.decoded_budget_override_mb
+            .store(mb.unwrap_or(NO_BUDGET), Ordering::Relaxed);
+    }
+
+    /// The command's decoded budget, bytes, else `default`. One atomic load:
+    /// the scheduler asks on every pass.
+    pub fn decoded_budget_or(&self, default: u64) -> u64 {
+        match self.decoded_budget_override_mb.load(Ordering::Relaxed) {
+            NO_BUDGET => default,
+            mb => mb.saturating_mul(1 << 20),
+        }
+    }
+
+    /// The decoded budget in use, MiB; `None` when no player or command set
+    /// one.
+    pub fn decoded_budget_mb(&self) -> Option<u64> {
+        match self.decoded_budget_override_mb.load(Ordering::Relaxed) {
+            NO_BUDGET => self.default_decoded_budget.get().map(|b| b >> 20),
+            mb => Some(mb),
+        }
     }
 
     /// The player's pictures and pool buffers now.
