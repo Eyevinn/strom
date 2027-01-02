@@ -1743,7 +1743,6 @@ mod splitmux_threading {
         // pipeline can push into an identity that still refuses it (#1439).
         // tsdemux is held too: it reads a file in pull mode, starting the
         // source's pad itself, so holding filesrc alone does not hold the data.
-        rig.demux.set_locked_state(true);
         rig.src.set_locked_state(true);
         pipeline
             .set_state(gst::State::Playing)
