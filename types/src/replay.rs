@@ -968,6 +968,16 @@ pub struct ReplayAngleDiagnostics {
     /// of a segment still being decoded are counted here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spare_buffers: Option<u64>,
+    /// Picture buffers of closed decoders' pools that still exist, stored
+    /// without a copy; not in `pool_buffers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_pool_buffers: Option<u64>,
+    /// Those of `closed_pool_buffers` that hold no picture of the player.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_spare_buffers: Option<u64>,
+    /// The bytes of `closed_pool_buffers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_pool_bytes: Option<u64>,
     pub decodes: u64,
     pub last_decode_ms: u64,
     pub decode_failures: u64,
@@ -1282,6 +1292,65 @@ impl ReplayIndex {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn closed_pool_figures_are_optional_and_additive() {
+        // An angle as a build without the fields sends it.
+        let mut without = json!({
+            "block": "p", "indexed": [], "recent_decodes": [],
+            "strip_frame": -1, "code_utc_us": -1
+        });
+        for counter in [
+            "strip_mismatches",
+            "time_checked",
+            "time_errors",
+            "repeated_ticks",
+            "skipped_frames",
+            "misses",
+            "late_ticks",
+            "transitions_given_up",
+            "index_segments",
+            "fetched_segments",
+            "fetches",
+            "fetch_errors",
+            "gone_segments",
+            "last_fetch_ms",
+            "cached_segments",
+            "decodes",
+            "last_decode_ms",
+            "decode_failures",
+            "decode_ms_max",
+        ] {
+            without[counter] = json!(0);
+        }
+        let fields = [
+            "closed_pool_buffers",
+            "closed_spare_buffers",
+            "closed_pool_bytes",
+        ];
+        let old: ReplayAngleDiagnostics = serde_json::from_value(without.clone()).unwrap();
+        assert_eq!(
+            (
+                old.closed_pool_buffers,
+                old.closed_spare_buffers,
+                old.closed_pool_bytes
+            ),
+            (None, None, None)
+        );
+        let wire = serde_json::to_value(&old).unwrap();
+        for field in fields {
+            assert!(wire.get(field).is_none(), "{}", wire);
+        }
+        let mut with = without;
+        for (n, field) in fields.into_iter().enumerate() {
+            with[field] = json!(n);
+        }
+        let new: ReplayAngleDiagnostics = serde_json::from_value(with).unwrap();
+        let wire = serde_json::to_value(&new).unwrap();
+        for (n, field) in fields.into_iter().enumerate() {
+            assert_eq!(wire[field], json!(n), "{}", wire);
+        }
+    }
 
     #[test]
     fn commands_without_fields_refuse_unknown_fields() {
