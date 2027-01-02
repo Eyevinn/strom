@@ -16,15 +16,6 @@ use rig::*;
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn prores_4444_keeps_its_alpha() {
-    // Runs on the Linux CI job. macOS skips it, and the Windows job does not
-    // require GL.
-    if common::skip_known_ci_failure(
-        &["macos"],
-        "on the macOS runner the ProRes take had 0 of 30 frames in time (-5417 ms, 24698433), \
-         cause unknown, #1838",
-    ) {
-        return;
-    }
     if !common::gl_available(GL_ELEMENTS)
         || !common::plugins_available(&["avenc_prores_ks", "avdec_prores", "qtmux", "qtdemux"])
     {

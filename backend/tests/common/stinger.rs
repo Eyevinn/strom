@@ -6,7 +6,11 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video::prelude::*;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 use strom::state::AppState;
 use strom_types::element::Link;
 use strom_types::stinger::{StingerClipSettings, StingerTakeReport, StingerVariant};
@@ -646,7 +650,6 @@ impl Running {
     /// Each condition `ready` is made of, as it stands now. For the failure
     /// message of a stinger that never parks.
     fn why_not_parked(&self, s: &strom_types::stinger::StingerState) -> String {
-        use std::sync::atomic::Ordering;
         use strom::blocks::builtin::mediaplayer::{
             file_stamp, normalize_uri, MediaPlayerKey, MEDIA_PLAYER_REGISTRY,
         };
@@ -963,6 +966,299 @@ pub fn assert_frames_arrived(report: &StingerTakeReport, expected: u32) {
     }
 }
 
+/// Buffers one [`StageLog`] keeps: over 30 s at 30 fps, far past one take.
+const STAGE_FRAMES: usize = 1024;
+/// A buffer without a timestamp, in a [`StageLog`].
+const NO_PTS: u64 = u64::MAX;
+
+/// What one stage's probe saw: each buffer's timestamp and when it passed.
+/// Allocated before the probe is added; the probe only stores atomics.
+struct StageLog {
+    seen: AtomicUsize,
+    pts: Vec<AtomicU64>,
+    /// Nanoseconds since [`StageProbes::epoch`].
+    at: Vec<AtomicU64>,
+}
+
+impl StageLog {
+    fn new() -> Self {
+        let slots = || (0..STAGE_FRAMES).map(|_| AtomicU64::new(0)).collect();
+        Self {
+            seen: AtomicUsize::new(0),
+            pts: slots(),
+            at: slots(),
+        }
+    }
+
+    /// Atomics only: called from a buffer probe, on one pad's streaming
+    /// thread.
+    fn record(&self, pts: u64, at: u64) {
+        let n = self.seen.load(Ordering::Relaxed);
+        if let (Some(p), Some(a)) = (self.pts.get(n), self.at.get(n)) {
+            p.store(pts, Ordering::Relaxed);
+            a.store(at, Ordering::Relaxed);
+            self.seen.store(n + 1, Ordering::Release);
+        }
+    }
+
+    /// Timestamp and arrival of each buffer that had a timestamp.
+    fn frames(&self) -> Vec<(u64, u64)> {
+        let n = self.seen.load(Ordering::Acquire);
+        self.pts
+            .iter()
+            .zip(&self.at)
+            .take(n)
+            .map(|(p, a)| (p.load(Ordering::Relaxed), a.load(Ordering::Relaxed)))
+            .filter(|(pts, _)| *pts != NO_PTS)
+            .collect()
+    }
+}
+
+struct Stage {
+    name: &'static str,
+    pad: gst::glib::WeakRef<gst::Pad>,
+    probe: Option<gst::PadProbeId>,
+    log: Arc<StageLog>,
+}
+
+/// Where a take's time goes, stage by stage (#1838): the decoder in the media
+/// player's pipeline, the mixer block's stinger chain, and the mixer pads of
+/// the clip and of the program inputs. A measurement, it asserts nothing.
+struct StageProbes {
+    epoch: Instant,
+    /// The flow's running time at `epoch`.
+    epoch_rt: Option<u64>,
+    /// Timestamp of the clip's first frame in the player's pipeline.
+    clip_start: u64,
+    stages: Vec<Stage>,
+    /// Stages whose pad was not there.
+    absent: Vec<&'static str>,
+}
+
+/// The stage whose frames number the take's clip frames, in arrival order.
+const FIRST_FLOW_STAGE: &str = "queue_stinger sink";
+
+impl StageProbes {
+    async fn add(r: &Running) -> Self {
+        use strom::blocks::builtin::mediaplayer::{MediaPlayerKey, MEDIA_PLAYER_REGISTRY};
+        let mut probes = Self {
+            epoch: Instant::now(),
+            epoch_rt: None,
+            clip_start: 0,
+            stages: Vec::new(),
+            absent: Vec::new(),
+        };
+        if let Some(player) = MEDIA_PLAYER_REGISTRY.get(&MediaPlayerKey {
+            flow_id: r.flow_id,
+            block_id: format!("sting-{}", r.tag),
+        }) {
+            let parked = player.stinger.park.parked_pts();
+            probes.clip_start = parked.map_or(0, |t| t.nseconds());
+            let decoder = player.internal_pipeline.read().ok().and_then(|guard| {
+                guard.as_ref().and_then(|p| {
+                    p.iterate_recurse()
+                        .into_iter()
+                        .flatten()
+                        .find(|e| e.factory().is_some_and(|f| is_picture_decoder(&f)))
+                })
+            });
+            let pad = |name: &str| decoder.as_ref().and_then(|e| e.static_pad(name));
+            probes.probe("decoder sink", pad("sink"));
+            probes.probe("decoder src", pad("src"));
+        }
+        let mixer = r.mixer();
+        let pipelines = bounded("pipelines_read", r.state.pipelines_read()).await;
+        let Some(manager) = pipelines.get(&r.flow_id) else {
+            return probes;
+        };
+        probes.epoch_rt = manager
+            .pipeline()
+            .current_running_time()
+            .map(|t| t.nseconds().saturating_sub(probes.since_epoch()));
+        let element = |name: &str| manager.pipeline().by_name(&format!("{mixer}:{name}"));
+        let pad = |name: &str, pad: &str| element(name).and_then(|e| e.static_pad(pad));
+        probes.probe(FIRST_FLOW_STAGE, pad("queue_stinger", "sink"));
+        // The two sides of the conversion: `took` on the sink is the time in
+        // `queue_stinger`, on the src the time in `videoconvert_stinger`.
+        probes.probe(
+            "videoconvert_stinger sink",
+            pad("videoconvert_stinger", "sink"),
+        );
+        probes.probe(
+            "videoconvert_stinger src",
+            pad("videoconvert_stinger", "src"),
+        );
+        probes.probe(
+            "glcolorconvert_stinger src",
+            pad("glcolorconvert_stinger", "src"),
+        );
+        let fill = pad("queue_stinger_fill", "src").and_then(|p| p.peer());
+        probes.probe("mixer fill pad", fill);
+        let matte = pad("stinger_matte", "src").and_then(|p| p.peer());
+        probes.probe("mixer matte pad", matte);
+        probes.probe("mixer program input 0", pad("mixer", "sink_0"));
+        probes.probe("mixer program input 1", pad("mixer", "sink_1"));
+        probes
+    }
+
+    fn since_epoch(&self) -> u64 {
+        self.epoch.elapsed().as_nanos() as u64
+    }
+
+    fn probe(&mut self, name: &'static str, pad: Option<gst::Pad>) {
+        let Some(pad) = pad else {
+            self.absent.push(name);
+            return;
+        };
+        let log = Arc::new(StageLog::new());
+        let (seen_by, epoch) = (Arc::clone(&log), self.epoch);
+        let probe = pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(buffer) = info.buffer() {
+                let pts = buffer.pts().map_or(NO_PTS, |t| t.nseconds());
+                seen_by.record(pts, epoch.elapsed().as_nanos() as u64);
+            }
+            gst::PadProbeReturn::Ok
+        });
+        self.stages.push(Stage {
+            name,
+            pad: pad.downgrade(),
+            probe,
+            log,
+        });
+    }
+
+    fn remove(&mut self) {
+        for stage in &mut self.stages {
+            if let (Some(pad), Some(probe)) = (stage.pad.upgrade(), stage.probe.take()) {
+                pad.remove_probe(probe);
+            }
+        }
+    }
+
+    /// One line per stage. A margin is how long before its deadline (its
+    /// timestamp plus the mixer's latency, from the take's timing line) a
+    /// frame passed. `gap` is the time between consecutive frames at the
+    /// stage, `took` the time a frame needed from the stage before it. The
+    /// player's pipeline has its own timestamps, so its frames are matched to
+    /// the flow's by their order in the clip, and from `decoder src` to
+    /// [`FIRST_FLOW_STAGE`] `took` includes the wait for the clip's clock.
+    /// Further on it includes any wait between the two stages. Both sides of
+    /// `videoconvert_stinger` run on one thread, so `took` on its src is the
+    /// time inside it, which includes any wait for an output buffer. Its two
+    /// lines end with the pad's caps as they stand after the take: equal
+    /// format and memory mean it had nothing to convert.
+    /// On `decoder src`, a `took` of about 98 ms (ProRes, Linux) is probably
+    /// frame-threading delay rather than decode time (unverified).
+    ///
+    /// The player's stages end at the first step back in time: after the
+    /// take, the re-park decodes the first frame again while the probes are
+    /// still on. The stinger clips (PNG and ProRes) are intra-only, so
+    /// nothing else steps back.
+    fn describe(&self, timing: Option<&str>) -> Vec<String> {
+        let latency_ms = timing
+            .and_then(|t| t.split_once("latency "))
+            .and_then(|(_, rest)| rest.split_once(" ms"))
+            .and_then(|(ms, _)| ms.parse::<i64>().ok());
+        let flow_pts: Vec<u64> = self
+            .stages
+            .iter()
+            .find(|s| s.name == FIRST_FLOW_STAGE)
+            .map(|s| s.log.frames().iter().map(|f| f.0).collect())
+            .unwrap_or_default();
+        let ms = |ns: i64| ns as f64 / 1e6;
+        let mean_max = |v: &[i64]| match v.iter().max() {
+            Some(max) => format!(
+                "mean {:.1} max {:.1} ms over {}",
+                ms(v.iter().sum::<i64>() / v.len() as i64),
+                ms(*max),
+                v.len()
+            ),
+            None => "not measured".to_string(),
+        };
+        let mut lines = vec![format!(
+            "latency {latency_ms:?} ms, running time known: {}, absent: {:?}",
+            self.epoch_rt.is_some(),
+            self.absent
+        )];
+        // Arrival of each clip frame at the clip's previous stage.
+        let mut before: HashMap<i64, u64> = HashMap::new();
+        for stage in &self.stages {
+            let in_player = stage.name.starts_with("decoder");
+            let program = stage.name.starts_with("mixer program");
+            let mut here: HashMap<i64, u64> = HashMap::new();
+            let (mut margins, mut gaps, mut took) = (Vec::new(), Vec::new(), Vec::new());
+            let mut last_at = None;
+            let mut frames = stage.log.frames();
+            if in_player {
+                if let Some(back) = frames.windows(2).position(|w| w[1].0 < w[0].0) {
+                    frames.truncate(back + 1);
+                }
+            }
+            for &(pts, at) in &frames {
+                if let Some(last) = last_at.replace(at) {
+                    gaps.push(at as i64 - last as i64);
+                }
+                let number = if in_player {
+                    Some(frame_index(pts, self.clip_start))
+                } else if program {
+                    None
+                } else {
+                    flow_pts.iter().position(|p| *p == pts).map(|i| i as i64)
+                };
+                let flow_time = if in_player {
+                    number
+                        .and_then(|n| usize::try_from(n).ok())
+                        .and_then(|n| flow_pts.get(n).copied())
+                } else {
+                    Some(pts)
+                };
+                if let (Some(t), Some(latency), Some(rt)) = (flow_time, latency_ms, self.epoch_rt) {
+                    margins.push(t as i64 + latency * 1_000_000 - (rt + at) as i64);
+                }
+                let Some(number) = number else {
+                    continue;
+                };
+                // A frame seen twice counts its first time only.
+                let Entry::Vacant(slot) = here.entry(number) else {
+                    continue;
+                };
+                slot.insert(at);
+                if let Some(from) = before.get(&number).and_then(|&b| at.checked_sub(b)) {
+                    took.push(from as i64);
+                }
+            }
+            let caps = if stage.name.starts_with("videoconvert") {
+                let caps = stage.pad.upgrade().and_then(|p| p.current_caps());
+                let caps = caps.map_or_else(|| "none".to_string(), |c| c.to_string());
+                format!("; caps {caps}")
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "{}: {} frames, margin first {:?} last {:?} ms; gap {}; took {}{caps}",
+                stage.name,
+                frames.len(),
+                margins.first().map(|m| m / 1_000_000),
+                margins.last().map(|m| m / 1_000_000),
+                mean_max(&gaps),
+                mean_max(&took),
+            ));
+            // The matte branch forks before the fill pad, so it follows the
+            // same stage the fill pad does.
+            if !program && stage.name != "mixer fill pad" {
+                before = here;
+            }
+        }
+        lines
+    }
+}
+
+impl Drop for StageProbes {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
 /// Classic: the graphic is on air for exactly the clip's frames, and the
 /// program cuts beneath it on the cut point's frame.
 pub async fn classic_take(r: &Running) {
@@ -988,6 +1284,7 @@ pub async fn classic_take_of(r: &Running, index: usize, old: Colour, new: Colour
     bounded("stinger_set_clip_settings", set).await.unwrap();
     r.wait_for_program(old).await;
     r.drain().await;
+    let mut stages = StageProbes::add(r).await;
     let take = r.take(index).await.expect("take");
     assert_eq!(take.variant, StingerVariant::Classic);
     let n = r.clip_frames(index).await;
@@ -999,6 +1296,7 @@ pub async fn classic_take_of(r: &Running, index: usize, old: Colour, new: Colour
     // pad's first margins and its last: a constant offset keeps them close,
     // lateness that grows during the take does not.
     let report = r.wait_for_report(index).await;
+    stages.remove();
     let _ = writeln!(
         std::io::stderr(),
         "classic take in {}: {report:?}",
@@ -1017,6 +1315,13 @@ pub async fn classic_take_of(r: &Running, index: usize, old: Colour, new: Colour
         std::thread::current().name().unwrap_or("?"),
         timing.as_deref().unwrap_or("not recorded")
     );
+    for line in stages.describe(timing.as_deref()) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "classic take stage in {}: clip {index}: {line}",
+            std::thread::current().name().unwrap_or("?")
+        );
+    }
     // For a take that never shows the graphic or never cuts (#2161).
     let say_what_was_seen = || {
         let window = timing.as_deref().and_then(take_window_ns);
