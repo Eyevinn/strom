@@ -1136,6 +1136,14 @@ impl StageProbes {
     /// player's pipeline has its own timestamps, so its frames are matched to
     /// the flow's by their order in the clip, and from `decoder src` to
     /// [`FIRST_FLOW_STAGE`] `took` includes the wait for the clip's clock.
+    /// Further on it includes the wait in the queues between the two stages.
+    /// On `decoder src`, a `took` of about 98 ms (ProRes, Linux) is probably
+    /// frame-threading delay rather than decode time (unverified).
+    ///
+    /// The player's stages end at the first step back in time: after the
+    /// take, the re-park decodes the first frame again while the probes are
+    /// still on. The stinger clips (PNG and ProRes) are intra-only, so
+    /// nothing else steps back.
     fn describe(&self, timing: Option<&str>) -> Vec<String> {
         let latency_ms = timing
             .and_then(|t| t.split_once("latency "))
@@ -1170,7 +1178,12 @@ impl StageProbes {
             let mut here: HashMap<i64, u64> = HashMap::new();
             let (mut margins, mut gaps, mut took) = (Vec::new(), Vec::new(), Vec::new());
             let mut last_at = None;
-            let frames = stage.log.frames();
+            let mut frames = stage.log.frames();
+            if in_player {
+                if let Some(back) = frames.windows(2).position(|w| w[1].0 < w[0].0) {
+                    frames.truncate(back + 1);
+                }
+            }
             for &(pts, at) in &frames {
                 if let Some(last) = last_at.replace(at) {
                     gaps.push(at as i64 - last as i64);
@@ -1195,7 +1208,7 @@ impl StageProbes {
                 let Some(number) = number else {
                     continue;
                 };
-                // The first time only: a re-park decodes the first frame again.
+                // A frame seen twice counts its first time only.
                 let Entry::Vacant(slot) = here.entry(number) else {
                     continue;
                 };
