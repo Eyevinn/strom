@@ -127,6 +127,7 @@ pub mod rtp_hdrext_aggregation_test;
 #[cfg(unix)]
 pub mod segv_trace_test;
 pub mod shader_validation_test;
+pub mod srt_cause_check_test;
 pub mod srt_concurrent_stop_test;
 pub mod srt_output_latency_test;
 pub mod srt_output_peerless_caller_test;

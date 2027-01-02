@@ -79,6 +79,11 @@ fn no_test_in_the_shared_binary_ends_the_process() {
 /// is `"*"` for every test in the file.
 const SRT_WITHOUT_SOCKET: &[(&str, &str, &str)] = &[
     (
+        "srt_cause_check_test.rs",
+        "a_relay_flow_starts_while_srt_blocks_are_built_and_dropped",
+        "TEMPORARY (#1756): runs beside other SRT elements on purpose",
+    ),
+    (
         "bus_message_redaction_test.rs",
         "bus_texts_are_sent_without_the_srt_passphrase",
         "audiotestsrc to fakesink; the srt:// URI is only text in posted bus messages",
