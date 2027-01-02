@@ -250,9 +250,8 @@ fn hand_out(sink: &gst_app::AppSink, shared: &Arc<Shared>, limit: usize, pool: P
                 // After queueing, not before: a wait here holds no picture
                 // beyond the `limit`.
                 state.blocked = true;
-                while state.outstanding >= limit && !state.closed {
-                    state = on_sample.wait(state, POLL);
-                }
+                // TEMPORARY revert check for #2220: no wait at the limit.
+                let _ = limit;
                 state.blocked = false;
                 if state.closed {
                     return Err(gst::FlowError::Flushing);
