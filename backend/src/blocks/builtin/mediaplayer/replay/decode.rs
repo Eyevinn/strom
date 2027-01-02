@@ -44,6 +44,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+/// Pictures one at a time. Only tests use it until the `live_only` player
+/// (#2219) does.
+#[cfg(test)]
+mod stream;
+
 /// Pick the best available H.264 decoder. `STROM_REPLAY_DECODER` overrides
 /// the choice when that element exists; it is read once, at the first call.
 /// The override is for diagnostics and accepts any element: one that is not

@@ -1056,7 +1056,7 @@ pub(crate) mod tests {
     }
 
     /// The same with `bframes` B-frames.
-    fn write_segments_with(
+    pub(super) fn write_segments_with(
         root: &std::path::Path,
         dir: &str,
         pattern: &str,
