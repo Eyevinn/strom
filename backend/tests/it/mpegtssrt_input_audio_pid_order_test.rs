@@ -413,6 +413,7 @@ fn decode_audio_outputs_follow_pid_order() {
 /// Without `map_audio_by_pid` the demuxer posts no audio map, so the block
 /// connects no handler and sends no event.
 #[test]
+#[serial_test::serial(srt)]
 fn no_audio_map_handler_without_map_audio_by_pid() {
     gst::init().unwrap();
     if !common::plugins_available(REQUIRED) {

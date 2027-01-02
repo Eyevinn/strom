@@ -102,6 +102,7 @@ fn decode(value: &str) -> String {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn relay_uri_reaches_the_srt_element_as_a_caller_uri() {
     common::init_static_plugins();
     for (definition_id, factory, role) in BLOCKS {
@@ -129,6 +130,7 @@ fn relay_uri_reaches_the_srt_element_as_a_caller_uri() {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn a_named_relay_is_dialed() {
     common::init_static_plugins();
     for (definition_id, factory, role) in BLOCKS {
@@ -145,6 +147,7 @@ fn a_named_relay_is_dialed() {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn an_unknown_relay_fails_the_build_with_the_configured_names() {
     common::init_static_plugins();
     for (definition_id, _, _) in BLOCKS {
@@ -184,6 +187,7 @@ fn every_block_with_an_srt_uri_is_a_relay_block() {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn relay_uri_without_a_relay_fails_the_build() {
     common::init_static_plugins();
     for (definition_id, _, _) in BLOCKS {
@@ -199,6 +203,7 @@ fn relay_uri_without_a_relay_fails_the_build() {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn relay_uri_with_mode_fails_the_build() {
     common::init_static_plugins();
     for (definition_id, _, _) in BLOCKS {
@@ -211,6 +216,7 @@ fn relay_uri_with_mode_fails_the_build() {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn plain_uri_is_untouched_with_a_relay_configured() {
     common::init_static_plugins();
     for (definition_id, factory, _) in BLOCKS {
@@ -354,6 +360,7 @@ async fn a_started_flow_dials_the_named_relay() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(srt)]
 async fn a_flow_with_a_relay_uri_fails_to_start_without_a_relay() {
     common::init_static_plugins();
     let state = common::state::new();

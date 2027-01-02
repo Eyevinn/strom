@@ -57,6 +57,7 @@ fn element<'a>(result: &'a BlockBuildResult, factory: &str) -> &'a gstreamer::El
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn a_uri_gstreamer_would_misread_fails_the_build() {
     common::init_static_plugins();
     for (srt_uri, expected) in [
@@ -108,6 +109,7 @@ fn a_uri_gstreamer_would_misread_fails_the_build() {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn latency_in_the_uri_builds_and_the_block_latency_wins() {
     common::init_static_plugins();
     for (definition_id, factory) in BLOCKS {
@@ -129,6 +131,7 @@ fn latency_in_the_uri_builds_and_the_block_latency_wins() {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn a_well_formed_encoded_uri_builds() {
     common::init_static_plugins();
     for (definition_id, factory) in BLOCKS {

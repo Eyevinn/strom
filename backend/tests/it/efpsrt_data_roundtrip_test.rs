@@ -638,6 +638,7 @@ mod block_shape {
     /// existed must build exactly as it did: no `embed_%u` pad requested on
     /// `efpmux`, and no data element on either block.
     #[test]
+    #[serial_test::serial(srt)]
     fn default_properties_build_no_data_path() {
         init();
         common::require_elements(&["efpmux", "efpdemux", "srtsink", "srtsrc", "identity"]);
@@ -683,6 +684,7 @@ mod block_shape {
     /// It must build, with every data track filled in arrival order, not fail
     /// as a list with one unparsable entry.
     #[test]
+    #[serial_test::serial(srt)]
     fn input_block_builds_with_an_empty_data_stream_ids_list() {
         init();
         common::require_elements(&["efpdemux", "srtsrc", "identity"]);
@@ -716,6 +718,7 @@ mod block_shape {
     /// track fed by whatever arrives first, which is the surprise the property
     /// exists to remove.
     #[test]
+    #[serial_test::serial(srt)]
     fn input_block_rejects_a_bad_data_stream_ids_list() {
         init();
         common::require_elements(&["efpdemux", "srtsrc", "identity"]);
