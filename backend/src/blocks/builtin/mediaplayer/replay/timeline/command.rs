@@ -247,23 +247,27 @@ impl ReplayTimeline {
     }
 
     /// [`Self::apply_req_at`] with the command's switch, checked and opened.
-    /// An applied command ends the group's "ended" (see [`Self::ended`]); a
-    /// refused one changes nothing.
+    /// An applied command ends the group's "ended" (see [`Self::ended`]), but
+    /// for `decoded_budget`: a player of an ended group has freed its window
+    /// and would decode it again. A refused command changes nothing (but for
+    /// a follower's setting, see [`Self::apply_setting`]).
     fn apply_with(
         &self,
         req: Request,
         now: i64,
         switch: Option<&Switch>,
     ) -> Result<Applied, CommandError> {
+        let keeps_ended = matches!(req.command, Command::DecodedBudget { .. });
         let applied = self.run_command(req, now, switch);
-        if applied.is_ok() {
+        if applied.is_ok() && !keeps_ended {
             self.ended.store(false, Ordering::Release);
         }
         applied
     }
 
-    /// What `audio` and `decoded_budget` set. A refused command changes
-    /// nothing.
+    /// What `audio` and `decoded_budget` set. A refusal from here changes
+    /// nothing. A follower whose leader has no media answers `conflict` only
+    /// after this, so it keeps what was set.
     fn apply_setting(&self, cmd: &Command) -> Result<(), CommandError> {
         match cmd {
             // The switch and the track choice are read by the players' audio
@@ -275,7 +279,9 @@ impl ReplayTimeline {
             // Read by the player's scheduler and its transitions' reads.
             Command::DecodedBudget { block, mb } => {
                 if self.time_source() != TimeSource::Clock {
-                    return Err(conflict("decoded_budget: not for an export (pacing offline)"));
+                    return Err(conflict(
+                        "decoded_budget: not for an export (pacing offline)",
+                    ));
                 }
                 if mb.is_some_and(|mb| mb > MAX_DECODED_BUDGET_MB) {
                     return Err(invalid(format!(

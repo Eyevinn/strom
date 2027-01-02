@@ -856,6 +856,15 @@ fn a_clip_stopped_at_its_out_has_ended_until_the_next_command() {
     let (tl, _p) = ended_clip();
     assert!(tl.apply_at(play(Some(0.0), None, None), 4 * S).is_err());
     assert!(tl.ended());
+    // `decoded_budget` does not make the players decode again (#2205).
+    let (tl, p) = ended_clip();
+    let lower = Command::DecodedBudget {
+        block: None,
+        mb: Some(0),
+    };
+    tl.apply_at(lower, 4 * S).unwrap();
+    assert_eq!(p[0].decoded_budget_mb(), Some(0));
+    assert!(tl.ended());
 
     // An out past media that no longer grows: the clip stops where it does.
     let (tl, _p) = timeline_with(&[(BASE, BASE + 60 * S)]);
@@ -2411,4 +2420,21 @@ fn a_decoded_budget_is_one_angles_and_moves_nothing() {
         Err(CommandError::Conflict(_))
     ));
     assert_eq!(p[0].decoded_budget_or(default), default);
+}
+
+/// A group with no media yet refuses `decoded_budget`, and keeps nothing of
+/// it (#2205).
+#[test]
+fn a_decoded_budget_is_refused_without_media() {
+    let p = Arc::new(PlayerStats::with_config("cam0", PlayerConfig::default()));
+    let tl = timeline_of(std::slice::from_ref(&p));
+    let refused = tl.apply_at(
+        Command::DecodedBudget {
+            block: None,
+            mb: Some(100),
+        },
+        0,
+    );
+    assert!(matches!(refused, Err(CommandError::Conflict(_))));
+    assert_eq!(p.decoded_budget_mb(), None);
 }

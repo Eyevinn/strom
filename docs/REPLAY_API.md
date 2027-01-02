@@ -170,7 +170,7 @@ Each player keeps decoded pictures around the cursor within a budget: `STROM_REP
 
 ### Cue and bounded play
 
-- `out` is exclusive. `freeze` holds the last frame that starts before `out` (or `in` when playing in reverse) and sends an `ended` event. When a clip has stopped at its `out` with nothing queued, each player frees its decoded pictures except the one shown and closes its decoders after about a second; the next command decodes again, so the first new picture after it takes longer.
+- `out` is exclusive. `freeze` holds the last frame that starts before `out` (or `in` when playing in reverse) and sends an `ended` event. When a clip has stopped at its `out` with nothing queued, each player frees its decoded pictures except the one shown and closes its decoders after about a second; the next command (other than `decoded_budget`, which leaves them freed) decodes again, so the first new picture after it takes longer.
 - `loop` wraps to the other end. `live` goes live at the margin, drops the cue, and sends a `live` event.
 - On media that no longer grows, an `out` past the media ends play where the media does (cause `media_end`). While the media grows, play holds at the edge until the media reaches `out`.
 

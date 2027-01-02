@@ -3,9 +3,10 @@
 //! for [`SETTLE`], the decoded window goes, all but the picture shown, and the
 //! decode workers close their decoders, which frees their pools. Both are
 //! freed on the release thread. Nothing is decoded until the next command,
-//! which decodes the window again, or a change of the source's trim, which
-//! decodes it for the new picture and frees it again. A cued or paused player
-//! keeps its window, and an export is left alone.
+//! which decodes the window again (`decoded_budget` does not: it leaves the
+//! group ended), or a change of the source's trim, which decodes it for the
+//! new picture and frees it again. A cued or paused player keeps its window,
+//! and an export is left alone.
 
 use super::holding::{OpenDecoder, Parked, SETTLE};
 use super::release::{Counted, Retired};

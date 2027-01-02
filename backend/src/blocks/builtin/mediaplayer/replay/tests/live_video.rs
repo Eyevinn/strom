@@ -715,18 +715,17 @@ fn a_budget_change_misses_and_repeats_no_picture() {
     );
 }
 
-/// A mix that is playing when the budget is lowered finishes as planned.
+/// A mix that is playing when the budget is lowered, and raised again later
+/// in it, finishes as planned.
 #[test]
 #[serial_test::serial(replay_real_time)]
 #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
 fn a_mix_that_is_playing_survives_a_lowered_budget() {
     let root = pictures();
     let without = run_budget(root.path(), Some(mix()), 1.0, Extra::default());
-    let lowered = Extra {
-        during: vec![(cut_times()[21], budget(Some(0)))],
-        ..Default::default()
-    };
-    let with = run_budget(root.path(), Some(mix()), 1.0, lowered);
+    // Both inside the mix, frames 20 to 30.
+    let changed = lower_and_raise(cut_times()[21], cut_times()[27]);
+    let with = run_budget(root.path(), Some(mix()), 1.0, changed);
     assert_eq!(
         with.shown, without.shown,
         "{} late ticks or misses",
@@ -753,6 +752,7 @@ fn a_mix_that_does_not_fit_a_lowered_budget_keeps_the_timing() {
         "{} late ticks or misses",
         run.late
     );
+    assert_cut(&run);
     assert!(
         run.given_up > 0 || slow_release::waits("mix_test") > waited,
         "the mix was not held to the budget"
