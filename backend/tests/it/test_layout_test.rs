@@ -116,6 +116,11 @@ const SRT_WITHOUT_SOCKET: &[(&str, &str, &str)] = &[
         "builds only",
     ),
     (
+        "mixer_input_eos_test.rs",
+        "*",
+        "the module comment names srtsrc; no SRT element",
+    ),
+    (
         "mpegtssrt_input_audio_pid_order_test.rs",
         "no_audio_map_handler_without_map_audio_by_pid",
         "builds only",

@@ -91,6 +91,7 @@ pub mod media_player_stop_test;
 pub mod media_player_unwired_output_test;
 pub mod media_upload_test;
 pub mod mediaplayer_gl_context_test;
+pub mod mixer_input_eos_test;
 pub mod mkv_blocks;
 pub mod mpegtssrt_absent_caller_test;
 pub mod mpegtssrt_arrival_retiming_test;
