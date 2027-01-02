@@ -53,6 +53,7 @@ pub mod debug_fault_injection_test;
 pub mod decklink_output_audio_test;
 pub mod decklink_output_input_test;
 pub mod drop_on_latency_test;
+pub mod dynamic_link_start_test;
 pub mod efpsrt_data_roundtrip_test;
 pub mod enum_property_read_test;
 pub mod failed_start_teardown_test;
