@@ -74,61 +74,30 @@ fn no_test_in_the_shared_binary_ends_the_process() {
     );
 }
 
-/// Test functions in `tests/it/` that name an SRT element or URI but open no
-/// socket, so they need no `serial(srt)`: `(file, function, why)`. A function
-/// is `"*"` for every test in the file.
-const SRT_WITHOUT_SOCKET: &[(&str, &str, &str)] = &[
+/// Test functions in `tests/it/` that name SRT but create no SRT element, so
+/// they need no `serial(srt)`: `(file, function, why)`. A function is `"*"`
+/// for every test in the file. A test that builds an SRT block creates one,
+/// socket or not, and does not belong here.
+const SRT_WITHOUT_ELEMENT: &[(&str, &str, &str)] = &[
     (
         "bus_message_redaction_test.rs",
         "bus_texts_are_sent_without_the_srt_passphrase",
         "audiotestsrc to fakesink; the srt:// URI is only text in posted bus messages",
     ),
-    ("srt_uri_key_without_value_test.rs", "*", "builds only"),
-    ("srt_uri_validation_test.rs", "*", "builds only"),
     (
         "efpsrt_data_roundtrip_test.rs",
         "output_block_exposes_a_data_input_per_data_track",
-        "builds only",
+        "reads the external pads only",
     ),
     (
         "efpsrt_data_roundtrip_test.rs",
         "input_block_exposes_a_data_output_per_data_track",
-        "builds only",
+        "reads the external pads only",
     ),
     (
         "efpsrt_data_roundtrip_test.rs",
         "a_negative_track_count_falls_back_to_the_default",
-        "builds only",
-    ),
-    (
-        "efpsrt_data_roundtrip_test.rs",
-        "default_properties_build_no_data_path",
-        "builds only",
-    ),
-    (
-        "efpsrt_data_roundtrip_test.rs",
-        "input_block_builds_with_an_empty_data_stream_ids_list",
-        "builds only",
-    ),
-    (
-        "efpsrt_data_roundtrip_test.rs",
-        "input_block_rejects_a_bad_data_stream_ids_list",
-        "builds only",
-    ),
-    (
-        "mpegtssrt_input_audio_pid_order_test.rs",
-        "no_audio_map_handler_without_map_audio_by_pid",
-        "builds only",
-    ),
-    (
-        "mpegtssrt_multi_video_test.rs",
-        "mpegtssrt_output_builds_every_input_it_exposes",
-        "builds only",
-    ),
-    (
-        "mpegtssrt_multi_video_test.rs",
-        "efpsrt_output_builds_every_input_it_exposes",
-        "builds only",
+        "reads a property only",
     ),
     (
         "output_refusal_test.rs",
@@ -142,8 +111,13 @@ const SRT_WITHOUT_SOCKET: &[(&str, &str, &str)] = &[
     ),
     (
         "srt_relay_test.rs",
-        "*",
-        "rewrites the URI at build; the three that start a flow carry the key",
+        "every_block_with_an_srt_uri_is_a_relay_block",
+        "reads block definitions only",
+    ),
+    (
+        "srt_uri_key_without_value_test.rs",
+        "media_player_refuses_an_srt_entry_with_a_key_without_value",
+        "the build is refused before any SRT element",
     ),
     (
         "start_error_names_block_test.rs",
@@ -180,9 +154,12 @@ fn test_functions(text: &str, key: &str) -> Vec<(String, bool)> {
 }
 
 /// libsrt sockets opened by tests running side by side in the one `it`
-/// process fail on macOS ("Invalid socket ID" from `srtsrc`, #1336). A test
-/// that opens an SRT socket carries `#[serial_test::serial(srt)]`; a test in a
-/// file that names SRT without opening one is listed in `SRT_WITHOUT_SOCKET`.
+/// process fail on macOS ("Invalid socket ID" from `srtsrc`, #1336, #1756). A
+/// test that creates an SRT element, by building an SRT block or starting a
+/// flow with one, carries `#[serial_test::serial(srt)]`; a test in a file that
+/// names SRT without creating one is listed in `SRT_WITHOUT_ELEMENT`. The
+/// match is on the file's text, so an element created only through a shared
+/// helper is checked in review.
 #[test]
 fn every_srt_test_is_serialised() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it");
@@ -194,14 +171,19 @@ fn every_srt_test_is_serialised() {
             continue;
         }
         let text = std::fs::read_to_string(&path).expect("read test file");
-        if !["srt://", "srtsrc", "srtsink"]
-            .iter()
-            .any(|n| text.contains(n))
-        {
+        // A block id too: a block built with default properties names no URI.
+        let needles = [
+            "srt://",
+            "srtsrc",
+            "srtsink",
+            "builtin.mpegtssrt",
+            "builtin.efpsrt",
+        ];
+        if !needles.iter().any(|n| text.contains(n)) {
             continue;
         }
         for (name, serialised) in test_functions(&text, "srt") {
-            let exempt = SRT_WITHOUT_SOCKET
+            let exempt = SRT_WITHOUT_ELEMENT
                 .iter()
                 .any(|(f, n, _)| *f == file && (*n == "*" || *n == name));
             if !serialised && !exempt {
@@ -212,8 +194,8 @@ fn every_srt_test_is_serialised() {
     assert!(
         missing.is_empty(),
         "tests that name SRT without `#[serial_test::serial(srt)]` (#1336): {missing:?}. A test \
-         that opens an SRT socket takes the key. One that only builds a block goes in \
-         SRT_WITHOUT_SOCKET in test_layout_test.rs, with the reason."
+         that creates an SRT element takes the key. One that creates none goes in \
+         SRT_WITHOUT_ELEMENT in test_layout_test.rs, with the reason."
     );
 }
 

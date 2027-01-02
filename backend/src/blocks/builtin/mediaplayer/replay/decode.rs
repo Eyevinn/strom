@@ -809,10 +809,11 @@ fn must_copy(b: &gst::BufferRef, caps: Option<&gst::CapsRef>) -> bool {
 }
 
 /// The buffers of one decoder's pool that the frame store got uncopied
-/// (#1939) and that still exist. The pool keeps them after the store lets
-/// them go, until the decoder closes; one that is freed before then leaves
-/// the count (#2117). Addresses only: a reference would itself keep memory
-/// alive.
+/// (#1939) and that still exist: one that is freed leaves the count (#2117).
+/// The pool keeps them after the store lets them go, and closing the decoder
+/// does not by itself free them, as a pool frees nothing while one of its
+/// buffers is out (see `docs/UPSTREAM_NOTES.md`). Addresses only: a
+/// reference would itself keep memory alive.
 #[derive(Default)]
 struct PoolBuffers {
     /// The pool counted, to see it change.
@@ -912,23 +913,41 @@ unsafe extern "C" fn buffer_freed(
     }
 }
 
-/// The count of the session a decode worker has open. Each session has a
-/// tally of its own: a late sample of a retired one is not counted.
+/// The pool counts of one decode worker: that of the session it has open, and
+/// those of its closed sessions whose buffers still exist (#2117). Each
+/// session has a tally of its own.
 #[derive(Clone, Default)]
-pub struct WorkerPool(Arc<Mutex<PoolTally>>);
+pub struct WorkerPool(Arc<Mutex<Tallies>>);
+
+#[derive(Default)]
+struct Tallies {
+    open: PoolTally,
+    /// Kept for the free notices of their buffers to land on.
+    closed: Vec<PoolTally>,
+}
+
+impl Tallies {
+    /// Drop the closed counts that hold no buffer any more.
+    fn prune(&mut self) {
+        self.closed.retain(|tally| !lock(tally).buffers.is_empty());
+    }
+}
 
 impl WorkerPool {
     fn open(&self, tally: &PoolTally) {
-        *lock(&self.0) = Arc::clone(tally);
+        lock(&self.0).open = Arc::clone(tally);
     }
 
     fn close(&self) {
-        *lock(&self.0) = PoolTally::default();
+        let mut tallies = lock(&self.0);
+        let closed = std::mem::take(&mut tallies.open);
+        tallies.closed.push(closed);
+        tallies.prune();
     }
 
     /// Buffers and bytes of the open decoder's pool.
     pub fn figures(&self) -> (usize, u64) {
-        let tally = Arc::clone(&lock(&self.0));
+        let tally = Arc::clone(&lock(&self.0).open);
         let counted = lock(&tally);
         (counted.buffers.len(), counted.bytes)
     }
@@ -939,21 +958,60 @@ pub(super) fn picture_address(b: &gst::BufferRef) -> usize {
     b.as_ptr() as usize
 }
 
+impl PoolBuffers {
+    /// How many buffers are at none of the `held` pictures' addresses.
+    fn spare(&self, held: &HashSet<usize>) -> usize {
+        self.buffers.keys().filter(|a| !held.contains(*a)).count()
+    }
+}
+
 /// The buffers in the open decoders' `pools`, and the spare ones of them:
 /// those at none of the `held` pictures' addresses (#2117).
 pub(super) fn pool_and_spare(pools: &[WorkerPool], held: &HashSet<usize>) -> (usize, usize) {
     let (mut buffers, mut spare) = (0, 0);
     for pool in pools {
-        let tally = Arc::clone(&lock(&pool.0));
+        let tally = Arc::clone(&lock(&pool.0).open);
         let counted = lock(&tally);
         buffers += counted.buffers.len();
-        spare += counted
-            .buffers
-            .keys()
-            .filter(|a| !held.contains(*a))
-            .count();
+        spare += counted.spare(held);
     }
     (buffers, spare)
+}
+
+/// What the pools of closed decoders still hold (#2117).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ClosedPools {
+    /// Closed pools with a buffer that still exists.
+    pub(super) pools: usize,
+    pub(super) buffers: usize,
+    /// Those of `buffers` that hold no picture of the player.
+    pub(super) spare: usize,
+    pub(super) bytes: u64,
+}
+
+/// [`ClosedPools`] of the closed sessions of `pools`, against the `held`
+/// pictures' addresses. One tally's lock is held at a time.
+pub(super) fn closed_pools(pools: &[WorkerPool], held: &HashSet<usize>) -> ClosedPools {
+    let mut sum = ClosedPools::default();
+    for pool in pools {
+        let closed = {
+            let mut tallies = lock(&pool.0);
+            tallies.prune();
+            tallies.closed.clone()
+        };
+        for tally in &closed {
+            let counted = lock(tally);
+            // Its last buffer may have been freed since the prune.
+            if counted.buffers.is_empty() {
+                continue;
+            }
+            sum.pools += 1;
+            sum.buffers += counted.buffers.len();
+            sum.spare += counted.spare(held);
+            sum.bytes += counted.bytes;
+        }
+    }
+    sum
 }
 
 /// The buffer to keep of an appsink's `b`: a copy when `own_pooled` and
@@ -3240,7 +3298,115 @@ pub(super) mod tests {
         }
     }
 
-    /// Buffers freed on another thread while the count is read.
+    /// A closed decoder's buffers stay counted while they exist, and leave
+    /// the count when they are freed (#2117).
+    #[test]
+    fn a_closed_pools_buffers_are_counted_until_freed() {
+        use std::io::Write as _;
+        gst::init().unwrap();
+        // About as many as ten players left in closed pools at each pause.
+        const N: usize = 1200;
+        const FREED: usize = 50;
+        const RETURNED: usize = 200;
+        const SIZE: u64 = STAND_IN_SIZE as u64;
+        // Device caps over system memory: the copy rule reads only the caps.
+        let caps = FrameMemory::Cuda.nv12();
+        let pool = stand_in_pool(&caps);
+        let pools = [WorkerPool::default()];
+        let tally = PoolTally::default();
+        pools[0].open(&tally);
+        let mut stored: Vec<_> = (0..N)
+            .map(|i| kept_from(&pool, &caps, &tally, i < FREED))
+            .collect();
+        let closed = |stored: &[gst::Buffer]| {
+            let held = stored.iter().map(|b| picture_address(b)).collect();
+            closed_pools(&pools, &held)
+        };
+        let figures = |buffers: usize| ClosedPools {
+            pools: 1,
+            buffers,
+            spare: RETURNED,
+            bytes: buffers as u64 * SIZE,
+        };
+
+        // Back in the pool before the decoder closes.
+        stored.truncate(N - RETURNED);
+        assert_eq!(closed(&stored), ClosedPools::default());
+
+        // The decoder closes: its session lets go of the count, and the pool
+        // is set inactive.
+        pools[0].close();
+        drop(tally);
+        pool.set_active(false).unwrap();
+        assert_eq!(pools[0].figures(), (0, 0));
+        let held = stored.iter().map(|b| picture_address(b)).collect();
+        assert_eq!(pool_and_spare(&pools, &held), (0, 0));
+        let started = Instant::now();
+        let read = closed_pools(&pools, &held);
+        let took = started.elapsed();
+        assert_eq!(read, figures(N));
+        writeln!(
+            std::io::stderr(),
+            "closed pool count of {} stored pictures over {N} pool buffers: {took:?}",
+            stored.len()
+        )
+        .unwrap();
+
+        // The pool frees these as they come back.
+        stored.drain(..FREED);
+        assert_eq!(closed(&stored), figures(N - FREED));
+
+        // The last one back frees the rest, and the closed count is let go.
+        drop(stored);
+        assert_eq!(closed(&[]), ClosedPools::default());
+        assert!(lock(&pools[0].0).closed.is_empty());
+    }
+
+    /// A buffer of a closed decoder that is freed after the next one has
+    /// opened leaves the closed count, not the open one (#2117).
+    #[test]
+    fn a_closed_pools_freed_buffer_leaves_the_open_count_alone() {
+        gst::init().unwrap();
+        const SIZE: u64 = STAND_IN_SIZE as u64;
+        let caps = FrameMemory::Cuda.nv12();
+        let (own, other) = (stand_in_pool(&caps), stand_in_pool(&caps));
+        let pools = [WorkerPool::default()];
+        let tally = PoolTally::default();
+        pools[0].open(&tally);
+        let first = kept_from(&own, &caps, &tally, true);
+        let second = kept_from(&own, &caps, &tally, true);
+        pools[0].close();
+        drop(tally);
+
+        let next = PoolTally::default();
+        pools[0].open(&next);
+        let new = kept_from(&other, &caps, &next, true);
+        let held = HashSet::new();
+        let closed = |buffers: usize| ClosedPools {
+            pools: 1,
+            buffers,
+            spare: buffers,
+            bytes: buffers as u64 * SIZE,
+        };
+        assert_eq!(pools[0].figures(), (1, SIZE));
+        assert_eq!(closed_pools(&pools, &held), closed(2));
+
+        drop(first);
+        assert_eq!(closed_pools(&pools, &held), closed(1));
+        assert_eq!(pools[0].figures(), (1, SIZE));
+        drop(second);
+        assert_eq!(closed_pools(&pools, &held), ClosedPools::default());
+        assert_eq!(pools[0].figures(), (1, SIZE));
+        drop(new);
+        assert_eq!(pools[0].figures(), (0, 0));
+
+        for pool in [own, other] {
+            pool.set_active(false).unwrap();
+        }
+    }
+
+    /// Buffers freed on another thread while the counts are read, those of a
+    /// closed decoder and of the open one.
     #[test]
     fn pool_buffers_are_freed_while_the_count_is_read() {
         gst::init().unwrap();
@@ -3248,27 +3414,37 @@ pub(super) mod tests {
         let caps = FrameMemory::Cuda.nv12();
         let pool = stand_in_pool(&caps);
         let pools = [WorkerPool::default()];
-        let tally = PoolTally::default();
-        pools[0].open(&tally);
-        let stored: Vec<_> = (0..N)
-            .map(|_| kept_from(&pool, &caps, &tally, true))
-            .collect();
+        let keep_n = |tally: &PoolTally| -> Vec<_> {
+            pools[0].open(tally);
+            (0..N)
+                .map(|_| kept_from(&pool, &caps, tally, true))
+                .collect()
+        };
+        let of_closed = keep_n(&PoolTally::default());
+        pools[0].close();
+        let of_open = keep_n(&PoolTally::default());
         assert_eq!(pools[0].figures().0, N);
+        assert_eq!(closed_pools(&pools, &HashSet::new()).buffers, N);
 
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let freer = std::thread::spawn(move || drop(stored));
+            let freer = std::thread::spawn(move || {
+                drop(of_closed);
+                drop(of_open);
+            });
             let held = HashSet::new();
             while !freer.is_finished() {
                 pool_and_spare(&pools, &held);
+                closed_pools(&pools, &held);
             }
             freer.join().unwrap();
-            done.send(pools[0].figures()).unwrap();
+            let closed = closed_pools(&pools, &held);
+            done.send((pools[0].figures(), closed)).unwrap();
         });
         let figures = finished
             .recv_timeout(Duration::from_secs(30))
             .expect("freeing buffers while the count is read did not end");
-        assert_eq!(figures, (0, 0));
+        assert_eq!(figures, ((0, 0), ClosedPools::default()));
 
         pool.set_active(false).unwrap();
     }

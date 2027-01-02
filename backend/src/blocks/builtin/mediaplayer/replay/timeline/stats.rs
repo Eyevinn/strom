@@ -136,6 +136,12 @@ pub struct PictureFigures {
     pub pool_buffers: u64,
     /// Those of them that hold no picture of the player.
     pub spare_buffers: u64,
+    /// Buffers of closed decoders' pools that still exist.
+    pub closed_pool_buffers: u64,
+    /// Those of them that hold no picture of the player.
+    pub closed_spare_buffers: u64,
+    /// The bytes of `closed_pool_buffers`.
+    pub closed_pool_bytes: u64,
 }
 
 /// Counts a player's [`PictureFigures`] when asked. It must hold no strong

@@ -1,8 +1,11 @@
 //! A decode worker with no job closes its decoder when the decoder's pool
-//! holds many spare buffers (#2117). Closing the decoder frees its pool. The
-//! stored pictures stay, and the next job opens a new decoder. The closed
-//! decoder is freed on the release thread, as at the end of playback (see
-//! `ended`). Playback players and exports run the same workers.
+//! holds many spare buffers (#2117). The stored pictures stay, and the next
+//! job opens a new decoder. Closing the decoder does not by itself free its
+//! pool's buffers: a `GstBufferPool` frees nothing while one of them is out,
+//! as one that holds a stored picture is (see `docs/UPSTREAM_NOTES.md`). The
+//! diagnostics count what closed pools still hold. The closed decoder is freed
+//! on the release thread, as at the end of playback (see `ended`). Playback
+//! players and exports run the same workers.
 
 use super::holding::OpenDecoder;
 use super::*;

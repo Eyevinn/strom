@@ -197,6 +197,7 @@ fn output_props() -> HashMap<String, PV> {
 }
 
 #[test]
+#[serial_test::serial(srt)]
 fn mpegtssrt_output_builds_every_input_it_exposes() {
     gst::init().expect("gstreamer init");
     if !common::plugins_available(&["mpegtsmux", "srtsink"]) {
@@ -209,6 +210,7 @@ fn mpegtssrt_output_builds_every_input_it_exposes() {
 /// linked `gst-plugin-efp`, so this runs wherever the `efp` feature is built.
 #[cfg(feature = "efp")]
 #[test]
+#[serial_test::serial(srt)]
 fn efpsrt_output_builds_every_input_it_exposes() {
     gst::init().expect("gstreamer init");
     common::init_static_plugins();
