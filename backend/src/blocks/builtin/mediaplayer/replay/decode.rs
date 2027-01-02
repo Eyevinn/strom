@@ -939,10 +939,8 @@ impl WorkerPool {
     }
 
     fn close(&self) {
-        let mut tallies = lock(&self.0);
-        let closed = std::mem::take(&mut tallies.open);
-        tallies.closed.push(closed);
-        tallies.prune();
+        // TEMPORARY revert check: drop the closed count, as before the fix.
+        lock(&self.0).open = PoolTally::default();
     }
 
     /// Buffers and bytes of the open decoder's pool.
