@@ -868,8 +868,14 @@ workaround can go once we move past that version.
   keeps `srt_cleanup()` and a following `srt_startup()` apart, so a cleanup still running
   can close the new element's socket. A guess: libsrt's `srt_cleanup` is slow enough here to
   make the window wide.
-- **Tests:** `every_srt_test_is_serialised` keeps the tests in the `it` binary apart. No
-  test in Strom reproduces it on purpose.
+- **Workaround:** Strom keeps one unused `srtsrc` alive for the life of the process
+  (`gst::srt_keepalive`), created before a block creates an SRT element, so the count does not
+  return to zero and `srt_cleanup()` does not run
+  ([#2204](https://github.com/Eyevinn/strom/issues/2204)).
+- **Tests:** `srt_keepalive_test` checks that dropping a block's SRT element runs no cleanup.
+  `srt_concurrent_stop_test` starts flows beside flow stops and block churn; a pass there does
+  not prove the race absent. `every_srt_test_is_serialised` still keeps the tests in the `it`
+  binary apart.
 - **Upstream:** not searched, not reported.
 - **Found in:** [#1756](https://github.com/Eyevinn/strom/issues/1756), seen with the same
   error text in [#1336](https://github.com/Eyevinn/strom/issues/1336).

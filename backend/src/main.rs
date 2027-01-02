@@ -1101,27 +1101,12 @@ async fn serve_with_tls(
 }
 
 async fn restart_flows(state: &AppState) {
-    // Ensure SRT plugin is loaded before auto-restart
-    // Manual flow starts work because by that time, plugins have been loaded naturally
-    // We just need to trigger SRT plugin load without full discovery/introspection
+    // Load the SRT plugin before auto-restart, without full element discovery,
+    // and start libsrt for the life of the process (#2204).
     info!("Pre-loading SRT plugin before auto-restart...");
-    tokio::task::spawn_blocking(|| {
-        use gstreamer as gst;
-
-        // Create and immediately drop a srtsink element to ensure SRT plugin is loaded
-        // This initializes the SRT library without doing full element discovery
-        match gst::ElementFactory::make("srtsink").build() {
-            Ok(element) => {
-                info!("SRT plugin loaded successfully");
-                drop(element);
-            }
-            Err(e) => {
-                error!("Failed to load SRT plugin: {}", e);
-            }
-        }
-    })
-    .await
-    .expect("SRT plugin loading failed");
+    tokio::task::spawn_blocking(strom::gst::srt_keepalive::ensure)
+        .await
+        .expect("SRT plugin loading failed");
 
     info!("Restarting flows that have auto_restart enabled...");
     let flows = state.get_flows().await;
