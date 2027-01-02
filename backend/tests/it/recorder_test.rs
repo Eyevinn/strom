@@ -1273,7 +1273,7 @@ mod splitmux_threading {
 
     /// Fresh pipelines per test run. The stall of #1439 is intermittent, so one
     /// cycle rarely shows it.
-    const CYCLES: u32 = 30;
+    const CYCLES: u32 = 300;
 
     /// How many of one kind of item passed a pad, and when the first and the
     /// last did, in microseconds since the watch started.
