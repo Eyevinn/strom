@@ -1,0 +1,8 @@
+Third-party material embedded in Strom binaries
+
+DPDFNet speech enhancement model (dpdfnet2_48khz_hr)
+  Source:  https://github.com/ceva-ip/DPDFNet
+           https://huggingface.co/Ceva-IP/DPDFNet
+  Author:  Ceva
+  License: Apache License 2.0 (see LICENSE-APACHE)
+  Embedded unmodified in builds with the `voice-isolation` feature.

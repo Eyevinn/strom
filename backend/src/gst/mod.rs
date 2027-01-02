@@ -40,13 +40,16 @@ pub(crate) mod underlay;
 pub mod unpremultiply;
 pub mod video_adapt;
 pub mod video_input_bridge;
+#[cfg(feature = "voice-isolation")]
+pub mod voice_isolation;
 pub mod volume_ramp;
 pub mod whep_probe;
 
 /// Register the GStreamer plugins Strom links in statically (gst-plugins-rs
-/// WebRTC, inter, RTP, audiofx, isobmff, strom-dsp, and EFP with the `efp`
-/// feature). Call once, after `gst::init()`, before any flow is built. Panics
-/// when a plugin fails to register: the blocks that use it could not work.
+/// WebRTC, inter, RTP, audiofx, isobmff, strom-dsp, voice isolation with the
+/// `voice-isolation` feature, and EFP with the `efp` feature). Call once, after
+/// `gst::init()`, before any flow is built. Panics when a plugin fails to
+/// register: the blocks that use it could not work.
 ///
 /// Order matters for RTP. The webrtc plugin builds its table of codecs, each
 /// with the payloader it will use, the first time its elements are registered,
@@ -86,6 +89,8 @@ pub fn register_dsp_plugins() {
     ONCE.call_once(|| {
         gst_plugin_stromdsp::plugin_register_static()
             .expect("Could not register strom-dsp plugins");
+        #[cfg(feature = "voice-isolation")]
+        voice_isolation::register().expect("Could not register the voice isolation element");
     });
 }
 
