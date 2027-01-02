@@ -4,6 +4,7 @@
 use super::live_load::{log_players, take_mix_lines};
 use super::video_transitions::{off_the_mix, play};
 use super::*;
+use crate::blocks::builtin::mediaplayer::replay::player::slow_release;
 use strom_types::replay::{ReplayCause, ReplayEventKind};
 
 const BASE: u64 = 1_800_000_000_000_000_000;
@@ -27,6 +28,19 @@ struct Run {
     /// With sound: each audio buffer of [`AUDIO_SPAN`] as (running time from
     /// `play`, samples).
     audio: Vec<(u64, Vec<f32>)>,
+    /// `transitions_given_up` of the player at the end.
+    given_up: u64,
+}
+
+/// Commands a run sends beside those of its clips.
+#[derive(Default)]
+struct Extra {
+    /// Before the clips are cued.
+    before_cue: Vec<serde_json::Value>,
+    /// Before `play`, once the clips are queued.
+    before_play: Vec<serde_json::Value>,
+    /// Each once the frame with this TAI has been read.
+    during: Vec<(u64, serde_json::Value)>,
 }
 
 /// Two clips of 25 output frames each to play out: the source cued first, the
@@ -42,6 +56,7 @@ struct Clips {
     last: u64,
     /// The player's `layout_changes`.
     layout_changes: bool,
+    extra: Extra,
 }
 
 fn at(ms: u64) -> String {
@@ -64,6 +79,7 @@ fn run(root: &std::path::Path, video_transition: Option<serde_json::Value>, soun
         second: (1, BASE + 520 * MS),
         last: BASE + 2960 * MS,
         layout_changes: false,
+        extra: Extra::default(),
     };
     run_clips(root, clips, sound)
 }
@@ -142,9 +158,17 @@ fn run_clips(root: &std::path::Path, clips: Clips, sound: bool) -> Run {
     let cmd = |v: serde_json::Value| {
         tl.apply(timeline::parse_command(v).unwrap()).unwrap();
     };
+    let mut extra = clips.extra;
+    for c in extra.before_cue {
+        cmd(c);
+    }
     cmd(clips.cue);
     cmd(clips.next);
     std::thread::sleep(std::time::Duration::from_millis(500));
+    for c in extra.before_play {
+        cmd(c);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     // On a tick, as the test of queued clips does (#1443).
     let play_rt = timeline::tick_rt(tl.now_rt() / FRAME as i64 + 10, 25, 1);
     // Late ticks and misses of the player so far.
@@ -173,7 +197,15 @@ fn run_clips(root: &std::path::Path, clips: Clips, sound: bool) -> Run {
         < 10
     {
         assert!(t0.elapsed().as_secs() < 20, "the queue did not play out");
-        frames.push(pull().expect("no picture"));
+        let frame = pull().expect("no picture");
+        extra.during.retain(|(tai, c)| {
+            let due = *tai == frame.0;
+            if due {
+                cmd(c.clone());
+            }
+            !due
+        });
+        frames.push(frame);
     }
     let late = behind() - behind_before;
     let first = frames
@@ -215,6 +247,16 @@ fn run_clips(root: &std::path::Path, clips: Clips, sound: bool) -> Run {
             }
         }
     }
+    let given_up: u64 = tl
+        .diagnostics()
+        .angles
+        .iter()
+        .map(|a| a.transitions_given_up)
+        .sum();
+    assert!(
+        extra.during.is_empty() || late > 0,
+        "a command was not sent"
+    );
     let mut seen = Vec::new();
     while let Ok(ev) = events.try_recv() {
         if matches!(
@@ -232,6 +274,7 @@ fn run_clips(root: &std::path::Path, clips: Clips, sound: bool) -> Run {
         late,
         events: seen,
         audio,
+        given_up,
     }
 }
 
@@ -455,6 +498,7 @@ fn a_running_player_mixes_the_frames_an_export_mixes() {
                 second: (second, offline[second].tai),
                 last: offline[49].tai,
                 layout_changes: false,
+                extra: Extra::default(),
             },
             false,
         );
@@ -559,6 +603,7 @@ fn a_running_player_mixes_two_picture_sizes_as_an_export_does() {
             second: (1, offline[1].tai),
             last: offline[49].tai,
             layout_changes: true,
+            extra: Extra::default(),
         };
         run_clips(root, clips, false)
     };
@@ -592,4 +637,124 @@ fn a_running_player_mixes_two_picture_sizes_as_an_export_does() {
     for (k, (got, cut)) in both.enumerate().take(30).skip(20) {
         assert!(got != cut, "frame {k} is not mixed: {late}");
     }
+}
+
+/// `decoded_budget` of the only angle; `None` goes back to the default.
+fn budget(mb: Option<u64>) -> serde_json::Value {
+    let mut c = serde_json::json!({"cmd": "decoded_budget"});
+    if let Some(mb) = mb {
+        c["mb"] = mb.into();
+    }
+    c
+}
+
+/// The two clips of [`run`], played at `speed`, with `extra` commands.
+fn run_budget(
+    root: &std::path::Path,
+    video_transition: Option<serde_json::Value>,
+    speed: f64,
+    extra: Extra,
+) -> Run {
+    let mut next = serde_json::json!({"cmd": "cue_next", "in": {"t": at(2000)},
+        "out": {"t": at(3000)}, "source": "white"});
+    if let Some(spec) = video_transition {
+        next["video_transition"] = spec;
+    }
+    let clips = Clips {
+        source: "black",
+        cue: serde_json::json!({"cmd": "cue", "in": {"t": at(500)}, "out": {"t": at(1500)}}),
+        next,
+        play: serde_json::json!({"cmd": "play", "speed": speed}),
+        second: (1, BASE + 520 * MS),
+        last: BASE + 2960 * MS,
+        layout_changes: false,
+        extra,
+    };
+    run_clips(root, clips, false)
+}
+
+/// Lowered to the floor when the frame `lower` is read, back at `raise`.
+fn lower_and_raise(lower: u64, raise: u64) -> Extra {
+    Extra {
+        during: vec![(lower, budget(Some(0))), (raise, budget(None))],
+        ..Default::default()
+    }
+}
+
+/// Lowering and raising the decoded budget during play (#2205) at 1x and at
+/// 0.2x, and before a play from paused, gives the frames of a run without the
+/// commands.
+#[test]
+#[serial_test::serial(replay_real_time)]
+#[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
+fn a_budget_change_misses_and_repeats_no_picture() {
+    let root = pictures();
+    for (speed, lower, raise) in [
+        (1.0, cut_times()[10], cut_times()[30]),
+        (0.2, BASE + 560 * MS, BASE + 720 * MS),
+    ] {
+        let without = run_budget(root.path(), None, speed, Extra::default());
+        let with = run_budget(root.path(), None, speed, lower_and_raise(lower, raise));
+        assert_eq!(times(&with), times(&without), "speed {speed}");
+        assert_eq!((without.late, with.late), (0, 0), "speed {speed}");
+    }
+    let paused = Extra {
+        before_play: vec![
+            serde_json::json!({"cmd": "pause"}),
+            budget(Some(0)),
+            budget(None),
+        ],
+        ..Default::default()
+    };
+    let run = run_budget(root.path(), None, 1.0, paused);
+    assert_eq!(
+        times(&run),
+        cut_times(),
+        "{} late ticks or misses",
+        run.late
+    );
+}
+
+/// A mix that is playing when the budget is lowered, and raised again later
+/// in it, finishes as planned.
+#[test]
+#[serial_test::serial(replay_real_time)]
+#[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
+fn a_mix_that_is_playing_survives_a_lowered_budget() {
+    let root = pictures();
+    let without = run_budget(root.path(), Some(mix()), 1.0, Extra::default());
+    // Both inside the mix, frames 20 to 30.
+    let changed = lower_and_raise(cut_times()[21], cut_times()[27]);
+    let with = run_budget(root.path(), Some(mix()), 1.0, changed);
+    assert_eq!(
+        with.shown, without.shown,
+        "{} late ticks or misses",
+        with.late
+    );
+}
+
+/// A mix that does not fit the budget when it is queued is given up, and the
+/// frames are those of a cut.
+#[test]
+#[serial_test::serial(replay_real_time)]
+#[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1436")]
+fn a_mix_that_does_not_fit_a_lowered_budget_keeps_the_timing() {
+    let root = pictures();
+    let lowered = Extra {
+        before_cue: vec![budget(Some(0))],
+        ..Default::default()
+    };
+    let waited = slow_release::waits("mix_test");
+    let run = run_budget(root.path(), Some(mix()), 1.0, lowered);
+    assert_eq!(
+        times(&run),
+        cut_times(),
+        "{} late ticks or misses",
+        run.late
+    );
+    assert_cut(&run);
+    assert!(
+        run.given_up > 0 || slow_release::waits("mix_test") > waited,
+        "the mix was not held to the budget"
+    );
 }

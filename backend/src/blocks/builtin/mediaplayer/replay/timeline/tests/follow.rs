@@ -134,7 +134,7 @@ fn other_commands_are_refused_while_following() {
 /// it. It answers with the leader's cursor, and keeps following.
 #[test]
 fn a_follower_takes_the_audio_switch() {
-    let (clip, cams, _keep) = groups();
+    let (clip, cams, keep) = groups();
     cams.apply_at(follow("clip", None), 0).unwrap();
     assert!(cams.audio_on());
     let applied = cams
@@ -158,6 +158,22 @@ fn a_follower_takes_the_audio_switch() {
     )
     .unwrap();
     assert!(cams.audio_on());
+    // A player's decoded budget is not motion either (#2205).
+    let applied = cams
+        .apply_at(
+            Command::DecodedBudget {
+                block: None,
+                mb: Some(10),
+            },
+            3 * TICK,
+        )
+        .unwrap();
+    assert_eq!(
+        Some((applied.tai, applied.speed)),
+        clip.cursor_tai(3 * TICK)
+    );
+    assert_eq!(cams.following().unwrap().group, "clip");
+    assert_eq!(keep[1].decoded_budget_mb(), Some(10));
 }
 
 /// The leader's timeline is gone (its flow restarted): the group has already

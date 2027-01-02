@@ -110,6 +110,10 @@ fn every_command_from_every_state_does_what_the_table_says() {
             on: false,
             audio_tracks: None,
         },
+        Command::DecodedBudget {
+            block: None,
+            mb: Some(0),
+        },
     ];
     let rt = S;
     for follow in [true, false] {
@@ -171,7 +175,8 @@ fn every_command_from_every_state_does_what_the_table_says() {
                     | Command::CueNext { .. }
                     | Command::ClearQueue {}
                     | Command::Follow { .. }
-                    | Command::Unfollow {} => (
+                    | Command::Unfollow {}
+                    | Command::DecodedBudget { .. } => (
                         cur,
                         cur_speed,
                         held.map(|r| (r.start, r.end)),

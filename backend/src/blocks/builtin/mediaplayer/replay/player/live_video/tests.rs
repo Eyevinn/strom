@@ -1057,7 +1057,7 @@ impl Waiting {
                 "video_transition": {"type": "mix", "duration_ms": 400}}),
         );
         group.cmd(10, json!({"cmd": "play"}));
-        let room = Counted::new(&player.transition_bytes, player.decoded_budget);
+        let room = Counted::new(&player.transition_bytes, player.decoded_budget());
         let mut video = LiveVideo {
             block_id: player.block_id.clone(),
             ..Default::default()

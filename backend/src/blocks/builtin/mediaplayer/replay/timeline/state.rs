@@ -408,6 +408,7 @@ impl ReplayTimeline {
             gone_segments: p.gone_segments.load(Ordering::Relaxed),
             last_fetch_ms: p.last_fetch_ms.load(Ordering::Relaxed),
             cached_segments: p.cached_segments.load(Ordering::Relaxed),
+            decoded_budget_mb: p.decoded_budget_mb(),
             pictures: figures.map(|f| f.pictures),
             pool_buffers: figures.map(|f| f.pool_buffers),
             spare_buffers: figures.map(|f| f.spare_buffers),

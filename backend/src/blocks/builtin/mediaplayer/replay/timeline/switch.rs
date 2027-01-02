@@ -293,7 +293,7 @@ impl ReplayTimeline {
     }
 
     /// The angle `block`, or the group's only angle.
-    fn angle(&self, block: Option<&str>) -> Result<Arc<PlayerStats>, CommandError> {
+    pub(super) fn angle(&self, block: Option<&str>) -> Result<Arc<PlayerStats>, CommandError> {
         let players = self.players();
         match block {
             Some(b) => players
@@ -302,7 +302,7 @@ impl ReplayTimeline {
                 .ok_or_else(|| CommandError::Invalid(format!("block: no angle '{}'", b))),
             None if players.len() == 1 => Ok(players.into_iter().next().expect("one")),
             None => Err(CommandError::Invalid(format!(
-                "block: the group has {} angles, name the one that switches",
+                "block: the group has {} angles, name one",
                 players.len()
             ))),
         }

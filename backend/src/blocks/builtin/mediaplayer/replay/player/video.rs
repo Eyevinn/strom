@@ -752,7 +752,7 @@ impl ReplayPlayer {
             let fits = held
                 .saturating_add(claims[1 - side.side])
                 .saturating_add(bytes)
-                <= self.decoded_budget;
+                <= self.decoded_budget();
             if fits {
                 claims[side.side] = bytes;
             }
@@ -777,7 +777,7 @@ impl ReplayPlayer {
             self.block_id,
             bytes,
             self.transition_bytes.load(Ordering::Relaxed),
-            self.decoded_budget
+            self.decoded_budget()
         );
         let answer = loop {
             if given_up.load(Ordering::Relaxed) || !self.alive() || other_failed() {
@@ -990,7 +990,7 @@ pub(crate) mod tests {
         let step = S / 25;
         let at = BASE + 800_000_000;
         let times: Vec<i64> = (0..11).map(|n| at + n * step).collect();
-        let budget = player.decoded_budget;
+        let budget = player.decoded_budget();
         // All of it held but one byte, as by a transition before.
         let held = crate::blocks::builtin::mediaplayer::replay::player::release::Counted::new(
             &player.transition_bytes,
@@ -1096,7 +1096,7 @@ pub(crate) mod tests {
         assert!(side_bytes > 0);
         drop(one);
 
-        let budget = player.decoded_budget;
+        let budget = player.decoded_budget();
         // Room for one side and half of another.
         let held = crate::blocks::builtin::mediaplayer::replay::player::release::Counted::new(
             &player.transition_bytes,

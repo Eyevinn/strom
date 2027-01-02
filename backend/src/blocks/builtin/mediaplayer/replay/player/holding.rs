@@ -235,7 +235,7 @@ impl ReplayPlayer {
         let (figures, closed) = self.holding.stored.figures_and_closed();
         info!(
             "Replay {}: held ({}): lanes={} pictures={} picture_bytes={} per_lane=[{}] \
-             transition_bytes={} budget_waits={} release_waiting={} gl={} gl_list=[{}] worker_decoders={} \
+             transition_bytes={} decoded_budget={} budget_waits={} release_waiting={} gl={} gl_list=[{}] worker_decoders={} \
              idle_closes={} pool_buffers={} spare_buffers={} pool_bytes={} per_worker_pool=[{}] \
              closed_pools={} closed_pool_buffers={} closed_spare_buffers={} closed_pool_bytes={} \
              read_decoders={} {}",
@@ -246,6 +246,7 @@ impl ReplayPlayer {
             picture_bytes,
             per_lane.join(", "),
             self.transition_bytes.load(Ordering::Relaxed),
+            self.decoded_budget(),
             self.holding.budget_waits.load(Ordering::Relaxed),
             self.holding.release_waiting.load(Ordering::Relaxed),
             gl.len(),
