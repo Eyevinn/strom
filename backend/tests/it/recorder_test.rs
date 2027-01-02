@@ -1559,6 +1559,7 @@ mod splitmux_threading {
     struct Rig {
         pipeline: gst::Pipeline,
         src: gst::Element,
+        demux: gst::Element,
         video_out: gst::Element,
         watch: Watch,
         _recorder: Recorder,
@@ -1662,6 +1663,7 @@ mod splitmux_threading {
             Self {
                 pipeline,
                 src,
+                demux,
                 video_out,
                 watch,
                 _recorder: rec,
@@ -1737,18 +1739,31 @@ mod splitmux_threading {
         let watch = &rig.watch;
 
         // No data until every element downstream is active, as with the live
-        // live SRT source of the block this copies: a file source started with the
+        // SRT source of the block this copies: a file source started with the
         // pipeline can push into an identity that still refuses it (#1439).
+        // tsdemux is held too: it reads a file in pull mode, starting the
+        // source's pad itself, so holding filesrc alone does not hold the data.
+        rig.demux.set_locked_state(true);
         rig.src.set_locked_state(true);
         pipeline
             .set_state(gst::State::Playing)
             .expect("pipeline accepts PLAYING");
         let (_, current, _) = pipeline.state(gst::ClockTime::from_seconds(15));
         assert_eq!(current, gst::State::Playing, "cycle {cycle}: before data");
+        let demux_sink = rig.demux.static_pad("sink").expect("tsdemux sink pad");
+        assert!(
+            !demux_sink.is_active(),
+            "cycle {cycle}: tsdemux is not held: its sink pad is active before the release, so it \
+             can read the file while downstream is not ready (#1439)"
+        );
         rig.src.set_locked_state(false);
         rig.src
             .sync_state_with_parent()
             .expect("start the file source");
+        rig.demux.set_locked_state(false);
+        rig.demux
+            .sync_state_with_parent()
+            .expect("start the demuxer");
         let failure = wait_for_eos_report(pipeline, RUN_TIMEOUT)
             .err()
             .map(|report| format!("{}{report}", watch.report(pipeline)));
