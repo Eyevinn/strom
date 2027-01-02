@@ -1313,10 +1313,10 @@ workaround can go once we move past that version.
 
   Also measured: audio buffers 1 and 2 carry no clipping meta on either platform; the video buffers logged in the mp4 and mkv cases carry none; on macOS, audio buffer 0 into `matroskamux` carries the same two numbers, and that case passed.
 - **Repro:** untested. Sketch: `audiotestsrc is-live=true ! audioconvert ! audioresample ! avenc_aac ! aacparse ! isofmp4mux` with a video pad, on macOS.
-- **Hint:** guess, from reading `add_elst_info`. The function takes the buffer's `AudioClippingMeta` and, when the meta has an `end` value, computes `duration = buffer.end_pts - end` on `ClockTime`, which panics when `end` is larger than `end_pts`. For a clip in samples that is a duration to remove, not a position, so it looks like a mix-up of a trim length and a timestamp; it would underflow on any buffer whose end PTS is smaller than the clip, such as the first ones of a live stream. The measured `end` on macOS is far larger than any trim of one AAC frame, so the meta itself may be wrong too. A further guess: written as little-endian bytes, the two numbers are `DE 02 00 4C 61 76 63 36`, which looks like the start of an FFmpeg AAC fill element carrying "Lavc6", so the meta may hold payload bytes rather than a real trim. Which element attaches the meta is not established. Why only macOS is not known. No Strom-side input fix is known.
+- **Hint:** guess, from reading `add_elst_info`. The function takes the buffer's `AudioClippingMeta` and, when the meta has an `end` value, computes `duration = buffer.end_pts - end` on `ClockTime`, which panics when `end` is larger than `end_pts`. For a clip in samples that is a duration to remove, not a position, so it looks like a mix-up of a trim length and a timestamp; it would underflow on any buffer whose end PTS is smaller than the clip, such as the first ones of a live stream. The measured `end` on macOS is far larger than any trim of one AAC frame, so the meta itself may be wrong too. A further guess: written as little-endian bytes, the two numbers are `DE 02 00 4C 61 76 63 36`, which looks like the start of an FFmpeg AAC fill element carrying "Lavc6", so the meta may hold payload bytes rather than a real trim. It does: gst-libav attaches it, and only with FFmpeg 9.1, which the macOS runner gets from Homebrew (see "gst-libav `avenc_*`: `AudioClippingMeta` holds bytes of the compressed packet").
 - **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the four Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`. `backend/tests/it/vision_mixer_bframe_join_srt_test.rs`, all four cases (skipped on macOS CI; job 157210314302 shows the same panic and no file recorded). `live_recorder_test::file_start_time::mp4_first_file_starts_at_the_earliest_track` is not skipped, and failed on macOS with this panic in job 160364382907.
 - **Upstream:** not searched, not reported.
-- **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases described under **Tests** as skipped on macOS run on Linux. `mp4_first_file_starts_at_the_earliest_track` and, where they run, the four Live Recorder cases of `recorder_codec_change_test` log the muxer's input (lines starting `#1571`).
+- **Found in:** strom#1571, strom#1636. Workaround: Live Recorder removes an impossible trim in front of the muxer (`backend/src/blocks/builtin/live_recorder/clipping.rs`); the cases described under **Tests** as skipped on macOS run on Linux. `mp4_first_file_starts_at_the_earliest_track` and, where they run, the four Live Recorder cases of `recorder_codec_change_test` log the muxer's input (lines starting `#1571`).
 
 ### `isofmp4mux` (gst-plugin-isobmff): releasing a request pad mid-stream stops all output
 - **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin); one beta run of the Live Recorder, GStreamer version not read.
@@ -1368,6 +1368,33 @@ workaround can go once we move past that version.
   (fails with `splitmuxsink`: median 510 ms).
 - **Upstream:** not searched.
 - **Found in:** TAMS Output now cuts segments itself (`backend/src/tams/segmenter.rs`).
+
+### gst-libav `avenc_*`: `AudioClippingMeta` holds bytes of the compressed packet (FFmpeg 9.1)
+- **Seen on:** GStreamer 1.28.8 with FFmpeg 9.1 (Homebrew, macOS arm64); CI had 1.28.9 with
+  FFmpeg 9.1. The same Strom commit passes with FFmpeg 9.0.2.
+- **Symptom:** the first AAC packet carries a clipping meta with start 1275069150 and end
+  912488033 samples. These are its first eight bytes, `de 02 00 4c 61 76 63 36`
+  (the encoder's `Lavc6...` tag). `isofmp4mux` turns them into an edit list: with overflow
+  checks it panics ("subtract with overflow" in `add_elst_info`); without, a non-live
+  muxer writes the file and FFmpeg decodes no audio from it. A live muxer writes no edit
+  list by default (`write-edts-mode=auto`). `mp4mux` and `matroskamux` output was
+  unaffected.
+- **Repro:** `GST_DEBUG=libav:6 gst-launch-1.0 audiotestsrc num-buffers=200 !
+  audio/x-raw,rate=48000,channels=2 ! audioconvert ! avenc_aac ! aacparse !
+  isofmp4mux fragment-duration=1000000000 ! filesink location=out.mp4`, then look for
+  "got skip samples side data" and run `ffmpeg -i out.mp4 -f f32le -`.
+- **Hint:** read in `ext/libav/gstavaudenc.c`: `gst_ffmpegaudenc_receive_packet` gets the
+  skip-samples side data and then builds its `GstByteReader` over `pkt->data, pkt->size`.
+  FFmpeg 9.1 (`libavcodec/audio_frame_queue.c`, commit c31a781412) is the first to attach
+  that side data to encoded packets. Other `avenc_*` encoders that use that frame queue,
+  `avenc_ac3` among them, are probably affected too (not run).
+- **Tests:** `live_recorder_test::a_corrupt_audio_trim_does_not_reach_the_muxer`.
+- **Upstream:** not reported. The reader is the same on `main` and 1.28.10. Open MR
+  gstreamer!13380 changes the encoder's timestamps but not this read. Separately, the
+  `0.15` and `main` branches of gst-plugins-rs saturate the subtraction instead of
+  panicking; release 0.15.4 does not (read, not run). The edit list is still wrong.
+- **Found in:** Strom CI on macOS; Live Recorder removes impossible trims in front of the
+  muxer.
 
 ### `gst_element_link`: `appsrc` with H.264 caps links to `mp4mux`'s `audio_%u` pad
 - **Seen on:** GStreamer 1.28.6 (Homebrew, macOS).
