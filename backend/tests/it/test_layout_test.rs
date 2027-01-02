@@ -150,6 +150,21 @@ const SRT_WITHOUT_SOCKET: &[(&str, &str, &str)] = &[
         "*",
         "the URIs are texts a stand-in posts; no SRT element",
     ),
+    (
+        "output_refusal_test.rs",
+        "audio_bridge_output_takes_raw_audio_without_error",
+        "audio sources into an Audio Bridge Output, no SRT element",
+    ),
+    (
+        "output_refusal_test.rs",
+        "audio_bridge_output_refuses_encoded_audio_by_failing_the_flow",
+        "audio sources into an Audio Bridge Output, no SRT element",
+    ),
+    (
+        "output_refusal_test.rs",
+        "audio_bridge_output_carries_raw_audio_that_follows_a_refusal",
+        "audio sources into an Audio Bridge Output, no SRT element",
+    ),
 ];
 
 /// `(function, has serial(key))` for each test function in `text`. Each key is
