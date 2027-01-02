@@ -1258,7 +1258,7 @@ pub(crate) mod unfed_track {
 /// Fix: a `queue` per leg between the parser and `splitmuxsink`, giving every
 /// sink pad its own streaming thread. The test feeds the real recorder the way
 /// `mpegtssrt_input(decode=false)` does — one streaming task through `tsdemux`
-/// into both inputs, starting once the pipeline is PLAYING, as a live `srtsrc`
+/// into both inputs, starting once the pipeline is PLAYING, as the live SRT source
 /// does (#1439) — and asserts that recording actually completes. Remove the
 /// recorder's queues and it stalls until the timeout fires.
 mod splitmux_threading {
@@ -1737,7 +1737,7 @@ mod splitmux_threading {
         let watch = &rig.watch;
 
         // No data until every element downstream is active, as with the live
-        // `srtsrc` of the block this copies: a file source started with the
+        // live SRT source of the block this copies: a file source started with the
         // pipeline can push into an identity that still refuses it (#1439).
         rig.src.set_locked_state(true);
         pipeline
