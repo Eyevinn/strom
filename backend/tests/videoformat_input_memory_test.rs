@@ -17,8 +17,8 @@
 //! `cudadownload` takes the real element's place, passing system-memory
 //! frames under CUDA caps through.
 //!
-//! Every test checks through [`add_block`] that the block builds plain
-//! `videoconvert`, never `autovideoconvert`.
+//! Every test checks through [`add_block`] that the block builds the converter
+//! `gpu::video_convert_factory()` names, never `autovideoconvert`.
 //!
 //! On a host with the real `cudadownload`, the CUDA test skips: it pushes
 //! system-memory buffers under CUDA caps, which the real element would read as
@@ -65,7 +65,7 @@ const FORMAT: &str = "I420";
 /// Build the block into `pipeline` and return its declared input and output
 /// pads.
 ///
-/// The block's converter must be plain `videoconvert`.
+/// The block's converter must be the one `gpu::video_convert_factory()` names.
 fn add_block(pipeline: &gst::Pipeline) -> (gst::Pad, gst::Pad) {
     let props = HashMap::from([
         (
@@ -84,9 +84,9 @@ fn add_block(pipeline: &gst::Pipeline) -> (gst::Pad, gst::Pad) {
         .map(|f| f.name().to_string());
     assert_eq!(
         converter.as_deref(),
-        Some("videoconvert"),
-        "the block built {:?}; it must be plain videoconvert, with GPU memory \
-         scaled by its own chain (#969)",
+        Some(strom::gpu::video_convert_factory()),
+        "the block built {:?}; it must be the converter gpu::video_convert_factory() \
+         names, with GPU memory scaled by its own chain (#969)",
         converter
     );
 

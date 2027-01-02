@@ -166,7 +166,8 @@ pub fn detect_gpu_capabilities() {
 
     #[cfg(target_os = "macos")]
     info!(
-        "macOS - video conversion uses videoconvert with n-threads={}",
+        "macOS - video conversion uses {} with n-threads={}",
+        video_convert_factory(),
         video_convert_threads()
     );
 
@@ -741,6 +742,47 @@ fn sysctl_string(name: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[..end]).into_owned())
 }
 
+/// The element factory blocks use to convert raw video between pixel formats.
+///
+/// On macOS this is `stromvimageconvert` (Accelerate/vImage on the format pairs
+/// it covers, `GstVideoConverter` on the rest) unless it fails to register or
+/// `STROM_DISABLE_VIMAGE` turns it off (see [`vimage_disabled`]), which exists
+/// so the two can be benchmarked against each other from one binary. Elsewhere
+/// it is `videoconvert`.
+pub fn video_convert_factory() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        static FACTORY: OnceLock<&'static str> = OnceLock::new();
+        FACTORY.get_or_init(|| {
+            let setting = strom_types::env::var_opt("STROM_DISABLE_VIMAGE");
+            if vimage_disabled(setting.as_deref()) {
+                "videoconvert"
+            } else if crate::gst::vimage::register() {
+                crate::gst::vimage::ELEMENT_NAME
+            } else {
+                warn!(
+                    "macOS - {} unavailable, falling back to videoconvert",
+                    crate::gst::vimage::ELEMENT_NAME
+                );
+                "videoconvert"
+            }
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "videoconvert"
+    }
+}
+
+/// Whether a `STROM_DISABLE_VIMAGE` value turns vImage off: any value but a
+/// blank one, `0` or `false`.
+#[cfg(target_os = "macos")]
+fn vimage_disabled(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
 /// Apply tuning properties to a freshly created video conversion or scaling
 /// element.
 ///
@@ -756,7 +798,9 @@ fn sysctl_string(name: &str) -> Option<String> {
 pub fn configure_video_convert(element: &gst::Element) {
     #[cfg(target_os = "macos")]
     {
-        // Only plain `videoconvert` and `videoscale` carry the property.
+        // Only `videoconvert`, `videoscale` and `stromvimageconvert` carry the
+        // property. On `stromvimageconvert` it sizes the `GstVideoConverter` fallback —
+        // the vImage path runs Accelerate's own pool and ignores it.
         if element.has_property("n-threads") {
             element.set_property("n-threads", video_convert_threads());
         }
@@ -912,6 +956,24 @@ mod tests {
         assert!(levels >= 1);
         let name = sysctl_string("hw.perflevel0.name").expect("perflevel0 has a name");
         assert!(!name.is_empty(), "perflevel0.name was empty");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disable_vimage_is_read_as_a_value() {
+        for off in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some("false"),
+            Some(" False "),
+        ] {
+            assert!(!vimage_disabled(off), "{off:?} must keep vImage");
+        }
+        for on in ["1", "true", "yes"] {
+            assert!(vimage_disabled(Some(on)), "{on:?} must disable vImage");
+        }
     }
 
     /// The override is the escape hatch for a machine wider than this one, so
