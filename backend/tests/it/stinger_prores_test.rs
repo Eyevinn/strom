@@ -20,8 +20,8 @@ async fn prores_4444_keeps_its_alpha() {
     // require GL.
     if common::skip_known_ci_failure(
         &["macos"],
-        "on the macOS runner the ProRes take had 0 of 30 frames in time (-5417 ms, 24698433), \
-         cause unknown, #1838",
+        "on the macOS runner the ProRes take had 0 and 1 of 30 frames in time in two runs \
+         (-598 and -765 ms, #2198), cause unknown, #1838",
     ) {
         return;
     }
