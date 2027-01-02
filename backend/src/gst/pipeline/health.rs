@@ -106,13 +106,6 @@ fn first_stalled_pad(element: &gst::Element) -> Option<StalledPad> {
 /// seat would otherwise read as failed for as long as the seat stays empty. A
 /// segment must precede the first buffer, so an element with no segment on any
 /// sink pad has never received data. A failed push still counts, fed or not.
-///
-/// A demuxer reading in pull mode runs its task on its sink pad, which gets no
-/// segment and keeps the `Ok` of its last pull, while the push that stopped it
-/// is on a source pad. A source pad refused as flushing therefore counts too:
-/// `tsdemux` stops there without posting an error, for example when its target
-/// is not yet active (#2203).
-///
 /// The last flow return cannot stand alone: an aggregator that fails to
 /// renegotiate pauses without pushing, so its last flow stays `Ok`.
 fn stalled_pad_on(element: &gst::Element) -> Option<StalledPad> {
@@ -126,19 +119,13 @@ fn stalled_pad_on(element: &gst::Element) -> Option<StalledPad> {
     };
     let never_fed = sink_pads().next().is_some()
         && sink_pads().all(|pad| pad.sticky_event::<gst::event::Segment>(0).is_none());
-    let push_refused = || {
-        pads.iter().any(|pad| {
-            pad.direction() == gst::PadDirection::Src
-                && pad.last_flow_result() == Err(gst::FlowError::Flushing)
-        })
-    };
     pads.iter()
         .find(|pad| {
             pad.task_state() == gst::TaskState::Paused
                 && !pad.pad_flags().contains(gst::PadFlags::EOS)
                 && pad.last_flow_result() != Err(gst::FlowError::Eos)
                 && pad.peer().is_some()
-                && !(never_fed && pad.last_flow_result().is_ok() && !push_refused())
+                && !(never_fed && pad.last_flow_result().is_ok())
         })
         // Walked only for a pad that would be reported.
         .filter(|_| !is_in_latched_branch(element))
