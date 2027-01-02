@@ -266,7 +266,6 @@ impl BlockBuilder for MpegTsSrtOutputBuilder {
 
         // Create srtsink
         let sink_id = format!("{}:srtsink", instance_id);
-        crate::gst::srt_keepalive::ensure();
         let srtsink = gst::ElementFactory::make("srtsink")
             .name(&sink_id)
             .build()
