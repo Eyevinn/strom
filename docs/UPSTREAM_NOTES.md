@@ -138,7 +138,8 @@ workaround can go once we move past that version.
 - **Repro:** not possible with `gst-launch-1.0`; the Strom test below.
 - **Hint:** `gst_buffer_pool_set_active` calls `do_stop` only when `outstanding` is 0;
   otherwise `dec_outstanding` does it for the last buffer.
-- **Tests:** `a_freed_pool_buffer_leaves_the_count` in `mediaplayer/replay/decode.rs`.
+- **Tests:** `a_freed_pool_buffer_leaves_the_count` and
+  `a_closed_pools_buffers_are_counted_until_freed` in `mediaplayer/replay/decode.rs`.
 - **Upstream:** not searched, not reported. May well be intended.
 - **Found in:** [#2117](https://github.com/Eyevinn/strom/issues/2117).
 

@@ -11219,6 +11219,33 @@
             "format": "int64",
             "minimum": 0
           },
+          "closed_pool_buffers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Picture buffers of closed decoders' pools that still exist, stored\nwithout a copy; not in `pool_buffers`.",
+            "minimum": 0
+          },
+          "closed_pool_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The bytes of `closed_pool_buffers`.",
+            "minimum": 0
+          },
+          "closed_spare_buffers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Those of `closed_pool_buffers` that hold no picture of the player.",
+            "minimum": 0
+          },
           "code_utc_us": {
             "type": "integer",
             "format": "int64",

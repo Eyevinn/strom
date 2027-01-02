@@ -265,10 +265,10 @@ fn a_test_that_fails_leaves_no_running_player() {
     assert_eq!(state, gst::State::Null, "the player still runs");
 }
 
-/// The pictures, pool buffers and spare buffers of #2117 are read from the
-/// diagnostics while a clip plays, after a seek and while paused, with no
-/// transition and no stop before any of them. CI decodes into system memory,
-/// which is copied: no pool buffer is counted.
+/// The pictures, pool buffers and spare buffers of #2117, of open and closed
+/// pools, are read from the diagnostics while a clip plays, after a seek and
+/// while paused, with no transition and no stop before any of them. CI decodes
+/// into system memory, which is copied: no pool buffer is counted.
 #[test]
 #[serial_test::serial(replay_real_time)]
 fn a_players_picture_figures_are_read_while_it_runs() {
@@ -307,6 +307,9 @@ fn a_players_picture_figures_are_read_while_it_runs() {
         assert!(a.pictures.is_some_and(|n| n > 0), "{when}: {a:?}");
         assert_eq!(a.pool_buffers, Some(0), "{when}: {a:?}");
         assert_eq!(a.spare_buffers, Some(0), "{when}: {a:?}");
+        assert_eq!(a.closed_pool_buffers, Some(0), "{when}: {a:?}");
+        assert_eq!(a.closed_spare_buffers, Some(0), "{when}: {a:?}");
+        assert_eq!(a.closed_pool_bytes, Some(0), "{when}: {a:?}");
     };
     cmd(serde_json::json!({"cmd": "cue", "source": "a",
         "in": {"t": at(500)}, "out": {"t": at(3500)}}));
@@ -755,6 +758,25 @@ fn an_idle_decoder_over_the_bound_is_closed_and_opened_again() {
     };
     assert!(field(&line, "idle_closes") > 0, "{line}");
     assert_eq!(field(&line, "pool_buffers"), 0, "{line}");
+    for name in [
+        "closed_pools",
+        "closed_pool_buffers",
+        "closed_spare_buffers",
+        "closed_pool_bytes",
+    ] {
+        assert_eq!(field(&line, name), 0, "{line}");
+    }
+    let d = tl.diagnostics();
+    let a = &d.angles[0];
+    assert_eq!(
+        (
+            a.closed_pool_buffers,
+            a.closed_spare_buffers,
+            a.closed_pool_bytes
+        ),
+        (Some(0), Some(0), Some(0)),
+        "after the idle close: {a:?}"
+    );
     assert!(stored_pictures(&tl) >= stored, "stored pictures are gone");
     drop(limits);
 

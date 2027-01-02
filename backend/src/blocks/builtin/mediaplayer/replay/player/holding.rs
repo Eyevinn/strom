@@ -2,19 +2,21 @@
 //! freed its window after playback ended (see `ended`) and when its output
 //! stops (#1939): decoded pictures per live lane, pictures held for
 //! transitions, batches waiting on the release thread, GL pipelines, open
-//! decoders, what their pools gave the frame store uncopied, and the CUDA
-//! contexts the decoders made (#2116). Idle is no video transition and no
-//! request for one held: a clip may still be playing, cued or paused, and the
-//! decoded window is kept. It is also said after an idle decode worker has
-//! closed its decoder (see `idle_close`).
+//! decoders, what their pools gave the frame store uncopied, what the pools of
+//! closed decoders still hold (#2117), and the CUDA contexts the decoders made
+//! (#2116). Idle is no video transition and no request for one held: a clip
+//! may still be playing, cued or paused, and the decoded window is kept. It is
+//! also said after an idle decode worker has closed its decoder (see
+//! `idle_close`).
 //!
-//! The stored pictures, the pool buffers and the spare ones are also read on
-//! demand, for the group's diagnostics (#2117, [`Stored::figures`]).
+//! The stored pictures, the pool buffers and the spare ones, of the open pools
+//! and of the closed ones, are also read on demand, for the group's
+//! diagnostics (#2117, [`Stored::figures`]).
 
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::cuda_contexts::CudaContexts;
 use crate::blocks::builtin::mediaplayer::replay::decode::{
-    picture_address, pool_and_spare, WorkerPool,
+    closed_pools, picture_address, pool_and_spare, ClosedPools, WorkerPool,
 };
 use crate::blocks::builtin::mediaplayer::replay::timeline::PictureFigures;
 use crate::blocks::builtin::mediaplayer::replay::video_gl::GlList;
@@ -63,17 +65,27 @@ impl Stored {
     }
 
     /// The pictures the lanes store, the buffers in the decode workers'
-    /// pools, and those of them that hold no picture of the player. The
-    /// pictures read for transitions come from decoders of their own, so
-    /// none is in these pools.
+    /// pools, and those of them that hold no picture of the player, for the
+    /// open pools and for the closed ones. The pictures read for transitions
+    /// come from decoders of their own, so none is in these pools.
     pub(super) fn figures(&self) -> PictureFigures {
+        self.figures_and_closed().0
+    }
+
+    /// [`Stored::figures`], and what it counted of the closed pools.
+    fn figures_and_closed(&self) -> (PictureFigures, ClosedPools) {
         let (pictures, held) = self.held();
         let (pool_buffers, spare_buffers) = pool_and_spare(&self.worker_pools, &held);
-        PictureFigures {
+        let closed = closed_pools(&self.worker_pools, &held);
+        let figures = PictureFigures {
             pictures: pictures as u64,
             pool_buffers: pool_buffers as u64,
             spare_buffers: spare_buffers as u64,
-        }
+            closed_pool_buffers: closed.buffers as u64,
+            closed_spare_buffers: closed.spare as u64,
+            closed_pool_bytes: closed.bytes,
+        };
+        (figures, closed)
     }
 
     /// The spare buffers of one decode worker's `pool`.
@@ -220,10 +232,12 @@ impl ReplayPlayer {
                 format!("{} {}/{}", w, n, bytes)
             })
             .collect();
+        let (figures, closed) = self.holding.stored.figures_and_closed();
         info!(
             "Replay {}: held ({}): lanes={} pictures={} picture_bytes={} per_lane=[{}] \
              transition_bytes={} budget_waits={} release_waiting={} gl={} gl_list=[{}] worker_decoders={} \
              idle_closes={} pool_buffers={} spare_buffers={} pool_bytes={} per_worker_pool=[{}] \
+             closed_pools={} closed_pool_buffers={} closed_spare_buffers={} closed_pool_bytes={} \
              read_decoders={} {}",
             self.block_id,
             when,
@@ -239,9 +253,13 @@ impl ReplayPlayer {
             self.holding.worker_decoders.load(Ordering::Relaxed),
             self.holding.idle_closes.load(Ordering::Relaxed),
             pool_buffers,
-            self.holding.stored.figures().spare_buffers,
+            figures.spare_buffers,
             pool_bytes,
             per_worker.join(", "),
+            closed.pools,
+            closed.buffers,
+            closed.spare,
+            closed.bytes,
             self.holding.read_decoders.load(Ordering::Relaxed),
             self.holding.cuda_contexts.figures()
         );
