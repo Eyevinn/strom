@@ -11,6 +11,7 @@ use crate::blocks::builtin::mediaplayer::replay::player::idle_close::{
 };
 use crate::blocks::builtin::mediaplayer::replay::player::lane_watch;
 use crate::blocks::builtin::mediaplayer::replay::source_offsets;
+use std::cell::Cell;
 use std::io::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -72,8 +73,20 @@ fn field(line: &str, name: &str) -> u64 {
         .unwrap_or_else(|_| panic!("no number for {name} in: {line}"))
 }
 
+thread_local! {
+    /// The `held (at output stop)` lines this test has read.
+    static STOP_LINES: Cell<usize> = const { Cell::new(0) };
+}
+
+fn is_stop_line(line: &str) -> bool {
+    line.contains("held (at output stop)")
+}
+
 fn held_lines() -> Vec<String> {
-    take_held_lines().expect("no player log: the held lines cannot be read")
+    let lines = take_held_lines().expect("no player log: the held lines cannot be read");
+    let stops = lines.iter().filter(|l| is_stop_line(l)).count();
+    STOP_LINES.with(|n| n.set(n.get() + stops));
+    lines
 }
 
 /// Cue the first clip, queue the rest with a mix each, and play them out.
@@ -147,16 +160,53 @@ fn play_round(tl: &timeline::ReplayTimeline, sink: &gst_app::AppSink) -> String 
         .clone()
 }
 
+/// A started player's pipeline and bus handler. Dropping it stops the player,
+/// also when the test panics: a player left running writes into the log the
+/// next test reads (#2187).
+struct RunningPlayer {
+    pipeline: gst::Pipeline,
+    handler: Option<(gst::Bus, gst::glib::SignalHandlerId)>,
+    /// Its lines are kept: only those of [`BLOCK`] are.
+    logged: bool,
+    /// [`STOP_LINES`] when it was started.
+    stops_before: usize,
+}
+
+impl Drop for RunningPlayer {
+    /// Must not panic: it also runs while a test's panic unwinds.
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+        if let Some((bus, handler)) = self.handler.take() {
+            bus.disconnect(handler);
+        }
+        // No line to wait for, or the test has read it already.
+        if !self.logged || STOP_LINES.with(Cell::get) > self.stops_before {
+            return;
+        }
+        let started = Instant::now();
+        while let Some(lines) = take_held_lines() {
+            if lines.iter().any(|l| is_stop_line(l)) {
+                return;
+            }
+            if started.elapsed() >= Duration::from_secs(10) {
+                let note = "idle_holds: no line at output stop from a dropped player";
+                let _ = writeln!(std::io::stderr(), "{note}");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 /// A player of source "a" in `root` in a playing pipeline, past its first
-/// picture, and what disconnects its bus handler.
+/// picture.
 fn start(
     block: &str,
     root: &std::path::Path,
 ) -> (
-    gst::Pipeline,
+    RunningPlayer,
     gst_app::AppSink,
     Arc<timeline::ReplayTimeline>,
-    impl FnOnce(),
 ) {
     let flow_id = Uuid::new_v4();
     let props = props(&[
@@ -182,11 +232,37 @@ fn start(
         flow_id,
         crate::events::EventBroadcaster::default(),
     );
-    pipeline.set_state(gst::State::Playing).unwrap();
+    let player = RunningPlayer {
+        pipeline,
+        handler: Some((bus, handler)),
+        logged: block == BLOCK,
+        stops_before: STOP_LINES.with(Cell::get),
+    };
+    player.pipeline.set_state(gst::State::Playing).unwrap();
     sink.try_pull_sample(gst::ClockTime::from_seconds(20))
         .expect("no first picture");
     let tl = timeline::get(flow_id, "g").unwrap();
-    (pipeline, sink, tl, move || bus.disconnect(handler))
+    (player, sink, tl)
+}
+
+/// A test that panics leaves its player stopped.
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn a_test_that_fails_leaves_no_running_player() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    gst::init().unwrap();
+    log_players();
+    let root = sources();
+    let mut kept = None;
+    let failed = catch_unwind(AssertUnwindSafe(|| {
+        let (player, _sink, _tl) = start(BLOCK, root.path());
+        kept = Some(player.pipeline.clone());
+        panic!("a failing assertion");
+    }));
+    assert!(failed.is_err());
+    let pipeline = kept.expect("no player was started");
+    let (_, state, _) = pipeline.state(gst::ClockTime::from_seconds(10));
+    assert_eq!(state, gst::State::Null, "the player still runs");
 }
 
 /// The pictures, pool buffers and spare buffers of #2117 are read from the
@@ -198,7 +274,7 @@ fn start(
 fn a_players_picture_figures_are_read_while_it_runs() {
     gst::init().unwrap();
     let root = sources();
-    let (pipeline, sink, tl, disconnect) = start("held_reads", root.path());
+    let (player, sink, tl) = start("held_reads", root.path());
     let cmd = |v: serde_json::Value| {
         tl.apply(timeline::parse_command(v).unwrap()).unwrap();
     };
@@ -243,8 +319,7 @@ fn a_players_picture_figures_are_read_while_it_runs() {
     cmd(serde_json::json!({"cmd": "pause"}));
     std::thread::sleep(Duration::from_millis(500));
     read("paused");
-    pipeline.set_state(gst::State::Null).unwrap();
-    disconnect();
+    player.pipeline.set_state(gst::State::Null).unwrap();
 }
 
 /// After each round the player logs what it holds, and it holds no transition
@@ -260,7 +335,7 @@ fn what_a_player_holds_does_not_grow_from_round_to_round() {
     log_players();
     let root = sources();
     let lanes = lane_watch::watch(BLOCK);
-    let (pipeline, sink, tl, disconnect) = start(BLOCK, root.path());
+    let (player, sink, tl) = start(BLOCK, root.path());
 
     let mut first: Option<(u64, u64)> = None;
     // CI decodes into system memory, which is always copied: these pin the
@@ -302,7 +377,7 @@ fn what_a_player_holds_does_not_grow_from_round_to_round() {
 
     // It also says what it holds as it stops.
     held_lines();
-    pipeline.set_state(gst::State::Null).unwrap();
+    player.pipeline.set_state(gst::State::Null).unwrap();
     let started = Instant::now();
     while !held_lines()
         .iter()
@@ -314,7 +389,6 @@ fn what_a_player_holds_does_not_grow_from_round_to_round() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    disconnect();
 }
 
 /// The clip of the tests of the end: source "a", in and out (ms). Its last
@@ -421,7 +495,7 @@ fn an_ended_player_frees_its_window_and_decodes_again() {
     gst::init().unwrap();
     log_players();
     let root = sources();
-    let (pipeline, sink, tl, disconnect) = start(BLOCK, root.path());
+    let (player, sink, tl) = start(BLOCK, root.path());
     held_lines();
     cue_the_clip(&tl);
     send(&tl, serde_json::json!({"cmd": "play"}));
@@ -501,8 +575,7 @@ fn an_ended_player_frees_its_window_and_decodes_again() {
     let line = format!("idle_holds: seek after the end: first picture after {took:?}");
     writeln!(std::io::stderr(), "{line}").unwrap();
 
-    pipeline.set_state(gst::State::Null).unwrap();
-    disconnect();
+    player.pipeline.set_state(gst::State::Null).unwrap();
 }
 
 /// A trim of the source's time while the player has ended moves the cursor to
@@ -514,7 +587,7 @@ fn a_trim_while_ended_shows_the_trimmed_picture() {
     gst::init().unwrap();
     log_players();
     let root = sources();
-    let (pipeline, sink, tl, disconnect) = start(BLOCK, root.path());
+    let (player, sink, tl) = start(BLOCK, root.path());
     let flow_id = timeline::running(None)
         .into_iter()
         .find(|(_, _, t)| Arc::ptr_eq(t, &tl))
@@ -535,9 +608,8 @@ fn a_trim_while_ended_shows_the_trimmed_picture() {
         assert!(field(&line, "pictures") <= 1, "{line}");
     }
 
-    pipeline.set_state(gst::State::Null).unwrap();
+    player.pipeline.set_state(gst::State::Null).unwrap();
     source_offsets::remove_flow(flow_id);
-    disconnect();
 }
 
 /// Run `act` on a fresh player, wait past the settle time, and check that it
@@ -547,7 +619,7 @@ fn keeps_its_window(
     root: &std::path::Path,
     act: impl FnOnce(&timeline::ReplayTimeline, &gst_app::AppSink),
 ) {
-    let (pipeline, sink, tl, disconnect) = start(BLOCK, root);
+    let (player, sink, tl) = start(BLOCK, root);
     held_lines();
     act(&tl, &sink);
     // The settle time of 1 s, and 2 s more.
@@ -557,7 +629,7 @@ fn keeps_its_window(
     }
     assert!(!tl.ended(), "{case}");
     assert!(stored_pictures(&tl) > 1, "{case}: the window is gone");
-    pipeline.set_state(gst::State::Null).unwrap();
+    player.pipeline.set_state(gst::State::Null).unwrap();
     let mut lines = Vec::new();
     let started = Instant::now();
     let line = loop {
@@ -579,7 +651,6 @@ fn keeps_its_window(
     assert!(field(&line, "pictures") > 1, "{case}: {line}");
     assert!(field(&line, "worker_decoders") > 0, "{case}: {line}");
     assert_eq!(field(&line, "idle_closes"), 0, "{case}: {line}");
-    disconnect();
 }
 
 /// A cued or paused player, and one sent to the end, has not ended: its window
@@ -642,7 +713,7 @@ fn an_idle_decoder_over_the_bound_is_closed_and_opened_again() {
     gst::init().unwrap();
     log_players();
     let root = sources();
-    let (pipeline, sink, tl, disconnect) = start(BLOCK, root.path());
+    let (player, sink, tl) = start(BLOCK, root.path());
     cue_the_clip(&tl);
     send(&tl, serde_json::json!({"cmd": "play"}));
     pull_until(&sink, "the clip did not play", |ms| {
@@ -688,12 +759,23 @@ fn an_idle_decoder_over_the_bound_is_closed_and_opened_again() {
     drop(limits);
 
     // Slow, so that the next picture is not passed over.
+    let stored_at_play = stored_pictures(&tl);
+    let played = Instant::now();
     send(&tl, serde_json::json!({"cmd": "play", "speed": 0.1}));
     let mut next = paused;
+    // For #2187: every picture pulled up to the first new one.
+    let mut pulled = Vec::new();
     pull_until(&sink, "play did not go on", |ms| {
+        pulled.push(format!("{ms} @{}", played.elapsed().as_millis()));
         next = ms;
         ms != paused
     });
+    let line = format!(
+        "idle_holds idle-close diag: paused on {paused} ms with {stored_at_play} pictures \
+         stored at the play; pulled (picture ms @ms since the play): {}",
+        pulled.join(", ")
+    );
+    writeln!(std::io::stderr(), "{line}").unwrap();
     assert_eq!(next, paused + FRAME / MS, "play after the close");
 
     // Another source needs a decode.
@@ -704,7 +786,7 @@ fn an_idle_decoder_over_the_bound_is_closed_and_opened_again() {
     );
     pull_until(&sink, "the other source was not shown", |ms| ms == 3000);
     held_lines();
-    pipeline.set_state(gst::State::Null).unwrap();
+    player.pipeline.set_state(gst::State::Null).unwrap();
     let started = Instant::now();
     let line = loop {
         let stop = held_lines()
@@ -720,5 +802,4 @@ fn an_idle_decoder_over_the_bound_is_closed_and_opened_again() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(field(&line, "worker_decoders") > 0, "{line}");
-    disconnect();
 }
