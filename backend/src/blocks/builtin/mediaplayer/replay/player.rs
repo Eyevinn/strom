@@ -1120,7 +1120,7 @@ impl ReplayPlayer {
     /// transitions hold.
     fn lane_budget(&self, lanes: usize) -> u64 {
         let held = self.transition_bytes.load(Ordering::Relaxed);
-        self.decoded_budget().saturating_sub(held) / lanes as u64
+        self.default_decoded_budget.saturating_sub(held) / lanes as u64
     }
 
     fn scheduler(self: Arc<Self>, tx: mpsc::Sender<DecodeJob>) {
