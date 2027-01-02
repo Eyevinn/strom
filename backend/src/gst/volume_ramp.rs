@@ -350,10 +350,11 @@ impl VolumeRampManager {
             };
 
             // Schedule the boolean toggle for when the element has processed
-            // the end of the ramp. Using tokio because the API path runs
-            // inside the tokio runtime. The first look is just after the ramp
-            // would end in real time; an element that is behind then is looked
-            // at again, with growing pauses.
+            // the end of the ramp: its position has reached the end and then
+            // moved once more, as at a send gate. Using tokio because the API
+            // path runs inside the tokio runtime. The first look is just after
+            // the ramp would end in real time; an element that is behind then
+            // is looked at again, with growing pauses.
             // The captured generation is checked on fire: if a newer
             // apply_mute call has bumped it, this scheduled toggle is stale
             // and must not run (e.g. unmute arrived mid-fade).
@@ -366,6 +367,8 @@ impl VolumeRampManager {
                 let mut pause = delay;
                 let mut next_pause = Duration::from_millis(5);
                 let mut looks = 0_u32;
+                // The first position seen at or past the end of the ramp.
+                let mut reached: Option<gst::ClockTime> = None;
                 loop {
                     tokio::time::sleep(pause).await;
                     looks += 1;
@@ -374,7 +377,9 @@ impl VolumeRampManager {
                     let Some(elem) = element_weak.upgrade() else {
                         return;
                     };
-                    // The position moves once a buffer has been processed.
+                    // The position may move before the buffer has left the
+                    // element, so the end of the ramp is past `volume` only
+                    // once it moves again.
                     let position = elem.query_position::<gst::ClockTime>();
                     // Held while `mute` is set, so that an unmute cannot come
                     // between the check and the write.
@@ -386,20 +391,24 @@ impl VolumeRampManager {
                         );
                         return;
                     }
-                    let faded = position.is_some_and(|position| position >= end);
+                    let faded = position
+                        .filter(|p| *p >= end)
+                        .is_some_and(|p| p > *reached.get_or_insert(p));
                     if faded || tokio::time::Instant::now() >= deadline {
                         elem.set_property("mute", true);
                         // Without `faded`, only the deadline leads here.
                         debug!(
                             "volume_ramp[{}]: mute=true after {}ms fade-out (processed: {}), \
-                             position {}, end {}, deadline fired: {}, looks: {}",
+                             position {}, end {}, deadline fired: {}, looks: {}, \
+                             first past end: {}",
                             element_id_owned,
                             ramp_ms,
                             faded,
                             position.map_or("none".to_string(), |p| p.to_string()),
                             end,
                             !faded,
-                            looks
+                            looks,
+                            reached.map_or("none".to_string(), |p| p.to_string())
                         );
                         return;
                     }
@@ -870,9 +879,9 @@ mod unit_tests {
             .unwrap();
         let _guard = runtime.enter();
 
-        // Mutes at 150 ms, feeds the buffers up to `fed`, and returns what was
-        // logged until `mute` was set.
-        let mute = |fed: u64| -> String {
+        // Mutes at 150 ms, feeds the buffers up to `fed`, then `late` once the
+        // toggle has looked, and returns what was logged until `mute` was set.
+        let mute = |fed: u64, late: Option<u64>| -> String {
             let (pipeline, volume, process) = hand_fed(false);
             let manager = VolumeRampManager::new();
             (0..3).for_each(|i| drop(process(i)));
@@ -883,6 +892,13 @@ mod unit_tests {
             let (logs, _capture) = crate::redact::test_logs::capture();
             assert!(manager.apply_mute(&volume, "v", true, MUTE_ANTICLICK_RAMP_MS));
             (15..fed).for_each(|i| drop(process(i)));
+            if let Some(index) = late {
+                // The toggle waits for the position to move once past the end
+                // of the fade (#2015), so one more buffer follows its first
+                // look.
+                runtime.block_on(tokio::time::sleep(Duration::from_millis(200)));
+                drop(process(index));
+            }
             for _ in 0..100 {
                 if volume.property::<bool>("mute") {
                     break;
@@ -903,22 +919,69 @@ mod unit_tests {
         let start = position + MUTE_LEAD;
         let end = start + gst::ClockTime::from_mseconds(u64::from(MUTE_ANTICLICK_RAMP_MS));
 
-        // The position is 200 ms at the first look, past the end of the fade.
-        let logs = mute(20);
+        // The position is 200 ms at the first look, past the end of the fade,
+        // and 210 ms at a later one.
+        let logs = mute(20, Some(20));
         let ramp = line(&logs, " over ");
         let expected = format!("position {position}, lead {MUTE_LEAD}, start {start}, end {end}");
         assert!(ramp.contains(&expected), "not '{expected}': {ramp}");
         let toggle = line(&logs, "mute=true after");
         let past = gst::ClockTime::from_mseconds(200);
+        let moved = gst::ClockTime::from_mseconds(210);
         let expected =
-            format!("(processed: true), position {past}, end {end}, deadline fired: false");
+            format!("(processed: true), position {moved}, end {end}, deadline fired: false");
+        assert!(toggle.contains(&expected), "not '{expected}': {toggle}");
+        let expected = format!("first past end: {past}");
         assert!(toggle.contains(&expected), "not '{expected}': {toggle}");
 
         // Nothing is processed after the mute, so the deadline sets it.
-        let toggle = line(&mute(15), "mute=true after");
+        let toggle = line(&mute(15, None), "mute=true after");
         let expected =
             format!("(processed: false), position {position}, end {end}, deadline fired: true");
         assert!(toggle.contains(&expected), "not '{expected}': {toggle}");
+    }
+
+    /// A position that equals the end of the fade can be that of a buffer still
+    /// inside `volume`, which has not read `mute` yet. Setting it then cut the
+    /// end of the fade off (#2015).
+    #[test]
+    fn a_mute_waits_for_the_position_to_move_past_the_fade() {
+        // The capture sees this thread only, so the toggle has to run on it.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+
+        let (pipeline, volume, process) = hand_fed(false);
+        let manager = VolumeRampManager::new();
+        (0..3).for_each(|i| drop(process(i)));
+        // A first ramp, so that the mute's is a later one.
+        assert!(manager.apply_volume_ramp(&volume, "v", 0.8, 20));
+        (3..15).for_each(|i| drop(process(i)));
+
+        let (logs, _capture) = crate::redact::test_logs::capture();
+        assert!(manager.apply_mute(&volume, "v", true, MUTE_ANTICLICK_RAMP_MS));
+        // Position 190 ms, where the fade ends. Several looks find it there.
+        (15..19).for_each(|i| drop(process(i)));
+        runtime.block_on(tokio::time::sleep(Duration::from_millis(200)));
+        let early = volume.property::<bool>("mute");
+
+        drop(process(19));
+        for _ in 0..100 {
+            if volume.property::<bool>("mute") {
+                break;
+            }
+            runtime.block_on(tokio::time::sleep(Duration::from_millis(50)));
+        }
+        let muted = volume.property::<bool>("mute");
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        assert!(!early, "mute=true while the position was at the fade's end");
+        assert!(muted, "mute=true never landed");
+        // By the position, not by the deadline of a stalled element.
+        let logs = logs.text();
+        assert!(logs.contains("(processed: true)"), "{logs}");
     }
 
     /// The gate of a send closed by its first ramp stays open until that ramp,
