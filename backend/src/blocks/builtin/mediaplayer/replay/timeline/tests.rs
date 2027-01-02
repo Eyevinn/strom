@@ -2368,3 +2368,47 @@ fn the_wall_clock_edge_never_points_past_the_media() {
     }
     TEST_WALL.with(|w| w.set(None));
 }
+
+/// `decoded_budget` (#2205) sets one angle's budget and is not motion.
+#[test]
+fn a_decoded_budget_is_one_angles_and_moves_nothing() {
+    gst::init().unwrap();
+    let (tl, p) = timeline_with(&[(BASE, BASE + 30 * S), (BASE, BASE + 30 * S)]);
+    let default = 768 << 20;
+    p[0].set_default_decoded_budget(default);
+    assert_eq!(p[0].decoded_budget_or(default), default);
+    assert_eq!(p[0].decoded_budget_mb(), Some(768));
+    let before = tl.apply_at(seek_tai(BASE + 5 * S), 0).unwrap();
+    let set = |block: Option<&str>, mb: Option<u64>| {
+        tl.apply_at(
+            Command::DecodedBudget {
+                block: block.map(str::to_string),
+                mb,
+            },
+            0,
+        )
+    };
+    let applied = set(Some("cam0"), Some(100)).unwrap();
+    assert_eq!((applied.tai, applied.speed), (before.tai, before.speed));
+    assert_eq!(p[0].decoded_budget_or(default), 100 << 20);
+    assert_eq!(p[1].decoded_budget_or(default), default);
+    set(Some("cam0"), None).unwrap();
+    assert_eq!(p[0].decoded_budget_or(default), default);
+    for (block, mb) in [
+        (None, Some(1)),
+        (Some("nope"), Some(1)),
+        (Some("cam0"), Some(65_537)),
+    ] {
+        assert!(
+            matches!(set(block, mb), Err(CommandError::Invalid(_))),
+            "{block:?} {mb:?}"
+        );
+    }
+    assert_eq!(p[0].decoded_budget_or(default), default);
+    tl.use_counter();
+    assert!(matches!(
+        set(Some("cam0"), Some(1)),
+        Err(CommandError::Conflict(_))
+    ));
+    assert_eq!(p[0].decoded_budget_or(default), default);
+}

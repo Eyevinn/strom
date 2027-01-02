@@ -325,6 +325,54 @@ fn a_players_picture_figures_are_read_while_it_runs() {
     player.pipeline.set_state(gst::State::Null).unwrap();
 }
 
+/// `decoded_budget` (#2205) takes effect in a running player: it stores fewer
+/// pictures, never fewer than two segments, and goes back to its default.
+#[test]
+#[serial_test::serial(replay_real_time)]
+fn a_running_players_decoded_budget_is_set_and_taken_back() {
+    gst::init().unwrap();
+    let root = sources();
+    let (player, sink, tl) = start("held_budget", root.path());
+    // Waits until the player stores a number of pictures that `done` takes.
+    let wait = |what: &str, budget_mb: u64, done: &dyn Fn(u64) -> bool| {
+        let started = Instant::now();
+        loop {
+            let d = tl.diagnostics();
+            let a = &d.angles[0];
+            assert_eq!(a.decoded_budget_mb, Some(budget_mb), "{what}");
+            let n = a.pictures.expect("no picture count");
+            if done(n) {
+                return n;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{what}: {n} pictures"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    send(
+        &tl,
+        serde_json::json!({"cmd": "seek", "to": {"t": at(1500)}}),
+    );
+    let full = wait("default", 768, &|n| n > 2 * SEGMENT_PICTURES);
+    send(&tl, serde_json::json!({"cmd": "decoded_budget", "mb": 0}));
+    wait("lowered", 0, &|n| n < full && n <= 2 * SEGMENT_PICTURES);
+    // The floor stays, and pictures keep coming.
+    std::thread::sleep(Duration::from_millis(200));
+    wait("at the floor", 0, &|n| n >= 2 * SEGMENT_PICTURES);
+    send(&tl, serde_json::json!({"cmd": "play"}));
+    pull_until(&sink, "playing at the floor", |ms| ms >= 2500);
+    send(&tl, serde_json::json!({"cmd": "pause"}));
+    send(
+        &tl,
+        serde_json::json!({"cmd": "seek", "to": {"t": at(1500)}}),
+    );
+    send(&tl, serde_json::json!({"cmd": "decoded_budget"}));
+    wait("taken back", 768, &|n| n >= full);
+    player.pipeline.set_state(gst::State::Null).unwrap();
+}
+
 /// After each round the player logs what it holds, and it holds no transition
 /// pictures, no batch to free, one lane at most and no more than after the
 /// first round.

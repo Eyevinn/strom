@@ -11214,6 +11214,15 @@
           "block": {
             "type": "string"
           },
+          "decoded_budget_mb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The decoded budget the player uses now, MiB: the `decoded_budget`\ncommand's, else the default.",
+            "minimum": 0
+          },
           "cached_segments": {
             "type": "integer",
             "format": "int64",
@@ -11641,6 +11650,7 @@
           "clear_queue",
           "follow",
           "unfollow",
+          "decoded_budget",
           "cue_end",
           "caught_up",
           "edge_moved",
@@ -12240,6 +12250,37 @@
               },
               "on": {
                 "type": "boolean"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "How much decoded video the player of angle `block` keeps, while the\nflow runs. Changes nothing about the motion, and lasts until the flow\nstops. The segment under the cursor and the next stay decoded\nwhatever `mb` says. Refused for an export.",
+            "required": [
+              "cmd"
+            ],
+            "properties": {
+              "block": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The angle; may be left out when the group has one."
+              },
+              "cmd": {
+                "type": "string",
+                "enum": [
+                  "decoded_budget"
+                ]
+              },
+              "mb": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "MiB, 0 .. 65536 ([`MAX_DECODED_BUDGET_MB`]). Left out, the player\ngoes back to its default.",
+                "minimum": 0
               }
             }
           }

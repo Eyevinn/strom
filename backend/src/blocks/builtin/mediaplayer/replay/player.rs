@@ -407,7 +407,7 @@ pub struct ReplayPlayer {
     decode_behind_ns: i64,
     decode_ahead_ns: i64,
     /// Most bytes of decoded frames to hold.
-    decoded_budget: u64,
+    default_decoded_budget: u64,
     /// Bytes of decoded pictures held for transitions, or of an old lane
     /// waiting to be freed, part of the budget.
     transition_bytes: Arc<AtomicU64>,
@@ -512,7 +512,7 @@ impl ReplayPlayer {
             workers: DECODE_WORKERS,
             decode_behind_ns: 2 * S,
             decode_ahead_ns: cache_ahead_s.clamp(1, MAX_DECODE_AHEAD_S) as i64 * S,
-            decoded_budget: strom_types::env::var_opt("STROM_REPLAY_DECODED_MB")
+            default_decoded_budget: strom_types::env::var_opt("STROM_REPLAY_DECODED_MB")
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .filter(|mb| *mb > 0)
                 .unwrap_or(DEFAULT_DECODED_BUDGET_MB)
@@ -529,6 +529,9 @@ impl ReplayPlayer {
             stop: Arc::new(AtomicBool::new(false)),
             prepared: AtomicU64::new(0),
         });
+        player
+            .stats
+            .set_default_decoded_budget(player.default_decoded_budget);
         player.note_lane(&player.current());
         if player.switching.is_some() {
             let control: Weak<dyn SourceControl> = Arc::downgrade(&player) as Weak<ReplayPlayer>;
@@ -1107,11 +1110,17 @@ impl ReplayPlayer {
         clips
     }
 
+    /// The decoded budget now, bytes: the `decoded_budget` command's, else
+    /// the default.
+    fn decoded_budget(&self) -> u64 {
+        self.stats.decoded_budget_or(self.default_decoded_budget)
+    }
+
     /// Each of `lanes` lanes' share of the decoded budget, less what
     /// transitions hold.
     fn lane_budget(&self, lanes: usize) -> u64 {
         let held = self.transition_bytes.load(Ordering::Relaxed);
-        self.decoded_budget.saturating_sub(held) / lanes as u64
+        self.decoded_budget().saturating_sub(held) / lanes as u64
     }
 
     fn scheduler(self: Arc<Self>, tx: mpsc::Sender<DecodeJob>) {
@@ -2657,6 +2666,9 @@ mod tests {
         assert_eq!(kept.len(), 3);
         // The segment under the cursor and the next are always kept.
         let kept = within_budget(&wanted, |_| 1000 * mb, 512 * mb, 2);
+        assert_eq!(kept.len(), 2);
+        // Also with a budget of nothing (`decoded_budget` with `mb: 0`).
+        let kept = within_budget(&wanted, |_| 155 * mb, 0, 2);
         assert_eq!(kept.len(), 2);
         // Sizes not known yet (nothing decoded) do not hold anything back.
         let kept = within_budget(&wanted, |_| 0, 512 * mb, 2);
